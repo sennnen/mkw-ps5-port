@@ -204,6 +204,8 @@ RT_ATOMIC_OPS(64)
 
 #define RT_FENCE() __atomic_thread_fence(__ATOMIC_SEQ_CST)
 
+#include "fp.h"
+
 #ifdef __cplusplus
 }
 #endif

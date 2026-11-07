@@ -488,4 +488,250 @@ CASES = [
         dc civac, x2
         ic ivau, x2
     """, {"x1": "MEM+1000", "x2": "MEM+64"}),
+
+    # ---- floating point, scalar ----
+    ("fp_arith_s", """
+        fadd s0, s1, s2
+        fsub s3, s4, s5
+        fmul s6, s7, s8
+        fdiv s9, s10, s11
+        fnmul s12, s13, s14
+        fmax s15, s16, s17
+        fmin s18, s19, s20
+        fmaxnm s21, s22, s23
+        fminnm s24, s25, s26
+        fadd s27, s1, s1
+        fdiv s28, s2, s29
+    """, {}),
+    ("fp_arith_d", """
+        fadd d0, d1, d2
+        fsub d3, d4, d5
+        fmul d6, d7, d8
+        fdiv d9, d10, d11
+        fnmul d12, d13, d14
+        fmax d15, d16, d17
+        fmin d18, d19, d20
+        fmaxnm d21, d22, d23
+        fminnm d24, d25, d26
+        fsub d27, d28, d28
+    """, {}),
+    ("fp_fma", """
+        fmadd s0, s1, s2, s3
+        fmsub s4, s5, s6, s7
+        fnmadd s8, s9, s10, s11
+        fnmsub s12, s13, s14, s15
+        fmadd d16, d17, d18, d19
+        fmsub d20, d21, d22, d23
+        fnmadd d24, d25, d26, d27
+        fnmsub d28, d29, d30, d31
+    """, {}),
+    ("fp_unary", """
+        fmov s0, s1
+        fabs s2, s3
+        fneg s4, s5
+        fsqrt s6, s7
+        fabs d8, d9
+        fneg d10, d11
+        fsqrt d12, d13
+        frintn s14, s15
+        frintp d16, d17
+        frintm s18, s19
+        frintz d20, d21
+        frinta s22, s23
+        frintx d24, d25
+        frinti s26, s27
+        frinta d28, d29
+        fmov d30, d31
+    """, {}),
+    ("fp_convert_precision", """
+        fcvt d0, s1
+        fcvt s2, d3
+        fcvt h4, s5
+        fcvt s6, h7
+        fcvt h8, d9
+        fcvt d10, h11
+        fcvt d12, s13
+        fcvt s14, d15
+    """, {}),
+    ("fp_compare", """
+        fcmp s1, s2
+        mrs x0, nzcv
+        fcmp d3, d4
+        mrs x1, nzcv
+        fcmp s5, #0.0
+        mrs x2, nzcv
+        fcmpe d6, #0.0
+        mrs x3, nzcv
+        fccmp s7, s8, #5, ne
+        mrs x4, nzcv
+        fccmpe d9, d10, #10, ge
+        mrs x5, nzcv
+        fcsel s11, s12, s13, mi
+        fcsel d14, d15, d16, vc
+        fcmp s17, s17
+        mrs x6, nzcv
+    """, {}),
+    ("fp_to_int", """
+        fcvtzs w0, s1
+        fcvtzs x2, d3
+        fcvtzu w4, d5
+        fcvtzu x6, s7
+        fcvtns w8, s9
+        fcvtms x10, d11
+        fcvtps w12, d13
+        fcvtas x14, s15
+        fcvtau w16, s17
+        fcvtnu x19, d20
+        fcvtmu w21, s22
+        fcvtpu x23, s24
+        fcvtzs w25, s26, #4
+        fcvtzu x27, d29, #60
+        fcvtzs x30, d31, #1
+    """, {}),
+    ("int_to_fp", """
+        scvtf s0, w1
+        scvtf d2, x3
+        ucvtf s4, x5
+        ucvtf d6, w7
+        scvtf s8, x9
+        ucvtf s10, w11
+        scvtf d12, w13, #3
+        ucvtf s14, x15, #64
+        scvtf s16, x17, #20
+    """, {}),
+    ("fmov_general", """
+        fmov w0, s1
+        fmov x2, d3
+        fmov s4, w5
+        fmov d6, x7
+        fmov x8, v9.d[1]
+        fmov v10.d[1], x11
+        fmov s12, wzr
+        fmov h13, w14
+        fmov w15, h16
+    """, {}),
+    ("fp_immediates", """
+        fmov s0, #1.0
+        fmov d1, #-0.125
+        fmov s2, #31.0
+        fmov d3, #0.1875
+        movi d4, #0
+        movi v5.2d, #0xff00ff00ff00ff00
+        movi v6.4s, #0x7f, lsl #8
+        movi v7.8b, #0xa5
+        movi v8.16b, #0x01
+        mvni v9.4s, #0x12, msl #16
+        orr v10.4s, #0x80, lsl #24
+        bic v11.8h, #0x0f
+        fmov v12.4s, #-2.0
+        fmov v13.2d, #0.5
+        movi v14.2s, #0x40, msl #8
+        mvni v15.4h, #0x3
+    """, {}),
+    ("simd_copy", """
+        dup v0.4s, v1.s[2]
+        dup v2.8b, v3.b[15]
+        dup v4.2d, v5.d[1]
+        dup v6.8h, w7
+        dup v8.2d, x9
+        mov v10.s[3], v11.s[0]
+        mov v12.b[7], v13.b[2]
+        mov v14.d[0], x15
+        mov v16.h[5], w17
+        umov w19, v20.b[9]
+        umov w21, v22.h[3]
+        mov w23, v24.s[1]
+        mov x25, v26.d[1]
+        smov w27, v29.b[1]
+        smov x30, v0.h[7]
+        smov x1, v2.s[3]
+        mov s3, v4.s[3]
+        mov d5, v6.d[1]
+        mov h7, v8.h[6]
+        mov b9, v10.b[13]
+    """, {}),
+    ("simd_scalar_cvt", """
+        scvtf s0, s1
+        ucvtf d2, d3
+        fcvtzs s4, s5
+        fcvtzu d6, d7
+        fcvtns s8, s9
+        fcvtms d10, d11
+        fcvtps s12, s13
+        fcvtas d14, d15
+        fcvtnu s16, s17
+        fcvtau d18, d19
+    """, {}),
+    ("fpcr_default_nan", """
+        mrs x0, fpcr
+        orr x1, x0, #0x2000000
+        msr fpcr, x1
+        fadd s2, s3, s4
+        fmul d5, d6, d7
+        fsqrt s8, s9
+        fcvt d10, s11
+        fmax s12, s13, s14
+        mrs x2, fpcr
+        msr fpcr, x0
+    """, {}),
+    ("fpcr_flush_to_zero", """
+        mrs x0, fpcr
+        orr x1, x0, #0x1000000
+        msr fpcr, x1
+        fmul s2, s3, s4
+        fadd d5, d6, d7
+        fmadd s8, s9, s10, s11
+        fsub s12, s13, s14
+        fmax s15, s16, s17
+        fminnm d18, d19, d20
+        fcvt d21, s22
+        fcvt s23, d24
+        fcvt h25, s26
+        fcmp s27, #0.0
+        mrs x3, nzcv
+        fsqrt d28, d29
+        fdiv s30, s31, s1
+        mrs x2, fpcr
+        msr fpcr, x0
+    """, {}),
+    ("fpcr_rounding_modes", """
+        mrs x0, fpcr
+        orr x1, x0, #0x400000
+        msr fpcr, x1
+        fadd s2, s3, s4
+        fdiv d5, d6, d7
+        scvtf s8, x9
+        frinti s10, s11
+        orr x1, x0, #0x800000
+        msr fpcr, x1
+        fmul s12, s13, s14
+        fcvt s15, d16
+        frintx d17, d18
+        orr x1, x0, #0xc00000
+        msr fpcr, x1
+        fsub d19, d20, d21
+        ucvtf d22, x23
+        fmadd s24, s25, s26, s27
+        msr fpcr, x0
+    """, {}),
+    # Tininess: (1 - 2^-24) * 2^-126 is exactly halfway below 2^-126 and rounds up to it. Arm FZ
+    # tests tininess before rounding (flush to zero); the double case is the same at 2^-1022.
+    ("fpcr_fz_tininess", """
+        fmov s0, w1
+        fmov s1, w2
+        fmov d3, x4
+        fmov d5, x6
+        mrs x0, fpcr
+        orr x7, x0, #0x1000000
+        msr fpcr, x7
+        fmul s2, s0, s1
+        fmul d8, d3, d5
+        fmadd s9, s0, s1, s10
+        fnmul s11, s0, s1
+        fdiv s12, s1, s13
+        msr fpcr, x0
+        fmul s14, s0, s1
+        fmul d15, d3, d5
+    """, {"x1": 0x3f7fffff, "x2": 0x00800000, "x4": 0x3fefffffffffffff, "x6": 0x0010000000000000}),
 ]
+

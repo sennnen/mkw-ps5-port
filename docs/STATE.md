@@ -65,14 +65,23 @@ a static superset only; tracing gives the exact set if we ever need to go below 
 Tools (all write to `MKW_WORK_DIR`, outside the repo): `tools/loader/nso.py`, `modinfo.py`,
 `functions.py`, `insnmix.py`, `importuse.py`, `surface_doc.py`.
 
-## Next three steps (Phase 2 starts)
+## Phase 2 (CPU recompilation): in progress
 
-1. Lifter: scalar floating point (single and double: arithmetic, fused multiply-add, compare,
-   select, conversions, FMOV), then NEON float and permutes, CRC32 and lane loads/stores, each
-   with differential tests on the M1 and the console re-run. Goal: 100% of `main`'s instructions.
-   FPCR modes (rounding, flush-to-zero) to be checked against what the game sets.
-2. Whole-module lifting pipeline: one C function per FDE range, intra-function branch targets,
-   PLT calls routed to the runtime's `nn::` implementations, an address -> function table for
-   indirect calls; measure output size and compile time for `main` (8 GB Mac, and the container).
-3. Title virtual memory probe on the console (`sceKernelReserveVirtualRange`, direct memory), to
-   settle the guest memory layout (D-002) before the first boot attempt.
+- Lifter: scalar floating point done (arithmetic, fused multiply-add, compares, selects, all
+  conversions incl. fixed point and half, FMOV forms, SIMD immediates, lane moves), with FPCR DN,
+  FZ and rounding modes. Tests: 59 hand-written + 2,127 random-encoding cases, 18,432 vectors,
+  0 failures on the Mac (lifted code at -O1/-O2/-O3) and on the PS5 (liftcheck, -O2).
+  Coverage of the game's instructions: `main` 99.1%, `sdk` 98.9% (BINARY_MAP.md).
+- Found on the way: the game turns on flush-to-zero (BINARY_MAP.md); PS5 processes start with
+  FTZ/DAZ on (HARDWARE.md); LLVM may rewrite NaN results (D-016).
+
+## Next three steps
+
+1. Lifter: NEON (vector float arithmetic and compares, integer arithmetic, logic, permutes `ext`/
+   `zip`/`uzp`/`trn`/`tbl`, structure and lane loads/stores, widening/narrowing/saturating ops),
+   `crc32*`, `udf`; same tests. Goal: 100% of `main` and `sdk`.
+2. Whole-module lifting pipeline: one C function per FDE range, PLT calls routed to the runtime's
+   `nn::` functions, an address -> function table for indirect calls; measure output size and
+   compile time for `main` on the 8 GB Mac and in the container.
+3. Title virtual memory probe on the console (`sceKernelReserveVirtualRange`, direct memory) to
+   settle the guest memory layout (D-002).

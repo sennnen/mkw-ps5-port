@@ -119,6 +119,15 @@ int main(int argc, char **argv) {
             if (bad) {
                 failed_vectors++;
                 if (!case_failed) fprintf(stderr, "FAIL %s vector %u: %s\n", k->name, vi, why);
+                if (!case_failed && getenv("DUMP"))  /* DUMP=1 CASE=<name>: vector registers that differ or changed */
+                    for (int r = 0; r < 32; r++)
+                        if (memcmp(ns.q[r], cs.vreg[r], 16) || memcmp(t.q[r], ns.q[r], 16)) {
+                            uint64_t i[2], n[2], l[2];
+                            memcpy(i, t.q[r], 16); memcpy(n, ns.q[r], 16); memcpy(l, cs.vreg[r], 16);
+                            fprintf(stderr, "  q%-2d in %016llx%016llx native %016llx%016llx lifted %016llx%016llx\n", r,
+                                    (unsigned long long)i[1], (unsigned long long)i[0], (unsigned long long)n[1],
+                                    (unsigned long long)n[0], (unsigned long long)l[1], (unsigned long long)l[0]);
+                        }
                 case_failed = 1;
             }
             if (golden) {

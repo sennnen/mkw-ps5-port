@@ -151,7 +151,8 @@ private:
         if ((op0 & 0b1110) == 0b1010) return branch_sys(w);
         if ((op0 & 0b0101) == 0b0100) return ldst(w);
         if ((op0 & 0b0111) == 0b0101) return dp_reg(w);
-        return false;  // SIMD/FP data processing and unallocated: not yet
+        if ((op0 & 0b0111) == 0b0111) return simd_fp(w);
+        return false;
     }
 
     // ---- data processing, immediate ----
@@ -361,7 +362,8 @@ private:
             } else {
                 mnem_ = "msr " + (reg.empty() ? std::format("s{}_{}_c{}_c{}_{}", op0, op1, crn, crm, op2) : reg);
                 if (reg == "nzcv") body_ = std::format("set_nzcv(c, (unsigned)({} >> 28));", X(rt));
-                else if (reg == "fpcr" || reg == "fpsr") body_ = std::format("c->{} = (uint32_t){};", reg, X(rt));
+                else if (reg == "fpcr") body_ = std::format("c->fpcr = (uint32_t){}; rt_fpcr_apply(c->fpcr);", X(rt));
+                else if (reg == "fpsr") body_ = std::format("c->fpsr = (uint32_t){};", X(rt));
                 else if (!reg.empty()) body_ = std::format("c->{} = {};", reg, X(rt));
                 else body_ = std::format("rt_write_sysreg(c, 0x{:x}, {});", enc, X(rt));
             }
@@ -586,6 +588,345 @@ private:
         body_ = std::format("{{ uint64_t o = at_{}{}({}, ({}){}, {}); {} }}", op, bitsz[size], XSP(rn), ut(size), X(rs),
                             order(A && rt != 31, Rl), set(rt, true, "o"));
         return true;
+    }
+
+    // ---- SIMD and floating point (C4.1.68 onwards) ----
+    // VFPExpandImm(): 8-bit immediate to single (N=32) or double (N=64).
+    static uint64_t vfp_expand_imm(unsigned imm8, int N) {
+        int E = N == 32 ? 8 : 11, F = N - E - 1;
+        uint64_t sign = imm8 >> 7, b6 = (imm8 >> 6) & 1;
+        uint64_t exp = ((b6 ^ 1) << (E - 1)) | ((b6 ? ones(E - 3) : 0) << 2) | ((imm8 >> 4) & 3);
+        uint64_t frac = (uint64_t)(imm8 & 15) << (F - 4);
+        return (sign << (N - 1)) | (exp << F) | frac;
+    }
+    // AdvSIMDExpandImm(op, cmode, imm8).
+    static bool simd_expand_imm(unsigned op, unsigned cmode, unsigned imm8, uint64_t &out) {
+        uint64_t i = imm8;
+        switch (cmode >> 1) {
+        case 0: out = (i << 32) | i; return true;
+        case 1: out = (i << 40) | (i << 8); return true;
+        case 2: out = (i << 48) | (i << 16); return true;
+        case 3: out = (i << 56) | (i << 24); return true;
+        case 4: out = (i << 48) | (i << 32) | (i << 16) | i; return true;
+        case 5: out = (i << 56) | (i << 40) | (i << 24) | (i << 8); return true;
+        case 6: {
+            uint64_t e = (cmode & 1) ? ((i << 16) | 0xffff) : ((i << 8) | 0xff);
+            out = (e << 32) | e;
+            return true;
+        }
+        default:
+            if (!(cmode & 1) && !op) { out = i * 0x0101010101010101ull; return true; }
+            if (!(cmode & 1) && op) {
+                out = 0;
+                for (int b = 0; b < 8; b++) if (i >> b & 1) out |= 0xffull << (8 * b);
+                return true;
+            }
+            if ((cmode & 1) && !op) {
+                uint64_t f = ((i >> 7) << 31) | ((((i >> 6) & 1) ^ 1) << 30) | (((i >> 6) & 1 ? 0x1fu : 0u) << 25) | ((i & 0x3f) << 19);
+                out = (f << 32) | f;
+                return true;
+            }
+            out = vfp_expand_imm(imm8, 64);  // FMOV Vd.2D (caller checks Q)
+            return true;
+        }
+    }
+    static std::string V(unsigned n) { return std::format("c->vreg[{}]", n); }
+
+    bool simd_fp(uint32_t w) {
+        unsigned rd = bits(w, 4, 0), rn = bits(w, 9, 5), rm = bits(w, 20, 16);
+        // Scalar floating point: bits 30:24 = 0011110 (data processing) or 0011111 (3-source).
+        if (bits(w, 30, 24) == 0b0011111 && !bit(w, 31)) return fp_3source(w);
+        if (bits(w, 30, 24) == 0b0011110) {
+            if (!bit(w, 21)) return fp_fixed(w);
+            unsigned op3 = bits(w, 11, 10);
+            if (op3 != 0 && bit(w, 31)) return false;
+            if (op3 == 0b01) return fp_ccmp(w);
+            if (op3 == 0b10) return fp_2source(w);
+            if (op3 == 0b11) return fp_csel(w);
+            if (bits(w, 15, 10) == 0) return fp_int(w);
+            if (bit(w, 31)) return false;
+            if (bits(w, 14, 10) == 0b10000) return fp_1source(w);
+            if (bits(w, 13, 10) == 0b1000) return fp_cmp(w);
+            if (bits(w, 12, 10) == 0b100) {  // FMOV (scalar, immediate)
+                unsigned type = bits(w, 23, 22), imm8 = bits(w, 20, 13);
+                if (bits(w, 9, 5) || type > 1) return false;
+                mnem_ = "fmov (imm)";
+                body_ = type == 0 ? std::format("ws(c, {}, 0x{:x}u);", rd, vfp_expand_imm(imm8, 32))
+                                  : std::format("wd(c, {}, 0x{:x}ull);", rd, vfp_expand_imm(imm8, 64));
+                return true;
+            }
+            return false;
+        }
+        // AdvSIMD modified immediate: 0 Q op 0111100000 abc cmode o2 1 defgh Rd
+        if (!bit(w, 31) && bits(w, 28, 19) == 0b0111100000 && bit(w, 10)) {
+            unsigned Q = bit(w, 30), op = bit(w, 29), cmode = bits(w, 15, 12), o2 = bit(w, 11);
+            unsigned imm8 = (bits(w, 18, 16) << 5) | bits(w, 9, 5);
+            if (o2) return false;  // FMOV (vector, half precision): not yet
+            if (cmode == 0b1111 && op && !Q) return false;
+            uint64_t imm;
+            simd_expand_imm(op, cmode, imm8, imm);
+            bool orr = !op && (((cmode & 0b1001) == 0b0001) || ((cmode & 0b1101) == 0b1001));
+            bool bic = op && (((cmode & 0b1001) == 0b0001) || ((cmode & 0b1101) == 0b1001));
+            bool mvni = op && ((cmode & 0b1001) == 0b0000 || (cmode & 0b1101) == 0b1000 || (cmode & 0b1110) == 0b1100);
+            std::string hi = Q ? "v" : "0";
+            if (orr || bic) {
+                mnem_ = orr ? "orr (vector, imm)" : "bic (vector, imm)";
+                std::string opx = orr ? std::format("| 0x{:x}ull", imm) : std::format("& ~0x{:x}ull", imm);
+                body_ = std::format("{{ uint64_t v = rvd(c, {0}, 0) {1}; wvd(c, {0}, 0, v); v = {2} ? (rvd(c, {0}, 1) {1}) : 0; wvd(c, {0}, 1, v); }}",
+                                    rd, opx, Q ? 1 : 0);
+            } else {
+                uint64_t v = mvni ? ~imm : imm;
+                mnem_ = cmode == 0b1111 ? "fmov (vector, imm)" : mvni ? "mvni" : "movi";
+                body_ = std::format("{{ wvd(c, {0}, 0, 0x{1:x}ull); wvd(c, {0}, 1, {2}); }}", rd, v, Q ? std::format("0x{:x}ull", v) : "0");
+            }
+            return true;
+        }
+        // AdvSIMD copy: 0 Q op 01110000 imm5 0 imm4 1 Rn Rd
+        if (!bit(w, 31) && bits(w, 28, 21) == 0b01110000 && !bit(w, 15) && bit(w, 10)) return simd_copy(w);
+        // AdvSIMD scalar copy: 01 op 11110000 imm5 0 imm4 1 Rn Rd (DUP element, scalar)
+        if (bits(w, 31, 30) == 1 && bits(w, 28, 21) == 0b11110000 && !bit(w, 15) && bit(w, 10)) {
+            unsigned imm5 = bits(w, 20, 16);
+            if (bit(w, 29) || bits(w, 14, 11) || !(imm5 & 15)) return false;
+            unsigned sz = __builtin_ctz(imm5), idx = imm5 >> (sz + 1), bytes = 1u << sz;
+            mnem_ = "dup (element, scalar)";
+            body_ = std::format("{{ uint8_t t[16] = {{0}}; memcpy(t, {} + {}, {}); memcpy({}, t, 16); }}", V(rn), idx * bytes, bytes, V(rd));
+            return true;
+        }
+        // AdvSIMD scalar two-register miscellaneous: conversions only for now.
+        if (bits(w, 31, 30) == 1 && bits(w, 28, 24) == 0b11110 && bits(w, 21, 17) == 0b10000 && bits(w, 11, 10) == 0b10)
+            return simd_scalar_cvt(w);
+        (void)rm;
+        return false;
+    }
+
+    static const char *fb(unsigned type) { return type == 0 ? "32" : "64"; }
+    static std::string fr(unsigned type, unsigned n) { return std::format("{}(c, {})", type == 0 ? "rs" : "rd", n); }
+    // Write a result given as a bit pattern (all fp_* helpers return bits).
+    static std::string fw(unsigned type, unsigned n, const std::string &e) { return std::format("{}(c, {}, {});", type == 0 ? "ws" : "wd", n, e); }
+    // Write a result given as a float/double value (never a NaN-producing operation).
+    static std::string fwv(unsigned type, unsigned n, const std::string &e) { return std::format("{}(c, {}, {}({}));", type == 0 ? "ws" : "wd", n, type == 0 ? "f2u" : "d2u", e); }
+
+    bool fp_2source(uint32_t w) {
+        unsigned type = bits(w, 23, 22), opc = bits(w, 15, 12), rd = bits(w, 4, 0), rn = bits(w, 9, 5), rm = bits(w, 20, 16);
+        if (type > 1 || opc > 8) return false;
+        static const char *ops[9] = {"mul", "div", "add", "sub", "max", "min", "maxnm", "minnm", "nmul"};
+        mnem_ = std::format("f{} (scalar)", ops[opc]);
+        body_ = fw(type, rd, std::format("fp_{}_{}(c, {}, {})", ops[opc], fb(type), fr(type, rn), fr(type, rm)));
+        return true;
+    }
+
+    bool fp_3source(uint32_t w) {
+        unsigned type = bits(w, 23, 22), o1 = bit(w, 21), o0 = bit(w, 15), rd = bits(w, 4, 0), rn = bits(w, 9, 5),
+                 rm = bits(w, 20, 16), ra = bits(w, 14, 10);
+        if (type > 1) return false;
+        std::string a = fr(type, ra), n = fr(type, rn), m = fr(type, rm);
+        std::string neg = std::format("fp_neg_{}", fb(type));
+        if (o1) a = std::format("{}({})", neg, a);        // FNMADD, FNMSUB negate the addend
+        if (o0 != o1) n = std::format("{}({})", neg, n);  // FMSUB, FNMADD negate the product
+        static const char *names[4] = {"fmadd", "fmsub", "fnmadd", "fnmsub"};
+        mnem_ = names[o1 * 2 + o0];
+        body_ = fw(type, rd, std::format("fp_fma_{}(c, {}, {}, {})", fb(type), a, n, m));
+        return true;
+    }
+
+    bool fp_1source(uint32_t w) {
+        unsigned type = bits(w, 23, 22), opc = bits(w, 20, 15), rd = bits(w, 4, 0), rn = bits(w, 9, 5);
+        if (opc >= 4 && opc <= 7) {  // FCVT between precisions
+            unsigned to = opc & 3;
+            if (to == 2 || to == type || type == 2) return false;
+            static const char *tn[4] = {"s", "d", "?", "h"};
+            mnem_ = std::format("fcvt ({}->{})", tn[type], tn[to]);
+            std::string src = type == 0 ? std::format("rs(c, {})", rn) : type == 1 ? std::format("rd(c, {})", rn) : std::format("rh(c, {})", rn);
+            std::string fn = std::format("fp_{}2{}", tn[type], tn[to]);
+            if (type == 0 && to == 1) fn = "fp_cvt_s2d";
+            if (type == 1 && to == 0) fn = "fp_cvt_d2s";
+            std::string e = std::format("{}(c, {})", fn, src);
+            body_ = to == 0 ? std::format("ws(c, {}, {});", rd, e) : to == 1 ? std::format("wd(c, {}, {});", rd, e) : std::format("wh(c, {}, {});", rd, e);
+            return true;
+        }
+        if (type > 1) return false;
+        switch (opc) {
+        case 0: mnem_ = "fmov (register)"; body_ = fw(type, rd, std::format("rvd(c, {}, 0){}", rn, type ? "" : " & 0xffffffffu")); return true;
+        case 1: mnem_ = "fabs (scalar)"; body_ = fw(type, rd, std::format("fp_absb_{}({})", fb(type), fr(type, rn))); return true;
+        case 2: mnem_ = "fneg (scalar)"; body_ = fw(type, rd, std::format("fp_negb_{}({})", fb(type), fr(type, rn))); return true;
+        case 3: mnem_ = "fsqrt (scalar)"; body_ = fw(type, rd, std::format("fp_sqrt_{}(c, {})", fb(type), fr(type, rn))); return true;
+        case 8: case 9: case 10: case 11: case 12: case 14: case 15: {
+            static const int rm[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 0, 5, 5};
+            static const char *nm[16] = {"", "", "", "", "", "", "", "", "frintn", "frintp", "frintm", "frintz", "frinta", "", "frintx", "frinti"};
+            mnem_ = nm[opc];
+            body_ = fw(type, rd, std::format("fp_rint_{}(c, {}, {})", fb(type), fr(type, rn), rm[opc]));
+            return true;
+        }
+        default: return false;
+        }
+    }
+
+    bool fp_cmp(uint32_t w) {
+        unsigned type = bits(w, 23, 22), rn = bits(w, 9, 5), rm = bits(w, 20, 16), opc = bits(w, 4, 0);
+        if (type > 1 || bits(w, 15, 14) || (opc & 7)) return false;
+        bool zero = opc & 8;
+        if (zero && rm) return false;
+        mnem_ = std::format("fcmp{}{}", (opc & 16) ? "e" : "", zero ? " (zero)" : "");
+        body_ = std::format("fp_cmp_{}(c, {}, {});", fb(type), fr(type, rn), zero ? (type ? "0.0" : "0.0f") : fr(type, rm));
+        return true;
+    }
+
+    bool fp_ccmp(uint32_t w) {
+        unsigned type = bits(w, 23, 22), rn = bits(w, 9, 5), rm = bits(w, 20, 16), cond = bits(w, 15, 12), nzcv = bits(w, 3, 0);
+        if (type > 1) return false;
+        mnem_ = bit(w, 4) ? "fccmpe" : "fccmp";
+        body_ = std::format("if (cond_holds(c, {})) fp_cmp_{}(c, {}, {}); else set_nzcv(c, {});", cond, fb(type), fr(type, rn), fr(type, rm), nzcv);
+        return true;
+    }
+
+    bool fp_csel(uint32_t w) {
+        unsigned type = bits(w, 23, 22), rd = bits(w, 4, 0), rn = bits(w, 9, 5), rm = bits(w, 20, 16), cond = bits(w, 15, 12);
+        if (type > 1) return false;
+        mnem_ = "fcsel";
+        std::string mask = type ? "" : " & 0xffffffffu";
+        body_ = fw(type, rd, std::format("cond_holds(c, {}) ? (rvd(c, {}, 0){}) : (rvd(c, {}, 0){})", cond, rn, mask, rm, mask));
+        return true;
+    }
+
+    // Float <-> integer, including FMOV between general and SIMD&FP registers.
+    bool fp_int(uint32_t w) {
+        bool sf = bit(w, 31);
+        unsigned type = bits(w, 23, 22), rmode = bits(w, 20, 19), opc = bits(w, 18, 16), rd = bits(w, 4, 0), rn = bits(w, 9, 5);
+        if (opc == 6 || opc == 7) {  // FMOV
+            bool to_gpr = opc == 6;
+            if (type == 2 && rmode == 1 && sf) {
+                mnem_ = to_gpr ? "fmov (x <- v.d[1])" : "fmov (v.d[1] <- x)";
+                body_ = to_gpr ? set(rd, true, std::format("rvd(c, {}, 1)", rn)) : std::format("wvd(c, {}, 1, {});", rd, X(rn));
+                return true;
+            }
+            if (rmode != 0 || !((type == 0 && !sf) || (type == 1 && sf) || type == 3)) return false;
+            mnem_ = to_gpr ? "fmov (general <- fp)" : "fmov (fp <- general)";
+            if (type == 3) {
+                body_ = to_gpr ? set(rd, sf, std::format("(uint64_t)rh(c, {})", rn)) : std::format("wh(c, {}, (uint16_t){});", rd, X(rn));
+            } else if (to_gpr) {
+                body_ = set(rd, sf, sf ? std::format("rvd(c, {}, 0)", rn) : std::format("(uint32_t)rvd(c, {}, 0)", rn));
+            } else {
+                body_ = sf ? std::format("{{ memset({0}, 0, 16); wvd(c, {1}, 0, {2}); }}", V(rd), rd, X(rn))
+                           : std::format("{{ memset({0}, 0, 16); wvd(c, {1}, 0, (uint32_t){2}); }}", V(rd), rd, X(rn));
+            }
+            return true;
+        }
+        if (type > 1) return false;
+        std::string src = fr(type, rn);
+        if (opc <= 1 || opc == 4 || opc == 5) {  // FCVT{N,P,M,Z,A}{S,U}
+            if ((opc == 4 || opc == 5) && rmode != 0) return false;
+            int rm = (opc >= 4) ? 4 : (int)rmode;  // rmode 00 N, 01 P, 10 M, 11 Z
+            bool u = opc & 1;
+            static const char *rn_[5] = {"n", "p", "m", "z", "a"};
+            mnem_ = std::format("fcvt{}{}", rn_[rm], u ? "u" : "s");
+            std::string fn = std::format("fp_to_{}{}", u ? "u" : "s", sf ? "64" : "32");
+            body_ = set(rd, sf, std::format("({})({}((double){}, {}, 0))", sf ? "uint64_t" : "uint32_t", fn, src, rm));
+            return true;
+        }
+        if ((opc == 2 || opc == 3) && rmode == 0) {  // SCVTF, UCVTF
+            bool u = opc == 3;
+            std::string i = u ? (sf ? X(rn) : W(rn)) : (sf ? std::format("(int64_t){}", X(rn)) : std::format("(int32_t){}", W(rn)));
+            mnem_ = u ? "ucvtf" : "scvtf";
+            body_ = fwv(type, rd, std::format("({}){}", type ? "double" : "float", i));
+            return true;
+        }
+        return false;  // FJCVTZS and half-precision conversions: not yet
+    }
+
+    bool fp_fixed(uint32_t w) {
+        bool sf = bit(w, 31);
+        unsigned type = bits(w, 23, 22), rmode = bits(w, 20, 19), opc = bits(w, 18, 16), scale = bits(w, 15, 10),
+                 rd = bits(w, 4, 0), rn = bits(w, 9, 5);
+        if (type > 1 || (!sf && scale < 32)) return false;
+        unsigned fbits = 64 - scale;
+        if (rmode == 3 && opc <= 1) {
+            bool u = opc;
+            mnem_ = std::format("fcvtz{} (fixed)", u ? "u" : "s");
+            body_ = set(rd, sf, std::format("({})(fp_to_{}{}((double){}, 3, {}))", sf ? "uint64_t" : "uint32_t", u ? "u" : "s",
+                                            sf ? "64" : "32", fr(type, rn), fbits));
+            return true;
+        }
+        if (rmode == 0 && (opc == 2 || opc == 3)) {
+            bool u = opc == 3;
+            std::string i = u ? (sf ? X(rn) : W(rn)) : (sf ? std::format("(int64_t){}", X(rn)) : std::format("(int32_t){}", W(rn)));
+            mnem_ = std::format("{}cvtf (fixed)", u ? "u" : "s");
+            body_ = fwv(type, rd, type ? std::format("ldexp((double){}, -{})", i, fbits) : std::format("ldexpf((float){}, -{})", i, fbits));
+            return true;
+        }
+        return false;
+    }
+
+    bool simd_scalar_cvt(uint32_t w) {
+        unsigned U = bit(w, 29), size = bits(w, 23, 22), opc = bits(w, 16, 12), rd = bits(w, 4, 0), rn = bits(w, 9, 5);
+        unsigned type = size & 1;  // 0 single, 1 double
+        bool hi = size & 2;
+        int rm = -1;
+        if (!hi && opc == 0b11010) rm = 0;      // FCVTN*
+        if (!hi && opc == 0b11011) rm = 2;      // FCVTM*
+        if (!hi && opc == 0b11100) rm = 4;      // FCVTA*
+        if (hi && opc == 0b11010) rm = 1;       // FCVTP*
+        if (hi && opc == 0b11011) rm = 3;       // FCVTZ*
+        if (rm >= 0) {
+            static const char *rn_[5] = {"n", "p", "m", "z", "a"};
+            mnem_ = std::format("fcvt{}{} (scalar simd)", rn_[rm], U ? "u" : "s");
+            std::string fn = std::format("fp_to_{}{}", U ? "u" : "s", type ? "64" : "32");
+            body_ = type ? std::format("{{ uint64_t r = (uint64_t){}((double)rd(c, {}), {}, 0); memset({}, 0, 16); wvd(c, {}, 0, r); }}", fn, rn, rm, V(rd), rd)
+                         : std::format("{{ uint32_t r = (uint32_t){}((double)rs(c, {}), {}, 0); memset({}, 0, 16); memcpy({}, &r, 4); }}", fn, rn, rm, V(rd), V(rd));
+            return true;
+        }
+        if (!hi && opc == 0b11101) {  // SCVTF, UCVTF (integer in a SIMD&FP register)
+            mnem_ = std::format("{}cvtf (scalar simd)", U ? "u" : "s");
+            std::string i = type ? (U ? std::format("rvd(c, {}, 0)", rn) : std::format("(int64_t)rvd(c, {}, 0)", rn))
+                                 : (U ? std::format("(uint32_t)rvd(c, {}, 0)", rn) : std::format("(int32_t)(uint32_t)rvd(c, {}, 0)", rn));
+            body_ = fwv(type, rd, std::format("({}){}", type ? "double" : "float", i));
+            return true;
+        }
+        return false;
+    }
+
+    bool simd_copy(uint32_t w) {
+        unsigned Q = bit(w, 30), op = bit(w, 29), imm5 = bits(w, 20, 16), imm4 = bits(w, 14, 11), rd = bits(w, 4, 0), rn = bits(w, 9, 5);
+        if (!(imm5 & 15)) return false;
+        unsigned sz = __builtin_ctz(imm5), bytes = 1u << sz, idx = imm5 >> (sz + 1);
+        if (op) {  // INS (element)
+            if (!Q) return false;
+            unsigned idx2 = imm4 >> sz;
+            mnem_ = "ins (element)";
+            body_ = std::format("{{ uint8_t e[8]; memcpy(e, {} + {}, {}); memcpy({} + {}, e, {}); }}", V(rn), idx2 * bytes, bytes, V(rd), idx * bytes, bytes);
+            return true;
+        }
+        unsigned lanes = (Q ? 16 : 8) / bytes;
+        switch (imm4) {
+        case 0b0000:  // DUP (element)
+            if (sz == 3 && !Q) return false;
+            mnem_ = "dup (element)";
+            body_ = std::format("{{ uint8_t e[8], t[16] = {{0}}; memcpy(e, {} + {}, {}); for (int i = 0; i < {}; i++) memcpy(t + {} * i, e, {}); memcpy({}, t, 16); }}",
+                                V(rn), idx * bytes, bytes, lanes, bytes, bytes, V(rd));
+            return true;
+        case 0b0001:  // DUP (general)
+            if (sz == 3 && !Q) return false;
+            mnem_ = "dup (general)";
+            body_ = std::format("{{ uint64_t e = {}; uint8_t t[16] = {{0}}; for (int i = 0; i < {}; i++) memcpy(t + {} * i, &e, {}); memcpy({}, t, 16); }}",
+                                X(rn), lanes, bytes, bytes, V(rd));
+            return true;
+        case 0b0011:  // INS (general)
+            if (!Q) return false;
+            mnem_ = "ins (general)";
+            body_ = std::format("{{ uint64_t e = {}; memcpy({} + {}, &e, {}); }}", X(rn), V(rd), idx * bytes, bytes);
+            return true;
+        case 0b0101: case 0b0111: {  // SMOV, UMOV
+            bool s = imm4 == 0b0101;
+            if (s && (sz >= 3 || (sz == 2 && !Q))) return false;
+            if (!s && ((sz == 3) != (bool)Q)) return false;
+            static const char *st[4] = {"int8_t", "int16_t", "int32_t", "int64_t"};
+            static const char *ut[4] = {"uint8_t", "uint16_t", "uint32_t", "uint64_t"};
+            mnem_ = s ? "smov" : "umov";
+            std::string e = s ? std::format("(uint64_t)(int64_t)e") : "(uint64_t)e";
+            body_ = std::format("{{ {} e; memcpy(&e, {} + {}, {}); {} }}", s ? st[sz] : ut[sz], V(rn), idx * bytes, bytes, set(rd, Q, e));
+            return true;
+        }
+        default: return false;
+        }
     }
 
     // ---- data processing, register ----

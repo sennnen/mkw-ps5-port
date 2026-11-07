@@ -61,9 +61,14 @@ Quirks found while setting this up:
   physical addresses. Lifted code may therefore be built for x86-64-v3 (DECISIONS D-009).
 - `rdtsc` runs at a constant **1596.3 MHz**; `CLOCK_MONOTONIC` resolution 81 ns;
   `sceKernelGetCpuFrequency()` reported 800 MHz (an idle clock, or a different counter: unknown).
-- The SDK's compiler wrapper notes that the PS5 target defaults to flush-to-zero float
-  (`-fdenormal-fp-math=preserve-sign`) and overrides it to IEEE. The Switch 2's FPCR state for
-  this game is unknown (to establish from the binary); the lifter's FP work must match it.
+- **A payload process starts with MXCSR `0x9fc0`: flush-to-zero and denormals-are-zero on**,
+  round to nearest, exceptions masked (liftcheck, 2026-11-07). Arm's default (FPCR = 0) is full
+  IEEE, so the runtime sets MXCSR from the guest FPCR on every guest thread (D-017). The SDK's
+  compiler wrapper overrides the matching compiler default (`-fdenormal-fp-math=preserve-sign`)
+  with IEEE.
+- **Zen 2's FTZ+DAZ matches Arm FPCR.FZ** on everything the lifter tests exercise, including the
+  tininess-before-rounding case (`(1 - 2^-24) * 2^-126`, which rounds up to the smallest normal:
+  both flush it to zero) in single and double precision (liftcheck, 2026-11-07).
 
 ### Address space (hello payload and capdump title, 2026-11-07)
 

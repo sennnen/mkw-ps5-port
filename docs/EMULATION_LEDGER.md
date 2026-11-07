@@ -14,6 +14,11 @@ lifter and runtime design emulate.
 
 ## Known divergences that are not emulation
 
+- FPSR cumulative exception flags (IOC, DZC, OFC, UFC, IXC, IDC) are not accumulated: an `MRS
+  FPSR` returns the last value written. The game itself never reads FPSR; `sdk`'s
+  `fegetenv`/`fesetenv` only save and restore it (BINARY_MAP.md). Making it native would mean
+  reading the host's own sticky flags (MXCSR bits 0-5) and mapping them, which is cheap if ever needed.
+
 - Pointer authentication is not performed (D-004).
 - Host pages are 16 KiB, guest pages 4 KiB (D-002); any reliance on 4 KiB protection
   granularity will be listed here when found.

@@ -18,7 +18,7 @@ from cases import CASES  # noqa: E402
 LLVM = os.environ.get("LLVM_BIN", "/opt/homebrew/opt/llvm/bin")
 CLANG = os.path.join(LLVM, "clang")
 LLVM_MC = os.path.join(LLVM, "llvm-mc")
-MARCH = "armv8.4-a"  # LSE, RCpc, PAuth: all implemented by Apple M1
+MARCH = "armv8.4-a+fp16"  # LSE, RCpc, PAuth, FP16: implemented by Apple M1 and the Cortex-A78C
 
 # NativeState layout: x[31] @0, sp @248, nzcv @256, host_sp @264, q[32] @288 (see harness.c)
 LOAD_X = ["ldp x0, x1, [x28, #0]", "ldp x2, x3, [x28, #16]", "ldp x4, x5, [x28, #32]",
@@ -46,6 +46,33 @@ FORBIDDEN = {18, 28}
 def _regs_ok(w, fields):
     return all(((w >> lo) & 31) not in FORBIDDEN for lo in fields)
 
+def _fp1_ok(w):
+    t, op = (w >> 22) & 3, (w >> 15) & 63
+    if op in (4, 5, 7):
+        return t in (0, 1, 3) and (op & 3) != t
+    return t < 2 and op in (0, 1, 2, 3, 8, 9, 10, 11, 12, 14, 15)
+
+
+def _fpint_ok(w):
+    sf, t, rmode, op = w >> 31, (w >> 22) & 3, (w >> 19) & 3, (w >> 16) & 7
+    if op in (6, 7):
+        return (rmode == 0 and ((t == 0 and not sf) or (t == 1 and sf) or t == 3)) or (t == 2 and rmode == 1 and sf)
+    if t > 1:
+        return False
+    return op in (0, 1) or (rmode == 0 and op in (2, 3, 4, 5))
+
+
+def _fpfixed_ok(w):
+    sf, t, rmode, op, scale = w >> 31, (w >> 22) & 3, (w >> 19) & 3, (w >> 16) & 7, (w >> 10) & 63
+    return t < 2 and (sf or scale >= 32) and (rmode, op) in ((3, 0), (3, 1), (0, 2), (0, 3))
+
+
+def _scvt_ok(w):
+    size, op = (w >> 22) & 3, (w >> 12) & 31
+    hi = size & 2
+    return (not hi and op in (0b11010, 0b11011, 0b11100, 0b11101)) or (hi and op in (0b11010, 0b11011))
+
+
 def fuzz_words(n, rng):
     """(class, word) pairs from the integer classes the lifter implements."""
     classes = [
@@ -64,6 +91,20 @@ def fuzz_words(n, rng):
         ("dp2", 0x1ac00000, 0x5fe00000, (0, 5, 16), lambda w: ((w >> 10) & 63) in (2, 3, 8, 9, 10, 11)),
         ("dp1", 0x5ac00000, 0x7fff0000, (0, 5), lambda w: ((w >> 10) & 63) <= 5),
         ("dp3", 0x1b000000, 0x7f000000, (0, 5, 10, 16), None),
+        # floating point and SIMD (vector register fields need no restriction)
+        ("fp_2src", 0x1e200800, 0xff200c00, (), lambda w: (w >> 22) & 3 < 2 and (w >> 12) & 15 <= 8),
+        ("fp_1src", 0x1e204000, 0xff207c00, (), _fp1_ok),
+        ("fp_3src", 0x1f000000, 0xff000000, (), lambda w: (w >> 22) & 3 < 2),
+        ("fp_cmp", 0x1e202000, 0xff20fc07, (), lambda w: (w >> 22) & 3 < 2),
+        ("fp_ccmp", 0x1e200400, 0xff200c00, (), lambda w: (w >> 22) & 3 < 2),
+        ("fp_csel", 0x1e200c00, 0xff200c00, (), lambda w: (w >> 22) & 3 < 2),
+        ("fp_imm", 0x1e201000, 0xff201fe0, (), lambda w: (w >> 22) & 3 < 2),
+        ("fp_int", 0x1e200000, 0x7f20fc00, (0, 5), _fpint_ok),
+        ("fp_fixed", 0x1e000000, 0x7f200000, (0, 5), _fpfixed_ok),
+        ("simd_modimm", 0x0f000400, 0x9ff80c00, (), None),
+        ("simd_copy", 0x0e000400, 0x9fe08400, (0, 5), None),
+        ("simd_scalar_dup", 0x5e000400, 0xffe0fc00, (), None),
+        ("simd_scalar_cvt", 0x5e200800, 0xdf3e0c00, (), _scvt_ok),
     ]
     out, seen = [], set()
     while len(out) < n:
@@ -83,7 +124,7 @@ def fuzz_words(n, rng):
 def llvm_valid(words):
     """Which words LLVM's disassembler accepts (same -march as the assembler)."""
     text = "\n".join(f"0x{w & 0xff:02x} 0x{(w >> 8) & 0xff:02x} 0x{(w >> 16) & 0xff:02x} 0x{w >> 24:02x}" for w in words)
-    p = subprocess.run([LLVM_MC, "--disassemble", "-triple=aarch64", f"-mattr=+v8.4a"],
+    p = subprocess.run([LLVM_MC, "--disassemble", "-triple=aarch64", f"-mattr=+v8.4a,+fullfp16"],
                        input=text, capture_output=True, text=True)
     bad = {int(m.group(1)) for m in re.finditer(r"<stdin>:(\d+):\d+: warning: invalid instruction encoding", p.stderr)}
     return [i + 1 not in bad for i in range(len(words))]
@@ -139,7 +180,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--lift", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--fuzz", type=int, default=1400)
+    ap.add_argument("--fuzz", type=int, default=2700)
     ap.add_argument("--vectors", type=int, default=24)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--golden", action="store_true", help="also write golden vectors for the PS5 re-run")
@@ -221,7 +262,7 @@ def main():
 
     exe = os.path.join(a.out, "harness")
     rt = os.path.join(ROOT, "recomp", "rt")
-    common = ["-O1", "-g", "-std=c11", "-I", rt, "-I", HERE, "-I", a.out, "-Wall", "-Wno-unused-function"]
+    common = ["-O1", "-g", "-std=c11", "-ffp-contract=off", "-I", rt, "-I", HERE, "-I", a.out, "-Wall", "-Wno-unused-function"]
     subprocess.run(["clang", *common, "-c", os.path.join(a.out, "lifted.c"), "-o", os.path.join(a.out, "lifted.o")], check=True)
     subprocess.run(["clang", *common, os.path.join(HERE, "harness.c"), os.path.join(a.out, "lifted.o"), "-o", exe], check=True)
     run_args = [exe] + ([os.path.join(a.out, "golden.bin")] if a.golden else [])

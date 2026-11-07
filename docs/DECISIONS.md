@@ -126,3 +126,30 @@ example to lift `sdk` and emulate at the IPC level instead), it comes from traci
 
 `main` uses only `nn::ecli::Allocate`/`Deallocate` from it (BINARY_MAP.md); the runtime implements
 those two natively. If a call into Mono ever appears at run time, the runtime aborts loudly.
+
+## D-015 (2026-11-07) Floating point: what is modelled
+
+Arm semantics on any IEEE host (recomp/rt/fp.h): NaN propagation order, the positive default NaN,
+FPCR.DN, saturating float-to-integer conversion with every rounding variant, fused FMADD family
+(`fma`, never contracted elsewhere: lifted code builds with `-ffp-contract=off`), FMAX/FMIN signed
+zeros, FMAXNM/FMINNM quiet-NaN rules, conversions between half, single and double with NaN
+payloads, FPCR.RMode and FPCR.FZ through the host float unit (D-017), with explicit flushing in the
+helpers that return operand bits. Not modelled: FPCR.FZ16 and FPCR.AH (the game sets neither;
+BINARY_MAP.md), directed rounding inside the half conversions, and FPSR's cumulative exception
+flags (EMULATION_LEDGER). Half-precision arithmetic (FEAT_FP16 data processing) is not lifted yet.
+
+## D-016 (2026-11-07) Float helpers return bit patterns
+
+LLVM leaves the sign and payload of a NaN produced by an arithmetic operation unspecified, and at
+-O1 folded `isnan(r) ? arm_nan : r` into `r` (found by the differential tests: `fsqrt` of a NaN
+under FPCR.DN returned the input NaN). Every helper therefore returns a `uint32_t`/`uint64_t` bit
+pattern and makes its NaN choice on integers; results are stored as bits. Tested at -O1, -O2 and
+-O3 on the Mac and -O2 on the PS5.
+
+## D-017 (2026-11-07) The runtime owns the host float mode
+
+`MSR FPCR` updates `c->fpcr` and calls `rt_fpcr_apply`, which sets MXCSR (x86: RC from RMode,
+FTZ|DAZ from FZ) or the host FPCR (Arm). The runtime must also apply the guest FPCR when it starts
+each guest thread, because a PS5 process starts with FTZ and DAZ on (HARDWARE.md); the initial
+guest FPCR is 0 until the Switch 2 value is known. Any host code the runtime runs on a guest thread
+(SDK replacements) must not depend on the float mode, or must save and restore it.

@@ -137,14 +137,24 @@ B-key return-address signing):
 No FDEs overlap. Most gaps are alignment padding; the large ones hold the PLT (1,209 stubs in
 `main`) and code without unwind info, still to be examined.
 
+## Floating-point control
+
+- **`main` turns on flush-to-zero.** Two functions do `mrs x8, fpcr; orr x8, x8, #0x1000000; msr
+  fpcr, x8` (FPCR.FZ, bit 24); a third sets or clears FZ from its argument (text+`0xcf2490`,
+  `0x16e653c`, `0x16e656c`). No other FPCR or FPSR access in `main`.
+- `sdk`: libc-style environment save/restore (`fegetenv`/`fesetenv`: FPCR and FPSR), a rounding
+  mode setter (`fesetround`: FPCR bits 24:22), and saves around a callback.
+- The Switch 2's FPCR value when a thread starts is not known (unverified assumption: 0, as Arm's
+  reset value and the Switch 1 practice suggest).
+
 ## Instruction mix (`tools/loader/insnmix.py`, measured)
 
 LLVM's disassembler over every function range; acceptance by the current lifter:
 
 | Module | Instructions | Lifter implements today |
 |---|---|---|
-| main | 10,424,248 | 95.2% (499,528 not yet) |
-| sdk | 1,878,389 | 97.5% (46,717 not yet) |
+| main | 10,424,248 | 95.2% at first; **99.1%** after scalar FP (95,493 not yet) |
+| sdk | 1,878,389 | 97.5% at first; **98.9%** after scalar FP (20,883 not yet) |
 | subsdk0 | 600,104 | 99.8% |
 | rtld | 1,981 | 99.8% (3 `udf`) |
 
@@ -153,7 +163,14 @@ Most frequent in `main`: `ldr` 1.50M, `mov` 1.42M, `add` 0.97M, `str` 0.65M, `bl
 function pointers). Return-address signing uses the **B key**: `pacibsp` 111,354, `retab` 87,888,
 `autibsp` 45,414 (D-004 covers both keys).
 
-What the lifter lacks in `main`, by count: scalar single-precision float (`fmul` 72k, `fmov` 49k,
+After the scalar floating-point batch (2026-11-07) what remains in `main` is NEON: vector float
+(`fmul` 21k, `fadd` 12k, `fsub` 6k, `fmla` 5k, `faddp`, `fmax`/`fmin`, `fdiv`, compares, `fneg`,
+`fsqrt`), permutes (`ext` 6k, `zip1/2`, `tbl`, register `mov`), vector logic (`and`, `orr`, `eor`,
+`bic`, `bsl`/`bit`/`bif`), lane loads/stores (`ld1`, `st1`, `ld1r`), by-element scalar `fmul`/`fmla`,
+`crc32*` (5k), and 380 `udf`. `sdk` adds structure loads (`ld2`, `st2`, `ld4`), saturating and
+widening integer NEON (`sqrdmulh`, `sqadd`, `smull`, `sqxtn`, `sshll`) and a few SHA instructions.
+
+Originally (before that batch) the lifter lacked in `main`, by count: scalar single-precision float (`fmul` 72k, `fmov` 49k,
 `fcmp` 47k, `fmadd` 39k, `fadd` 36k, `fsub` 31k, `fcsel` 16k, `fdiv` 10k, `fneg`, `fnmul`, `fsqrt`,
 `fmsub`, conversions `scvtf`/`ucvtf`/`fcvtzs`/`fcvt`), NEON float (`fmul` 21k, `fadd` 12k, `fsub`,
 `fmla`, `faddp`, `fmax`/`fmin`, compares), NEON moves and permutes (`mov` lane 20k, `movi` 24k,

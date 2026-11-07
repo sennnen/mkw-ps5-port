@@ -53,6 +53,16 @@ against the binary or hardware.
   cutscenes, cup intros, guide footage, credits and adverts are pre-rendered video; course data
   is YAML-like (BYML) under `Banc`.
 
+## Floating point
+
+- Arm ARM shared pseudocode: FPProcessNaN(s), FPProcessNaNs3, FPAdd/FPMul/FPMulAdd, FPMax/FPMin,
+  FPMaxNum/FPMinNum, FPCompare, FPToFixed, FPRoundInt, FPConvert, FPUnpack (FZ), FPRoundBase
+  (tininess before rounding), VFPExpandImm, AdvSIMDExpandImm.
+- LLVM Language Reference, floating-point semantics: NaN results of arithmetic have unspecified
+  sign and payload (prior knowledge; confirmed in practice by D-016's miscompile).
+- Intel/AMD MXCSR layout (RC bits 14:13, FTZ bit 15, DAZ bit 6): prior knowledge, checked against
+  the value read on the console.
+
 ## Formats used by the loader
 
 - NSO0 header, MOD0 and NPDM/ACI0 layouts: as documented for Switch 1 on SwitchBrew (from prior

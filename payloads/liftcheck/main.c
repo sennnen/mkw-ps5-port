@@ -31,6 +31,12 @@ __asm__(".section .rodata\n.p2align 4\n.global golden_data\ngolden_data:\n.incbi
 extern const uint8_t golden_data[], golden_data_end[];
 
 int main(void) {
+    /* x86 float control: Arm's default (FPCR = 0) is IEEE round-to-nearest without flush-to-zero.
+     * MXCSR 0x1f80 is the same on x86 (all exceptions masked, RN, FTZ and DAZ off). */
+    unsigned mxcsr = __builtin_ia32_stmxcsr();
+    printf("liftcheck: MXCSR at entry 0x%04x (FTZ %u, DAZ %u, rounding %u); setting 0x1f80\n", mxcsr,
+           (mxcsr >> 15) & 1, (mxcsr >> 6) & 1, (mxcsr >> 13) & 3);
+    __builtin_ia32_ldmxcsr(0x1f80);
     const size_t ncases = sizeof(kCases) / sizeof(kCases[0]);
     GoldenHeader gh;
     memcpy(&gh, golden_data, sizeof gh);
