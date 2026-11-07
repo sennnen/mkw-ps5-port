@@ -19,6 +19,19 @@ static std::vector<uint8_t> read_file(const std::string &path) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 4 && std::string(argv[1]) == "accept") {
+        // For each little-endian word of <in>, one byte in <out>: 1 if the lifter implements it.
+        auto words = read_file(argv[2]);
+        std::vector<uint8_t> out(words.size() / 4);
+        for (size_t i = 0; i < out.size(); i++) {
+            recomp::FunctionSpec spec{"w", words.data() + 4 * i, 0, 4, 0, nullptr};
+            recomp::LiftStats st;
+            recomp::lift_function(spec, st);
+            out[i] = st.unimplemented == 0;
+        }
+        std::ofstream(argv[3], std::ios::binary).write(reinterpret_cast<const char *>(out.data()), out.size());
+        return 0;
+    }
     if (argc == 3 && std::string(argv[1]) == "snippets") {
         std::ifstream m(argv[2]);
         std::string line;

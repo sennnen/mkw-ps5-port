@@ -8,7 +8,7 @@ No game data is in this repository: only identifiers, sizes and counts.
 
 | | |
 |---|---|
-| Content | **base game only** (`MKW_DUMP_DIR/base`), dumped with OunceCake. No update, no DLC |
+| Content | **base game only** (`MKW_DUMP_DIR/base`), dumped with OunceCake. The user's console has no update installed, so this is the version targeted. No DLC |
 | Program ID | `0400c3f00006e000` (from `main.npdm`, name "Application") |
 | ExeFS | `main`, `sdk`, `subsdk0`, `rtld`, `main.npdm` |
 | RomFS | 205,781 files, 23.28 GB |
@@ -69,9 +69,10 @@ data such as jump tables).
 `nn::nifm` 8, `nn::ssl` 8, `nn::swkbd` 8, `glslc` 8, `nn::syncpt` 6, `nn::diag` 5, `nn::crypto` 5,
 `nn::lmem` 5, `nv` 5, `nn::pia` 4, `nn::pl` 4, `nn::nsd` 2, C maths and string functions.
 
-This is the boundary for the native runtime: the plan is to implement these `nn::` functions
-natively (high level), not the IPC services underneath them. The exact list is in the work
-directory (`modinfo.json`), not in the repository.
+**Every one of the 1,289 imports is used** (`tools/loader/importuse.py`): 128,616 direct call sites
+through 1,209 PLT stubs, 5,120 tail branches, 97 imports also referenced as function pointers.
+This is the boundary for the native runtime (D-012): the full list with call counts is
+[RUNTIME_SURFACE.md](RUNTIME_SURFACE.md).
 
 ### Graphics
 
@@ -82,10 +83,12 @@ directory (`modinfo.json`), not in the repository.
 - `nv::InitializeGraphics`, `nv::SetGraphicsAllocator`, `nv::GetGraphicsMemoryInfo` and
   `nn::syncpt::sdk::*` (GPU sync points as OS events) are imported directly.
 - **`main` imports the GLSL compiler** (`glslcInitialize`, `glslcCompile`, `glslcCompileSpecialized`,
-  `glslcCompilePreSpecialized`, ...), exported by `sdk`. No GLSL source was found in RomFS, and
-  shaders ship precompiled (below). Whether `glslcCompile` is ever called, and on what, is open:
-  if it is, those shaders must be found and translated offline too (the brief allows no run-time
-  translation).
+  `glslcCompilePreSpecialized`, ...), exported by `sdk`, but **never calls any of them directly**:
+  each one's address is stored once through a GOT relocation, the shape of a table of function
+  pointers handed to a library (most likely NintendoWare's optional run-time shader compile
+  path). No GLSL source was found in RomFS and shaders ship precompiled (below). Inference: not
+  used in normal play. If tracing in Phase 2/3 shows a call, the runtime aborts with the source
+  so it can be translated offline.
 - Shaders: `romfs/Shader` holds NintendoWare shader archives (`.bfsha.zs`, zstd) for a platform
   tagged **`Nin_Ounce_NVN2`**, 6 archives, about 9.3 MB, plus `Drive.Nin_Ounce_NVN2.release.sarc.zs`.
 
@@ -93,12 +96,18 @@ directory (`modinfo.json`), not in the repository.
 
 `nnEcli` exports `mono_jit_init`, `mono_jit_exec`, `mono_image_open_from_data`,
 `mono_runtime_invoke`, `mono_add_internal_call` and the `nn::ecli` allocator, and holds .NET class
-library strings. **`main` imports only `nn::ecli::Allocate` and `nn::ecli::Deallocate` from it**,
-`main` has no `mono_*` strings, and RomFS has no `.dll`. Inference: Mono is linked but the game
-does not run .NET code; to be confirmed from the call graph. If confirmed, `subsdk0` needs only
-its allocator.
+library strings. **`main` imports only `nn::ecli::Allocate` and `nn::ecli::Deallocate` from it**
+(9 call sites), `main` has no `mono_*` strings, and RomFS has no `.dll`. Conclusion: the game
+does not run .NET code; `subsdk0` contributes only its allocator, which the runtime provides
+natively. `subsdk0` is not lifted.
 
-## Services (static, incomplete)
+## Services
+
+Under D-012 the runtime implements the 1,289 SDK functions in RUNTIME_SURFACE.md, so the game's
+service surface is that list, not Horizon IPC services. For reference, the IPC services the SDK
+code can open:
+
+### IPC service names in `sdk` (static, incomplete)
 
 `sdk` contains these Horizon service-name strings (names with `:` or `-` only; plain names such
 as `hid` or `appletOE` are not caught by this search). They are what the SDK *can* open, a
@@ -113,10 +122,43 @@ nfp:user ngc:u nifm:a nifm:s nim:eca nim:ecas notif:a nsd:a nsd:u nvdrv:a nvdrv:
 pctl:r pctl:s pl:u prepo:a2 prepo:m prepo:s prepo:u set:cal set:fd set:sys sm-lrf sm-shm sm:m
 ssl:s time:a time:r time:s time:su time:u`
 
-## Instruction mix (secondary source, not yet measured)
+## Functions (`tools/loader/functions.py`)
 
-Eden NX2's notes report, for this game, about 115,000 RETAA/RETAB, 37,560 LDAPR, 24,718 LSE atomics,
-6,640 CAS and 2,470 SWP. To be measured with our decoder over the 181,132 functions.
+From `.eh_frame` (every FDE parsed; three CIEs, one of them `zPLRB`: C++ personality, LSDA,
+B-key return-address signing):
+
+| Module | Functions | Text covered | Gaps |
+|---|---|---|---|
+| main | 181,132 | 41.70 of 42.14 MB (99.0%) | 15,117, 0.44 MB in all, largest 234,508 bytes |
+| sdk | 36,607 | 7.51 of 7.83 MB (96.0%) | 14,613, 0.31 MB, largest 154,236 bytes |
+| subsdk0 | 6,086 | 2.40 of 2.63 MB (91.3%) | 5,033, 0.23 MB, largest 83,484 bytes |
+| rtld | 31 | 96.0% | 21 |
+
+No FDEs overlap. Most gaps are alignment padding; the large ones hold the PLT (1,209 stubs in
+`main`) and code without unwind info, still to be examined.
+
+## Instruction mix (`tools/loader/insnmix.py`, measured)
+
+LLVM's disassembler over every function range; acceptance by the current lifter:
+
+| Module | Instructions | Lifter implements today |
+|---|---|---|
+| main | 10,424,248 | 95.2% (499,528 not yet) |
+| sdk | 1,878,389 | 97.5% (46,717 not yet) |
+| subsdk0 | 600,104 | 99.8% |
+| rtld | 1,981 | 99.8% (3 `udf`) |
+
+Most frequent in `main`: `ldr` 1.50M, `mov` 1.42M, `add` 0.97M, `str` 0.65M, `bl` 506k, `adrp` 428k,
+`stp` 417k, `cmp` 388k, `ldp` 345k, `b` 334k, `cbz` 265k, `blr` 121k (indirect calls: vtables and
+function pointers). Return-address signing uses the **B key**: `pacibsp` 111,354, `retab` 87,888,
+`autibsp` 45,414 (D-004 covers both keys).
+
+What the lifter lacks in `main`, by count: scalar single-precision float (`fmul` 72k, `fmov` 49k,
+`fcmp` 47k, `fmadd` 39k, `fadd` 36k, `fsub` 31k, `fcsel` 16k, `fdiv` 10k, `fneg`, `fnmul`, `fsqrt`,
+`fmsub`, conversions `scvtf`/`ucvtf`/`fcvtzs`/`fcvt`), NEON float (`fmul` 21k, `fadd` 12k, `fsub`,
+`fmla`, `faddp`, `fmax`/`fmin`, compares), NEON moves and permutes (`mov` lane 20k, `movi` 24k,
+`dup` 9k, `ext` 6k, `zip1/2`, `tbl`), `crc32*` 5k, lane loads/stores (`ld1`, `st1`, `ld1r`), 380
+`udf` (deliberate traps). Full counts: `MKW_WORK_DIR/base/main.insnmix.txt`.
 
 ## RomFS
 

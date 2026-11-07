@@ -113,3 +113,16 @@ emulating the SDK's IPC layer and the Horizon services under it, which is what t
 lifted only where `main` needs code that is not an OS boundary (libc++, maths, NVN's front end
 where useful). To be confirmed with the call graph; recorded now so the alternative (lift `sdk`
 whole and emulate services at the IPC level) is argued, not drifted into.
+
+## D-013 (2026-11-07) Phase 1 "services" answered at the SDK-function level
+
+The brief's Phase 1 exit asks for a map of every service the game imports. `main` reaches the OS
+only through 1,289 imported SDK functions, all used; under D-012 those are what the runtime
+implements, so they are the service map (RUNTIME_SURFACE.md). The Horizon IPC services below them
+are recorded as a static superset only. If the user would rather have the exact IPC list (for
+example to lift `sdk` and emulate at the IPC level instead), it comes from tracing in Phase 2.
+
+## D-014 (2026-11-07) `subsdk0` (Mono) is not lifted
+
+`main` uses only `nn::ecli::Allocate`/`Deallocate` from it (BINARY_MAP.md); the runtime implements
+those two natively. If a call into Mono ever appears at run time, the runtime aborts loudly.

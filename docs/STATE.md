@@ -49,26 +49,30 @@ Last updated: 2026-11-07, session 1 (Phase 1 started). Read this and DECISIONS.m
 - Switch 2 formats are known only from secondary sources (REFERENCES.md); Phase 1 starts by
   establishing them from the dump.
 
-## Phase 1 (binary analysis): in progress
+## Phase 1 (binary analysis): exit criteria met (2026-11-07), with one interpretation
 
-Dump received (base game only, no update). Done: container format established and verified
-(NSO0, LZ4, all segment hashes match; DT_RELR relocations; one extra MOD0 field), SDK and library
-versions, module linking (every import resolves), import map by namespace, NVN2 entry pattern,
-function counts from unwind tables, static service-name superset, RomFS census, texture-format
-sample. See docs/BINARY_MAP.md. Tools: `tools/loader/nso.py`, `tools/loader/modinfo.py`; derived
-images and JSON go to `MKW_WORK_DIR` (outside the repo).
+Base game only (the user's console has no update). Written map: docs/BINARY_MAP.md; runtime
+surface: docs/RUNTIME_SURFACE.md. Established from the bytes: container format (NSO0, LZ4, all
+hashes verify, DT_RELR, an extra MOD0 field), SDK 19.3.3, module linking (all imports resolve),
+181,132 + 36,607 + 6,086 functions from unwind data (99% of `main`'s code), instruction mix and
+lifter coverage (95.2% of `main` today; the rest is mostly floating point), import use (all 1,289
+used), NVN2 entry pattern, GLSL compiler and Mono both present but not called directly.
 
-Open for the Phase 1 exit ("a map of every service the game imports"): the exact service set
-(needs the call graph of `main`'s imports, or Phase 2 tracing), whether `glslcCompile` and Mono
-are ever used, and the instruction mix.
+Interpretation (D-013): "every service the game imports" is answered at the SDK-function level,
+because the runtime replaces those functions (D-012). The IPC services under them are listed as
+a static superset only; tracing gives the exact set if we ever need to go below the SDK.
 
-## Next three steps
+Tools (all write to `MKW_WORK_DIR`, outside the repo): `tools/loader/nso.py`, `modinfo.py`,
+`functions.py`, `insnmix.py`, `importuse.py`, `surface_doc.py`.
 
-1. Function discovery over all modules: start from the 181,132 + 36,607 + 6,086 unwind-table
-   entries, exports and relocation targets; decode every instruction with the lifter's decoder
-   and report the instruction mix and every unimplemented encoding by count (this sets the
-   lifter's work order, SIMD&FP first).
-2. Call graph from `main` into `sdk`: which `sdk` functions are reachable, which reach `glslc*`,
-   Mono, and which service names; that settles the service list for the Phase 1 exit.
-3. Probe title virtual memory on the console (`sceKernelReserveVirtualRange`, direct memory) to
-   settle D-002, and decide the texture path with you (ASTC is about 57% of textures).
+## Next three steps (Phase 2 starts)
+
+1. Lifter: scalar floating point (single and double: arithmetic, fused multiply-add, compare,
+   select, conversions, FMOV), then NEON float and permutes, CRC32 and lane loads/stores, each
+   with differential tests on the M1 and the console re-run. Goal: 100% of `main`'s instructions.
+   FPCR modes (rounding, flush-to-zero) to be checked against what the game sets.
+2. Whole-module lifting pipeline: one C function per FDE range, intra-function branch targets,
+   PLT calls routed to the runtime's `nn::` implementations, an address -> function table for
+   indirect calls; measure output size and compile time for `main` (8 GB Mac, and the container).
+3. Title virtual memory probe on the console (`sceKernelReserveVirtualRange`, direct memory), to
+   settle the guest memory layout (D-002) before the first boot attempt.

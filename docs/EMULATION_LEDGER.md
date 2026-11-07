@@ -24,3 +24,11 @@ lifter and runtime design emulate.
   BC7/BC6H offline at build time (no run-time cost, but lossy: not bit-identical to the Switch 2's
   decoder), or decode to uncompressed RGBA offline (exact, 4–8x the memory). A run-time GPU
   decoder would be emulation and is the option of last resort. Decide in Phase 3 with captures.
+
+- **Video.** Cutscenes, cup intros, guides and adverts are pre-rendered `.webm` files (49 files,
+  1.45 GB; codec presumably VP9, unverified) played through `nn::movie` (52 imports). Native path:
+  decode with a software VP9 decoder on the CPU (e.g. libvpx, BSD-3-Clause) or the PS5's own video
+  decoder if homebrew can reach it. Not emulation either way; recorded so it is planned.
+- **Terrain generated on the GPU (reported).** If the height-map terrain is built by compute
+  shaders, it is ordinary shader translation; if by CPU code, ordinary lifting. Nothing to emulate,
+  but it makes compute-shader translation a first-class requirement, not an edge case.

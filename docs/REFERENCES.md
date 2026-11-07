@@ -43,6 +43,16 @@ against the binary or hardware.
   approach as this project. Their code has not been read; if it is studied later, what was
   learned goes here.
 
+- Dataminer video transcript on Mario Kart World's files (supplied by the user 2026-11-07; YouTube,
+  unnamed channel; **secondary, unverified**): engine is Nintendo's in-house "module system"
+  engine (as in Tears of the Kingdom and Super Mario Bros. Wonder), so Switch 1 tools such as
+  Switch Toolbox read most formats; most open-world terrain is generated at run time from height
+  map textures (debris density, grass, grass height, ground height, map height) on a 16x6 grid,
+  with baked lighting/shadow textures on a 128x128 grid (16,384 textures, about a third of all
+  textures); tracks have separate LOD and cube-map models; textures live in one shared folder;
+  cutscenes, cup intros, guide footage, credits and adverts are pre-rendered video; course data
+  is YAML-like (BYML) under `Banc`.
+
 ## Formats used by the loader
 
 - NSO0 header, MOD0 and NPDM/ACI0 layouts: as documented for Switch 1 on SwitchBrew (from prior
