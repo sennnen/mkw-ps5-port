@@ -1,0 +1,98 @@
+# Decisions
+
+Append-only. Each entry: what, why, and what would make us revisit it.
+
+## D-001 (2026-11-07) Lifter in C++20, emitting plain C11
+
+The recompiler (`recomp/`) is C++20; its output is C11 with GCC/Clang builtins (`__int128`,
+`__atomic_*`, `__builtin_clz`), so the same lifted code builds with Apple Clang for the Mac tests
+and with the PS5 SDK's Clang for the console. Every lifted function is `void f(CpuState *c)`, and
+guest registers live in the `CpuState` struct in memory. That is slow (every register access is
+a load or store through `c`), but the semantics are easy to check. Planned: cache registers in C
+locals within a function and write back at calls, branches out and returns, once function
+discovery gives us real function bodies. Revisit if compile time on this 8 GB Mac becomes the
+bottleneck (see STATE: risks).
+
+## D-002 (2026-11-07) Guest memory: one base offset
+
+Lifted code reaches guest memory as `MEM(a) = a + rt_mem_offset`. One add per access, no page
+tables, no fault handling. It needs one contiguous host range covering every guest address the
+game uses. Measured on the PS5: a payload can reserve 4 GiB in one `mmap`, a title not even 1
+GiB through plain `mmap` (HARDWARE.md). Open question for Phase 1/2: either reserve a large range
+through the PS5's own virtual-memory calls, or relocate the game's modules and heap into a
+compact guest range at load time (we control the loader, so guest addresses are ours to choose).
+Host pages are 16 KiB against the Switch's 4 KiB; guest permission changes finer than 16 KiB
+cannot be mirrored and are recorded in the emulation ledger if the game relies on them.
+
+## D-003 (2026-11-07) Calls and returns map to C calls and returns
+
+`BL` to a known function becomes a C call; `RET` becomes `return` after setting `c->pc` to x30.
+This assumes callees return to the address in x30 at the call, which compiled C/C++ does. Calls
+to unknown targets and `BLR` go through `rt_call_indirect`, the runtime's table of lifted
+functions; an address with no lifted function aborts with its address (never a silent
+fallback). Tail calls (`B` out of the function) go to `rt_branch_indirect`. Planned: a debug
+check after each call that `c->pc` equals the expected return address.
+
+## D-004 (2026-11-07) Pointer authentication is the identity
+
+PAC instructions (`PACIASP`, `AUTIASP`, `RETAA`, `BRAA`, `PACIA`, `XPAC*`, ...) are lifted as no-ops:
+signing leaves the pointer unchanged, authentication always succeeds. Lifted code is not exposed
+to attackers, and an unsigned pointer authenticates identically on both sides of a sign/auth
+pair. Mario Kart World reportedly contains about 115,000 RETAA/RETAB (Eden NX2 notes;
+unverified). This diverges from hardware only if the game inspects the upper pointer bits that
+PAC would have filled, or depends on an authentication failure: neither expected; to be watched
+for in Phase 2. The pair `paciasp`/`autiasp` and `pacia`/`autia` is in the differential tests.
+
+## D-005 (2026-11-07) Exclusive monitor modelled with compare-and-swap
+
+`LDXR` records the address and value; `STXR` succeeds if the monitor is armed for that address
+and a compare-exchange against the recorded value succeeds. Unlike hardware, an intervening
+store of the *same* value by another thread is not detected (ABA). For the usual lock and
+counter loops this is equivalent. Pair exclusives (`LDXP`/`STXP`) and `CASP` are not implemented
+yet: they need 16-byte atomics, which the console has (CMPXCHG16B, HARDWARE.md); to be added with
+`-mcx16` and a check that the PS5 toolchain inlines them rather than calling libatomic.
+
+## D-006 (2026-11-07) How the lifter is verified
+
+1. **Differential test on the Mac (arm64):** every test snippet runs natively in a MAP_JIT page
+   between a prologue and epilogue that load and save the whole register state, and as lifted C
+   from the same state; x0–x30 (but x18 and x28), SP, NZCV, all 32 vector registers, a 4 KiB
+   memory buffer and the exit point must match. Hand-written cases cover each instruction class;
+   random-encoding cases draw words from each implemented integer class.
+2. **Decoder oracle:** LLVM's disassembler (`llvm-mc --disassemble`) decides which random words
+   are allocated. The run fails if the lifter accepts a word LLVM calls unallocated, and reports
+   words LLVM accepts that the lifter rejects.
+3. **Console re-run:** the Mac run records golden results; `payloads/liftcheck` compiles the same
+   lifted C for the PS5 and checks it reproduces them (rebuilding the guest layout at a new address
+   through `rt_mem_offset`).
+4. A planted-bug check (two mutations of the lifted output) confirmed the harness catches both.
+
+Native M1 execution is the reference for the instructions it implements; it is ARM hardware,
+not an emulator. For instructions the M1 lacks or that differ on the Cortex-A78C, the reference
+will be the Arm ARM pseudocode, labelled as such.
+
+## D-007 (2026-11-07) Titles build in a Linux container against PS5_Vulkan's link recipe
+
+GPU access needs a title process with RADV linked in. `tools/ps5/build-title.sh` compiles our
+source and links it using PS5_Vulkan's own scripts (`tools/radv-link.sh`, the native app CRT, its
+packaging tool and `libc.prx`) from a copy of that repository in a Docker volume. Nothing from it
+is copied into this repository. Consequence: our title binaries combine GPL-3.0-or-later code
+(PS5_Vulkan, the payload SDK) with MIT code (RADV) and ours: for a personal build that is never
+distributed this is fine, but it fixes our licence choice (DEPENDENCIES.md, open question).
+
+## D-008 (2026-11-07) Console traffic through nc and curl
+
+Homebrew Python on this Mac is refused local-network connections (HARDWARE.md). The tools keep
+Python for logic and use `nc` (payloads, title control, klog) and `curl` (FTP) for traffic.
+
+## D-009 (2026-11-07) Lifted code may assume x86-64-v3
+
+Measured on the console: AVX2, FMA, F16C, BMI1/2, LZCNT, MOVBE, CMPXCHG16B present; AVX-512 absent.
+The PS5 build of lifted code may use `-march=znver2` (or x86-64-v3). Not yet applied: the PS5
+toolchain's default target flags are to be checked first.
+
+## D-010 (2026-11-07) Barriers: full fence for now
+
+`DMB`/`DSB` of any kind lift to a sequentially consistent fence (`mfence` on x86). x86's ordering
+already provides everything `DMB ISHLD`/`ISHST` need except store-load ordering, so most of these
+could become compiler barriers only. Deferred until there is a game to measure; correctness first.

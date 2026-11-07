@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Deploy a title folder to the console, launch it, follow its klog lines, pull files back.
+
+  run-title.py build/ps5/titles/PPSA99201 --tag capdump --pull capdump.json [--timeout 120]
+
+Steps: close the title if running; upload the folder to /data/homebrew/<ID> over FTP (each file
+under a temporary name, then renamed; eboot.bin and param.json last); launch through the control
+payload; print klog lines containing "[<tag>" until "[<tag>] done", a crash, or the timeout; pull
+the named files from the title folder into logs/<ID>/. Needs tools/ps5/up.sh to have run.
+"""
+import argparse, os, subprocess, sys, time
+
+ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+
+
+def load_env():
+    env = {}
+    for line in open(os.path.join(ROOT, "config", "local.env")):
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            env[k] = v.strip('"')
+    return env
+
+
+ENV = load_env()
+HOST = ENV["PS5_HOST"]
+FTP_PORT = int(ENV.get("PS5_FTP_PORT", 2121))
+CTL_PORT = int(ENV.get("PS5_CTL_PORT", 9111))
+KLOG = os.path.join(ROOT, "logs", "klog.txt")
+
+
+# Network access goes through nc and curl: on this Mac the Homebrew Python is refused local-network
+# connections ("No route to host") while system binaries are allowed.
+def ctl(cmd, timeout=90):
+    p = subprocess.run(["nc", "-w", str(timeout), HOST, str(CTL_PORT)], input=cmd + "\n",
+                       capture_output=True, text=True)
+    return p.stdout.strip()
+
+
+FTP = f"ftp://{HOST}:{FTP_PORT}"
+
+
+def curl(*args):
+    return subprocess.run(["curl", "-s", "-S", "--max-time", "600", *args], capture_output=True, text=True)
+
+
+def upload(local, remote):
+    files = []
+    for d, _, names in os.walk(local):
+        rel = os.path.relpath(d, local)
+        rdir = remote if rel == "." else remote + "/" + rel.replace(os.sep, "/")
+        for n in names:
+            if n != ".DS_Store":
+                files.append((os.path.join(d, n), rdir + "/" + n))
+    # eboot.bin and param.json last, so a half-finished upload is never launchable.
+    files.sort(key=lambda p: (p[1].endswith("/eboot.bin"), p[1].endswith("/param.json")))
+    total = 0
+    for src, dst in files:
+        tmp = dst + ".upload"
+        r = curl("--ftp-create-dirs", "-T", src, FTP + tmp)
+        if r.returncode:
+            sys.exit(f"upload of {src} failed: {r.stderr.strip()}")
+        curl("-Q", f"-DELE {dst}", FTP + "/")  # may fail if absent; fine
+        r = curl("-Q", f"-RNFR {tmp}", "-Q", f"-RNTO {dst}", FTP + "/")
+        if r.returncode:
+            sys.exit(f"rename to {dst} failed: {r.stderr.strip()}")
+        total += os.path.getsize(src)
+    print(f"uploaded {len(files)} files, {total / 1e6:.1f} MB to {remote}")
+
+
+def pull(remote_dir, names, local_dir):
+    os.makedirs(local_dir, exist_ok=True)
+    for n in names:
+        dst = os.path.join(local_dir, n)
+        r = curl("-o", dst, f"{FTP}{remote_dir}/{n}")
+        if r.returncode:
+            print(f"could not pull {n}: {r.stderr.strip()}")
+        else:
+            print(f"pulled {n} -> {os.path.relpath(dst, ROOT)} ({os.path.getsize(dst)} bytes)")
+
+
+def ensure_klog():
+    if not os.path.exists(KLOG) or time.time() - os.path.getmtime(KLOG) > 60:
+        subprocess.run([os.path.join(ROOT, "tools", "ps5", "klog.sh"), "start"], check=False)
+        time.sleep(1)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("folder")
+    ap.add_argument("--tag", required=True)
+    ap.add_argument("--pull", nargs="*", default=[])
+    ap.add_argument("--timeout", type=int, default=120)
+    ap.add_argument("--no-upload", action="store_true")
+    a = ap.parse_args()
+    title = os.path.basename(a.folder.rstrip("/"))
+    remote = f"/data/homebrew/{title}"
+    print(ctl(f"kill {title}"))
+    if not a.no_upload:
+        upload(a.folder, remote)
+    ensure_klog()
+    start = os.path.getsize(KLOG)
+    time.sleep(1)
+    print(ctl(f"launch {title}"))
+    deadline, seen, launched, attempts, ended = time.time() + a.timeout, 0, time.time(), 1, False
+    while time.time() < deadline:
+        time.sleep(1)
+        with open(KLOG, "rb") as fh:
+            fh.seek(start)
+            text = fh.read().decode(errors="replace")
+        lines = [l for l in text.splitlines() if f"[{a.tag}" in l or "SIGSEGV" in l or "signal:" in l or "GPU fault" in l]
+        for l in lines[seen:]:
+            print(l[:300])
+        seen = len(lines)
+        if seen == 0 and time.time() - launched > 20 and attempts < 3:
+            print("no output from the title yet; launching again")
+            print(ctl(f"launch {title}"))
+            launched, attempts = time.time(), attempts + 1
+        if any(f"[{a.tag}] done" in l or "SIGSEGV" in l or "signal:" in l for l in lines):
+            ended = True
+            break
+    if not ended:
+        print(f"timed out after {a.timeout} s")
+    time.sleep(1)
+    if a.pull:
+        pull(remote, a.pull, os.path.join(ROOT, "logs", title))
+    print(ctl("status"))
+    return 0 if ended else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

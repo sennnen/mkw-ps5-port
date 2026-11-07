@@ -1,0 +1,45 @@
+# ---- Never commit anything from or derived from the game ----
+# Game files, keys, decrypted data. The dump lives outside the repo
+# (MKW_DUMP_DIR in config/local.env); these patterns catch accidental copies.
+*.nsp
+*.xci
+*.nca
+*.nso
+*.nro
+*.npdm
+*.keys
+*.tik
+*.cert
+exefs/
+romfs/
+/dump/
+/game/
+# Recompiled C output, translated shaders, pipeline caches, derived artefacts
+gen/
+lifted/
+*.lifted.c
+*.spv
+*.pipecache
+radv-shader-cache/
+captures/
+# Build output
+build/
+out/
+dist/
+*.elf
+*.o
+*.a
+*.so
+*.prx
+*.self
+eboot.bin
+# Logs pulled back from the console
+logs/
+# Local, possibly sensitive configuration (console IP, paths)
+config/local.env
+.env
+# Editor and OS noise
+.DS_Store
+.vscode/
+.idea/
+__pycache__/

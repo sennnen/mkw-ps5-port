@@ -1,0 +1,55 @@
+# References
+
+What was learned, from where, and how reliable it is. "Unverified" means not yet checked
+against the binary or hardware.
+
+## Architecture and tools
+
+- **Arm Architecture Reference Manual for A-profile (DDI 0487)**: encoding index (C4) and shared
+  pseudocode (`DecodeBitMasks`, `AddWithCarry`, `CountLeadingSignBits`, bitfield moves,
+  exclusives). The lifter is written from this.
+- **LLVM `llvm-mc --disassemble`**: used as an oracle for which encodings are allocated, not as a
+  source of semantics.
+- **Apple M1**: runs the differential tests natively (ARMv8.4-class: LSE, RCpc, PAuth present).
+  Not the Switch 2's Cortex-A78C: instructions that differ between the two will be checked
+  against the manual.
+
+## Switch 2 (all from secondary sources; unverified until Phase 1)
+
+- Eden NX2 write-up, https://edennx2.net/switch-2-emulation/why-hard/ (fetched 2026-11-07):
+  NSO executables with LZ4-compressed segments and SHA-256 hashes (decompressed in hardware on
+  the console); 8 Cortex-A78C cores, 6 for games; Mario Kart World counts of 114,767 RETAA/RETAB,
+  37,560 LDAPR, 24,718 LSE atomics, 6,640 CAS, 2,470 SWP; GPU Ampere SM86, shaders as SM86
+  machine code; NVN2 API; 12 GB LPDDR5X with 9 GB for games; 39-bit guest address space
+  (`memory_layout_mode=4`); kernel version 9.1, SVCs 0x01–0x36 and 0x80; several `svcGetInfo` ids
+  stubbed with guesses because real values are undocumented. **Treat all of it as claims.** The
+  same page says no Switch 2 console keys are public.
+- ns2jb jailbreak, released 2026-10-22 for Switch 2 system software 23.0.1, userland, entry
+  through SmileBASIC 4 (news reports: tech-insider.org, shattered.io, twistedvoxel.com).
+- OunceCake, https://github.com/misshexa66/OunceCake (GPL-2.0): dumps decrypted ExeFS and RomFS of
+  Switch 2 games, updates and DLC from your own console through an RPC session of kurumuz's ns2jb
+  fork, served over FTP on port 2121. Needs no keys: the system loads the files normally and they
+  are copied out. Output layout and how updates are stored: not documented on its README.
+- EglantinePS5, https://github.com/heydemoura/EglantinePS5 (GPL-3.0): an Eden-lineage Switch 2
+  emulator on PS5 over the same RADV driver; Mario Kart World title screen at about 24 fps with its
+  Switch 2 defaults. Expects `prod.keys`, firmware NCAs and NSP/XCI. Not used here; noted as the
+  emulation baseline the native port should beat.
+- nxnative / NX2-Port-Studio (Mario Kart World on Apple silicon and iPhone): runs the game's ARM64
+  code directly and reimplements NVN2 on Metal (news reports, project README). Confirms an
+  API-level NVN2 reimplementation is workable for this game. Code not read.
+- Mario Kart World updates: 1.5.0 (2026-01-21), 1.6.0 (2026-03-30), 1.6.1 (2026-04-09), 1.7.0
+  (2026-06-30) (Shacknews, Nintendo Life). A later update may exist; your console will tell.
+- LASRecomp, EoWRecomp (Switch 1 static recompilations, ARM64 to C, NVN to Vulkan): same overall
+  approach as this project. Their code has not been read; if it is studied later, what was
+  learned goes here.
+
+## PS5
+
+- ps5-framegen project (`~/Developer/ps5-framegen/README.md`): console model, firmware, loader
+  ports, deploy flow; tiled-memory, video-out and crash lessons.
+- PS5_Vulkan README and `docs/DEPLOYMENT.md`: RADV port status (full 1.4 CTS run with 0
+  failures on 2026-09-29 per the author; `conformanceVersion` stays 0.0.0.0), folder deployment,
+  title link recipe.
+- ps5-payload-dev/elfldr source: payload stdout/stderr are `dup2`ed to the sending socket.
+- ps5-payload-sdk `bin/prospero-clang`: PS5 target defaults to flush-to-zero float; the wrapper
+  overrides with IEEE.
