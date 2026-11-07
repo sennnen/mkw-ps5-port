@@ -52,6 +52,9 @@ public:
         words_.resize(n);
         std::memcpy(words_.data(), spec_.code, n * 4);
         for (size_t i = 0; i < n; i++) scan_targets(words_[i], spec_.begin + i * 4);
+        if (spec_.jump_tables)
+            for (auto &[br, ts] : *spec_.jump_tables)
+                if (inside(br)) for (uint64_t t : ts) if (inside(t)) labels_.insert(t);
         out_ += std::format("void {}(CpuState *c) {{\n", spec_.name);
         for (size_t i = 0; i < n; i++) {
             pc_ = spec_.begin + i * 4;
@@ -65,8 +68,12 @@ public:
                 stats_.unimplemented++;
                 body_ = std::format("rt_unimplemented(c, {}, 0x{:08x}u); return;", pcv(pc_), w);
             }
-            out_ += std::format("    /* {:x}: {:08x}  {} */\n", pc_, w, mnem_);
-            if (!body_.empty()) out_ += "    " + body_ + "\n";
+            if (spec_.compact) {
+                out_ += std::format("/*{:x}*/ {}\n", pc_, body_);
+            } else {
+                out_ += std::format("    /* {:x}: {:08x}  {} */\n", pc_, w, mnem_);
+                if (!body_.empty()) out_ += "    " + body_ + "\n";
+            }
         }
         out_ += "}\n";
         return out_;
@@ -312,7 +319,19 @@ private:
         }
         if (base == 0b0000 || base == 0b0001) {
             if (!pac && op4 != 0) return false;
-            if (base == 0) { mnem_ = pac ? "braa" : "br"; body_ = std::format("rt_branch_indirect(c, {}); return;", X(rn)); }
+            if (base == 0) {
+                mnem_ = pac ? "braa" : "br";
+                const std::vector<uint64_t> *jt = nullptr;
+                if (spec_.jump_tables) { auto it = spec_.jump_tables->find(pc_); if (it != spec_.jump_tables->end()) jt = &it->second; }
+                if (jt) {  // resolved jump table: a switch over the case labels
+                    std::set<uint64_t> uniq(jt->begin(), jt->end());
+                    std::string sw = std::format("switch ({} - {}) {{ ", X(rn), pcv(0));
+                    for (uint64_t t : uniq) sw += std::format("case 0x{:x}: goto L_{:x}; ", t - spec_.image_base, t);
+                    body_ = sw + std::format("default: rt_branch_indirect(c, {}); return; }}", X(rn));
+                } else {
+                    body_ = std::format("rt_branch_indirect(c, {}); return;", X(rn));
+                }
+            }
             else {
                 mnem_ = pac ? "blraa" : "blr";
                 body_ = std::format("{{ uint64_t t = {}; c->x[30] = {}; rt_call_indirect(c, t); }}", X(rn), pcv(pc_ + 4));

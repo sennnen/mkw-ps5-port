@@ -79,13 +79,27 @@ Tools (all write to `MKW_WORK_DIR`, outside the repo): `tools/loader/nso.py`, `m
 - Found on the way: the game turns on flush-to-zero (BINARY_MAP.md); PS5 processes start with
   FTZ/DAZ on (HARDWARE.md); LLVM may rewrite NaN results (D-016).
 
+## Whole-module pipeline (started 2026-11-07)
+
+- `mkw-lift module` lifts every function of a module (unwind-table ranges plus PLT stubs) into C
+  files with an address -> function table. `main`: 182,341 functions, 10.43M instructions, 712 MB
+  of C in 122 files, 7.8 s. Jump tables: 2,158 resolved (92,100 case labels); 10,343 indirect
+  tail calls; 47 BR sites unresolved (listed in `<out>/main_lift.txt`; they abort loudly if hit).
+- Compiling for the PS5: one file (about 1,500 functions) takes 23 s and about 1 GB at -O1
+  (29 s at -O2) and gives 7.3 MB of x86 code, about 86 bytes per ARM instruction, so all of `main`
+  would be roughly 900 MB of code. **Register caching (D-001) is now the top optimisation.**
+  `tools/build/compile-lifted.sh` compiles a whole module (4 jobs on this Mac). A full build of
+  `main` was started at the end of the session; its result is not yet recorded.
+- `titles/vmprobe` (PPSA99202): probes `sceKernelReserveVirtualRange`, fixed-address reservations,
+  direct-memory mapping inside a reservation and aliasing. Written, not yet built or run.
+
 ## Next three steps
 
-1. Whole-module lifting pipeline: one C function per FDE range, intra-function branch targets,
-   calls between lifted functions as direct C calls, PLT calls routed to the runtime's `nn::`
-   functions, an address -> function table for indirect calls, jump-table and tail-call handling;
-   measure output size and compile time for `main` on the 8 GB Mac and in the container.
-2. Title virtual memory probe on the console (`sceKernelReserveVirtualRange`, direct memory) to
-   settle the guest memory layout (D-002).
-3. Runtime skeleton for the first boot attempt: loader (relocations incl. RELR), guest threads
-   with FPCR -> MXCSR, `nn::os` basics, and a stub for every other import that aborts loudly.
+1. Run `tools/build/compile-lifted.sh $MKW_WORK_DIR/base/lifted/main <new obj dir>` and record the
+   time, size and any compile errors; then build and run vmprobe
+   (`tools/ps5/build-title.sh vmprobe`, `run-title.py build/ps5/titles/PPSA99202 --tag vmprobe
+   --pull vmprobe.json`) and settle D-002.
+2. Register caching in the lifter (locals within a function, written back at calls, indirect
+   branches and returns), with the differential tests; re-measure code size.
+3. Runtime skeleton for a first boot: loader (relocations incl. RELR, GOT -> native `nn::`
+   thunks), guest threads applying FPCR -> MXCSR, `nn::os` basics, loud stubs for the rest.

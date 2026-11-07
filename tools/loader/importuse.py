@@ -24,6 +24,7 @@ def main():
     ap.add_argument("exefs")
     ap.add_argument("module")
     ap.add_argument("--json")
+    ap.add_argument("--stubs", help="write 'address symbol' per PLT stub (OUTSIDE the repository)")
     a = ap.parse_args()
     m = modinfo.Module(os.path.join(a.exefs, a.module))
     text = m.img[:m.nso.segments[0].size]
@@ -75,6 +76,13 @@ def main():
     for watch in ("glslc", "mono", "ecli", "nvn"):
         hits = [(dem[s], calls[s], tails[s], gotrefs[s]) for s in imports if watch in s.lower()]
         print(f"  {watch}: " + "; ".join(f"{d} calls={c} tail={t} got={g}" for d, c, t, g in hits))
+    if a.stubs:
+        out = os.path.abspath(a.stubs)
+        if out.startswith(nso.ROOT + os.sep):
+            sys.exit("refusing to write game-derived data inside the repository")
+        with open(out, "w") as f:
+            for addr, sym in sorted(stub_sym.items()):
+                f.write(f"{addr:x} {sym}\n")
     if a.json:
         out = os.path.abspath(a.json)
         if out.startswith(nso.ROOT + os.sep):

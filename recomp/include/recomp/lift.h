@@ -3,6 +3,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
+#include <vector>
 #include <optional>
 #include <set>
 #include <string>
@@ -23,6 +25,11 @@ struct FunctionSpec {
     // Maps a guest address to the C name of a lifted function, if one starts there. Calls to
     // other addresses go through rt_call_indirect.
     std::function<std::optional<std::string>(uint64_t)> function_at;
+    // Resolved jump tables: BR address -> possible targets (all inside [begin, end)). A BR not listed
+    // here is an indirect tail jump through the runtime's function table.
+    const std::map<uint64_t, std::vector<uint64_t>> *jump_tables = nullptr;
+    // Emit only a short address comment per instruction (whole-module builds).
+    bool compact = false;
 };
 
 // Emit one C function. Unsupported instructions become rt_unimplemented() calls (fail loudly

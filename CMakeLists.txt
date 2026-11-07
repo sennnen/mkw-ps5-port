@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-add_library(recomp STATIC recomp/src/lift.cpp)
+add_library(recomp STATIC recomp/src/lift.cpp recomp/src/module.cpp)
 target_include_directories(recomp PUBLIC recomp/include)
 target_compile_options(recomp PRIVATE -Wall -Wextra)
 

@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "recomp/lift.h"
+#include "recomp/module.h"
 
 static std::vector<uint8_t> read_file(const std::string &path) {
     std::ifstream f(path, std::ios::binary);
@@ -53,6 +54,27 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "mkw-lift: %zu instructions, %zu unimplemented\n", stats.instructions, stats.unimplemented);
         return 0;
     }
-    std::fprintf(stderr, "usage: mkw-lift snippets <manifest>\n");
+    if (argc >= 2 && std::string(argv[1]) == "module") {
+        // mkw-lift module --name N --image I --funcs F [--stubs S] --out DIR [--per-file K] [--verbose]
+        recomp::ModuleConfig cfg;
+        for (int i = 2; i + 1 < argc || (i < argc && std::string(argv[i]) == "--verbose"); i += 2) {
+            std::string k = argv[i];
+            if (k == "--verbose") { cfg.compact = false; i--; continue; }
+            std::string v = argv[i + 1];
+            if (k == "--name") cfg.name = v;
+            else if (k == "--image") cfg.image = v;
+            else if (k == "--funcs") cfg.funcs = v;
+            else if (k == "--stubs") cfg.stubs = v;
+            else if (k == "--out") cfg.out = v;
+            else if (k == "--per-file") cfg.per_file = std::stoul(v);
+            else { std::fprintf(stderr, "unknown option %s\n", k.c_str()); return 2; }
+        }
+        if (cfg.name.empty() || cfg.image.empty() || cfg.funcs.empty() || cfg.out.empty()) {
+            std::fprintf(stderr, "mkw-lift module: --name, --image, --funcs and --out are required\n");
+            return 2;
+        }
+        return recomp::lift_module(cfg);
+    }
+    std::fprintf(stderr, "usage: mkw-lift snippets <manifest> | accept <in> <out> | module ...\n");
     return 2;
 }
