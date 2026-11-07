@@ -1,0 +1,133 @@
+# Binary map: Mario Kart World
+
+Established from the dump on 2026-11-07 with `tools/dump/verify_dump.py`, `tools/loader/nso.py`
+and `tools/loader/modinfo.py`. Facts here were read from the bytes; anything inferred is marked.
+No game data is in this repository: only identifiers, sizes and counts.
+
+## Dump
+
+| | |
+|---|---|
+| Content | **base game only** (`MKW_DUMP_DIR/base`), dumped with OunceCake. No update, no DLC |
+| Program ID | `0400c3f00006e000` (from `main.npdm`, name "Application") |
+| ExeFS | `main`, `sdk`, `subsdk0`, `rtld`, `main.npdm` |
+| RomFS | 205,781 files, 23.28 GB |
+| SHA-256 manifest | `logs/dump-manifest-base.txt` (gitignored) |
+
+## Executable format: unchanged from Switch 1 at the container level
+
+- Every module is **NSO0** with the Switch 1 header layout: text/ro/data segment table, module
+  name at 0x100, 32-byte module ID at 0x40, compressed sizes at 0x60, api_info/dynstr/dynsym
+  offsets at 0x88, segment SHA-256 at 0xA0. Flags `0x3f` (all segments LZ4 compressed and hashed).
+- Segments are **LZ4 block** compressed. Our decoder reproduces all 12 segments with matching
+  SHA-256, which verifies both the layout and the decoder.
+- Each module starts with a branch and the offset of a **MOD0** header. MOD0 has the Switch 1
+  fields (dynamic, bss start/end, eh_frame_hdr start/end, module object) **plus a seventh field
+  that points at the start of the data segment in every module** (meaning not established;
+  perhaps the end of read-only-after-relocation memory).
+- Dynamic linking is standard ELF (`Elf64_Dyn`, `Elf64_Sym`, `Elf64_Rela`), with **DT_RELR packed
+  relative relocations** in every module next to RELA and PLT relocations. Relocation types
+  seen: RELATIVE, ABS64, GLOB_DAT, JUMP_SLOT. No TLS relocations, no IRELATIVE.
+- `.eh_frame_hdr` is present (version 1, `pcrel|sdata4` / `udata4` / `datarel|sdata4`), so DWARF
+  unwind data exists for C++ exceptions and gives function start addresses.
+
+## Modules
+
+| File | Name | Module ID (build ID) | text | ro | data | bss | FDEs (functions with unwind info) |
+|---|---|---|---|---|---|---|---|
+| main | `Drive` | `9e244438c3d8ef1c703a6a85ef99c4f0` (16 bytes, rest zero) | 42.2 MB | 8.9 MB | 3.0 MB | 0.5 MB | 181,132 |
+| sdk | `nnSdk` (soname `nnSdk.nss`) | `90ebba182862b9ecdc21fcb87b99901224fb8f72` | 7.8 MB | 6.1 MB | 0.3 MB | 1.4 MB | 36,607 |
+| subsdk0 | `nnEcli` (soname `nnEcli.nss`) | `d39a7a3d44530bb61b35690e5b0383d51f86ff05` | 2.6 MB | 0.9 MB | 42 KB | 5.4 MB | 6,086 |
+| rtld | `nnrtld` | `35b31ae27e4726024edd493321d26bea1a2de891` | 8 KB | 4 KB | 49 KB | 64 KB | 31 |
+
+About 13.2 million instructions of code in all (text size / 4, upper bound: text also holds
+data such as jump tables).
+
+## Versions (api_info strings)
+
+- **NintendoSDK 19.3.3** (`NintendoSdk_nnSdk-Generic_19_3_3-Release`, 64-bit), **NVN 19.3.3**
+  (inside `sdk`), libz 19.3.3.
+- In `main`: NintendoWare G3d2, Ui2d, Font, Vfx2 19.3.3; NintendoWare Ndsr 1.1.0; Pia 6.37.3
+  (networking: Local, Lan, Session, Sync, Transport, Nplnd, ZStandard); NPLN 1.33.0 with Google
+  APIs, gRPC, OpenSSL and libcurl 19.3.3 (online: out of scope, to be stubbed).
+
+## Linking
+
+- `main` needs `nnEcli.nss` and `nnSdk.nss`. All 1,289 of its imports resolve: 1,273 to `sdk`,
+  2 to `subsdk0`. `sdk` exports 27,427 named symbols (22,690 functions) and imports 8 from
+  `main`; `subsdk0` imports 214 from `sdk` and 2 from `main`; `rtld` imports 2 from `sdk`.
+  No unresolved strong symbols anywhere.
+- `main` exports 151 symbols (32 functions) and keeps its own functions unnamed (no internal
+  symbol table). `sdk` symbol names cover most of its functions, which helps discovery there.
+
+### What `main` imports, by namespace
+
+`nn::audio` 234, `nn::os` 127 (+21 C `nnos*`), `nn::codec` 77, `nn::hid` 58, libc++ 53,
+`nn::movie` 52, `nn::util` 48, `nn::async` 44, `nn::socket` 32 (+29 C `nnsocket*`), `nn::prepo` 31,
+`nn::fs` 27, `nn::ldn` 25, `nn::fontll` 25, `nn::account` 20, `nn::oe` 19, pthreads 18,
+`nn::time` 15, `nn::friends` 14, `nn::vi` 13, `nn::image` 13, `nn::mem` 12, `nn::err` 9,
+`nn::nifm` 8, `nn::ssl` 8, `nn::swkbd` 8, `glslc` 8, `nn::syncpt` 6, `nn::diag` 5, `nn::crypto` 5,
+`nn::lmem` 5, `nv` 5, `nn::pia` 4, `nn::pl` 4, `nn::nsd` 2, C maths and string functions.
+
+This is the boundary for the native runtime: the plan is to implement these `nn::` functions
+natively (high level), not the IPC services underneath them. The exact list is in the work
+directory (`modinfo.json`), not in the repository.
+
+### Graphics
+
+- `main` imports **`nvnBootstrapLoader`** and `nvnPrivate0` only; NVN functions are fetched by
+  name. `main` contains **361 `nvn*` name strings** (its proc table); `sdk` contains 42 (NVX
+  extensions, interop, devtools). The NVN2 surface to implement is at most those 361 names,
+  reached through `nvnDeviceGetProcAddress`.
+- `nv::InitializeGraphics`, `nv::SetGraphicsAllocator`, `nv::GetGraphicsMemoryInfo` and
+  `nn::syncpt::sdk::*` (GPU sync points as OS events) are imported directly.
+- **`main` imports the GLSL compiler** (`glslcInitialize`, `glslcCompile`, `glslcCompileSpecialized`,
+  `glslcCompilePreSpecialized`, ...), exported by `sdk`. No GLSL source was found in RomFS, and
+  shaders ship precompiled (below). Whether `glslcCompile` is ever called, and on what, is open:
+  if it is, those shaders must be found and translated offline too (the brief allows no run-time
+  translation).
+- Shaders: `romfs/Shader` holds NintendoWare shader archives (`.bfsha.zs`, zstd) for a platform
+  tagged **`Nin_Ounce_NVN2`**, 6 archives, about 9.3 MB, plus `Drive.Nin_Ounce_NVN2.release.sarc.zs`.
+
+### `subsdk0` is a Mono runtime
+
+`nnEcli` exports `mono_jit_init`, `mono_jit_exec`, `mono_image_open_from_data`,
+`mono_runtime_invoke`, `mono_add_internal_call` and the `nn::ecli` allocator, and holds .NET class
+library strings. **`main` imports only `nn::ecli::Allocate` and `nn::ecli::Deallocate` from it**,
+`main` has no `mono_*` strings, and RomFS has no `.dll`. Inference: Mono is linked but the game
+does not run .NET code; to be confirmed from the call graph. If confirmed, `subsdk0` needs only
+its allocator.
+
+## Services (static, incomplete)
+
+`sdk` contains these Horizon service-name strings (names with `:` or `-` only; plain names such
+as `hid` or `appletOE` are not caught by this search). They are what the SDK *can* open, a
+superset of what the game uses; the exact set comes from logging the runtime's service
+lookups in Phase 2, or earlier from the call graph of `main`'s imports.
+
+`acc:aa acc:su acc:u0 acc:u1 aoc:u aud:a aud:d aud:u auddev:s auddmg:s auddmg:u audin:u audout:u
+audren:u audsmx:u bcat:a bcat:m bcat:s bcat:u bsd:a bsd:s bsd:u caps:su caps:u dns:priv ectx:aw
+friend:a friend:m friend:s friend:u friend:v fsp-ldr fsp-pr fsp-srv hid:dbg hid:sys htc:tenv
+htcs:sys irs:sys jit:u ldn:m ldn:s ldn:u lm:get mii:e mii:u nfc:sys nfc:user nfp:dbg nfp:sys
+nfp:user ngc:u nifm:a nifm:s nim:eca nim:ecas notif:a nsd:a nsd:u nvdrv:a nvdrv:s nvdrv:t pctl:a
+pctl:r pctl:s pl:u prepo:a2 prepo:m prepo:s prepo:u set:cal set:fd set:sys sm-lrf sm-shm sm:m
+ssl:s time:a time:r time:s time:su time:u`
+
+## Instruction mix (secondary source, not yet measured)
+
+Eden NX2's notes report, for this game, about 115,000 RETAA/RETAB, 37,560 LDAPR, 24,718 LSE atomics,
+6,640 CAS and 2,470 SWP. To be measured with our decoder over the 181,132 functions.
+
+## RomFS
+
+23.28 GB in 205,781 files. Largest types: `.bntx.zs` textures 14.16 GB (58,152 files), `.bwav`
+audio 2.18 GB, `.bfres.zs` models 1.48 GB, `.webm` video 1.45 GB (49 files: VP9 is likely, VP9
+decoding still to be planned), `.dlpg.zs` 0.95 GB, terrain-like `extm`/`norm`/`hght`/`mate` about
+1.7 GB, `.bphsh`/`.bphsc` physics (Havok-like naming; unverified) 0.73 GB.
+
+### Texture formats (sample of 400 BNTX files)
+
+Read from the format field of each `BRTI` block, interpreted with the **Switch 1 BNTX format codes
+(unverified for Switch 2)**: ASTC 8x8 (`0x34xx`) 163, ASTC 4x4 (`0x2dxx`) 36, ASTC 6x6 (`0x31xx`)
+28, BC4/BC5/BC6H/BC7/BC1 (`0x1d`–`0x20`, `0x1a`) 42, other (uncompressed, `0x0a01` 126 and a few
+more) 131. **About 57% of sampled textures are ASTC**, which the PS5 GPU cannot sample.

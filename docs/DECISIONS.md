@@ -96,3 +96,20 @@ toolchain's default target flags are to be checked first.
 `DMB`/`DSB` of any kind lift to a sequentially consistent fence (`mfence` on x86). x86's ordering
 already provides everything `DMB ISHLD`/`ISHST` need except store-load ordering, so most of these
 could become compiler barriers only. Deferred until there is a game to measure; correctness first.
+
+## D-011 (2026-11-07) Analysis tools in Python, outputs outside the repository
+
+The loader and analysis tools (`tools/loader/`) are Python: they run once per dump and are easy to
+change while the format is being learnt. Anything derived from the game (decompressed images,
+symbol JSON, later lifted C) is written to `MKW_WORK_DIR`; the tools refuse paths inside the
+repository. The lifter will get its own C++ loader when it needs one, checked against these.
+
+## D-012 (2026-11-07) Runtime boundary at the `nn::` SDK functions (proposed)
+
+`main` reaches the OS only through 1,289 imported `sdk` functions (BINARY_MAP.md). Implementing
+those natively (high-level `nn::os`, `nn::fs`, `nn::hid`, `nn::audio`, ...) avoids lifting and
+emulating the SDK's IPC layer and the Horizon services under it, which is what the brief's
+"native runtime that implements only what this game calls" asks for. `sdk` itself would then be
+lifted only where `main` needs code that is not an OS boundary (libc++, maths, NVN's front end
+where useful). To be confirmed with the call graph; recorded now so the alternative (lift `sdk`
+whole and emulate services at the IPC level) is argued, not drifted into.

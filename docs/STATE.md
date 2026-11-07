@@ -1,6 +1,6 @@
 # State
 
-Last updated: 2026-11-07, end of session 1. Read this and DECISIONS.md first.
+Last updated: 2026-11-07, session 1 (Phase 1 started). Read this and DECISIONS.md first.
 
 ## Phase 0: exit criteria met (2026-11-07)
 
@@ -49,12 +49,26 @@ Last updated: 2026-11-07, end of session 1. Read this and DECISIONS.md first.
 - Switch 2 formats are known only from secondary sources (REFERENCES.md); Phase 1 starts by
   establishing them from the dump.
 
+## Phase 1 (binary analysis): in progress
+
+Dump received (base game only, no update). Done: container format established and verified
+(NSO0, LZ4, all segment hashes match; DT_RELR relocations; one extra MOD0 field), SDK and library
+versions, module linking (every import resolves), import map by namespace, NVN2 entry pattern,
+function counts from unwind tables, static service-name superset, RomFS census, texture-format
+sample. See docs/BINARY_MAP.md. Tools: `tools/loader/nso.py`, `tools/loader/modinfo.py`; derived
+images and JSON go to `MKW_WORK_DIR` (outside the repo).
+
+Open for the Phase 1 exit ("a map of every service the game imports"): the exact service set
+(needs the call graph of `main`'s imports, or Phase 2 tracing), whether `glslcCompile` and Mono
+are ever used, and the instruction mix.
+
 ## Next three steps
 
-1. When the dump arrives: run `tools/dump/verify_dump.py`, then write `tools/loader/` to parse the
-   ExeFS modules (container format, segments, LZ4, symbols, imports) and confirm or refute every
-   Switch 2 claim in REFERENCES.md. Start `docs/BINARY_MAP.md`.
-2. Until then (or in parallel): lifter SIMD&FP data processing, with the same differential tests;
-   then function discovery on a synthetic ELF built with clang for aarch64.
-3. Probe title virtual memory on the console: `sceKernelReserveVirtualRange` sizes and
-   `sceKernelMapDirectMemory`/flexible memory limits inside a title, to settle D-002.
+1. Function discovery over all modules: start from the 181,132 + 36,607 + 6,086 unwind-table
+   entries, exports and relocation targets; decode every instruction with the lifter's decoder
+   and report the instruction mix and every unimplemented encoding by count (this sets the
+   lifter's work order, SIMD&FP first).
+2. Call graph from `main` into `sdk`: which `sdk` functions are reachable, which reach `glslc*`,
+   Mono, and which service names; that settles the service list for the Phase 1 exit.
+3. Probe title virtual memory on the console (`sceKernelReserveVirtualRange`, direct memory) to
+   settle D-002, and decide the texture path with you (ASTC is about 57% of textures).

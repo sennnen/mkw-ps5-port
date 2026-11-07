@@ -43,6 +43,16 @@ against the binary or hardware.
   approach as this project. Their code has not been read; if it is studied later, what was
   learned goes here.
 
+## Formats used by the loader
+
+- NSO0 header, MOD0 and NPDM/ACI0 layouts: as documented for Switch 1 on SwitchBrew (from prior
+  knowledge, not re-fetched); confirmed field by field against the Switch 2 modules (hashes verify).
+- LZ4 block format: the LZ4 project's `lz4_Block_format.md` (decoder written from it).
+- ELF: System V gABI (dynamic tags, `Elf64_Sym`, `Elf64_Rela`, SHT_RELR packing) and the AArch64
+  ELF ABI (relocation numbers 257, 1025–1032).
+- BNTX texture format codes: Switch 1 values as documented by community format notes (prior
+  knowledge); **unverified for Switch 2**, used only to estimate the ASTC share.
+
 ## PS5
 
 - ps5-framegen project (`~/Developer/ps5-framegen/README.md`): console model, firmware, loader
