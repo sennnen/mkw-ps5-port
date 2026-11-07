@@ -153,10 +153,16 @@ LLVM's disassembler over every function range; acceptance by the current lifter:
 
 | Module | Instructions | Lifter implements today |
 |---|---|---|
-| main | 10,424,248 | 95.2% at first; **99.1%** after scalar FP (95,493 not yet) |
-| sdk | 1,878,389 | 97.5% at first; **98.9%** after scalar FP (20,883 not yet) |
-| subsdk0 | 600,104 | 99.8% |
-| rtld | 1,981 | 99.8% (3 `udf`) |
+| main | 10,424,248 | 95.2% at first; 99.1% after scalar FP; **100% after NEON** (only 125 trap words remain, below) |
+| sdk | 1,878,389 | 97.5%; 98.9%; **99.9%** (1,501 AES/SHA crypto instructions, deliberately not lifted) |
+| subsdk0 | 600,104 | **100%** |
+| rtld | 1,981 | **100%** |
+
+The 125 words left in `main` are all `0xe7ffdefe`, an unallocated AArch64 encoding that always sits
+right after a `retab` (or 40/56 bytes before a function's end): unreachable trap markers, not
+instructions. The lifter turns them into a run-time abort, which is what the hardware would do.
+The crypto instructions (AES, SHA-1, SHA-256) are only in `sdk`'s SSL code (online play: out of
+scope); executing one aborts with its address.
 
 Most frequent in `main`: `ldr` 1.50M, `mov` 1.42M, `add` 0.97M, `str` 0.65M, `bl` 506k, `adrp` 428k,
 `stp` 417k, `cmp` 388k, `ldp` 345k, `b` 334k, `cbz` 265k, `blr` 121k (indirect calls: vtables and

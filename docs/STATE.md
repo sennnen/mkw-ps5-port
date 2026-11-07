@@ -67,21 +67,25 @@ Tools (all write to `MKW_WORK_DIR`, outside the repo): `tools/loader/nso.py`, `m
 
 ## Phase 2 (CPU recompilation): in progress
 
-- Lifter: scalar floating point done (arithmetic, fused multiply-add, compares, selects, all
-  conversions incl. fixed point and half, FMOV forms, SIMD immediates, lane moves), with FPCR DN,
-  FZ and rounding modes. Tests: 59 hand-written + 2,127 random-encoding cases, 18,432 vectors,
-  0 failures on the Mac (lifted code at -O1/-O2/-O3) and on the PS5 (liftcheck, -O2).
-  Coverage of the game's instructions: `main` 99.1%, `sdk` 98.9% (BINARY_MAP.md).
+- **Lifter instruction coverage complete for the game**: `main` 100% of its 10.4M instructions
+  (apart from 125 unreachable trap words, D-019), `subsdk0` and `rtld` 100%, `sdk` 99.9% (only
+  SSL crypto, deliberately not lifted). Done this session: scalar floating point with Arm-exact NaN,
+  conversion, FZ and rounding behaviour (D-015 to D-017); NEON (all arithmetic classes, permutes,
+  table lookups, widening/narrowing/saturating ops, by-element, scalar forms, structure and lane
+  loads/stores, D-018); CRC32; CASP.
+- Tests: 67 hand-written + 5,901 random-encoding cases, 48,816 state vectors; 0 failures on the
+  Mac (lifted code at -O1/-O2/-O3) and on the PS5 (liftcheck, -O2). The decoder never accepts an
+  encoding LLVM calls unallocated.
 - Found on the way: the game turns on flush-to-zero (BINARY_MAP.md); PS5 processes start with
   FTZ/DAZ on (HARDWARE.md); LLVM may rewrite NaN results (D-016).
 
 ## Next three steps
 
-1. Lifter: NEON (vector float arithmetic and compares, integer arithmetic, logic, permutes `ext`/
-   `zip`/`uzp`/`trn`/`tbl`, structure and lane loads/stores, widening/narrowing/saturating ops),
-   `crc32*`, `udf`; same tests. Goal: 100% of `main` and `sdk`.
-2. Whole-module lifting pipeline: one C function per FDE range, PLT calls routed to the runtime's
-   `nn::` functions, an address -> function table for indirect calls; measure output size and
-   compile time for `main` on the 8 GB Mac and in the container.
-3. Title virtual memory probe on the console (`sceKernelReserveVirtualRange`, direct memory) to
+1. Whole-module lifting pipeline: one C function per FDE range, intra-function branch targets,
+   calls between lifted functions as direct C calls, PLT calls routed to the runtime's `nn::`
+   functions, an address -> function table for indirect calls, jump-table and tail-call handling;
+   measure output size and compile time for `main` on the 8 GB Mac and in the container.
+2. Title virtual memory probe on the console (`sceKernelReserveVirtualRange`, direct memory) to
    settle the guest memory layout (D-002).
+3. Runtime skeleton for the first boot attempt: loader (relocations incl. RELR), guest threads
+   with FPCR -> MXCSR, `nn::os` basics, and a stub for every other import that aborts loudly.

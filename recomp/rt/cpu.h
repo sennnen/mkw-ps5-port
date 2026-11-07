@@ -47,6 +47,7 @@ void rt_branch_indirect(CpuState *c, uint64_t target);    /* BR / tail jumps out
 void rt_svc(CpuState *c, uint32_t imm);
 void rt_brk(CpuState *c, uint32_t imm, uint64_t pc);
 void rt_unimplemented(CpuState *c, uint64_t pc, uint32_t insn);
+void rt_udf(CpuState *c, uint64_t pc, uint32_t imm);  /* permanently undefined: the game's traps */
 uint64_t rt_read_sysreg(CpuState *c, uint32_t enc);
 void rt_write_sysreg(CpuState *c, uint32_t enc, uint64_t v);
 
@@ -202,9 +203,18 @@ RT_ATOMIC_OPS(32)
 RT_ATOMIC_OPS(64)
 #undef RT_ATOMIC_OPS
 
+/* CASP: compare-and-swap of a register pair (16 bytes; 8 for the 32-bit form). The x86 build
+ * needs CMPXCHG16B (-mcx16; present on the console, HARDWARE.md). Returns the old value. */
+static inline unsigned __int128 at_cas128(uint64_t a, unsigned __int128 expect, unsigned __int128 v, int mo) {
+    unsigned __int128 e = expect;
+    __atomic_compare_exchange_n((unsigned __int128 *)MEM(a), &e, v, 0, mo, rt_fail_order(mo));
+    return e;
+}
+
 #define RT_FENCE() __atomic_thread_fence(__ATOMIC_SEQ_CST)
 
 #include "fp.h"
+#include "neon.h"
 
 #ifdef __cplusplus
 }

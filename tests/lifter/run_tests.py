@@ -18,7 +18,7 @@ from cases import CASES  # noqa: E402
 LLVM = os.environ.get("LLVM_BIN", "/opt/homebrew/opt/llvm/bin")
 CLANG = os.path.join(LLVM, "clang")
 LLVM_MC = os.path.join(LLVM, "llvm-mc")
-MARCH = "armv8.4-a+fp16"  # LSE, RCpc, PAuth, FP16: implemented by Apple M1 and the Cortex-A78C
+MARCH = "armv8.4-a+fp16+crypto"  # LSE, RCpc, PAuth, FP16, AES/SHA/PMULL: Apple M1 and (reportedly) the Cortex-A78C
 
 # NativeState layout: x[31] @0, sp @248, nzcv @256, host_sp @264, q[32] @288 (see harness.c)
 LOAD_X = ["ldp x0, x1, [x28, #0]", "ldp x2, x3, [x28, #16]", "ldp x4, x5, [x28, #32]",
@@ -105,6 +105,23 @@ def fuzz_words(n, rng):
         ("simd_copy", 0x0e000400, 0x9fe08400, (0, 5), None),
         ("simd_scalar_dup", 0x5e000400, 0xffe0fc00, (), None),
         ("simd_scalar_cvt", 0x5e200800, 0xdf3e0c00, (), _scvt_ok),
+        # NEON classes (LLVM decides validity; vector register fields need no restriction)
+        ("v3same", 0x0e200400, 0x9f200400, (), None),
+        ("v3same_fp", 0x0e20c400, 0x9f20c400, (), None),
+        ("v2misc", 0x0e200800, 0x9f3e0c00, (), None),
+        ("vacross", 0x0e300800, 0x9f3e0c00, (), None),
+        ("v3diff", 0x0e200000, 0x9f200c00, (), None),
+        ("vperm", 0x0e000800, 0xbf208c00, (), None),
+        ("vext", 0x2e000000, 0xbfe08400, (), None),
+        ("vtbl", 0x0e000000, 0xbfe08c00, (), None),
+        ("vshift", 0x0f000400, 0x9f800400, (), lambda w: (w >> 19) & 15 != 0),
+        ("velem", 0x0f000000, 0x9f000400, (), None),
+        ("s3same", 0x5e200400, 0xdf200400, (), None),
+        ("spair", 0x5e300800, 0xdf3e0c00, (), None),
+        ("s2misc", 0x5e200800, 0xdf3e0c00, (), None),
+        ("sshift", 0x5f000400, 0xdf800400, (), lambda w: (w >> 19) & 15 != 0),
+        ("selem", 0x5f000000, 0xdf000400, (), None),
+        ("crc32", 0x1ac04000, 0x7fe0e000, (0, 5, 16), None),
     ]
     out, seen = [], set()
     while len(out) < n:
@@ -124,7 +141,7 @@ def fuzz_words(n, rng):
 def llvm_valid(words):
     """Which words LLVM's disassembler accepts (same -march as the assembler)."""
     text = "\n".join(f"0x{w & 0xff:02x} 0x{(w >> 8) & 0xff:02x} 0x{(w >> 16) & 0xff:02x} 0x{w >> 24:02x}" for w in words)
-    p = subprocess.run([LLVM_MC, "--disassemble", "-triple=aarch64", f"-mattr=+v8.4a,+fullfp16"],
+    p = subprocess.run([LLVM_MC, "--disassemble", "-triple=aarch64", f"-mattr=+v8.4a,+fullfp16,+aes,+sha2"],
                        input=text, capture_output=True, text=True)
     bad = {int(m.group(1)) for m in re.finditer(r"<stdin>:(\d+):\d+: warning: invalid instruction encoding", p.stderr)}
     return [i + 1 not in bad for i in range(len(words))]
@@ -180,7 +197,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--lift", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--fuzz", type=int, default=2700)
+    ap.add_argument("--fuzz", type=int, default=9000)
     ap.add_argument("--vectors", type=int, default=24)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--golden", action="store_true", help="also write golden vectors for the PS5 re-run")

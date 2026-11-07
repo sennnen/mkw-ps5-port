@@ -14,6 +14,8 @@ lifter and runtime design emulate.
 
 ## Known divergences that are not emulation
 
+- FPSR.QC (cumulative NEON saturation) is not set by saturating instructions. The game never
+  reads FPSR.
 - FPSR cumulative exception flags (IOC, DZC, OFC, UFC, IXC, IDC) are not accumulated: an `MRS
   FPSR` returns the last value written. The game itself never reads FPSR; `sdk`'s
   `fegetenv`/`fesetenv` only save and restore it (BINARY_MAP.md). Making it native would mean

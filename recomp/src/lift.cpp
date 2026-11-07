@@ -146,6 +146,11 @@ private:
 
     // ---- top-level decode (C4.1) ----
     bool lift(uint32_t w) {
+        if (bits(w, 31, 16) == 0) {  // UDF #imm16: the game's deliberate traps
+            mnem_ = "udf";
+            body_ = std::format("rt_udf(c, {}, {}); return;", pcv(pc_), bits(w, 15, 0));
+            return true;
+        }
         uint32_t op0 = bits(w, 28, 25);
         if ((op0 & 0b1110) == 0b1000) return dp_imm(w);
         if ((op0 & 0b1110) == 0b1010) return branch_sys(w);
@@ -421,6 +426,8 @@ private:
         unsigned rt = bits(w, 4, 0), rn = bits(w, 9, 5);
         // load/store exclusive, ordered, compare-and-swap
         if ((op0 & 0b0011) == 0b0000 && !V && bits(w, 29, 24) == 0b001000) return ldst_excl(w);
+        // AdvSIMD load/store multiple and single structures
+        if (!bit(w, 31) && V && bits(w, 29, 25) == 0b00110) return ldst_simd_struct(w);
         // load register (literal)
         if ((op0 & 0b0011) == 0b0001 && !bit(w, 24)) {
             unsigned opc = bits(w, 31, 30);
@@ -567,7 +574,19 @@ private:
                                 order(L, o0), set(rs, true, "o"));
             return true;
         }
-        return false;  // LDXP/STXP, CASP: not yet (need 128-bit atomics on the PS5 toolchain)
+        if (!o2 && o1 && !bit(w, 31)) {  // CASP, CASPA, CASPL, CASPAL: register pairs
+            if (rt2 != 31 || (rs & 1) || (rt & 1)) return false;
+            bool sz64 = bit(w, 30);
+            mnem_ = std::format("casp{}{}", L ? "a" : "", o0 ? "l" : "");
+            if (sz64)
+                body_ = std::format("{{ unsigned __int128 o = at_cas128({}, ((unsigned __int128){} << 64) | {}, ((unsigned __int128){} << 64) | {}, {}); {} {} }}",
+                                    XSP(rn), X(rs + 1), X(rs), X(rt + 1), X(rt), order(L, o0), set(rs, true, "(uint64_t)o"), set(rs + 1, true, "(uint64_t)(o >> 64)"));
+            else
+                body_ = std::format("{{ uint64_t o = at_cas64({}, ((uint64_t){} << 32) | {}, ((uint64_t){} << 32) | {}, {}); {} {} }}",
+                                    XSP(rn), W(rs + 1), W(rs), W(rt + 1), W(rt), order(L, o0), set(rs, false, "o"), set(rs + 1, false, "o >> 32"));
+            return true;
+        }
+        return false;  // LDXP/STXP: not yet (not used by the game)
     }
 
     bool ldst_atomic(uint32_t w) {
@@ -692,9 +711,26 @@ private:
             body_ = std::format("{{ uint8_t t[16] = {{0}}; memcpy(t, {} + {}, {}); memcpy({}, t, 16); }}", V(rn), idx * bytes, bytes, V(rd));
             return true;
         }
-        // AdvSIMD scalar two-register miscellaneous: conversions only for now.
+        // AdvSIMD scalar two-register miscellaneous: conversions, then the rest.
         if (bits(w, 31, 30) == 1 && bits(w, 28, 24) == 0b11110 && bits(w, 21, 17) == 0b10000 && bits(w, 11, 10) == 0b10)
-            return simd_scalar_cvt(w);
+            return simd_scalar_cvt(w) || s_two_misc(w);
+        if (!bit(w, 31)) {  // vector forms
+            if (bits(w, 28, 24) == 0b01110 && bit(w, 21) && bit(w, 10)) return v_three_same(w);
+            if (bits(w, 28, 24) == 0b01110 && bits(w, 21, 17) == 0b10000 && bits(w, 11, 10) == 0b10) return v_two_misc(w);
+            if (bits(w, 28, 24) == 0b01110 && bits(w, 21, 17) == 0b11000 && bits(w, 11, 10) == 0b10) return v_across(w);
+            if (bits(w, 28, 24) == 0b01110 && bit(w, 21) && bits(w, 11, 10) == 0b00) return v_three_diff(w);
+            if (bits(w, 29, 24) == 0b001110 && !bit(w, 21) && !bit(w, 15) && bits(w, 11, 10) == 0b10) return v_permute(w);
+            if (bits(w, 29, 24) == 0b101110 && bits(w, 23, 21) == 0 && !bit(w, 15) && !bit(w, 10)) return v_ext(w);
+            if (bits(w, 29, 24) == 0b001110 && bits(w, 23, 21) == 0 && !bit(w, 15) && bits(w, 11, 10) == 0b00) return v_tbl(w);
+            if (bits(w, 28, 23) == 0b011110 && bits(w, 22, 19) && bit(w, 10)) return v_shift_imm(w, false);
+            if (bits(w, 28, 24) == 0b01111 && !bit(w, 10)) return v_by_elem(w, false);
+        }
+        if (bits(w, 31, 30) == 1) {  // scalar forms
+            if (bits(w, 28, 24) == 0b11110 && bit(w, 21) && bit(w, 10)) return s_three_same(w);
+            if (bits(w, 28, 24) == 0b11110 && bits(w, 21, 17) == 0b11000 && bits(w, 11, 10) == 0b10) return s_pairwise(w);
+            if (bits(w, 28, 23) == 0b111110 && bits(w, 22, 19) && bit(w, 10)) return v_shift_imm(w, true);
+            if (bits(w, 28, 24) == 0b11111 && !bit(w, 10)) return v_by_elem(w, true);
+        }
         (void)rm;
         return false;
     }
@@ -929,6 +965,8 @@ private:
         }
     }
 
+#include "neon.inc"
+
     // ---- data processing, register ----
     bool dp_reg(uint32_t w) {
         bool sf = bit(w, 31);
@@ -1005,7 +1043,16 @@ private:
                 case 0b001001: mnem_ = "lsrv"; body_ = set(rd, sf, std::format("({})({} >> ({} & {}))", T(sf), R(rn, sf), R(rm, sf), sf ? 63 : 31)); return true;
                 case 0b001010: mnem_ = "asrv"; body_ = set(rd, sf, std::format("asr{}({}, (unsigned){})", s, R(rn, sf), R(rm, sf))); return true;
                 case 0b001011: mnem_ = "rorv"; body_ = set(rd, sf, std::format("ror{}({}, (unsigned){})", s, R(rn, sf), R(rm, sf))); return true;
-                default: return false;  // CRC32*, PACGA, SUBP...: not yet
+                case 0b010000: case 0b010001: case 0b010010: case 0b010011:
+                case 0b010100: case 0b010101: case 0b010110: case 0b010111: {  // CRC32{B,H,W,X}, CRC32C{B,H,W,X}
+                    unsigned sz = opcode & 3, C = (opcode >> 2) & 1;
+                    if ((sz == 3) != sf) return false;
+                    static const char *suf = "bhwx";
+                    mnem_ = std::format("crc32{}{}", C ? "c" : "", suf[sz]);
+                    body_ = set(rd, false, std::format("crc32_bytes({}, {}, {}, 0x{:x}u)", W(rn), X(rm), 1u << sz, C ? 0x82F63B78u : 0xEDB88320u));
+                    return true;
+                }
+                default: return false;  // PACGA, SUBP...: not yet
                 }
             }
             // data processing (1 source)

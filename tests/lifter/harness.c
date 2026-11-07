@@ -48,6 +48,7 @@ void rt_unimplemented(CpuState *c, uint64_t pc, uint32_t insn) {
     fprintf(stderr, "  unimplemented %08x at +%llx\n", insn, (unsigned long long)(pc - rt_image_base));
     g_bad = 1;
 }
+void rt_udf(CpuState *c, uint64_t pc, uint32_t imm) { (void)c; (void)pc; fprintf(stderr, "  udf %u\n", imm); g_bad = 1; }
 uint64_t rt_read_sysreg(CpuState *c, uint32_t enc) { (void)c; fprintf(stderr, "  mrs %x\n", enc); g_bad = 1; return 0; }
 void rt_write_sysreg(CpuState *c, uint32_t enc, uint64_t v) { (void)c; (void)v; fprintf(stderr, "  msr %x\n", enc); g_bad = 1; }
 

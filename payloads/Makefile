@@ -22,7 +22,7 @@ $(OUT)/hello.elf: hello/main.c
 # liftcheck: the lifted test code and golden results from the Mac run, re-run on the console.
 $(OUT)/liftcheck.elf: liftcheck/main.c $(LIFT_TESTS)/lifted.c $(LIFT_TESTS)/cases.h $(LIFT_TESTS)/golden.bin
 	@mkdir -p $(OUT)
-	$(CC) -O2 -g -std=c11 -ffp-contract=off -mfma -Wall -Wno-unused-function -I ../recomp/rt -I ../tests/lifter -I $(LIFT_TESTS) \
+	$(CC) -O2 -g -std=c11 -ffp-contract=off -mfma -mcx16 -Wall -Wno-unused-function -I ../recomp/rt -I ../tests/lifter -I $(LIFT_TESTS) \
 		-DGOLDEN_PATH='"$(abspath $(LIFT_TESTS))/golden.bin"' -o $@ liftcheck/main.c $(LIFT_TESTS)/lifted.c
 
 liftcheck: $(OUT)/liftcheck.elf

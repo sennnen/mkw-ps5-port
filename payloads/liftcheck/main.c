@@ -21,6 +21,7 @@ void rt_branch_indirect(CpuState *c, uint64_t target) { c->pc = target; if (targ
 void rt_svc(CpuState *c, uint32_t imm) { (void)c; (void)imm; g_bad = 1; }
 void rt_brk(CpuState *c, uint32_t imm, uint64_t pc) { (void)c; (void)imm; (void)pc; g_bad = 1; }
 void rt_unimplemented(CpuState *c, uint64_t pc, uint32_t insn) { (void)c; (void)pc; (void)insn; g_bad = 1; }
+void rt_udf(CpuState *c, uint64_t pc, uint32_t imm) { (void)c; (void)pc; (void)imm; g_bad = 1; }
 uint64_t rt_read_sysreg(CpuState *c, uint32_t enc) { (void)c; (void)enc; g_bad = 1; return 0; }
 void rt_write_sysreg(CpuState *c, uint32_t enc, uint64_t v) { (void)c; (void)enc; (void)v; g_bad = 1; }
 

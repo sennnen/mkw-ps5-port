@@ -733,5 +733,129 @@ CASES = [
         fmul s14, s0, s1
         fmul d15, d3, d5
     """, {"x1": 0x3f7fffff, "x2": 0x00800000, "x4": 0x3fefffffffffffff, "x6": 0x0010000000000000}),
+    # ---- NEON loads and stores (need valid addresses, so hand-written) ----
+    ("neon_ld_multiple", """
+        ld1 {v0.16b}, [x1]
+        ld1 {v1.8h, v2.8h}, [x1], #32
+        ld2 {v3.4s, v4.4s}, [x1]
+        ld3 {v5.8b, v6.8b, v7.8b}, [x2]
+        ld4 {v8.4s, v9.4s, v10.4s, v11.4s}, [x2], x3
+        ld1 {v21.1d, v22.1d, v23.1d, v24.1d}, [x2]
+        ld2 {v25.4h, v26.4h}, [x1], x3
+        ld4 {v30.8b, v31.8b, v0.8b, v1.8b}, [x2]
+        ld1 {v12.2s, v13.2s, v14.2s}, [sp]
+    """, {"x1": "MEM+256", "x2": "MEM+600", "x3": ("r", 0, 64)}),
+    ("neon_st_multiple", """
+        st1 {v12.4s, v13.4s, v14.4s}, [x4]
+        st2 {v15.8b, v16.8b}, [x4], #16
+        st4 {v17.16b, v18.16b, v19.16b, v20.16b}, [x5]
+        st3 {v25.4h, v26.4h, v27.4h}, [x5], x3
+        st1 {v0.1d}, [x4], x3
+        st2 {v31.2d, v0.2d}, [x5]
+        st1 {v1.16b, v2.16b, v3.16b, v4.16b}, [x4], #64
+    """, {"x4": "MEM+1200", "x5": "MEM+1800", "x3": ("r", 0, 48)}),
+    ("neon_ldst_single", """
+        ld1 {v0.s}[1], [x1]
+        ld1 {v1.b}[15], [x1], #1
+        ld2 {v2.h, v3.h}[5], [x2]
+        ld3 {v4.d, v5.d, v6.d}[1], [x2], x3
+        ld4 {v7.s, v8.s, v9.s, v10.s}[3], [x1]
+        ld1r {v11.4s}, [x1]
+        ld2r {v12.8b, v13.8b}, [x2], #2
+        ld3r {v14.4h, v15.4h, v16.4h}, [x1]
+        ld4r {v17.2d, v18.2d, v19.2d, v20.2d}, [x2]
+        st1 {v20.d}[1], [x4]
+        st2 {v21.b, v22.b}[7], [x4], #2
+        st4 {v23.h, v24.h, v25.h, v26.h}[2], [x5]
+        st3 {v27.s, v28.s, v29.s}[0], [x5], x3
+        ld1 {v31.h}[0], [x2]
+        ld2 {v31.s, v0.s}[2], [x1]
+    """, {"x1": "MEM+256", "x2": "MEM+600", "x4": "MEM+1200", "x5": "MEM+1800", "x3": ("r", 0, 40)}),
+    ("neon_tbl_ext", """
+        movi v31.16b, #0x3f
+        and v2.16b, v2.16b, v31.16b
+        and v6.16b, v6.16b, v31.16b
+        and v11.16b, v11.16b, v31.16b
+        and v13.16b, v13.16b, v31.16b
+        tbl v0.16b, {v1.16b}, v2.16b
+        tbl v3.8b, {v4.16b, v5.16b}, v6.8b
+        tbx v7.16b, {v8.16b, v9.16b, v10.16b}, v11.16b
+        tbx v12.8b, {v30.16b, v31.16b, v0.16b, v1.16b}, v13.8b
+        ext v14.16b, v15.16b, v16.16b, #3
+        ext v17.8b, v18.8b, v19.8b, #7
+        ext v20.16b, v21.16b, v21.16b, #8
+    """, {}),
+    ("neon_float_mix", """
+        fmul v0.4s, v1.4s, v2.4s
+        fadd v3.2d, v4.2d, v5.2d
+        fmla v6.4s, v7.4s, v8.s[2]
+        fmls v9.2d, v10.2d, v11.d[1]
+        fmul s12, s13, v14.s[3]
+        fmla s15, s16, v17.s[1]
+        faddp v18.4s, v19.4s, v20.4s
+        faddp s21, v22.2s
+        fmaxv s23, v24.4s
+        fminnmv s25, v26.4s
+        frecpe v27.4s, v28.4s
+        frsqrte v29.2d, v30.2d
+        frecps v31.4s, v0.4s, v1.4s
+        frsqrts d2, d3, d4
+        fcvtzs v5.4s, v6.4s
+        scvtf v7.2d, v8.2d
+        fcvtn v9.4h, v10.4s
+        fcvtn2 v11.4s, v12.2d
+        fcvtl v13.2d, v14.2s
+        fcvtl2 v15.4s, v16.8h
+        fabd s17, s18, s19
+        fcmgt v20.4s, v21.4s, #0.0
+    """, {}),
+    ("neon_int_mix", """
+        add v0.4s, v1.4s, v2.4s
+        mul v3.8h, v4.8h, v5.h[3]
+        sqrdmulh v6.4s, v7.4s, v8.4s
+        smull v9.2d, v10.2s, v11.s[1]
+        umlal2 v12.4s, v13.8h, v14.8h
+        sshll v15.4s, v16.4h, #3
+        ushll2 v17.2d, v18.4s, #0
+        shrn v19.8b, v20.8h, #4
+        sqrshrn2 v21.8h, v22.4s, #7
+        sqxtn v23.4h, v24.4s
+        uzp1 v25.16b, v26.16b, v27.16b
+        trn2 v28.8h, v29.8h, v30.8h
+        zip1 v31.4s, v0.4s, v1.4s
+        addv s2, v3.4s
+        umaxv b4, v5.16b
+        uaddlv h6, v7.16b
+        cnt v8.16b, v9.16b
+        rev64 v10.8h, v11.8h
+        bsl v12.16b, v13.16b, v14.16b
+        bit v15.8b, v16.8b, v17.8b
+        sri v18.4s, v19.4s, #13
+        sli d20, d21, #40
+        ushl v22.2d, v23.2d, v24.2d
+        sqadd b25, b26, b27
+    """, {}),
+    ("crc32", """
+        crc32b w0, w1, w2
+        crc32h w3, w4, w5
+        crc32w w6, w7, w8
+        crc32x w9, w10, x11
+        crc32cb w12, w13, w14
+        crc32ch w15, w16, w17
+        crc32cw w19, w20, w21
+        crc32cx w22, w23, x24
+    """, {}),
+    ("casp", """
+        ldp x0, x1, [x20]
+        casp x0, x1, x2, x3, [x20]
+        ldp x4, x5, [x20]
+        caspal x6, x7, x8, x9, [x20]
+        ldp x10, x11, [x20]
+        ldp w12, w13, [x21]
+        caspa w12, w13, w14, w15, [x21]
+        ldp w16, w17, [x21]
+        caspl w22, w23, w24, w25, [x21]
+        ldp x26, x27, [x20]
+    """, {"x20": "MEM+1024", "x21": "MEM+2048"}),
 ]
 

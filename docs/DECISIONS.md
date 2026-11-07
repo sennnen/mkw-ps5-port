@@ -153,3 +153,21 @@ FTZ|DAZ from FZ) or the host FPCR (Arm). The runtime must also apply the guest F
 each guest thread, because a PS5 process starts with FTZ and DAZ on (HARDWARE.md); the initial
 guest FPCR is 0 until the Switch 2 value is known. Any host code the runtime runs on a guest thread
 (SDK replacements) must not depend on the float mode, or must save and restore it.
+
+## D-018 (2026-11-07) NEON lifted lane by lane through readable C loops
+
+Each NEON instruction becomes a small C block: copy the source registers into typed arrays, loop
+over the lanes calling the same scalar helpers as the scalar instructions (so NaN, FZ and
+saturation rules are shared), store with `vst` (which clears bits 127:64 for 64-bit forms).
+Decoding covers whole Arm encoding classes, checked against LLVM's decoder on random encodings.
+Speed is left to the C compiler for now; hand-written SSE/AVX2 paths for hot instructions come
+after profiling, behind the same tests. Not lifted: AES/SHA crypto (only in `sdk`'s SSL code),
+LDXP/STXP (unused), half-precision vector arithmetic (unused). FRSQRTS is computed as one fused
+operation on the halved larger operand so `(3 - a*b) / 2` is rounded once (the obvious
+`fma(...) * 0.5` overflowed to infinity in a case the tests found).
+
+## D-019 (2026-11-07) Trap words stay traps
+
+Unallocated encodings inside function ranges (the game's `0xe7ffdefe` after returns) lift to
+`rt_unimplemented`, an abort with address and encoding, matching the hardware's undefined
+instruction exception. They are not counted as missing lifter work.
