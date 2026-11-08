@@ -23,7 +23,7 @@ lifted/
 radv-shader-cache/
 captures/
 # Build output
-build/
+/build/
 out/
 dist/
 *.elf
