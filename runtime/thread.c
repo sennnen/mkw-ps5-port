@@ -128,7 +128,10 @@ int thread_svc(CpuState *c, uint32_t n) {
         host_sync_unlock();
         pthread_attr_t a;
         pthread_attr_init(&a);
-        pthread_attr_setstacksize(&a, 64u << 20);  /* host stack: lifted frames plus guest call depth */
+        size_t stack_size = host_thread_stack_size();  /* host stack: lifted frames along the guest call depth */
+        void *stack = host_thread_stack(stack_size);   /* host-provided memory, or NULL for the default */
+        if (stack) pthread_attr_setstack(&a, stack, stack_size);
+        else pthread_attr_setstacksize(&a, stack_size);
         pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
         pthread_t th;
         if (pthread_create(&th, &a, thread_main, t)) rt_fatal("pthread_create failed");

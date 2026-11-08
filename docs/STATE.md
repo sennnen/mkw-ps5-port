@@ -183,15 +183,18 @@ with x1 = 0x4c4b4 and returns 0 each time.
 ### PS5 (2026-11-08, latest)
 
 - liftcheck on the console after this session's lifter changes: PASS (48,816 vectors).
-- `platform/ps5/host_ps5.c`, `titles/mkw` (PPSA99203) and `tools/ps5/build-mkw.sh`: the port
-  builds as a title (302 MB eboot; lifted objects 369 MB, cached in `$MKW_WORK_DIR/base/ps5-obj`).
-  Not run yet.
-- Game files on the console: exefs uploaded to `/data/mkw/base/exefs` (FTP, ~14 MB/s). The RomFS
-  goes as one image (`build/tools/romfstest --image <romfs> | curl -T - .../romfs.img`, no local
-  copy: the Mac has under 4 GB free). The first attempt stopped after ~10 minutes (curl error 55)
-  and the console then dropped off the network entirely (no ping): crash or rest mode, unknown.
-  /data had 566 GiB free. Next attempt: check rest-mode settings, and upload in pieces (e.g.
-  1 GiB parts appended, or resumable with `curl -C -`) so one failure does not lose the transfer.
+- **The port runs on the PS5** as title PPSA99203 (`tools/ps5/build-mkw.sh`, then
+  `tools/ps5/run-title.py $MKW_WORK_DIR/base/ps5-title/PPSA99203 --tag mkw`): rtld linking, the SDK's
+  start-up, the services, graphics set-up on the null NVN backend and ~60 guest threads, natively on
+  the console's CPU. In 30 s: ~28,700 SVCs, ~2,800 IPC requests, 856 RomFS reads (166 MB). It then
+  stops at the same loader-thread crash as the Mac (below), so the console behaves like the Mac.
+- Game files live in the title folder, which is all a title process sees: `/app0/game/exefs` and
+  `/app0/game/romfs.img` (= /data/homebrew/PPSA99203/game). The RomFS image was sent with
+  `tools/ps5/upload-romfs.sh` (resumable, appended 1 GiB chunks; the first plain upload broke off
+  at 9 GB when the console dropped off the network, and the user re-ran the jailbreak).
+- Host stacks for guest threads come from direct memory (4 MiB each): the threads library's own
+  pool (flexible memory, ~420 MiB) ran out at ~57 threads.
+- Exit ends with SIGSYS (`_exit` in a title): harmless for now, to tidy.
 
 ## Next three steps
 

@@ -203,3 +203,17 @@ void host_install_crash_handler(void) {
     sigaction(SIGILL, &sa, 0);
 }
 void host_watch_arm(void) {}  /* page-protection watchpoints: Mac only */
+
+/* Thread stacks: the threads library takes them from the title's flexible memory (about 420 MiB,
+ * HARDWARE.md), which the game's 60-odd threads exhaust. They come from direct memory instead
+ * (12 GiB), mapped wherever the kernel chooses: 4 MiB each. */
+size_t host_thread_stack_size(void) { return 4u << 20; }
+void *host_thread_stack(size_t size) {
+    static int64_t dmem_end;
+    if (!dmem_end) dmem_end = (int64_t)sceKernelGetDirectMemorySize();
+    int64_t phys = 0;
+    if (sceKernelAllocateDirectMemory(0, dmem_end, size, UNIT, PS5_KERNEL_DIRECT_TYPE_CPU, &phys)) return NULL;
+    void *at = NULL;
+    if (sceKernelMapDirectMemory(&at, size, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE, 0, phys, UNIT)) return NULL;
+    return at;
+}

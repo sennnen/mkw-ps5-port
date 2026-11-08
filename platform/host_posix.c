@@ -208,3 +208,6 @@ static void map_lock_init(void) {
 }
 void host_map_lock(void) { pthread_once(&map_once, map_lock_init); pthread_mutex_lock(&map_lock); }
 void host_map_unlock(void) { pthread_mutex_unlock(&map_lock); }
+
+size_t host_thread_stack_size(void) { return 64u << 20; }  /* plenty on the Mac */
+void *host_thread_stack(size_t size) { (void)size; return NULL; }

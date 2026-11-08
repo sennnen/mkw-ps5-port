@@ -31,6 +31,8 @@ typedef struct HostInput { uint64_t buttons; int32_t sticks[4]; } HostInput;  /*
 void host_input(HostInput *out);                 /* current controller state (zero if none) */
 void host_map_lock(void);                        /* recursive; guards the guest memory map */
 void host_map_unlock(void);
+size_t host_thread_stack_size(void);            /* host stack for each guest thread */
+void *host_thread_stack(size_t size);            /* memory for one (NULL: the threads library's own) */
 void host_install_crash_handler(void);
 void host_watch_arm(void);                       /* MKW_WATCH write watchpoint (diagnostics) */
 void rt_watch_hit(uint64_t addr, const char *host_fn);           /* per host thread (alternate signal stack) */
