@@ -53,6 +53,23 @@ void rt_trace_enter(CpuState *c, uint64_t addr) {
     GuestThread *t = thread_current();
     rt_log("trace [0x%x]: %s x0 %llx x1 %llx x2 %llx x3 %llx (lr %s)", t ? t->handle : 0, module_symbolize(addr), (unsigned long long)c->x[0],
            (unsigned long long)c->x[1], (unsigned long long)c->x[2], (unsigned long long)c->x[3], ft_describe(c->x[30]));
+    if (getenv("MKW_TRACE_CHAIN")) {  /* x20 -> [+24] -> [+16] -> dump (default-texture investigation) */
+        uint64_t a = c->x[20], b = 0, d = 0;
+        MemRegion r;
+        mem_query(a, &r);
+        if ((r.perm & MP_R) && r.state != MS_FREE) b = *(uint64_t *)(uintptr_t)(a + 24);
+        mem_query(b, &r);
+        if (b && (r.perm & MP_R) && r.state != MS_FREE) d = *(uint64_t *)(uintptr_t)(b + 16);
+        rt_log("  chain x20 %llx -> [+24] %llx -> [+16] %llx (%s)", (unsigned long long)a, (unsigned long long)b, (unsigned long long)d, module_symbolize(d ? *(uint64_t *)(uintptr_t)d : 0));
+        uint64_t dump = getenv("MKW_TRACE_CHAIN_X20") ? a : b;
+        mem_query(dump, &r);
+        if (dump && (r.perm & MP_R) && r.state != MS_FREE)
+            for (int k = 0; k < 0xc0; k += 32) {
+                const uint64_t *q = (const uint64_t *)(uintptr_t)(dump + (uint64_t)k);
+                rt_log("    +%03x: %016llx %016llx %016llx %016llx", k, (unsigned long long)q[0], (unsigned long long)q[1],
+                       (unsigned long long)q[2], (unsigned long long)q[3]);
+            }
+    }
     if (getenv("MKW_TRACE_DUMP_X1")) {
         MemRegion r;
         mem_query(c->x[1], &r);

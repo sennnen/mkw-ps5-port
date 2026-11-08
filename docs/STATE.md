@@ -146,12 +146,28 @@ by the SDK's own code, the rest by native slots), and the first NVN call that ne
 (API major) and property 1 >= 16. The name -> SDK address map is written to
 `$MKW_WORK_DIR/base/nvn-map.txt` by grepping the boot log.
 
+### Game threads running (2026-11-08, latest)
+
+The boot now runs the game's own start-up across ~35 guest threads: graphics set-up on the null
+NVN backend (`runtime/nvn.c`), native hid, 25 file opens from RomFS (system config, heap
+definitions, GymlArchive, agl/gsys resources, uber-shader archives), ~1,500 lines of NVN set-up.
+Fixed on the way: a self-deadlock in svcArbitrateLock, an unlocked guest memory map, NVN pool
+fields not where the SDK keeps them.
+
+**Where it stops (no crash, no fatal):** a loader thread (0x40009) waits forever for the game's
+resource cache entry for the default texture named "" (entries 27-31 of the 32 default-texture
+names at main+0x32a6310 are empty strings in the binary). Every default texture is created as a
+placeholder without data because each type's description object (built by the code at
+main+0x7cca90) has a null data pointer at +0 and a null pointer at [+24]+16; the second "" lookup
+then waits for the placeholder to become ready. On the console those pointers are set, presumably
+from the `agl`/`gsys` resource archives loaded just before. Next: find who fills them (candidate:
+main+0x7cdf44 and the archive loading it does). Tools for this: `MKW_LIFT_TRACE_main=<offsets>`
+with `build-mac.sh --relift` (entry/exit logs), `MKW_TRACE_FS=1`, the watchdog (`MKW_SECONDS`).
+
 ## Next three steps
 
-1. NVN device (null backend first): decode the SDK's `nvnDeviceGetInteger` table (sdk+0x5b57c0:
-   170 properties, constants or device fields set by the driver's init) into a native property
-   table, labelling hardware values as unverified; implement `nvnDeviceInitialize` and continue
-   through the NVN calls the boot makes, tracking objects without drawing.
-2. The services the game asks for after graphics (audio, hid, save data, ...), as before.
-3. PS5 platform layer and a title linking the runtime with the lifted modules; then the Vulkan
-   backend for the native NVN functions there.
+1. Find why the default-texture descriptions have no data (above) and continue the boot.
+2. PS5 platform layer (`platform/ps5`): reservation, direct memory, threads, files, klog; a title
+   linking the runtime with the lifted modules.
+3. Vulkan backend for the native NVN functions; shader translation from the game's NVN2 shader
+   binaries (`.bfsha`/BNSH) to SPIR-V offline.
