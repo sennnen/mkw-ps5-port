@@ -2,7 +2,8 @@
  * file, finds it through the image's own hash tables (as a RomFS reader does: walk each path
  * component from the root) and compares the bytes read through the image with the file itself.
  *   romfstest <romfs dir> [step]
- *   romfstest --image <romfs dir>     writes the whole image to stdout (to stream it elsewhere)
+ *   romfstest --image <romfs dir> [offset length]   writes the image (or a byte range of it) to stdout
+ *   romfstest --size <romfs dir>                    prints the image size
  * Prints counts only. */
 #include <stdarg.h>
 #include <stdio.h>
@@ -62,21 +63,30 @@ static void walk(const char *root, const char *rel, List *l) {
     host_list_dir(p, cb, &c);
 }
 
-static int write_image(const char *dir) {
+static int write_image(const char *dir, uint64_t from, uint64_t len) {
     if (romfs_open(dir)) return 1;
     static uint8_t buf[8 << 20];
     uint64_t total = romfs_size();
-    for (uint64_t off = 0; off < total;) {
+    if (from > total) from = total;
+    if (len > total - from) len = total - from;
+    total = from + len;
+    for (uint64_t off = from; off < total;) {
         uint64_t n = total - off < sizeof buf ? total - off : sizeof buf;
         if (romfs_read(off, buf, n) || fwrite(buf, 1, n, stdout) != n) { fprintf(stderr, "write failed at 0x%llx\n", (unsigned long long)off); return 1; }
         off += n;
     }
-    fprintf(stderr, "romfstest: wrote 0x%llx bytes\n", (unsigned long long)total);
+    fprintf(stderr, "romfstest: wrote 0x%llx bytes\n", (unsigned long long)(total - from));
     return 0;
 }
 
 int main(int argc, char **argv) {
-    if (argc == 3 && strcmp(argv[1], "--image") == 0) return write_image(argv[2]);
+    if (argc == 3 && strcmp(argv[1], "--image") == 0) return write_image(argv[2], 0, ~0ull);
+    if (argc == 5 && strcmp(argv[1], "--image") == 0) return write_image(argv[2], strtoull(argv[3], 0, 0), strtoull(argv[4], 0, 0));
+    if (argc == 3 && strcmp(argv[1], "--size") == 0) {
+        if (romfs_open(argv[2])) return 1;
+        printf("%llu\n", (unsigned long long)romfs_size());
+        return 0;
+    }
     if (argc < 2) { fprintf(stderr, "usage: romfstest <romfs dir> [step]\n"); return 2; }
     int step = argc > 2 ? atoi(argv[2]) : 97;
     if (romfs_open(argv[1])) return 1;
