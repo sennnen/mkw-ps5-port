@@ -11,6 +11,7 @@
 #include <pthread.h>
 
 #include "rt.h"
+#include "shaders.h"
 
 /* Time limit (MKW_SECONDS, default 60): report what every thread is doing, then exit. A game that
  * runs or waits forever would otherwise never return. */
@@ -40,6 +41,7 @@ static void *watchdog(void *p) {
     rt_log("watchdog: native calls:");
     native_dump_counts();
     ft_dump_stats();
+    shaders_report();
     rt_log("watchdog: %u s elapsed; thread states:", s);
     thread_dump_all();
     rt_log("watchdog: exiting");
@@ -119,6 +121,7 @@ int boot_main(const char *dir, unsigned seconds) {
         else snprintf(rt_save_dir, sizeof rt_save_dir, "%s/../save", dir);
     }
     free(nf);
+    shaders_init(dir);
     rt_log("main thread: priority %d, core %d, stack 0x%x", npdm.main_priority, npdm.main_core, npdm.main_stack_size);
     const uint64_t stack_size = npdm.main_stack_size;
     uint64_t stack = mem_alloc(stack_size, 0x4000, MS_STACK, MP_R | MP_W);

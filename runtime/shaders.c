@@ -1,0 +1,136 @@
+/* The game's shader programs, translated offline (D-034): `nvsh cache` turns every program of the
+ * RomFS into SPIR-V with reflection, in one file looked up by the hash of the program's machine
+ * code (gfx/shader/include/nvsh_cache.h). Only the index is read at start-up; a program's SPIR-V
+ * and reflection are read when first asked for. The file: MKW_SHADER_CACHE, or shaders.cache next
+ * to the exefs (on the PS5 /app0/game/shaders.cache). Programs: nvnProgramSetShaders records the
+ * hash of each stage per program object (nvn.c), and the backend asks for them at draw time. */
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "nvsh_cache.h"
+#include "rt.h"
+#include "shaders.h"
+
+static char path[512];
+static NvshCacheEntry *ents;
+static uint32_t nents;
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Loaded programs (by entry index). */
+typedef struct { NvshCacheReflect refl; uint32_t *words; int state; } Loaded;  /* state: 0 not read, 1 ok, -1 failed */
+static Loaded *loaded;
+
+void shaders_init(const char *exefs_dir) {
+    const char *e = getenv("MKW_SHADER_CACHE");
+    if (e && *e) snprintf(path, sizeof path, "%s", e);
+    else snprintf(path, sizeof path, "%s/../shaders.cache", exefs_dir);
+    NvshCacheHeader h;
+    if (host_read_at(path, 0, &h, sizeof h) != (long)sizeof h || h.magic != NVSH_CACHE_MAGIC || h.version != NVSH_CACHE_VERSION) {
+        rt_log("shaders: no shader cache at %s (draws will not execute)", path);
+        return;
+    }
+    ents = malloc((size_t)h.count * sizeof *ents);
+    loaded = calloc(h.count, sizeof *loaded);
+    if (!ents || !loaded || host_read_at(path, sizeof h, ents, (size_t)h.count * sizeof *ents) != (long)(h.count * sizeof *ents)) {
+        rt_log("shaders: %s: index unreadable", path);
+        free(ents); free(loaded); ents = 0; loaded = 0;
+        return;
+    }
+    nents = h.count;
+    uint32_t tr = 0;
+    for (uint32_t i = 0; i < nents; i++) tr += ents[i].spirv_words != 0;
+    rt_log("shaders: cache %s: %u programs, %u translated%s", path, nents, tr, h.flags & NVSH_FLAG_STRICT ? " (strict)" : "");
+}
+
+static int find(uint64_t hash) {
+    uint32_t lo = 0, hi = nents;
+    while (lo < hi) {
+        uint32_t mid = (lo + hi) / 2;
+        if (ents[mid].hash < hash) lo = mid + 1; else hi = mid;
+    }
+    return lo < nents && ents[lo].hash == hash ? (int)lo : -1;
+}
+
+const NvshCacheReflect *shader_get(int index, const uint32_t **words, uint32_t *nwords) {
+    if (index < 0 || (uint32_t)index >= nents) return 0;
+    Loaded *l = &loaded[index];
+    pthread_mutex_lock(&lock);
+    if (!l->state) {
+        const NvshCacheEntry *en = &ents[index];
+        l->state = -1;
+        if (host_read_at(path, en->reflect_offset, &l->refl, sizeof l->refl) == (long)sizeof l->refl) {
+            if (!en->spirv_words) l->state = 1;
+            else if ((l->words = malloc((size_t)en->spirv_words * 4)) &&
+                     host_read_at(path, en->spirv_offset, l->words, (size_t)en->spirv_words * 4) == (long)(en->spirv_words * 4))
+                l->state = 1;
+        }
+    }
+    pthread_mutex_unlock(&lock);
+    if (l->state < 0) return 0;
+    if (words) *words = l->words;
+    if (nwords) *nwords = ents[index].spirv_words;
+    return &l->refl;
+}
+
+/* ---- programs ---- */
+typedef struct { uint64_t prog; ShaderProgram p; } Slot;
+#define PROG_CAP (1u << 16)  /* open addressing, never more than half full */
+static Slot *progs;
+static uint32_t nprogs;
+static uint64_t st_sets, st_stages, st_found, st_translated, st_unknown;
+
+static uint32_t slot_of(uint64_t a) { return (uint32_t)(((a >> 3) * 0x9e3779b97f4a7c15ull) >> 48); }
+
+void shader_program_set(uint64_t prog, uint32_t n, const uint64_t *code_cpu, const uint64_t *code_limit) {
+    ShaderProgram p;
+    memset(&p, 0, sizeof p);
+    for (uint32_t i = 0; i < n && i < SHADER_MAX_STAGES; i++) {
+        p.entry[i] = -1;
+        if (!code_cpu[i]) continue;
+        size_t size = nvsh_cache_program_size((const void *)(uintptr_t)code_cpu[i], (size_t)code_limit[i]);
+        if (!size) continue;
+        p.hash[i] = nvsh_cache_hash((const void *)(uintptr_t)code_cpu[i], size);
+        p.entry[i] = ents ? find(p.hash[i]) : -1;
+        __atomic_add_fetch(&st_stages, 1, __ATOMIC_RELAXED);
+        if (p.entry[i] >= 0) {
+            __atomic_add_fetch(&st_found, 1, __ATOMIC_RELAXED);
+            if (ents[p.entry[i]].spirv_words) __atomic_add_fetch(&st_translated, 1, __ATOMIC_RELAXED);
+        } else if (__atomic_add_fetch(&st_unknown, 1, __ATOMIC_RELAXED) <= 8) {
+            rt_log("shaders: program stage with hash %016llx (%zu bytes at 0x%llx) is not in the cache", (unsigned long long)p.hash[i],
+                   size, (unsigned long long)code_cpu[i]);
+        }
+    }
+    p.count = n > SHADER_MAX_STAGES ? SHADER_MAX_STAGES : n;
+    pthread_mutex_lock(&lock);
+    if (!progs) progs = calloc(PROG_CAP, sizeof *progs);
+    uint32_t h = slot_of(prog);
+    while (progs[h].prog && progs[h].prog != prog) h = (h + 1) & (PROG_CAP - 1);
+    if (!progs[h].prog) {
+        if (nprogs >= PROG_CAP / 2) { pthread_mutex_unlock(&lock); rt_log("shaders: program table full"); return; }
+        nprogs++;
+    }
+    progs[h].prog = prog;
+    progs[h].p = p;
+    pthread_mutex_unlock(&lock);
+    if (__atomic_add_fetch(&st_sets, 1, __ATOMIC_RELAXED) % 500 == 0) shaders_report();
+}
+
+int shader_program_get(uint64_t prog, ShaderProgram *out) {
+    int r = 0;
+    pthread_mutex_lock(&lock);
+    if (progs) {
+        uint32_t h = slot_of(prog);
+        while (progs[h].prog && progs[h].prog != prog) h = (h + 1) & (PROG_CAP - 1);
+        if (progs[h].prog) { *out = progs[h].p; r = 1; }
+    }
+    pthread_mutex_unlock(&lock);
+    return r;
+}
+
+void shaders_report(void) {
+    rt_log("shaders: %llu programs set, %llu stages: %llu in the cache, %llu translated, %llu unknown",
+           (unsigned long long)st_sets, (unsigned long long)st_stages, (unsigned long long)st_found,
+           (unsigned long long)st_translated, (unsigned long long)st_unknown);
+}

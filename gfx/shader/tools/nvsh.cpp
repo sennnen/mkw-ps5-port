@@ -13,10 +13,15 @@
 //                                            validate, compare interfaces; exit 77 = skipped
 //   nvsh extract <romfs> <outdir>            every program in the shader-bearing RomFS folders
 //                                            (zstd via the zstd tool), deduplicated, with index.tsv
+//   nvsh cache <corpus dir> <out file> [--strict]
+//                                            translate every program of an `nvsh extract` corpus
+//                                            into the run-time cache (nvsh_cache.h); lax by default
 //   nvsh selftest --spirv-val <path> --out <dir>
 //                                            translate hand-encoded programs (no game data)
 //
 // Outputs derived from game files must stay outside the repository (CLAUDE.md).
+#include "nvsh_cache.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -870,6 +875,92 @@ static int cmd_survey(int argc, char **argv) {
     return 0;
 }
 
+// ---- run-time cache ----
+
+static int cmd_cache(int argc, char **argv) {
+    if (argc < 4) return 2;
+    bool strict = false;
+    for (int i = 4; i < argc; i++)
+        if (!std::strcmp(argv[i], "--strict")) strict = true;
+    fs::path dir = argv[2];
+    std::ifstream idx(dir / "index.tsv");
+    if (!idx) {
+        std::fprintf(stderr, "%s: no index.tsv (make it with nvsh extract)\n", argv[2]);
+        return 1;
+    }
+    std::string line;
+    std::getline(idx, line);
+    struct Item { uint64_t hash; NvshCacheReflect refl; std::vector<uint32_t> words; };
+    std::vector<Item> items;
+    uint64_t ok = 0, unverified = 0, failed = 0;
+    while (std::getline(idx, line)) {
+        std::istringstream ls(line);
+        std::string hash;
+        ls >> hash;
+        auto d = read_file((dir / (hash + ".prog")).string());
+        NvshInput in{};
+        in.stage = NVSH_STAGE_ANY;
+        in.code = d.data();
+        in.code_size = d.size();
+        in.flags = (strict ? NVSH_FLAG_STRICT : 0) | NVSH_FLAG_NO_DEBUG_NAMES;
+        NvshOutput out;
+        nvsh_translate(&in, &out);
+        Item it{};
+        size_t n = nvsh_cache_program_size(d.data(), d.size());
+        it.hash = nvsh_cache_hash(d.data(), n);
+        if (it.hash != std::strtoull(hash.c_str(), nullptr, 16) || (out.words && out.code_hash != it.hash)) {
+            std::fprintf(stderr, "%s: hash mismatch (C scan %016llx, translator %016llx)\n", hash.c_str(),
+                         (unsigned long long)it.hash, (unsigned long long)out.code_hash);
+            return 1;
+        }
+        NvshCacheReflect &r = it.refl;
+        r.status = out.status; r.notes = out.notes; r.stage = out.stage;
+        r.input_count = out.input_count; std::memcpy(r.inputs, out.inputs, sizeof r.inputs);
+        r.output_count = out.output_count; std::memcpy(r.outputs, out.outputs, sizeof r.outputs);
+        r.builtin_inputs = out.builtin_inputs; r.builtin_outputs = out.builtin_outputs;
+        r.cbuf_count = out.cbuf_count; std::memcpy(r.cbufs, out.cbufs, sizeof r.cbufs);
+        r.texture_count = out.texture_count; std::memcpy(r.textures, out.textures, sizeof r.textures);
+        r.error_index = out.error_index; r.code_bytes = uint32_t(n);
+        std::memcpy(r.message, out.message, sizeof r.message);
+        if (out.status == NVSH_OK || out.status == NVSH_OK_UNVERIFIED) {
+            it.words.assign(out.words, out.words + out.word_count);
+            (out.status == NVSH_OK ? ok : unverified)++;
+        } else {
+            failed++;
+        }
+        nvsh_output_free(&out);
+        items.push_back(std::move(it));
+    }
+    std::sort(items.begin(), items.end(), [](const Item &a, const Item &b) { return a.hash < b.hash; });
+    std::vector<uint8_t> f(sizeof(NvshCacheHeader) + items.size() * sizeof(NvshCacheEntry));
+    std::vector<NvshCacheEntry> ents(items.size());
+    for (size_t i = 0; i < items.size(); i++) {
+        auto &it = items[i];
+        ents[i].hash = it.hash;
+        ents[i].status = it.refl.status;
+        ents[i].reflect_offset = f.size();
+        const uint8_t *rp = reinterpret_cast<const uint8_t *>(&it.refl);
+        f.insert(f.end(), rp, rp + sizeof it.refl);
+        while (f.size() % 4) f.push_back(0);
+        ents[i].spirv_offset = f.size();
+        ents[i].spirv_words = uint32_t(it.words.size());
+        const uint8_t *wp = reinterpret_cast<const uint8_t *>(it.words.data());
+        f.insert(f.end(), wp, wp + it.words.size() * 4);
+    }
+    NvshCacheHeader h{};
+    h.magic = NVSH_CACHE_MAGIC;
+    h.version = NVSH_CACHE_VERSION;
+    h.count = uint32_t(items.size());
+    h.flags = strict ? NVSH_FLAG_STRICT : 0;
+    std::memcpy(f.data(), &h, sizeof h);
+    std::memcpy(f.data() + sizeof h, ents.data(), ents.size() * sizeof(NvshCacheEntry));
+    std::ofstream o(argv[3], std::ios::binary);
+    o.write(reinterpret_cast<const char *>(f.data()), std::streamsize(f.size()));
+    std::printf("%zu programs: %llu verified, %llu with unverified encodings, %llu not translated; %zu bytes\n", items.size(),
+                (unsigned long long)ok, (unsigned long long)unverified, (unsigned long long)failed, f.size());
+    return o ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         std::fprintf(stderr, "usage: nvsh dis|translate|sead|survey|reftest|selftest ...\n");
@@ -884,6 +975,7 @@ int main(int argc, char **argv) {
     if (c == "selftest") return cmd_selftest(argc, argv);
     if (c == "extract") return cmd_extract(argc, argv);
     if (c == "opstats") return cmd_opstats(argc, argv);
+    if (c == "cache") return cmd_cache(argc, argv);
     std::fprintf(stderr, "unknown command %s\n", c.c_str());
     return 2;
 }

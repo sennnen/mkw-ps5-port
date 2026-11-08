@@ -142,6 +142,7 @@ static void pool_finalize(CpuState *c) { ((Pool *)gptr(c->x[0]))->tag = 0; }
 static uint64_t frames;
 /* Execution lives in nvn_vk.c (D-029). */
 #include "nvn_vk.h"
+#include "shaders.h"
 
 static void queue_present(CpuState *c);  /* (queue, window, texture index), below the window code */
 static void queue_submit(CpuState *c) {  /* (queue, int count, const NVNcommandHandle*) */
@@ -268,6 +269,7 @@ static void desc_pool_size(CpuState *c) { ret(c, ((DescPool *)gptr(c->x[0]))->co
 
 /* Programs: shaders are recorded for the shader translator (Phase 3); nothing runs. */
 static uint64_t shader_sets;
+static void *gpu_cpu(uint64_t gpu, uint64_t size);
 static void program_set_shaders(CpuState *c) {  /* (program, count, const NVNshaderData*) -> bool */
     if (++shader_sets % 100 == 1) rt_log("nvn: nvnProgramSetShaders #%llu (%llu stages)", (unsigned long long)shader_sets, (unsigned long long)c->x[1]);
     /* MKW_SHADER_PROBE=n: describe the first n programs' shader data (code address, control section
@@ -297,6 +299,21 @@ static void program_set_shaders(CpuState *c) {  /* (program, count, const NVNsha
                    w[6], w[7], spirv);
         }
     }
+    /* Each stage: its code's CPU address and how far it can be read (to the end of its memory
+     * region), for the shader cache's hash (runtime/shaders.c). */
+    uint64_t cpu[SHADER_MAX_STAGES] = {0}, lim[SHADER_MAX_STAGES] = {0};
+    const uint64_t *sd = gptr(c->x[2]);
+    uint32_t n = (uint32_t)(c->x[1] < SHADER_MAX_STAGES ? c->x[1] : SHADER_MAX_STAGES);
+    for (uint32_t i = 0; i < n; i++) {
+        void *p = gpu_cpu(sd[i * 2], 0x90);
+        if (!p) continue;
+        MemRegion m;
+        cpu[i] = (uint64_t)(uintptr_t)p;
+        mem_query(cpu[i], &m);
+        lim[i] = m.base + m.size > cpu[i] ? m.base + m.size - cpu[i] : 0;
+        if (lim[i] > (4u << 20)) lim[i] = 4u << 20;
+    }
+    shader_program_set(c->x[0], n, cpu, lim);
     ret(c, 1);
 }
 

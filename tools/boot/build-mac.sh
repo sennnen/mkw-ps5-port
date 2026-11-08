@@ -30,7 +30,7 @@ find "$W/lifted/rtld" "$W/lifted/main" "$W/lifted/subsdk0" "$W/lifted/sdk" -name
     xargs -0 -P 4 -I{} bash -c 'f="$1"; m=$(basename "$(dirname "$f")"); o="$W/mac-obj/$m-$(basename "$f" .c).o";
         if [ ! -f "$o" ] || [ "$f" -nt "$o" ]; then clang $FLAGS -c "$f" -o "$o" || echo "FAILED $f"; fi' _ {}
 echo "lifted code compiled in $(( $(date +%s) - start )) s"
-clang -O1 -g -std=c11 -ffp-contract=off -Wall -Wno-unused-function -DRT_STORE_WATCH -I recomp/rt -I runtime -I gfx/texture/include -I "$MKW_WORK_DIR/vk-include" \
+clang -O1 -g -std=c11 -ffp-contract=off -Wall -Wno-unused-function -DRT_STORE_WATCH -I recomp/rt -I runtime -I gfx/texture/include -I gfx/shader/include -I "$MKW_WORK_DIR/vk-include" \
     runtime/*.c gfx/texture/src/*.c platform/host_posix.c tools/boot/boot.c "$W"/mac-obj/*.o -o "$W/boot-mac"
 echo "built $W/boot-mac"
 if [ $run = 1 ]; then "$W/boot-mac" "$EXEFS"; fi
