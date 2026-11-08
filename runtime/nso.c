@@ -110,6 +110,12 @@ static int dynsyms(const Module *m, uint64_t *symtab, uint64_t *strtab, uint32_t
     return 0;
 }
 
+uint64_t rt_export(const char *module, const char *symbol) {
+    for (int i = 0; i < nloaded; i++)
+        if (strcmp(loaded[i]->name, module) == 0) return module_export(loaded[i], symbol);
+    return 0;
+}
+
 /* "module+off (symbol+delta)" for diagnostics, using the nearest exported symbol at or below. */
 const char *module_symbolize(uint64_t addr) {
     static char buf[2][320];
@@ -135,7 +141,9 @@ const char *module_symbolize(uint64_t addr) {
         else snprintf(out, sizeof buf[0], "%s+0x%llx", m->name, (unsigned long long)off);
         return out;
     }
-    snprintf(out, sizeof buf[0], "0x%llx", (unsigned long long)addr);
+    const char *nn = native_name(addr);
+    if (nn) snprintf(out, sizeof buf[0], "native:%s", nn);
+    else snprintf(out, sizeof buf[0], "0x%llx", (unsigned long long)addr);
     return out;
 }
 

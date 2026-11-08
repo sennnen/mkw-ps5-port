@@ -229,3 +229,23 @@ native code, not a simulated kernel. Hot paths that IPC would make slow or that 
 (NVN2 graphics, audio rendering, HID input) are replaced at the `nn::` / `nvn` function level
 (D-012), where that is the better boundary. Message layout: Switch 1 HIPC/CMIF (and TIPC) until
 the Switch 2 messages logged at run time say otherwise.
+
+## D-024 (2026-11-08) NVN: native where it reaches the GPU, the SDK's own code where it only fills structs
+
+The game gets the graphics API from `nvnBootstrapLoader` / `nvnDeviceGetProcAddress` (698 names,
+logged at run time; 54 of them DLSS) after `nv::SetGraphicsAllocator`, `nv::InitializeGraphics`
+and `nn::vi::*` (display, layer, vsync event, native window). The runtime overrides those entry
+points (`runtime/gfx.c`) instead of lifting the SDK's NVN driver and the Switch 2 graphics-server
+protocol behind it (`nn::gsv::BootWithRemoteMemory`, am's `GetGraphicsSupervisor`), which would be
+emulating a GPU at the command level.
+
+Per function: builders and state objects (`nvn*Builder*`, `nvn*State*`) only write the caller's
+struct; for those the runtime hands out the SDK's real function (it asks the SDK's own loader),
+so the struct layouts are exactly what the SDK's consumers expect. Every function that creates
+GPU objects, touches GPU memory or submits work is native, and reads those structs at the layout
+the SDK's setters write (read from their code). Native functions get guest addresses from
+`runtime/native.c`. First backend: a null one that tracks objects, so the game can boot on the
+Mac; then Vulkan on the PS5 (and MoltenVK or a capture path on the Mac if useful).
+
+DLSS has no PS5 equivalent: the native DLSS functions will run a substitute upscaler (to be
+decided with captures in Phase 3; recorded in EMULATION_LEDGER as a divergence when built).

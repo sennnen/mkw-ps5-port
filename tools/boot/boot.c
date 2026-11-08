@@ -58,6 +58,7 @@ int main(int argc, char **argv) {
     ft_register("main", mods[1].base, mkw_functable_main, mkw_functable_main_count);
     ft_register("subsdk0", mods[2].base, mkw_functable_subsdk0, mkw_functable_subsdk0_count);
     ft_register("sdk", mods[3].base, mkw_functable_sdk, mkw_functable_sdk_count);
+    gfx_install();  /* after the lifted tables: overrides replace their entries */
 
     /* Main thread, as the NPDM describes it: priority, core, stack size; plus its thread-local
      * region (TPIDRRO_EL0). */

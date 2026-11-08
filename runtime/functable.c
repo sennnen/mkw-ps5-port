@@ -64,6 +64,8 @@ void ft_override(uint64_t addr, GuestFn fn, const char *name) {
 }
 
 GuestFn ft_lookup(uint64_t addr) {
+    GuestFn n = native_lookup(addr);
+    if (n) return n;
     Entry *e = find(addr);
     return e ? e->fn : 0;
 }
@@ -93,6 +95,7 @@ static void trace_jump(const char *kind, uint64_t target, uint64_t x30) {
 
 void rt_call_indirect(CpuState *c, uint64_t target) {
     trace_jump("call", target, c->x[30]);
+    c->pc = target;  /* native functions read which address they were called at */
     GuestFn f = ft_lookup(target);
     if (!f) rt_fatal("call to %s: no function there (from x30 = %s)", ft_describe(target), ft_describe(c->x[30]));
     f(c);
@@ -100,6 +103,7 @@ void rt_call_indirect(CpuState *c, uint64_t target) {
 
 void rt_branch_indirect(CpuState *c, uint64_t target) {
     trace_jump("jump", target, c->x[30]);
+    c->pc = target;
     GuestFn f = ft_lookup(target);
     if (!f) rt_fatal("jump to %s: no function there (x30 = %s)", ft_describe(target), ft_describe(c->x[30]));
     f(c);

@@ -58,7 +58,8 @@ typedef struct Module {
 uint64_t nso_image_size(const void *file, size_t len);
 int nso_load(const void *file, size_t len, uint64_t base, const char *name, Module *out);
 uint64_t module_export(const Module *m, const char *symbol);   /* 0 if not exported */
-const char *module_symbolize(uint64_t addr);  /* "module+off (symbol+delta)"; two rotating buffers */
+const char *module_symbolize(uint64_t addr);
+uint64_t rt_export(const char *module, const char *symbol);  /* by module name; 0 if none */  /* "module+off (symbol+delta)"; two rotating buffers */
 void rt_backtrace(CpuState *c);
 
 /* ---- function tables ---- */
@@ -120,6 +121,13 @@ void host_sleep_ns(uint64_t ns);
 int romfs_open(const char *dir);                     /* builds the image's tables; 0 on success */
 uint64_t romfs_size(void);
 int romfs_read(uint64_t off, void *buf, uint64_t n); /* 0 on success */
+
+/* ---- native functions with guest addresses (native.c) ---- */
+uint64_t native_function(const char *name, GuestFn fn);   /* a guest address that runs fn */
+GuestFn native_lookup(uint64_t addr);
+const char *native_name(uint64_t addr);
+void native_override(const char *module, const char *symbol, GuestFn fn);
+void gfx_install(void);                                    /* graphics boundary (gfx.c) */
 
 /* ---- IPC (D-023) ---- */
 typedef struct IpcBuffer { uint64_t addr, size; } IpcBuffer;
