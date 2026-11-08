@@ -33,6 +33,25 @@ static uint32_t event_handle(KEvent **e, const char *name) {
     return kevent_readable_handle(*e);
 }
 
+/* Proxy getter 60 (Switch 2): nn::am::service::IGraphicsScalingParametersFunctions (named by the
+ * SDK's type info). 10 GetGraphicsScalingParameters -> 12 bytes, the first u32 a level that
+ * nn::oe::GetCurrentGraphicsScale maps 10/20/30 -> scale 0/1/2. Answered: level 20 and 1920x1080
+ * for the other two words (their meaning is a guess); all UNVERIFIED. 1050
+ * SetGraphicsScaleChangedNotificationEnabled: nothing changes the scale here. */
+static void proxy60(CpuState *c, IpcCtx *x) {
+    switch (x->req.cmd) {
+    case 10:
+        ipc_out_u32(x, 20);
+        ipc_out_u32(x, 1920);
+        ipc_out_u32(x, 1080);
+        return;
+    case 1050:
+        rt_log("am: SetGraphicsScaleChangedNotificationEnabled(%u)", x->req.nargs ? x->req.args[0] & 0xff : 0);
+        return;
+    default: ipc_unimplemented(c, x);
+    }
+}
+
 /* An interface whose identity is not known yet: the first request on it is fatal and names it. */
 static void unknown_object(CpuState *c, IpcCtx *x) { ipc_unimplemented(c, x); }
 
@@ -62,6 +81,7 @@ OBJ("ICommonStateGetter", common_state_getter) {
 
 OBJ("ISelfController", self_controller) {
     switch (x->req.cmd) {
+    case 1: case 2: return;  /* LockExit / UnlockExit (nn::oe::Enter/LeaveExitRequestHandlingSection) */
     /* Settings with no effect here (one process, no other applets, no sleep): accepted. */
     case 10:  /* SetScreenShotPermission(u32) */
     case 11:  /* SetOperationModeChangedNotification(u8) */
@@ -108,8 +128,9 @@ OBJ("ILibraryAppletCreator", library_applet_creator) {
 
 OBJ("IApplicationFunctions", application_functions) {
     switch (x->req.cmd) {
-    case 1:   /* PopLaunchParameter(u32 kind) -> IStorage: none (0x680, no data in the channel) */
-        x->result = 0x680;
+    case 1:   /* PopLaunchParameter(u32 kind) -> IStorage: none. nn::applet::TryPopFromApplicationParameterChannel
+               * treats 0x480 (am, description 2) as "empty" and aborts on any other failure. */
+        x->result = 0x480;
         return;
     case 21: {  /* GetDesiredLanguage -> u64 language code (a string such as "en-GB"), from MKW_LANGUAGE */
         const char *lang = getenv("MKW_LANGUAGE");
@@ -122,6 +143,16 @@ OBJ("IApplicationFunctions", application_functions) {
         return;
     }
     case 40: ipc_out_u32(x, 1); return;  /* NotifyRunning -> bool */
+    case 23: {  /* GetDisplayVersion -> 0x10-byte string (nn::oe::GetDisplayVersion). The control data is not
+                 * in the dump; base game assumed "1.0.0" (UNVERIFIED), MKW_DISPLAY_VERSION overrides. */
+        const char *v = getenv("MKW_DISPLAY_VERSION");
+        char ver[16] = {0};
+        snprintf(ver, sizeof ver, "%s", v && *v ? v : "1.0.0");
+        uint32_t w[4];
+        memcpy(w, ver, 16);
+        for (int i = 0; i < 4; i++) ipc_out_u32(x, w[i]);
+        return;
+    }
     case 130:  /* GetGpuErrorDetectedSystemEvent -> copy handle. Never signalled. */
         x->copy[x->ncopy++] = event_handle(&am.gpu_error_detected, "am:GpuErrorDetected");
         return;
@@ -150,6 +181,7 @@ OBJ("IApplicationProxy", application_proxy) {
          * object out, sent by sdk's generic get-object helper). Hand out a named placeholder; its
          * first request says what it is. */
         if (x->req.nargs > 4 || x->req.num_x || x->req.num_a) ipc_unimplemented(c, x);
+        if (x->req.cmd == 60) { ipc_return_object(x, "am:IApplicationProxy#60", proxy60, 0); return; }
         char name[32];
         snprintf(name, sizeof name, "am:IApplicationProxy#%u", x->req.cmd);
         rt_log("am: IApplicationProxy getter %u -> placeholder object", x->req.cmd);

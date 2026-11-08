@@ -50,6 +50,12 @@ static void device_initialize(CpuState *c) {
         {180, 8},       /* per-unit count (property 55 = [176] * [180]) */
         {196, 0x10000}, /* the SDK stores max(value, 0x10000) at 200 */
         {200, 0x10000},
+        /* Read by the SDK's texture layout code (sdk+0x5c9800): storage sizes are rounded up to
+         * [212] unless the chosen memory kind equals [7584]. The SDK's device init writes the
+         * constant 6 to 7584 (sdk+0x5b5244), the same generic kind NvRmGpuDeviceChooseKind answers;
+         * 212 comes from the GPU characteristics: 64 KiB assumed, UNVERIFIED. */
+        {212, 0x10000},
+        {7584, 6},
     };
     for (size_t i = 0; i < sizeof f / sizeof f[0]; i++) memcpy(d + f[i].off, &f[i].v, 4);
     rt_log("nvn: nvnDeviceInitialize (null device)");
@@ -331,10 +337,22 @@ static void cmd_signal_event(CpuState *c) {  /* (cmd, event, mode, location, fla
     event_apply(event_word(c, c->x[1]), c->x[2], (uint32_t)c->x[5]);
 }
 
+/* SDK builder functions run with their result logged (diagnostics). */
+static void sdk_logged(CpuState *c) {
+    const char *n = native_name(c->pc);
+    uint64_t r = SDK(c, n, c->x[0], c->x[1], c->x[2], c->x[3]);
+    static int logged;
+    if (logged++ < 60) rt_log("nvn: %s -> 0x%llx (builder format %d, target %d, %dx%d)", n, (unsigned long long)r,
+                              *(int32_t *)gptr(c->x[0] + 56), *(int32_t *)gptr(c->x[0] + 32), *(int32_t *)gptr(c->x[0] + 36), *(int32_t *)gptr(c->x[0] + 40));
+    ret(c, r);
+}
+
 /* ---- the table ---- */
 typedef struct { const char *name; GuestFn fn; } NvnNative;
 static const NvnNative natives[] = {
     {"nvnDeviceInitialize", device_initialize},
+    {"nvnTextureBuilderGetStorageSize", sdk_logged},
+    {"nvnTextureBuilderGetStorageAlignment", sdk_logged},
     {"nvnDeviceGetInteger", device_get_integer},
     {"nvnDeviceSetWindowOriginMode", accept},
     {"nvnDeviceSetDepthMode", accept},

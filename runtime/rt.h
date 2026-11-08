@@ -31,7 +31,9 @@ typedef struct HostInput { uint64_t buttons; int32_t sticks[4]; } HostInput;  /*
 void host_input(HostInput *out);                 /* current controller state (zero if none) */
 void host_map_lock(void);                        /* recursive; guards the guest memory map */
 void host_map_unlock(void);
-void host_install_crash_handler(void);           /* per host thread (alternate signal stack) */
+void host_install_crash_handler(void);
+void host_watch_arm(void);                       /* MKW_WATCH write watchpoint (diagnostics) */
+void rt_watch_hit(uint64_t addr, const char *host_fn);           /* per host thread (alternate signal stack) */
 void rt_crash(int sig, uint64_t fault_addr);     /* called by the host's crash handler */        /* with the sync lock held; ~0 = no deadline; 1 on timeout */
 
 /* ---- guest memory map (Horizon MemoryState / MemoryPermission values; Switch 1 numbering,
@@ -88,6 +90,7 @@ int kobj_close(uint32_t handle);                   /* 0 if it was a kernel-objec
 typedef struct KSharedMemory { char name[32]; uint64_t size; uint8_t *data, *backing; uint64_t mapped_at; } KSharedMemory;
 KSharedMemory *kshmem_new(const char *name, uint64_t size);
 uint32_t kshmem_handle(KSharedMemory *m);
+int kobj_transfer_memory(uint32_t handle, uint64_t *addr, uint64_t *size);  /* 0 if it is one */
 int kobj_svc(CpuState *c, uint32_t n);             /* event and wait SVCs; 0 if not one of them */
 struct GuestThread;
 uint32_t kobj_thread_handle(struct GuestThread *t); /* a handle that names the thread (waitable: exit) */
@@ -136,6 +139,7 @@ int romfs_read(uint64_t off, void *buf, uint64_t n); /* 0 on success */
 uint64_t native_function(const char *name, GuestFn fn);   /* a guest address that runs fn */
 GuestFn native_lookup(uint64_t addr);
 const char *native_name(uint64_t addr);
+void native_dump_counts(void);                             /* calls per native function */
 void native_override(const char *module, const char *symbol, GuestFn fn);
 void gfx_install(void);                                    /* graphics boundary (gfx.c) */
 void nvn_install(void);                                    /* NVN (nvn.c) */
@@ -215,6 +219,10 @@ void applet_oe_service(CpuState *c, IpcCtx *x);
 void pctl_service(CpuState *c, IpcCtx *x);
 void time_service(CpuState *c, IpcCtx *x);
 void fs_service(CpuState *c, IpcCtx *x);
+void acc_service(CpuState *c, IpcCtx *x);
+void nifm_service(CpuState *c, IpcCtx *x);
+void friend_service(CpuState *c, IpcCtx *x);
+void aud_service(CpuState *c, IpcCtx *x);
 extern char rt_romfs_dir[1024];  /* the extracted RomFS (set by the boot code) */
 _Noreturn void ipc_unimplemented(CpuState *c, IpcCtx *x);
 

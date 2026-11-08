@@ -74,8 +74,18 @@ std::optional<std::vector<uint64_t>> resolve_jump_table(const std::vector<uint8_
         return std::nullopt;
     };
     uint64_t at_add, at_ld, at_base, at_tab = 0, at_tab2 = 0;
-    auto add = find_writer(br_pc - 4, rb, at_add);
+    auto add = find_writer(br_pc - 4, rb, at_add, 64);
     if (!add) return std::nullopt;
+    // The compiler may schedule unrelated address set-up between the add and the BR (seen: 17
+    // adrp/add pairs). Beyond the usual distance, accept only straight-line instructions this
+    // matcher understands, none of them writing the branch register.
+    if (br_pc - at_add > 24 * 4)
+        for (uint64_t a = at_add + 4; a < br_pc; a += 4) {
+            uint32_t w = word(a);
+            bool known = (bits(w, 28, 24) == 0b10000) || (bits(w, 28, 23) == 0b100010) ||  // adr/adrp, add/sub imm
+                         (bits(w, 28, 24) == 0b01010) || (bits(w, 28, 23) == 0b100101);    // logical reg (mov), movz/k/n
+            if (!known || bits(w, 4, 0) == rb) return std::nullopt;
+        }
     unsigned shift = 0, rbase, roff;
     if (bits(*add, 31, 21) == 0b10001011000 || bits(*add, 31, 21) == 0b10001011001) {  // add x, x, x{, lsl #k} / extended
         rbase = bits(*add, 9, 5);

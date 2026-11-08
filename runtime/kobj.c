@@ -21,8 +21,8 @@ struct KEvent {
     int signalled;
 };
 
-enum { H_FREE, H_READABLE, H_WRITABLE, H_THREAD, H_SHMEM };
-typedef struct { int kind; KEvent *e; GuestThread *t; KSharedMemory *m; } HandleEntry;  /* threads: e is the exit event */
+enum { H_FREE, H_READABLE, H_WRITABLE, H_THREAD, H_SHMEM, H_TMEM };
+typedef struct { int kind; KEvent *e; GuestThread *t; KSharedMemory *m; uint64_t addr, size; } HandleEntry;  /* addr/size: transfer memory */  /* threads: e is the exit event */
 
 #define FIRST_HANDLE 0x40001u
 #define MAX_HANDLES 4096
@@ -143,6 +143,18 @@ static uint32_t shmem_svc(CpuState *c, int map) {
     return R_SUCCESS;
 }
 
+/* Transfer memory: a client lends [addr, addr+size) to a service. Services are native code in
+ * this process, so the memory is simply recorded; the owner keeps access (Horizon would make it
+ * inaccessible to the owner until the handle is closed; nothing here relies on that). */
+int kobj_transfer_memory(uint32_t h, uint64_t *addr, uint64_t *size) {
+    host_sync_lock();
+    HandleEntry *he = handle_get(h);
+    int ok = he && he->kind == H_TMEM;
+    if (ok) { *addr = he->addr; *size = he->size; }
+    host_sync_unlock();
+    return ok ? 0 : -1;
+}
+
 int kobj_close(uint32_t h) {
     host_sync_lock();
     HandleEntry *he = handle_get(h);
@@ -214,6 +226,16 @@ int kobj_svc(CpuState *c, uint32_t n) {
         return 1;
     }
     case 0x18: wait_sync(c); return 1;
+    case 0x15: {  /* CreateTransferMemory(addr x1, size x2, perm w3) -> w1 handle */
+        host_sync_lock();
+        uint32_t h = handle_new(H_TMEM, 0);
+        handles[h - FIRST_HANDLE].addr = c->x[1];
+        handles[h - FIRST_HANDLE].size = c->x[2];
+        host_sync_unlock();
+        c->x[0] = R_SUCCESS;
+        c->x[1] = h;
+        return 1;
+    }
     case 0x13: c->x[0] = shmem_svc(c, 1); return 1;  /* MapSharedMemory(handle w0, addr x1, size x2, perm w3) */
     case 0x14: c->x[0] = shmem_svc(c, 0); return 1;  /* UnmapSharedMemory(handle w0, addr x1, size x2) */  /* WaitSynchronization(x1 handles, w2 count, x3 timeout ns) -> w1 index */
     default: return 0;

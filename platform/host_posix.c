@@ -14,7 +14,16 @@
 void host_log(const char *line) { fprintf(stderr, "[mkw] %s\n", line); }
 _Noreturn void host_exit(int code) { fflush(stderr); exit(code); }
 
+/* Reserved at a fixed hint when the host allows it (not MAP_FIXED: never replaces a mapping), so
+ * guest addresses repeat from run to run, which makes logs and watchpoints comparable. */
 void *host_reserve(size_t size) {
+    static const uint64_t hints[] = {0x7000000000ull, 0x6000000000ull, 0x5000000000ull, 0x4000000000ull};
+    for (size_t i = 0; i < sizeof hints / sizeof hints[0]; i++) {
+        void *hint = (void *)(uintptr_t)hints[i];
+        void *p = mmap(hint, size, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p == hint) return p;
+        if (p != MAP_FAILED) munmap(p, size);
+    }
     void *p = mmap(NULL, size, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     return p == MAP_FAILED ? NULL : p;
 }
@@ -76,9 +85,54 @@ int host_sync_wait(uint64_t deadline_ns) {  /* deadline on host_ticks_ns's clock
 /* Crashes: report the faulting address and the guest's view (runtime hook), then exit. Runs on an
  * alternate stack per thread so stack overflows are reported too. */
 #include <signal.h>
+/* Write watchpoint (diagnostics): MKW_WATCH=addr,len write-protects addr's host page once it is
+ * committed; a write fault in the page is reported if it lands in [addr, addr+len), the page is
+ * made writable so the write proceeds, and a helper thread re-arms it a moment later. */
+#include <dlfcn.h>
+#include <sys/ucontext.h>
+static uint64_t watch_addr, watch_len, watch_page;
+static volatile int watch_armed;
+static void watch_protect(int on) {
+    if (watch_page) mprotect((void *)(uintptr_t)watch_page, (size_t)sysconf(_SC_PAGESIZE), on ? PROT_READ : PROT_READ | PROT_WRITE);
+    watch_armed = on;
+}
+static void *watch_rearm(void *p) {
+    (void)p;
+    for (;;) { usleep(200); if (!watch_armed) watch_protect(1); }
+    return 0;
+}
+void host_watch_arm(void) {
+    const char *e = getenv("MKW_WATCH");
+    if (!e || watch_page) return;
+    char *end;
+    watch_addr = strtoull(e, &end, 0);
+    watch_len = *end == ',' ? strtoull(end + 1, 0, 0) : 8;
+    watch_page = watch_addr & ~(uint64_t)(sysconf(_SC_PAGESIZE) - 1);
+    watch_protect(1);
+    pthread_t t;
+    pthread_create(&t, 0, watch_rearm, 0);
+    pthread_detach(t);
+    rt_log("watch: 0x%llx + 0x%llx armed", (unsigned long long)watch_addr, (unsigned long long)watch_len);
+}
+
 static void on_crash(int sig, siginfo_t *si, void *uc) {
-    (void)uc;
-    rt_crash(sig, (uint64_t)(uintptr_t)si->si_addr);
+    uint64_t a = (uint64_t)(uintptr_t)si->si_addr;
+    if (watch_page && a >= watch_page && a < watch_page + (uint64_t)sysconf(_SC_PAGESIZE)) {
+        if (a >= watch_addr && a < watch_addr + watch_len) {
+            uint64_t pc = 0;
+#if defined(__aarch64__)
+            pc = ((ucontext_t *)uc)->uc_mcontext->__ss.__pc;
+#elif defined(__x86_64__)
+            pc = ((ucontext_t *)uc)->uc_mcontext->__ss.__rip;
+#endif
+            Dl_info info;
+            const char *fn = dladdr((void *)(uintptr_t)pc, &info) && info.dli_sname ? info.dli_sname : "?";
+            rt_watch_hit(a, fn);
+        }
+        watch_protect(0);
+        return;
+    }
+    rt_crash(sig, a);
     _exit(128 + sig);
 }
 void host_install_crash_handler(void) {

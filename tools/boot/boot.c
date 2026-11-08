@@ -34,6 +34,8 @@ static void *watchdog(void *p) {
                        (unsigned long long)rt_sleep_stats[k].count, (long long)rt_sleep_stats[k].last_ns);
     }
     host_sleep_ns((uint64_t)(s % 10 ? s % 10 : 10) * 1000000000ull);
+    rt_log("watchdog: native calls:");
+    native_dump_counts();
     rt_log("watchdog: %u s elapsed; thread states:", s);
     thread_dump_all();
     rt_log("watchdog: exiting");

@@ -12,6 +12,7 @@
 #define NATIVE_SLOTS 16384
 static uint64_t region;
 static GuestFn fns[NATIVE_SLOTS];
+static uint64_t calls[NATIVE_SLOTS];  /* per-slot call counts (diagnostics) */
 static char names[NATIVE_SLOTS][48];
 static int nslots;
 
@@ -40,7 +41,13 @@ GuestFn native_lookup(uint64_t addr) {
     if (!region || addr < region || addr >= region + 4ull * NATIVE_SLOTS || (addr & 3)) return 0;
     int i = (int)((addr - region) / 4);
     if (i >= __atomic_load_n(&nslots, __ATOMIC_ACQUIRE)) return 0;
+    __atomic_add_fetch(&calls[i], 1, __ATOMIC_RELAXED);
     return __atomic_load_n(&fns[i], __ATOMIC_ACQUIRE);
+}
+
+void native_dump_counts(void) {
+    for (int i = 0; i < nslots; i++)
+        if (calls[i]) rt_log("  native %-48s %llu", names[i], (unsigned long long)calls[i]);
 }
 
 const char *native_name(uint64_t addr) {

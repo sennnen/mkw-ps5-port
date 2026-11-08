@@ -48,6 +48,10 @@ static const ServiceDef services[] = {
     {"pctl", pctl_service},
     {"time:u", time_service},
     {"fsp-srv", fs_service},
+    {"acc:u0", acc_service},
+    {"nifm:u", nifm_service},
+    {"friend:u", friend_service},
+    {"aud:u", aud_service},
     {0, 0},
 };
 

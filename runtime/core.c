@@ -72,3 +72,9 @@ void rt_crash(int sig, uint64_t fault_addr) {
         rt_backtrace(t->c);
     }
 }
+
+void rt_watch_hit(uint64_t addr, const char *host_fn) {
+    GuestThread *t = thread_current();
+    rt_log("watch: write to 0x%llx by %s (thread 0x%x, lr %s)", (unsigned long long)addr, host_fn, t ? t->handle : 0,
+           t && t->c ? module_symbolize(t->c->x[30]) : "?");
+}

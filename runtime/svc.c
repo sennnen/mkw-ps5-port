@@ -60,6 +60,12 @@ static void svc_get_info(CpuState *c) {
                                                        * nonzero enables the SDK's VammManager */
     case 17: v = 0; break;                         /* SystemResourceSizeUsed: none without a system resource */
     case 18: v = PROGRAM_ID; break;                /* ProgramId */
+    case 20: {                                     /* UserExceptionContextAddress: a page of our own */
+        static uint64_t ctx;
+        if (!ctx) ctx = guest_alloc(0x1000);
+        v = ctx;
+        break;
+    }
     /* 28: asked right after the alias region's address and size; in late Switch 1 firmware it is
      * AliasRegionExtraSize. We give no extra alias space (inference from context). */
     case 28: v = 0; break;
@@ -102,6 +108,7 @@ void rt_svc(CpuState *c, uint32_t imm) {
     case 0x01:  /* SetHeapSize(size) -> w0 result, x1 heap address */
         rt_log("svcSetHeapSize(0x%llx)", (unsigned long long)c->x[1]);
         c->x[1] = mem_heap_set(c->x[1]);
+        host_watch_arm();
         c->x[0] = R_SUCCESS;
         return;
     case 0x02:  /* SetMemoryPermission(addr, size, perm) */
