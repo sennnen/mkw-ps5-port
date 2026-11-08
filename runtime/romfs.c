@@ -1,3 +1,4 @@
+#include <errno.h>
 /* The game's RomFS, presented as the byte image the SDK expects (it parses RomFS itself from the
  * IStorage that fsp-srv hands out) but built from the extracted directory in the dump: the header
  * and metadata tables are made here in memory, and reads in the data region go to the files.
@@ -269,7 +270,13 @@ int romfs_read(uint64_t off, void *buf, uint64_t n) {
             char path[4096];
             file_path(lo, path, sizeof path);
             long r = host_read_at(path, in_file, out, (size_t)k);
-            if (r != (long)k) rt_fatal("romfs: short read of %s at 0x%llx", path, (unsigned long long)in_file);
+            if (r != (long)k) {
+                MemRegion m;
+                mem_query((uint64_t)(uintptr_t)out, &m);
+                rt_fatal("romfs: short read of %s at 0x%llx: %ld of %llu bytes (errno %d) into 0x%llx (guest state 0x%x perm %u)",
+                         path, (unsigned long long)in_file, r, (unsigned long long)k, errno, (unsigned long long)(uintptr_t)out,
+                         m.state, m.perm);
+            }
         } else {  /* alignment padding after the file */
             uint64_t next = lo + 1 < nfiles ? files[lo + 1].data_off : total_size - data_offset;
             k = next - d < n ? next - d : n;

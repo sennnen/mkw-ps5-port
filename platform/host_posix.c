@@ -1,3 +1,4 @@
+#include <errno.h>
 /* Host layer for POSIX hosts (the Mac, for offline runs of the runtime). The PS5 has its own
  * (platform/ps5), using sceKernelReserveVirtualRange and direct memory (HARDWARE.md). */
 #include <fcntl.h>
@@ -169,28 +170,39 @@ int host_list_dir(const char *path, void (*cb)(void *ctx, const char *name, int 
 
 /* Small cache of open descriptors keyed by path (read-only files are read many times). */
 #include <pthread.h>
-static struct { char path[1024]; int fd; uint64_t used; } fd_cache[64];
+static struct { char path[1024]; int fd, busy; uint64_t used; } fd_cache[64];
 static uint64_t fd_clock;
 static pthread_mutex_t fd_lock = PTHREAD_MUTEX_INITIALIZER;
 long host_read_at(const char *path, uint64_t off, void *buf, size_t n) {
+    /* A slot is never closed while a read through it is in progress (busy count). */
     pthread_mutex_lock(&fd_lock);
-    int slot = -1, victim = 0;
+    int slot = -1, victim = -1;
     for (int i = 0; i < 64; i++) {
         if (fd_cache[i].path[0] && strcmp(fd_cache[i].path, path) == 0) { slot = i; break; }
-        if (fd_cache[i].used < fd_cache[victim].used) victim = i;
+        if (!fd_cache[i].busy && (victim < 0 || fd_cache[i].used < fd_cache[victim].used)) victim = i;
     }
     if (slot < 0) {
         int fd = open(path, O_RDONLY);
         if (fd < 0) { pthread_mutex_unlock(&fd_lock); return -1; }
+        if (victim < 0) {  /* every slot busy: read through a private descriptor */
+            pthread_mutex_unlock(&fd_lock);
+            ssize_t r = pread(fd, buf, n, (off_t)off);
+            close(fd);
+            return (long)r;
+        }
         if (fd_cache[victim].path[0]) close(fd_cache[victim].fd);
         snprintf(fd_cache[victim].path, sizeof fd_cache[victim].path, "%s", path);
         fd_cache[victim].fd = fd;
         slot = victim;
     }
     fd_cache[slot].used = ++fd_clock;
+    fd_cache[slot].busy++;
     int fd = fd_cache[slot].fd;
     pthread_mutex_unlock(&fd_lock);
     ssize_t r = pread(fd, buf, n, (off_t)off);
+    pthread_mutex_lock(&fd_lock);
+    fd_cache[slot].busy--;
+    pthread_mutex_unlock(&fd_lock);
     return (long)r;
 }
 
@@ -211,3 +223,29 @@ void host_map_unlock(void) { pthread_mutex_unlock(&map_lock); }
 
 size_t host_thread_stack_size(void) { return 64u << 20; }  /* plenty on the Mac */
 void *host_thread_stack(size_t size) { (void)size; return NULL; }
+
+/* ---- asynchronous preemption (runtime/sched.c) ---- */
+uintptr_t host_thread_self(void) { return (uintptr_t)pthread_self(); }
+static void (*preempt_handler)(void *uc);
+static void on_preempt_signal(int sig, siginfo_t *si, void *uc) {
+    (void)sig; (void)si;
+    int saved = errno;
+    if (preempt_handler) preempt_handler(uc);
+    errno = saved;
+}
+void host_preempt_install(void (*handler)(void *ucontext)) {
+    preempt_handler = handler;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_preempt_signal;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;  /* interrupted host calls resume */
+    sigaction(SIGUSR2, &sa, 0);
+}
+void host_preempt_signal(uintptr_t host_thread) { if (host_thread) pthread_kill((pthread_t)host_thread, SIGUSR2); }
+uint64_t host_signal_pc(const void *uc) {
+#if defined(__aarch64__)
+    return ((const ucontext_t *)uc)->uc_mcontext->__ss.__pc;
+#else
+    return ((const ucontext_t *)uc)->uc_mcontext->__ss.__rip;
+#endif
+}

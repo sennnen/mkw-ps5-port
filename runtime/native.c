@@ -45,6 +45,12 @@ GuestFn native_lookup(uint64_t addr) {
     return __atomic_load_n(&fns[i], __ATOMIC_ACQUIRE);
 }
 
+/* Is addr a native slot? (No call counting.) */
+int native_lookup_quiet(uint64_t addr) {
+    if (!region || addr < region || addr >= region + 4ull * NATIVE_SLOTS || (addr & 3)) return 0;
+    return (int)((addr - region) / 4) < __atomic_load_n(&nslots, __ATOMIC_ACQUIRE);
+}
+
 void native_dump_counts(void) {
     for (int i = 0; i < nslots; i++)
         if (calls[i]) rt_log("  native %-48s %llu", names[i], (unsigned long long)calls[i]);

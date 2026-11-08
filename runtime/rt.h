@@ -34,6 +34,11 @@ void host_map_unlock(void);
 size_t host_thread_stack_size(void);            /* host stack for each guest thread */
 void *host_thread_stack(size_t size);            /* memory for one (NULL: the threads library's own) */
 void host_install_crash_handler(void);
+/* Asynchronous preemption (sched.c): a signal interrupts a thread running lifted code. */
+uintptr_t host_thread_self(void);
+void host_preempt_install(void (*handler)(void *ucontext));  /* process-wide */
+void host_preempt_signal(uintptr_t host_thread);
+uint64_t host_signal_pc(const void *ucontext);              /* the interrupted host instruction */
 void host_watch_arm(void);                       /* MKW_WATCH write watchpoint (diagnostics) */
 void rt_watch_hit(uint64_t addr, const char *host_fn);           /* per host thread (alternate signal stack) */
 void rt_crash(int sig, uint64_t fault_addr);     /* called by the host's crash handler */        /* with the sync lock held; ~0 = no deadline; 1 on timeout */
@@ -76,6 +81,8 @@ void ft_register(const char *module, uint64_t base, const RtFunction *table, siz
 void ft_module(const char *module, uint64_t base, uint64_t size);  /* address range, for messages */
 void ft_override(uint64_t addr, GuestFn fn, const char *name);
 GuestFn ft_lookup(uint64_t addr);
+int ft_is_runtime(uint64_t addr);       /* a native slot or an override (runtime code), not lifted code */
+int ft_host_pc_is_lifted(uint64_t pc);  /* host code address inside the lifted modules' code */
 const char *ft_describe(uint64_t addr);  /* "module+offset" for messages */
 
 /* ---- threads ---- */
@@ -120,13 +127,22 @@ typedef struct GuestThread {
     int run_core;           /* guest core held while executing guest code, -1 when not */
     int sched_ready;        /* waiting for a core */
     uint64_t sched_seq;     /* when it became ready (FIFO among equal priorities) */
+    /* Preemption (sched.c): the host thread, whether it is inside runtime code (SVCs, native
+     * functions: never interrupted there), and a pending request to give its core up. */
+    uintptr_t host;
+    volatile int in_runtime;
+    volatile int preempt;
+    volatile int sample;        /* diagnostics: record the host pc at the next preemption signal */
+    volatile uint64_t sample_pc;
 } GuestThread;
+void sched_sample_running(void);  /* diagnostics: log where each thread holding a core is executing */
 void sched_acquire_locked(GuestThread *t);
 void sched_release_locked(GuestThread *t);
 void sched_acquire(GuestThread *t);
 void sched_release(GuestThread *t);
 void sched_check(GuestThread *t);       /* at SVC entry: yield to higher priority */
 void sched_yield_guest(GuestThread *t);
+int sched_core_of(const GuestThread *t);   /* the core it holds, or -1 */
 GuestThread *thread_new(int priority, int core, CpuState *c);  /* registers it and gives it a handle */
 void thread_set_current(GuestThread *t);
 GuestThread *thread_current(void);
@@ -151,6 +167,7 @@ int romfs_read(uint64_t off, void *buf, uint64_t n); /* 0 on success */
 uint64_t native_function(const char *name, GuestFn fn);   /* a guest address that runs fn */
 GuestFn native_lookup(uint64_t addr);
 const char *native_name(uint64_t addr);
+int native_lookup_quiet(uint64_t addr);                    /* is it a native slot (no counting) */
 void native_dump_counts(void);                             /* calls per native function */
 void native_override(const char *module, const char *symbol, GuestFn fn);
 void gfx_install(void);                                    /* graphics boundary (gfx.c) */
@@ -226,6 +243,7 @@ static inline IpcBuffer ipc_out_buffer(const IpcCtx *x, int i) {
 static inline void ipc_out_u32(IpcCtx *x, uint32_t v) { x->out[x->nout++] = v; }
 static inline void ipc_out_u64(IpcCtx *x, uint64_t v) { x->out[x->nout++] = (uint32_t)v; x->out[x->nout++] = (uint32_t)(v >> 32); }
 static inline uint64_t ipc_arg_u64(const IpcCtx *x, int word) { return x->req.args[word] | (uint64_t)x->req.args[word + 1] << 32; }
+extern const uint32_t rt_player_uid[4];  /* the one offline user (services_misc.c) */
 #define APPLET_RESOURCE_USER_ID 0x100ull  /* any nonzero id: one process, one applet (assumption) */
 Session *service_sm_session(void);
 void applet_oe_service(CpuState *c, IpcCtx *x);
@@ -235,9 +253,14 @@ void fs_service(CpuState *c, IpcCtx *x);
 void acc_service(CpuState *c, IpcCtx *x);
 void nifm_service(CpuState *c, IpcCtx *x);
 void friend_service(CpuState *c, IpcCtx *x);
+void aoc_service(CpuState *c, IpcCtx *x);
+void hid_service(CpuState *c, IpcCtx *x);
+void prepo_service(CpuState *c, IpcCtx *x);
 void aud_service(CpuState *c, IpcCtx *x);
 void hwopus_service(CpuState *c, IpcCtx *x);
 extern char rt_romfs_dir[1024];  /* the extracted RomFS (set by the boot code) */
+extern char rt_save_dir[1024];   /* host directory for save data (set by the boot code) */
+void save_open(CpuState *c, IpcCtx *x);
 _Noreturn void ipc_unimplemented(CpuState *c, IpcCtx *x);
 
 /* ---- program metadata (main.npdm) ---- */

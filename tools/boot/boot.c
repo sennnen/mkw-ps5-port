@@ -34,6 +34,7 @@ static void *watchdog(void *p) {
                        (unsigned long long)rt_sleep_stats[k].count, (long long)rt_sleep_stats[k].last_ns);
     }
     host_sleep_ns((uint64_t)(s % 10 ? s % 10 : 10) * 1000000000ull);
+    sched_sample_running();
     rt_log("watchdog: native calls:");
     native_dump_counts();
     rt_log("watchdog: %u s elapsed; thread states:", s);
@@ -109,6 +110,10 @@ int boot_main(const char *dir, unsigned seconds) {
         uint8_t probe;
         snprintf(rt_romfs_dir, sizeof rt_romfs_dir, "%s/../romfs.img", dir);
         if (host_read_at(rt_romfs_dir, 0, &probe, 1) != 1) snprintf(rt_romfs_dir, sizeof rt_romfs_dir, "%s/../romfs", dir);
+        /* Save data: MKW_SAVE_DIR, or a "save" directory next to the exefs (outside the repo). */
+        const char *sd = getenv("MKW_SAVE_DIR");
+        if (sd && *sd) snprintf(rt_save_dir, sizeof rt_save_dir, "%s", sd);
+        else snprintf(rt_save_dir, sizeof rt_save_dir, "%s/../save", dir);
     }
     free(nf);
     rt_log("main thread: priority %d, core %d, stack 0x%x", npdm.main_priority, npdm.main_core, npdm.main_stack_size);

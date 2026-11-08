@@ -23,7 +23,8 @@ void pctl_service(CpuState *c, IpcCtx *x) {
 
 /* ---- acc:u0: accounts. One local offline user ("Player"), always open and selected. Uid and
  * nickname are ours (no console account exists here). Switch 1 command numbers. ---- */
-static const uint32_t player_uid[4] = {0x504b4d00u, 0x00000001u, 0x7265796cu, 0x00000001u};  /* any non-zero 128-bit id */
+const uint32_t rt_player_uid[4] = {0x504b4d00u, 0x00000001u, 0x7265796cu, 0x00000001u};  /* any non-zero 128-bit id */
+#define player_uid rt_player_uid
 
 static void acc_profile(CpuState *c, IpcCtx *x) {
     switch (x->req.cmd) {
@@ -47,6 +48,17 @@ static void acc_profile(CpuState *c, IpcCtx *x) {
     }
 }
 
+/* IManagerForApplication (acc:u0 101 GetBaasAccountManagerForApplication): the user's network
+ * service account. The offline user is answered as available with a fixed account id; what an
+ * unlinked account answers on the console is UNVERIFIED. */
+static void acc_baas_manager(CpuState *c, IpcCtx *x) {
+    switch (x->req.cmd) {
+    case 0: return;                                        /* CheckAvailability */
+    case 1: ipc_out_u64(x, 0x504b4d0000000001ull); return; /* GetAccountId -> u64 (ours) */
+    default: ipc_unimplemented(c, x);
+    }
+}
+
 void acc_service(CpuState *c, IpcCtx *x) {
     switch (x->req.cmd) {
     case 0: ipc_out_u32(x, 1); return;  /* GetUserCount -> s32 */
@@ -64,6 +76,7 @@ void acc_service(CpuState *c, IpcCtx *x) {
         for (int i = 0; i < 4; i++) ipc_out_u32(x, player_uid[i]);
         return;
     case 5: ipc_return_object(x, "acc:IProfile", acc_profile, 0); return;  /* GetProfile(uid) */
+    case 101: ipc_return_object(x, "acc:IManagerForApplication", acc_baas_manager, 0); return;  /* (uid) */
     case 50: ipc_out_u32(x, 0); return;  /* IsUserRegistrationRequestPermitted -> bool */
     case 150: ipc_out_u32(x, 0); return; /* IsUserAccountSwitchLocked -> bool (the SDK reads one byte) */
     case 51:                            /* TrySelectUserWithoutInteraction(bool) -> uid */
@@ -130,11 +143,26 @@ static void friend_service_object(CpuState *c, IpcCtx *x) {
         x->copy[x->ncopy++] = kevent_readable_handle(friend_completion);
         return;
     case 1: return;                                  /* Cancel */
+    case 10120: case 10420:                          /* Is(Friend|Blocked)UserListCacheAvailable(uid) -> bool: the empty list is */
+        ipc_out_u32(x, 1);
+        return;
+    case 10121: case 10421:                          /* Ensure(Friend|Blocked)UserListAvailable: done */
+        return;
+    case 10400:                                      /* GetBlockedUserListIds -> count 0 */
     case 10100: case 10101: case 10102:              /* GetFriendListIds / GetFriendList / UpdateFriendInfo -> count 0 */
         ipc_out_u32(x, 0);
         return;
     case 10600: case 10601: case 10610:              /* Declare(Open|Close)OnlinePlaySession, UpdateUserPresence */
         rt_log("friend: command %u dropped (offline)", x->req.cmd);
+        return;
+    case 10700: case 10701: {  /* GetPlayHistoryRegistrationKey(...) -> 0x40-byte key (B buffer). Ours: the uid
+                                * repeated; the console's key format is UNVERIFIED (it is opaque to the game). */
+        IpcBuffer b = ipc_out_buffer(x, 0);
+        for (uint64_t k = 0; k + 16 <= b.size; k += 16) memcpy((uint8_t *)(uintptr_t)b.addr + k, player_uid, 16);
+        return;
+    }
+    case 10702: case 10703:    /* AddPlayHistory: dropped */
+        rt_log("friend: play history dropped (offline)");
         return;
     default: ipc_unimplemented(c, x);
     }
@@ -143,6 +171,34 @@ static void friend_service_object(CpuState *c, IpcCtx *x) {
 void friend_service(CpuState *c, IpcCtx *x) {
     switch (x->req.cmd) {
     case 0: ipc_return_object(x, "friend:IFriendService", friend_service_object, 0); return;  /* CreateFriendService */
+    default: ipc_unimplemented(c, x);
+    }
+}
+
+/* aoc:u (nn::aoc, add-on content): the base game with no add-on content installed. Command
+ * numbers from Switchbrew (secondary, UNVERIFIED on Switch 2); the SDK calls 50 at start-up. */
+void aoc_service(CpuState *c, IpcCtx *x) {
+    static KEvent *list_changed;
+    switch (x->req.cmd) {
+    case 0: case 2: ipc_out_u32(x, 0); return;      /* CountAddOnContent(ByApplicationId) -> 0 */
+    case 1: case 3: ipc_out_u32(x, 0); return;      /* ListAddOnContent(ByApplicationId) -> 0 entries written */
+    case 8: case 10:                                /* GetAddOnContentListChangedEvent(WithProcessId): never signalled */
+        if (!list_changed) list_changed = kevent_new("aoc:ListChanged");
+        x->copy[x->ncopy++] = kevent_readable_handle(list_changed);
+        return;
+    case 50: return;                                /* CheckAddOnContentMountStatus: nothing mounted, fine */
+    default: ipc_unimplemented(c, x);
+    }
+}
+
+/* prepo:u (play reports, telemetry): offline, so reports are accepted and dropped. The save
+ * commands have no output; 10105 is what nn::prepo::PlayReport::Save(uid) sends in this SDK. */
+void prepo_service(CpuState *c, IpcCtx *x) {
+    static unsigned reports;
+    switch (x->req.cmd) {
+    case 10100: case 10101: case 10102: case 10103: case 10104: case 10105:
+        if (!reports++) rt_log("prepo: play reports dropped (offline; command %u)", x->req.cmd);
+        return;
     default: ipc_unimplemented(c, x);
     }
 }

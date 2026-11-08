@@ -48,7 +48,10 @@ int thread_running_count(void) {
 }
 
 GuestThread *thread_at(int i) { return i >= 0 && i < nthreads ? &threads[i] : 0; }
-void thread_set_current(GuestThread *t) { current = t; }
+void thread_set_current(GuestThread *t) {
+    current = t;
+    if (t) t->host = host_thread_self();
+}
 GuestThread *thread_current(void) { return current; }
 
 GuestThread *thread_by_handle(uint32_t handle) {
@@ -153,8 +156,11 @@ void thread_dump_all(void) {
     for (int i = 0; i < nthreads; i++) {
         GuestThread *t = &threads[i];
         if (!t->started) continue;
-        rt_log("thread 0x%x prio %d: %s%s at 0x%llx, entry %s", t->handle, t->priority, t->exited ? "exited " : "",
-               kinds[t->wait_kind & 3], (unsigned long long)(t->wait_kind == 2 ? t->wait_key : t->wait_addr), module_symbolize(t->entry));
+        rt_log("thread 0x%x prio %d: %s%s at 0x%llx, entry %s; core %d%s, mask 0x%llx", t->handle, t->priority,
+               t->exited ? "exited " : "", kinds[t->wait_kind & 3],
+               (unsigned long long)(t->wait_kind == 2 ? t->wait_key : t->wait_addr), module_symbolize(t->entry),
+               sched_core_of(t), t->sched_ready ? " (ready, waiting for a core)" : "", (unsigned long long)t->core_mask);
+        if (t->in_runtime || t->preempt) rt_log("  in runtime %d, preempt requested %d", t->in_runtime, t->preempt);
         if (!t->exited && t->c) rt_backtrace(t->c);
         if (t->wait_kind == 3) {  /* address wait: the word and its neighbourhood */
             const int32_t *w = (const int32_t *)(uintptr_t)(t->wait_addr & ~0xfull);

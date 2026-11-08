@@ -8,7 +8,8 @@
 
 #include "rt.h"
 
-typedef struct { uint64_t addr; GuestFn fn; const char *module; uint64_t base; } Entry;
+typedef struct { uint64_t addr; GuestFn fn; const char *module; uint64_t base; int runtime; } Entry;
+static uint64_t lifted_lo = ~0ull, lifted_hi;  /* host addresses of the lifted functions */
 static Entry *tab;
 static size_t ntab, cap;
 static int sorted = 1;
@@ -25,7 +26,12 @@ void ft_register(const char *module, uint64_t base, const RtFunction *t, size_t 
     }
     uint64_t hi = 0;
     for (size_t i = 0; i < n; i++) {
-        tab[ntab++] = (Entry){base + t[i].addr, t[i].fn, module, base};
+        tab[ntab++] = (Entry){base + t[i].addr, t[i].fn, module, base, base == 0};
+        if (base) {
+            uint64_t h = (uint64_t)(uintptr_t)t[i].fn;
+            if (h < lifted_lo) lifted_lo = h;
+            if (h > lifted_hi) lifted_hi = h;
+        }
         if (t[i].addr > hi) hi = t[i].addr;
     }
     (void)hi;
@@ -57,7 +63,7 @@ static Entry *find(uint64_t addr) {
 
 void ft_override(uint64_t addr, GuestFn fn, const char *name) {
     Entry *e = find(addr);
-    if (e) e->fn = fn;
+    if (e) { e->fn = fn; e->runtime = 1; }
     else {
         ft_register(name, 0, &(RtFunction){addr, fn}, 1);
     }
@@ -69,6 +75,16 @@ GuestFn ft_lookup(uint64_t addr) {
     Entry *e = find(addr);
     return e ? e->fn : 0;
 }
+
+int ft_is_runtime(uint64_t addr) {
+    if (native_lookup_quiet(addr)) return 1;
+    Entry *e = find(addr);
+    return e && e->runtime;
+}
+
+/* The lifted modules are linked as one block of objects; the last function's size is unknown, so
+ * the range ends 1 MiB past its start (boot.c checks that runtime code lies outside). */
+int ft_host_pc_is_lifted(uint64_t pc) { return pc >= lifted_lo && pc < lifted_hi + (1u << 20); }
 
 const char *ft_describe(uint64_t addr) {
     static _Thread_local char bufs[4][96];  /* rotating: several calls may share one printf */
@@ -83,9 +99,17 @@ const char *ft_describe(uint64_t addr) {
     return buf;
 }
 
-static int trace = -1;
+/* MKW_TRACE=1 logs every indirect call and jump; MKW_TRACE=<thread handle, hex> only that thread's. */
+static long trace = -1;
 static void trace_jump(const char *kind, uint64_t target, uint64_t x30) {
-    if (trace < 0) trace = getenv("MKW_TRACE") != 0;
+    if (trace < 0) {
+        const char *e = getenv("MKW_TRACE");
+        trace = !e ? 0 : strtol(e, 0, 16);
+    }
+    if (trace > 1) {
+        GuestThread *t = thread_current();
+        if (!t || t->handle != (uint32_t)trace) return;
+    }
     if (trace) {
         char a[96];
         snprintf(a, sizeof a, "%s", ft_describe(target));
@@ -93,11 +117,20 @@ static void trace_jump(const char *kind, uint64_t target, uint64_t x30) {
     }
 }
 
+/* Runtime code reached from lifted code: the thread is not preempted inside it. */
+static void runtime_call(CpuState *c, GuestFn f) {
+    GuestThread *t = thread_current();
+    if (t) t->in_runtime++;
+    f(c);
+    if (t) t->in_runtime--;
+}
+
 void rt_call_indirect(CpuState *c, uint64_t target) {
     trace_jump("call", target, c->x[30]);
     c->pc = target;  /* native functions read which address they were called at */
     GuestFn f = ft_lookup(target);
     if (!f) rt_fatal("call to %s: no function there (from x30 = %s)", ft_describe(target), ft_describe(c->x[30]));
+    if (ft_is_runtime(target)) { runtime_call(c, f); return; }
     f(c);
 }
 
@@ -106,5 +139,6 @@ void rt_branch_indirect(CpuState *c, uint64_t target) {
     c->pc = target;
     GuestFn f = ft_lookup(target);
     if (!f) rt_fatal("jump to %s: no function there (x30 = %s)", ft_describe(target), ft_describe(c->x[30]));
+    if (ft_is_runtime(target)) { runtime_call(c, f); return; }
     f(c);
 }

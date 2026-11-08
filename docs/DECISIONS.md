@@ -264,3 +264,39 @@ priority-44 main thread; with free host scheduling the loader ran ahead and cras
 scheduler the boot went from ~30 RomFS reads to ~1,300 before the next stop. Cost: parallelism is
 what the game's own affinity choices give (it moves its job workers across cores 2-4), which is
 also what the console gives it. `MKW_ONE_CORE=1` serialises everything on core 0 (diagnostics).
+
+## D-026 (2026-11-08) Asynchronous preemption by host signal
+
+D-025 preempted only at the running thread's next SVC. That point can fall inside a game
+spinlock's critical section; a higher-priority thread pinned to the same core then spins on the
+lock forever (seen with the job workers pinned to cores 1-5). Horizon preempts at once, so the
+runtime now does too: when a ready thread outranks the thread running on a core it may use,
+`sched.c` sends that thread SIGUSR2; the handler (on the interrupted host thread) gives the core up
+and waits for one again, pausing the lifted code where it was. Lifted code holds no runtime locks,
+so this is safe there; inside runtime code (`in_runtime`, set during SVCs and native functions)
+the signal is ignored and the core is given up at the next SVC. Requests are re-sent every
+millisecond until honoured. The handler checks the interrupted host pc lies in the lifted code
+(function-table range; preemption is switched off if runtime code is found inside that range).
+
+## D-027 (2026-11-08) Compiler barrier at every loop back-edge of lifted code
+
+The C compiler may keep a value loaded from guest memory in a register across loop iterations
+(a data race is undefined in C), and did: the game's spin-waits on other threads' stores compiled
+to `b .`. The lifter now emits `RT_LOOP_BARRIER()` (an empty asm with a memory clobber, no
+instruction) before every backward branch, including jump tables with a backward case, so each
+iteration re-reads memory as the hardware does. Lifter tests and liftcheck unchanged in result.
+
+## D-028 (2026-11-08) Launch state: a preselected user, save data in a host directory
+
+The game is an application that requires a user account at launch; on the console the user is
+chosen before it starts and passed as launch parameter kind 2 (PreselectedUser). The runtime
+answers PopLaunchParameter(2) once with that storage for its one offline user (layout from
+Switchbrew, unverified on Switch 2). Without it the game's player-slot list stays empty and a
+module's start-up dereferenced a null pointer (the "loader crash" of earlier sessions).
+
+Save data (fsp-srv 51) is a host directory per save under `rt_save_dir` (default: `save` next to
+the exefs; `MKW_SAVE_DIR` overrides), outside the repo, presented through IFileSystem/IFile/
+IDirectory (`runtime/services_save.c`). Offline services added on the way, all answering "nothing
+there" or dropping data: aoc:u (no add-on content), prepo:u (play reports dropped), friend
+play-history key and list-cache queries, acc IManagerForApplication, time:u 200 (network clock not
+accurate), hid 214 (vibration dropped), audio renderer time limit and voice drop.

@@ -105,3 +105,17 @@ void hid_install(void) {
         native_override("sdk", o[i].sym, o[i].fn);
     }
 }
+
+/* hid (IHidServer) requests that reach IPC because the SDK calls them below the overridden
+ * game-facing functions. Vibration has no output yet: values are accepted and dropped. Command
+ * 214 is what this SDK's nn::hid::detail::SendVibrationValues sends (seen in a request; Switch 1
+ * used 206). */
+void hid_service(CpuState *c, IpcCtx *x) {
+    static int said;
+    switch (x->req.cmd) {
+    case 214:
+        if (!said++) rt_log("hid: vibration values dropped (no vibration output yet)");
+        return;
+    default: ipc_unimplemented(c, x);
+    }
+}

@@ -24,7 +24,7 @@ static RendererParams params_from(const IpcCtx *x) {
  * server does after each frame. */
 #include <pthread.h>
 #include <stdlib.h>
-typedef struct { RendererParams p; KEvent *frame; int started; uint64_t work, work_size, frames; } Renderer;
+typedef struct { RendererParams p; KEvent *frame; int started; uint32_t time_limit, voice_drop; uint64_t work, work_size, frames; } Renderer;
 
 static void *renderer_clock(void *arg) {
     Renderer *r = arg;
@@ -98,6 +98,10 @@ static void renderer(CpuState *c, IpcCtx *x) {
     case 5: r->started = 1; rt_log("aud: renderer started"); return;  /* Start */
     case 6: r->started = 0; return;                    /* Stop */
     case 7: x->copy[x->ncopy++] = kevent_readable_handle(r->frame); return;  /* QuerySystemEvent -> copy handle */
+    case 8: r->time_limit = x->req.args[0]; return;      /* SetRenderingTimeLimit(u32 percent) */
+    case 9: ipc_out_u32(x, r->time_limit ? r->time_limit : 100); return;  /* GetRenderingTimeLimit */
+    case 12: r->voice_drop = x->req.args[0]; return;     /* SetVoiceDropParameter(f32) */
+    case 13: ipc_out_u32(x, r->voice_drop ? r->voice_drop : 0x3f800000u); return;  /* GetVoiceDropParameter -> f32 (1.0 default, assumption) */
     case 4: {  /* RequestUpdate(A: input parameters; B: output, B: performance) */
         IpcBuffer in = ipc_in_buffer(x, 0), out = ipc_out_buffer(x, 0);
         x->result = renderer_update(r, (const uint8_t *)(uintptr_t)in.addr, in.size, (uint8_t *)(uintptr_t)out.addr, out.size);

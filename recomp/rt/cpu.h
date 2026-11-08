@@ -238,6 +238,11 @@ static inline unsigned __int128 at_cas128(uint64_t a, unsigned __int128 expect, 
 }
 
 #define RT_FENCE() __atomic_thread_fence(__ATOMIC_SEQ_CST)
+/* At every loop back-edge of lifted code: a compiler-only barrier. Without it the C compiler may
+ * keep a guest memory value in a register across iterations (a data race is undefined behaviour in
+ * C), turning a spin-wait on another thread's store into an endless loop; the hardware re-reads
+ * memory on each load. No instruction is emitted. */
+#define RT_LOOP_BARRIER() __asm__ __volatile__("" ::: "memory")
 
 #include "fp.h"
 #include "neon.h"

@@ -126,12 +126,62 @@ OBJ("ILibraryAppletCreator", library_applet_creator) {
     }
 }
 
+/* am storages (IStorage -> IStorageAccessor): a byte buffer owned by the runtime. */
+typedef struct { uint8_t *data; uint64_t size; } AmStorage;
+
+OBJ("IStorageAccessor", storage_accessor) {
+    AmStorage *st = x->state;
+    switch (x->req.cmd) {
+    case 0: ipc_out_u64(x, st->size); return;  /* GetSize -> i64 */
+    case 11: {                                  /* Read(i64 offset) -> buffer (type 0x22) */
+        uint64_t off = ipc_arg_u64(x, 0);
+        IpcBuffer b = ipc_out_buffer(x, 0);
+        if (off > st->size || b.size > st->size - off) { x->result = 0x1aa80; return; }  /* am, 0xd5: out of range (UNVERIFIED code) */
+        memcpy((void *)(uintptr_t)b.addr, st->data + off, b.size);
+        return;
+    }
+    default: ipc_unimplemented(c, x);
+    }
+}
+
+OBJ("IStorage", storage) {
+    switch (x->req.cmd) {
+    case 0: ipc_return_object(x, "am:IStorageAccessor", storage_accessor, x->state); return;  /* Open */
+    default: ipc_unimplemented(c, x);
+    }
+}
+
+/* The preselected-user launch parameter (kind 2): an application whose control data requires a
+ * user account is started with the user chosen at launch. Layout from Switchbrew (secondary,
+ * UNVERIFIED on Switch 2): u32 magic 0xc79497ca, u8 is_user_selected, 3 bytes padding, the 16-byte
+ * user id, then zero padding up to 0x88 bytes. */
+static AmStorage *preselected_user_storage(void) {
+    static uint8_t buf[0x88];
+    static AmStorage st = {buf, sizeof buf};
+    uint32_t magic = 0xc79497cau;
+    memcpy(buf, &magic, 4);
+    buf[4] = 1;
+    memcpy(buf + 8, rt_player_uid, 16);
+    return &st;
+}
+
 OBJ("IApplicationFunctions", application_functions) {
     switch (x->req.cmd) {
-    case 1:   /* PopLaunchParameter(u32 kind) -> IStorage: none. nn::applet::TryPopFromApplicationParameterChannel
-               * treats 0x480 (am, description 2) as "empty" and aborts on any other failure. */
+    case 1: {  /* PopLaunchParameter(u32 kind) -> IStorage. Each parameter can be popped once; when there
+                * is none, 0x480 (am, description 2), which nn::applet::TryPopFromApplicationParameterChannel
+                * treats as "empty" (it aborts on any other failure). Kind 1 = user channel (none),
+                * kind 2 = preselected user. */
+        static int user_popped;
+        uint32_t kind = x->req.args[0];
+        rt_log("am: PopLaunchParameter(kind %u)", kind);
+        if (kind == 2 && !user_popped) {
+            user_popped = 1;
+            ipc_return_object(x, "am:IStorage", storage, preselected_user_storage());
+            return;
+        }
         x->result = 0x480;
         return;
+    }
     case 21: {  /* GetDesiredLanguage -> u64 language code (a string such as "en-GB"), from MKW_LANGUAGE */
         const char *lang = getenv("MKW_LANGUAGE");
         char code[8] = {0};

@@ -1,6 +1,6 @@
 /* fsp-srv: the file-system proxy. The game's RomFS is an IStorage over the virtual image built by
  * romfs.c (the SDK parses RomFS itself). Command numbers are the Switch 1 ones (IFileSystemProxy,
- * IStorage) until a request shows otherwise. Save data comes later (a host directory per save). */
+ * IStorage) until a request shows otherwise. Save data: services_save.c. */
 #include <stdio.h>
 #include <string.h>
 
@@ -36,6 +36,7 @@ void fs_service(CpuState *c, IpcCtx *x) {
         ipc_return_object(x, "fs:IStorage(romfs)", romfs_storage, 0);
         return;
     }
+    case 51: save_open(c, x); return;      /* OpenSaveDataFileSystem (services_save.c) */
     case 1005: ipc_out_u32(x, 0); return;  /* GetGlobalAccessLogMode -> u32: logging off */
     default: ipc_unimplemented(c, x);
     }

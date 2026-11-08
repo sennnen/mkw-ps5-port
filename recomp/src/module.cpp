@@ -124,6 +124,20 @@ std::optional<std::vector<uint64_t>> resolve_jump_table(const std::vector<uint8_
     } else {
         return std::nullopt;
     }
+    // Fallback when the table itself cannot be read: every instruction address inside the function
+    // that the encoding can produce from this anchor (anchor + (entry << shift), entry of esz bytes,
+    // signed or not). A superset of the real targets: the generated switch dispatches on the address
+    // the code computes at run time, so the extra labels are never taken by mistake.
+    auto all_reachable = [&]() -> std::optional<std::vector<uint64_t>> {
+        int64_t span = (int64_t)1 << (8 * esz + shift);
+        uint64_t lo = sgn ? (anchor > fbegin + (uint64_t)span / 2 ? anchor - (uint64_t)span / 2 : fbegin) : anchor;
+        uint64_t hi = std::min<uint64_t>(fend, anchor + (uint64_t)(sgn ? span / 2 : span));
+        if (lo < fbegin) lo = fbegin;
+        std::vector<uint64_t> t;
+        for (uint64_t a = (lo + 3) & ~3ull; a < hi; a += (4u > (1u << shift) ? 4u : (1u << shift))) t.push_back(a);
+        if (t.empty()) return std::nullopt;
+        return t;
+    };
     // table address: add xT, xT, #lo ; adrp xT. The compiler may hoist these far above the switch
     // (out of a loop), so search the whole function; such a match is only accepted with a bound
     // (below) and every entry inside the function.
@@ -159,7 +173,7 @@ std::optional<std::vector<uint64_t>> resolve_jump_table(const std::vector<uint8_
             }
         }
         (void)best_at;
-        if (!table_addr) return std::nullopt;
+        if (!table_addr) return all_reachable();
     }
     uint64_t table = *table_addr;
     // bound: cmp (subs zr) on the index register or a register moved into it, then b.hi
@@ -176,9 +190,12 @@ std::optional<std::vector<uint64_t>> resolve_jump_table(const std::vector<uint8_
         if (a == fbegin) break;
     }
     (void)ridx;
-    if (far && count <= 0) return std::nullopt;
+    // A hoisted table without a compare-and-branch bound (seen: the index is a loop counter with
+    // its own limit) is read as far as its entries stay valid, at most 256. The case labels are
+    // only goto targets for the address the code computes at run time: a superset is harmless,
+    // and an address not among them still leaves through rt_branch_indirect.
     std::vector<uint64_t> targets;
-    int limit = count > 0 ? std::min(count, 4096) : 1024;
+    int limit = count > 0 ? std::min(count, 4096) : far ? 256 : 1024;
     for (int i = 0; i < limit; i++) {
         uint64_t ea = table + (uint64_t)i * esz;
         if (ea + esz > img.size()) break;
@@ -187,7 +204,7 @@ std::optional<std::vector<uint64_t>> resolve_jump_table(const std::vector<uint8_
         int64_t e = sgn ? sext(raw, 8 * esz) : (int64_t)raw;
         uint64_t t = anchor + (uint64_t)(e << shift);
         if (t < fbegin || t >= fend || (t & 3)) {
-            if (count > 0) return std::nullopt;  // a bounded table must be entirely valid
+            if (count > 0) return far ? all_reachable() : std::nullopt;  // a bounded table must be entirely valid
             break;
         }
         targets.push_back(t);
@@ -254,9 +271,19 @@ int lift_module(const ModuleConfig &cfg) {
                 uint32_t m = p & 0xffe00c00;
                 if (m == 0x38600800 || m == 0x78600800 || m == 0xb8a00800 || m == 0xb8600800) table_load = true;
             }
+            // A target loaded from an object (ldr xT, [xN, #imm], the BR register's last writer
+            // within the few instructions before) is a virtual tail call, whatever loads precede it.
+            bool vcall = false;
+            for (int k = 1; k <= 6 && a - 4 * k >= fn.begin; k++) {
+                uint32_t p;
+                std::memcpy(&p, img.data() + a - 4 * k, 4);
+                if ((p & 0x1f) != ((w >> 5) & 0x1f)) continue;
+                vcall = (p & 0xffc00000) == 0xf9400000;  // ldr x (unsigned offset)
+                break;
+            }
             auto t = resolve_jump_table(img, fn.begin, fn.end, a);
             if (t) { jts[a] = *t; jt_ok++; }
-            else if (after_epilogue || !table_load) br_tail++;
+            else if (after_epilogue || !table_load || vcall) br_tail++;
             else { jt_fail++; jt_failed.push_back(a); }
         }
     }

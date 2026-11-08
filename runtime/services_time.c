@@ -135,6 +135,7 @@ void time_service(CpuState *c, IpcCtx *x) {
     case 3: ipc_return_object(x, "time:ITimeZoneService", time_zone, 0); return;
     case 4: ipc_return_object(x, "time:ISystemClock(local)", system_clock, 0); return;
     case 100: ipc_out_u32(x, 1); return;  /* IsStandardUserSystemClockAutomaticCorrectionEnabled -> bool */
+    case 200: ipc_out_u32(x, 0); return;  /* IsStandardNetworkSystemClockAccuracySufficient -> bool: no network sync (offline) */
     default: ipc_unimplemented(c, x);
     }
 }

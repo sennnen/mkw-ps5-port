@@ -22,10 +22,12 @@ lifter and runtime design emulate.
   reading the host's own sticky flags (MXCSR bits 0-5) and mapping them, which is cheap if ever needed.
 
 - Pointer authentication is not performed (D-004).
-- **Preemption only at SVCs.** Guest threads follow Horizon's per-core priority rules (D-025), but
-  a higher-priority thread that becomes ready takes its core at the running thread's next SVC,
-  not instantly. Code that spins without SVCs waiting for a higher-priority thread on its own core
-  would wait longer than on the console (it would also misbehave there). Not emulation.
+- **Preemption is deferred inside runtime code.** Guest threads follow Horizon's per-core
+  priority rules (D-025) and are preempted asynchronously, by a host signal, the moment a
+  higher-priority thread wants their core (D-026), wherever their lifted code is. A thread that is
+  inside runtime code at that moment (an SVC being serviced, a native function) gives the core up
+  at its next SVC instead, because the signal must not pause a thread holding a runtime lock. The
+  game cannot observe the difference except as timing. Not emulation.
 - **Shared memory and svcMapMemory copy instead of aliasing.** With guest addresses equal to host
   addresses (D-020) the runtime cannot portably map one page at two addresses, so a mapping moves
   the contents (in at map, back at unmap). Exact for svcMapMemory (the source is inaccessible

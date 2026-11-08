@@ -28,7 +28,28 @@ static GuestFn wrap(const char *symbol, GuestFn fn) {
     return orig;
 }
 
+/* MKW_HACK_INIT_A=1 (diagnostic, off by default; not faithful): before the root task's module 3
+ * init (main+0xa1aa5c), call the never-run initialise method of the singleton at main+0x33ee128
+ * (vtable slot 4, main+0x79ddc8) with a null heap, to see how far start-up gets with it set up.
+ * See STATE.md "Where it stops". */
+extern uint64_t mkw_base_main;
+static GuestFn orig_module3_init;
+static void hack_module3_init(CpuState *c) {
+    uint64_t a = *(const uint64_t *)(uintptr_t)(mkw_base_main + 0x33ee128);
+    if (a && !*(const uint64_t *)(uintptr_t)(a + 88)) {
+        rt_log("hack: calling main+0x79ddc8(A=0x%llx, heap 0, 0, 0)", (unsigned long long)a);
+        GCALL(c, mkw_base_main + 0x79ddc8, a, 0, 0, 0);
+        rt_log("hack: A+88 now 0x%llx", (unsigned long long)*(const uint64_t *)(uintptr_t)(a + 88));
+    }
+    orig_module3_init(c);
+}
+
 void trace_install(void) {
+    if (getenv("MKW_HACK_INIT_A")) {
+        uint64_t f = mkw_base_main + 0xa1aa5c;
+        orig_module3_init = ft_lookup(f);
+        ft_override(f, hack_module3_init, "hack_module3_init");
+    }
     if (getenv("MKW_TRACE_FS")) {
         orig_open_file = wrap("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", trace_open_file);
         orig_get_entry_type = wrap("_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc", trace_get_entry_type);
@@ -63,8 +84,10 @@ static int trace_match(const CpuState *c) {
 }
 
 extern uint64_t mkw_base_main;
+uint64_t rt_last_trace_x0;  /* x0 at the latest traced entry (MKW_CRASH_LIST=t,...) */
 void rt_trace_enter(CpuState *c, uint64_t addr) {
     if (!trace_match(c)) return;
+    rt_last_trace_x0 = c->x[0];
     GuestThread *t = thread_current();
     const char *peek = getenv("MKW_TRACE_PEEK");  /* main offset of a global pointer: log it and its +88 field */
     if (peek) {

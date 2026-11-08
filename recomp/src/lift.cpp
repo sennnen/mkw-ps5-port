@@ -318,7 +318,9 @@ private:
 
     // ---- branches, exception generation, system ----
     std::string goto_or_leave(uint64_t target) {
-        if (inside(target)) return std::format("goto L_{:x};", target);
+        // A backward branch closes a loop: RT_LOOP_BARRIER makes the C compiler re-read guest memory
+        // on every iteration, as the hardware does (a spin-wait on another thread's store must see it).
+        if (inside(target)) return std::format("{}goto L_{:x};", target <= pc_ ? "RT_LOOP_BARRIER(); " : "", target);
         if (spec_.function_at) if (auto f = spec_.function_at(target)) return std::format("@TO@ {}(c); return;", *f);
         return std::format("@TO@ rt_branch_indirect(c, {}); return;", pcv(target));
     }
@@ -393,7 +395,7 @@ private:
                 if (spec_.jump_tables) { auto it = spec_.jump_tables->find(pc_); if (it != spec_.jump_tables->end()) jt = &it->second; }
                 if (jt) {  // resolved jump table: a switch over the case labels
                     std::set<uint64_t> uniq(jt->begin(), jt->end());
-                    std::string sw = std::format("switch ({} - {}) {{ ", X(rn), pcv(0));
+                    std::string sw = std::format("{}switch ({} - {}) {{ ", *uniq.begin() <= pc_ ? "RT_LOOP_BARRIER(); " : "", X(rn), pcv(0));
                     for (uint64_t t : uniq) sw += std::format("case 0x{:x}: goto L_{:x}; ", t - spec_.image_base, t);
                     body_ = sw + std::format("default: @TO@ rt_branch_indirect(c, {}); return; }}", X(rn));
                 } else {

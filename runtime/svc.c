@@ -1,3 +1,4 @@
+#include <stdlib.h>
 /* Supervisor calls (SVC). Numbers and argument registers are the Switch 1 ones; those used so far
  * are confirmed by how rtld calls them (BINARY_MAP.md). Each implemented call is the smallest
  * native version that gives the game what Horizon would; everything else is fatal, naming the
@@ -100,7 +101,32 @@ static void sleep_stat(uint64_t lr, int64_t ns) {
     }
 }
 
+static void svc_dispatch(CpuState *c, uint32_t imm);
+
+/* MKW_SVC_TRACE=all or a thread handle (hex): log every SVC of that thread with its arguments,
+ * results and caller. */
 void rt_svc(CpuState *c, uint32_t imm) {
+    static long trace = -2;
+    if (trace == -2) {
+        const char *e = getenv("MKW_SVC_TRACE");
+        trace = !e ? -1 : strcmp(e, "all") == 0 ? 0 : strtol(e, 0, 16);
+    }
+    GuestThread *t = thread_current();
+    if (t) t->in_runtime++;  /* never preempted asynchronously inside the kernel (sched.c) */
+    if (trace < 0 || !t || (trace && t->handle != (uint32_t)trace)) {
+        svc_dispatch(c, imm);
+        if (t) t->in_runtime--;
+        return;
+    }
+    uint64_t a0 = c->x[0], a1 = c->x[1], a2 = c->x[2], a3 = c->x[3], lr = c->x[30];
+    svc_dispatch(c, imm);
+    t->in_runtime--;
+    rt_log("svc [0x%x] 0x%02x(%llx, %llx, %llx, %llx) -> %llx %llx from %s", t->handle, imm, (unsigned long long)a0,
+           (unsigned long long)a1, (unsigned long long)a2, (unsigned long long)a3, (unsigned long long)c->x[0],
+           (unsigned long long)c->x[1], module_symbolize(lr));
+}
+
+static void svc_dispatch(CpuState *c, uint32_t imm) {
     __atomic_add_fetch(&rt_stat_svcs, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&rt_stat_svc_by_number[imm & 255], 1, __ATOMIC_RELAXED);
     sched_check(thread_current());
