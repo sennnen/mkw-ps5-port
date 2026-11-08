@@ -1,3 +1,4 @@
+#include <stdlib.h>
 /* NVN (D-024). The game asks for every NVN function by name. Struct-only functions (builders and
  * state objects) are the SDK's own lifted code; everything that creates GPU objects, touches GPU
  * memory or submits work is native here. Native code reads builders through the SDK's own
@@ -238,6 +239,33 @@ static void desc_pool_size(CpuState *c) { ret(c, ((DescPool *)gptr(c->x[0]))->co
 static uint64_t shader_sets;
 static void program_set_shaders(CpuState *c) {  /* (program, count, const NVNshaderData*) -> bool */
     if (++shader_sets % 100 == 1) rt_log("nvn: nvnProgramSetShaders #%llu (%llu stages)", (unsigned long long)shader_sets, (unsigned long long)c->x[1]);
+    /* MKW_SHADER_PROBE=n: describe the first n programs' shader data (code address, control section
+     * head, and whether a SPIR-V module is inside the control section's first 256 KiB). */
+    static long probe = -1;
+    if (probe < 0) probe = getenv("MKW_SHADER_PROBE") ? atol(getenv("MKW_SHADER_PROBE")) : 0;
+    if ((long)shader_sets <= probe) {
+        const uint64_t *sd = gptr(c->x[2]);
+        for (uint64_t i = 0; i < c->x[1] && i < 6; i++) {
+            uint64_t code = sd[i * 2], ctrl = sd[i * 2 + 1];
+            const uint32_t *w = gptr(ctrl);
+            long spirv = -1;
+            MemRegion m;
+            mem_query(ctrl, &m);
+            uint64_t lim = m.base + m.size > ctrl ? m.base + m.size - ctrl : 0;
+            if (lim > (256u << 10)) lim = 256u << 10;
+            for (uint64_t k = 0; k + 4 <= lim; k += 4) if (w[k / 4] == 0x07230203u) { spirv = (long)k; break; }
+            if (getenv("MKW_SHADER_DUMP") && shader_sets == (uint64_t)atol(getenv("MKW_SHADER_DUMP")) && lim) {
+                char path[256];
+                snprintf(path, sizeof path, "%s/shader-%llu-%llu.ctrl", getenv("MKW_SHADER_DUMP_DIR") ? getenv("MKW_SHADER_DUMP_DIR") : ".",
+                         (unsigned long long)shader_sets, (unsigned long long)i);
+                FILE *f = fopen(path, "wb");
+                if (f) { fwrite(w, 1, lim > 0x4000 ? 0x4000 : lim, f); fclose(f); }
+            }
+            rt_log("  shader %llu: code 0x%llx control 0x%llx: %08x %08x %08x %08x %08x %08x %08x %08x; SPIR-V at %ld",
+                   (unsigned long long)i, (unsigned long long)code, (unsigned long long)ctrl, w[0], w[1], w[2], w[3], w[4], w[5],
+                   w[6], w[7], spirv);
+        }
+    }
     ret(c, 1);
 }
 

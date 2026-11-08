@@ -1,6 +1,6 @@
 # State
 
-Last updated: 2026-11-08 (Phase 2, Mac boot). Read this and DECISIONS.md first.
+Last updated: 2026-11-08 (Phase 2: the game reaches its main loop). Read this and DECISIONS.md first.
 
 ## Phase 0: exit criteria met (2026-11-07)
 
@@ -196,10 +196,42 @@ with x1 = 0x4c4b4 and returns 0 each time.
   pool (flexible memory, ~420 MiB) ran out at ~57 threads.
 - Exit ends with SIGSYS (`_exit` in a title): harmless for now, to tidy.
 
+### Main loop reached (2026-11-08, latest)
+
+The loader crash and the start-up wait are solved; the game runs its main loop and presents
+frames (Mac: about 8 presents per second on the null graphics backend, stable for 90 s, ~700 MB
+of RomFS streamed). Nothing is drawn yet: the null backend executes no draws. What it took:
+- The "loader crash" was a missing launch parameter: the game is started with a preselected
+  user (PopLaunchParameter kind 2, D-028). Without it the player-slot module (global
+  main+0x33e8510, its list at +120) stays empty, a singleton's initialise method (main+0x79ddc8)
+  returns early, and a module's start-up dereferences its null field.
+- Save data in a host directory (D-028); offline services aoc, prepo, friend extras, acc
+  IManagerForApplication, time 200, hid vibration, audio renderer extras; CTR_EL0.
+- Real preemption by host signal (D-026) and a lifter fix (D-027): spin-waits had compiled to
+  `b .` because the C compiler kept loaded values in registers across loop iterations. Both were
+  needed for the job workers (cores 1-5) to finish each frame.
+- Jump tables: unbounded hoisted tables, a reachable-target fallback, vtable tail calls
+  classified; unclassified BRs: main 8, sdk 0, subsdk0 13.
+- Host file cache race fixed (a slot could be closed under a concurrent reader).
+- liftcheck on the PS5 after these lifter changes: PASS (48,816 vectors).
+
+### Graphics: what drawing needs (established 2026-11-08)
+
+- The game's shaders are GPU machine code: `nvnProgramSetShaders` gets, per stage, a GPU code
+  address and a control section that the game has already turned into reflection data (bindings,
+  names). Code is 16 bytes per instruction after a 0x80-byte program header (an NVIDIA
+  Volta/Ampere-style layout; exact encoding to be established from the binaries).
+- One exception: sead's primitive renderer
+  (`romfs/Lib/sead/primitive_renderer/primitive_drawer_nvn2_shader.bin`) carries SPIR-V next to
+  its machine code. It is the reference pair for building and checking a decoder.
+- Diagnostics: `MKW_SHADER_PROBE=n` describes the first n programs' shader data;
+  `MKW_SHADER_DUMP=k MKW_SHADER_DUMP_DIR=dir` writes program k's control sections.
+
 ## Next three steps
 
-1. Find why the default-texture descriptions have no data (above) and continue the boot.
-2. PS5 platform layer (`platform/ps5`): reservation, direct memory, threads, files, klog; a title
-   linking the runtime with the lifted modules.
-3. Vulkan backend for the native NVN functions; shader translation from the game's NVN2 shader
-   binaries (`.bfsha`/BNSH) to SPIR-V offline.
+1. Run the rebuilt title on the PS5 and confirm the main loop and presents there.
+2. Graphics backend groundwork: record NVN command buffers (draws, state, bindings) instead of
+   ignoring them; present window textures to a real display (PS5 Vulkan via PS5_Vulkan; Mac
+   window); CPU clears/copies for a first visible frame.
+3. Shader translator: decode the Switch 2 GPU instruction set (verify against the sead SPIR-V
+   twin), translate to SPIR-V for Vulkan. This is the long pole for real frames.
