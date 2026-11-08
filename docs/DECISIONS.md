@@ -249,3 +249,18 @@ Mac; then Vulkan on the PS5 (and MoltenVK or a capture path on the Mac if useful
 
 DLSS has no PS5 equivalent: the native DLSS functions will run a substitute upscaler (to be
 decided with captures in Phase 3; recorded in EMULATION_LEDGER as a divergence when built).
+
+## D-025 (2026-11-08) Guest threads follow Horizon's per-core priority scheduling
+
+Guest threads run on host threads, but only one guest thread per guest core executes at a time:
+the highest-priority ready thread allowed on that core (`runtime/sched.c`). Threads give their core
+up whenever they block and take one back before continuing; a higher-priority ready thread takes
+the core at the running thread's next SVC (Horizon preempts at once; lifted code between SVCs is
+not interrupted). Affinity masks are honoured, with migration to any free core in the mask.
+
+Evidence that the game depends on it: almost all of its threads are created on core 0, the main
+thread is pinned to core 0, and a priority-48 loader thread on core 0 must not overtake the
+priority-44 main thread; with free host scheduling the loader ran ahead and crashed, with this
+scheduler the boot went from ~30 RomFS reads to ~1,300 before the next stop. Cost: parallelism is
+what the game's own affinity choices give (it moves its job workers across cores 2-4), which is
+also what the console gives it. `MKW_ONE_CORE=1` serialises everything on core 0 (diagnostics).

@@ -93,6 +93,7 @@ int main(int argc, char **argv) {
     gfx_install();  /* after the lifted tables: overrides replace their entries */
     hid_install();
     trace_install();
+    store_watch_init();
 
     /* Main thread, as the NPDM describes it: priority, core, stack size; plus its thread-local
      * region (TPIDRRO_EL0). */

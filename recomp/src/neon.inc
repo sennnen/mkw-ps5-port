@@ -658,7 +658,7 @@ bool ldst_simd_struct(uint32_t w) {
         if (L && !Q) for (unsigned k = 0; k < rpt * selem; k++) s += std::format("memset({} + 8, 0, 8); ", V((rt + k) % 32));
         s += std::format("unsigned off = 0; for (int r = 0; r < {}; r++) for (int e = 0; e < {}; e++) for (int s = 0; s < {}; s++) {{ int tt = ({} + r + s) & 31; ",
                          rpt, elems, selem, rt);
-        s += L ? std::format("memcpy(c->vreg[tt] + e * {0}, MEM(a + off), {0}); ", eb) : std::format("memcpy(MEM(a + off), c->vreg[tt] + e * {0}, {0}); ", eb);
+        s += L ? std::format("memcpy(c->vreg[tt] + e * {0}, MEM(a + off), {0}); ", eb) : std::format("WATCH_STORE(a + off, {0}, 0); memcpy(MEM(a + off), c->vreg[tt] + e * {0}, {0}); ", eb);
         s += std::format("off += {}; }} ", eb);
         if (post) s += std::format("{} = a + {}; ", base, rm == 31 ? hex(total) : X(rm));
         body_ = s + "}";
@@ -686,7 +686,7 @@ bool ldst_simd_struct(uint32_t w) {
             s += std::format("{{ uint8_t e[8], t[16] = {{0}}; memcpy(e, MEM(a + {}), {}); for (int i = 0; i < {}; i++) memcpy(t + i * {}, e, {}); vst(c, {}, t, {}); }} ",
                              k * eb, eb, (Q ? 16 : 8) / eb, eb, eb, (rt + k) % 32, Q ? 16 : 8);
         else if (L) s += std::format("memcpy({} + {}, MEM(a + {}), {}); ", reg, index * eb, k * eb, eb);
-        else s += std::format("memcpy(MEM(a + {}), {} + {}, {}); ", k * eb, reg, index * eb, eb);
+        else s += std::format("WATCH_STORE(a + {0}, {3}, 0); memcpy(MEM(a + {0}), {1} + {2}, {3}); ", k * eb, reg, index * eb, eb);
     }
     if (post) s += std::format("{} = a + {}; ", base, rm == 31 ? hex(selem * eb) : X(rm));
     body_ = s + "}";

@@ -155,6 +155,7 @@ void gfx_install(void);                                    /* graphics boundary 
 void nvn_install(void);                                    /* NVN (nvn.c) */
 void hid_install(void);                                    /* input (hid.c) */
 void trace_install(void);                                  /* diagnostic wrappers (trace.c) */
+void store_watch_init(void);                               /* MKW_STORE_WATCH (trace.c) */
 uint64_t guest_call_fn(CpuState *c, GuestFn f, int n, const uint64_t *args);
 uint64_t guest_call(CpuState *c, uint64_t fn, int n, const uint64_t *args);
 #define GCALL(c, fn, ...) guest_call((c), (fn), (int)(sizeof((uint64_t[]){__VA_ARGS__}) / 8), (uint64_t[]){__VA_ARGS__})

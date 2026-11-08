@@ -20,7 +20,11 @@
 static GuestThread *running[NCORES];
 static uint64_t ready_seq;
 
+#include <stdlib.h>
+static int one_core = -1;  /* MKW_ONE_CORE=1: every thread on core 0 (diagnostics: full serialisation) */
 static int allowed(const GuestThread *t, int core) {
+    if (one_core < 0) one_core = getenv("MKW_ONE_CORE") != 0;
+    if (one_core) return core == 0;
     uint64_t m = t->core_mask ? t->core_mask : (1ull << (t->core >= 0 ? t->core : 0));
     return (m >> core) & 1;
 }

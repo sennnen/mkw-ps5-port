@@ -49,8 +49,29 @@ static void show_string(const char *what, uint64_t p) {
            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15]);
 }
 
+/* MKW_TRACE_MATCH=+offset (relative to the reservation) or an address: log only calls where one
+ * of x0-x7 equals it. */
+static int trace_match(const CpuState *c) {
+    static uint64_t match = 1;
+    if (match == 1) {
+        const char *e = getenv("MKW_TRACE_MATCH");
+        match = !e ? 0 : *e == '+' ? strtoull(e + 1, 0, 0) + rt_layout.code : strtoull(e, 0, 0);
+    }
+    if (!match) return 1;
+    for (int i = 0; i < 8; i++) if (c->x[i] == match) return 1;
+    return 0;
+}
+
+extern uint64_t mkw_base_main;
 void rt_trace_enter(CpuState *c, uint64_t addr) {
+    if (!trace_match(c)) return;
     GuestThread *t = thread_current();
+    const char *peek = getenv("MKW_TRACE_PEEK");  /* main offset of a global pointer: log it and its +88 field */
+    if (peek) {
+        uint64_t g = mkw_base_main + strtoull(peek, 0, 0), v = *(uint64_t *)(uintptr_t)g;
+        rt_log("  peek main+%s = 0x%llx (reservation +0x%llx), [+88] = 0x%llx", peek, (unsigned long long)v,
+               (unsigned long long)(v - rt_layout.code), (unsigned long long)(v ? *(uint64_t *)(uintptr_t)(v + 88) : 0));
+    }
     rt_log("trace [0x%x]: %s x0 %llx x1 %llx x2 %llx x3 %llx (lr %s)", t ? t->handle : 0, module_symbolize(addr), (unsigned long long)c->x[0],
            (unsigned long long)c->x[1], (unsigned long long)c->x[2], (unsigned long long)c->x[3], ft_describe(c->x[30]));
     if (getenv("MKW_TRACE_CHAIN")) {  /* x20 -> [+24] -> [+16] -> dump (default-texture investigation) */
@@ -94,6 +115,29 @@ void rt_trace_enter(CpuState *c, uint64_t addr) {
 }
 
 void rt_trace_exit(CpuState *c, uint64_t addr) {
+    if (getenv("MKW_TRACE_MATCH")) return;  /* entries only when filtering */
     GuestThread *t = thread_current();
     rt_log("trace [0x%x]: %s returns x0 %llx", t ? t->handle : 0, module_symbolize(addr), (unsigned long long)c->x[0]);
+}
+
+/* Store watch (lifted code built with -DRT_STORE_WATCH): MKW_STORE_WATCH=+offset,len (relative to
+ * the reservation) or addr,len. The writer is named by its host symbol (lifted functions are named
+ * after their guest address). */
+#include <dlfcn.h>
+uint64_t rt_watch_lo = ~0ull, rt_watch_len;
+void store_watch_init(void) {
+    const char *e = getenv("MKW_STORE_WATCH");
+    if (!e) return;
+    char *end;
+    int rel = *e == '+';
+    rt_watch_lo = strtoull(e + rel, &end, 0) + (rel ? rt_layout.code : 0);
+    rt_watch_len = *end == ',' ? strtoull(end + 1, 0, 0) : 8;
+    rt_log("store watch: 0x%llx + 0x%llx", (unsigned long long)rt_watch_lo, (unsigned long long)rt_watch_len);
+}
+__attribute__((noinline)) void rt_watch_store(uint64_t a, unsigned n, uint64_t v) {
+    void *ra = __builtin_return_address(0);
+    Dl_info info;
+    const char *fn = dladdr(ra, &info) && info.dli_sname ? info.dli_sname : "?";
+    GuestThread *t = thread_current();
+    rt_log("store watch: %u bytes at 0x%llx = 0x%llx by %s (thread 0x%x)", n, (unsigned long long)a, (unsigned long long)v, fn, t ? t->handle : 0);
 }

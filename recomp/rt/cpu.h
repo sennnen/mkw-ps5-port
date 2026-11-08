@@ -73,10 +73,18 @@ static inline uint8_t  rd8(uint64_t a)  { return *MEM(a); }
 static inline uint16_t rd16(uint64_t a) { uint16_t v; memcpy(&v, MEM(a), 2); return v; }
 static inline uint32_t rd32(uint64_t a) { uint32_t v; memcpy(&v, MEM(a), 4); return v; }
 static inline uint64_t rd64(uint64_t a) { uint64_t v; memcpy(&v, MEM(a), 8); return v; }
-static inline void wr8(uint64_t a, uint8_t v)   { *MEM(a) = v; }
-static inline void wr16(uint64_t a, uint16_t v) { memcpy(MEM(a), &v, 2); }
-static inline void wr32(uint64_t a, uint32_t v) { memcpy(MEM(a), &v, 4); }
-static inline void wr64(uint64_t a, uint64_t v) { memcpy(MEM(a), &v, 8); }
+#ifdef RT_STORE_WATCH
+/* Diagnostics (Mac debug builds): report guest stores that touch [rt_watch_lo, rt_watch_lo + len). */
+extern uint64_t rt_watch_lo, rt_watch_len;
+void rt_watch_store(uint64_t a, unsigned n, uint64_t v);
+#define WATCH_STORE(a, n, v) do { if (__builtin_expect((a) < rt_watch_lo + rt_watch_len && (a) + (n) > rt_watch_lo, 0)) rt_watch_store((a), (n), (uint64_t)(v)); } while (0)
+#else
+#define WATCH_STORE(a, n, v) do { } while (0)
+#endif
+static inline void wr8(uint64_t a, uint8_t v)   { WATCH_STORE(a, 1, v); *MEM(a) = v; }
+static inline void wr16(uint64_t a, uint16_t v) { WATCH_STORE(a, 2, v); memcpy(MEM(a), &v, 2); }
+static inline void wr32(uint64_t a, uint32_t v) { WATCH_STORE(a, 4, v); memcpy(MEM(a), &v, 4); }
+static inline void wr64(uint64_t a, uint64_t v) { WATCH_STORE(a, 8, v); memcpy(MEM(a), &v, 8); }
 
 /* ---- flags ---- */
 static inline uint64_t add64_flags(Flags *c, uint64_t a, uint64_t b, unsigned cin) {
@@ -170,6 +178,7 @@ static inline uint64_t ld_excl(CpuState *c, uint64_t a, unsigned size, int acqui
     return v;
 }
 static inline uint32_t st_excl(CpuState *c, uint64_t a, unsigned size, uint64_t v, int release) {
+    WATCH_STORE(a, size, v);
     if (!c->excl_valid || c->excl_addr != a || c->excl_size != size) { c->excl_valid = 0; return 1; }
     c->excl_valid = 0;
     int mo = release ? __ATOMIC_SEQ_CST : __ATOMIC_RELAXED;
@@ -194,9 +203,9 @@ static inline uint##bits##_t at_add##bits(uint64_t a, uint##bits##_t v, int mo) 
 static inline uint##bits##_t at_clr##bits(uint64_t a, uint##bits##_t v, int mo) { return __atomic_fetch_and((uint##bits##_t *)MEM(a), (uint##bits##_t)~v, mo); } \
 static inline uint##bits##_t at_eor##bits(uint64_t a, uint##bits##_t v, int mo) { return __atomic_fetch_xor((uint##bits##_t *)MEM(a), v, mo); } \
 static inline uint##bits##_t at_set##bits(uint64_t a, uint##bits##_t v, int mo) { return __atomic_fetch_or((uint##bits##_t *)MEM(a), v, mo); } \
-static inline uint##bits##_t at_swp##bits(uint64_t a, uint##bits##_t v, int mo) { return __atomic_exchange_n((uint##bits##_t *)MEM(a), v, mo); } \
+static inline uint##bits##_t at_swp##bits(uint64_t a, uint##bits##_t v, int mo) { WATCH_STORE(a, bits / 8, v); return __atomic_exchange_n((uint##bits##_t *)MEM(a), v, mo); } \
 static inline uint##bits##_t at_cas##bits(uint64_t a, uint##bits##_t expect, uint##bits##_t v, int mo) { \
-    uint##bits##_t e = expect; __atomic_compare_exchange_n((uint##bits##_t *)MEM(a), &e, v, 0, mo, rt_fail_order(mo)); return e; } \
+    WATCH_STORE(a, bits / 8, v); uint##bits##_t e = expect; __atomic_compare_exchange_n((uint##bits##_t *)MEM(a), &e, v, 0, mo, rt_fail_order(mo)); return e; } \
 static inline uint##bits##_t at_smax##bits(uint64_t a, uint##bits##_t v, int mo) {                         \
     uint##bits##_t o = __atomic_load_n((uint##bits##_t *)MEM(a), __ATOMIC_RELAXED);                           \
     while (!__atomic_compare_exchange_n((uint##bits##_t *)MEM(a), &o, (int##bits##_t)o > (int##bits##_t)v ? o : v, 1, mo, __ATOMIC_RELAXED)) {} \
@@ -222,6 +231,7 @@ RT_ATOMIC_OPS(64)
 /* CASP: compare-and-swap of a register pair (16 bytes; 8 for the 32-bit form). The x86 build
  * needs CMPXCHG16B (-mcx16; present on the console, HARDWARE.md). Returns the old value. */
 static inline unsigned __int128 at_cas128(uint64_t a, unsigned __int128 expect, unsigned __int128 v, int mo) {
+    WATCH_STORE(a, 16, (uint64_t)v);
     unsigned __int128 e = expect;
     __atomic_compare_exchange_n((unsigned __int128 *)MEM(a), &e, v, 0, mo, rt_fail_order(mo));
     return e;

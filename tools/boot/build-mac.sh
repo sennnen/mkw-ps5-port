@@ -22,7 +22,7 @@ for m in rtld main subsdk0 sdk; do
             ${!trace_var:+--trace ${!trace_var}}
     fi
 done
-FLAGS="-O1 -std=c11 -ffp-contract=off -w -I $MKW_ROOT/recomp/rt"
+FLAGS="-O1 -std=c11 -ffp-contract=off -w -DRT_STORE_WATCH -I $MKW_ROOT/recomp/rt"
 export FLAGS W
 mkdir -p "$W/mac-obj"
 start=$(date +%s)
@@ -30,7 +30,7 @@ find "$W/lifted/rtld" "$W/lifted/main" "$W/lifted/subsdk0" "$W/lifted/sdk" -name
     xargs -0 -P 4 -I{} bash -c 'f="$1"; m=$(basename "$(dirname "$f")"); o="$W/mac-obj/$m-$(basename "$f" .c).o";
         if [ ! -f "$o" ] || [ "$f" -nt "$o" ]; then clang $FLAGS -c "$f" -o "$o" || echo "FAILED $f"; fi' _ {}
 echo "lifted code compiled in $(( $(date +%s) - start )) s"
-clang -O1 -g -std=c11 -ffp-contract=off -Wall -Wno-unused-function -I recomp/rt -I runtime \
+clang -O1 -g -std=c11 -ffp-contract=off -Wall -Wno-unused-function -DRT_STORE_WATCH -I recomp/rt -I runtime \
     runtime/*.c platform/host_posix.c tools/boot/boot.c "$W"/mac-obj/*.o -o "$W/boot-mac"
 echo "built $W/boot-mac"
 if [ $run = 1 ]; then "$W/boot-mac" "$EXEFS"; fi

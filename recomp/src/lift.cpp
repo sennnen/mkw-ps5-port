@@ -482,7 +482,7 @@ private:
     // SIMD&FP register access of `bytes` (1..16). Loads zero the rest of the register.
     static std::string fp_access(unsigned bytes, bool load, unsigned rt, const char *a) {
         if (load) return std::format("memset(c->vreg[{0}], 0, 16); memcpy(c->vreg[{0}], MEM({1}), {2});", rt, a, bytes);
-        return std::format("memcpy(MEM({}), c->vreg[{}], {});", a, rt, bytes);
+        return std::format("WATCH_STORE({0}, {2}, 0); memcpy(MEM({0}), c->vreg[{1}], {2});", a, rt, bytes);
     }
     // Decode (size, V, opc) of the single-register classes. Returns false if unallocated.
     // For integer: out kind/size; for SIMD&FP: out bytes. PRFM sets prefetch.
@@ -649,7 +649,7 @@ private:
                 body_ = set(rt, true, std::format("(uint64_t)__atomic_load_n(({} *)MEM({}), __ATOMIC_ACQUIRE)", ut(size), XSP(rn)));
             } else {
                 mnem_ = o0 ? "stlr" : "stllr";
-                body_ = std::format("__atomic_store_n(({} *)MEM({}), ({}){}, __ATOMIC_RELEASE);", ut(size), XSP(rn), ut(size), X(rt));
+                body_ = std::format("WATCH_STORE({1}, {4}, {3}); __atomic_store_n(({0} *)MEM({1}), ({2}){3}, __ATOMIC_RELEASE);", ut(size), XSP(rn), ut(size), X(rt), 1u << size);
             }
             return true;
         }
