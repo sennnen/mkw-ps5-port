@@ -618,7 +618,14 @@ void Tr::h_fp3() {
     }
     fp_round_bits(o == 0x020);
     if (!in->bit(80)) guess("bit 80 clear on an FP op");
-    if (o == 0x020 && F(84, 3) != 4) unsup("FMUL bits 84..86 (scale?) other than 4");
+    if (o == 0x020) {
+        unsigned sc = unsigned(F(84, 3));
+        if (sc != 4) {
+            if (sc == 0) { unsup("FMUL bits 84..86 = 0"); return; }
+            guess("FMUL scale 2^(bits 84..86 - 4)");
+            r = op(spv::OpFMul, tF(), {r, cf(float(1 << 3) / float(1 << (7 - sc)))});
+        }
+    }
     setRf(rd, r);
 }
 
@@ -1370,9 +1377,9 @@ void Tr::end_insn() {
 }
 
 uint32_t Tr::next_pc_value(size_t i) {
-    // The block index of the next leader after i (fallthrough).
+    // Instruction index of the next leader after i (fallthrough); case values are indices.
     for (size_t k = i + 1; k < prog.code.size(); k++)
-        if (block_of[k] >= 0) return uint32_t(block_of[k]);
+        if (block_of[k] >= 0) return uint32_t(k);
     return 0xffffffffu;
 }
 
@@ -1393,30 +1400,54 @@ void Tr::emit_one(size_t i) {
         return;
     }
     bool guarded = gp != PT;
-    if (o == 0x147) { // BRA
-        if (in->form() != 4) { unsup("BRA form"); end_insn(); return; }
-        int64_t off = int64_t(F(32, 48) << 16) >> 16;
+    if (o == 0x147 || o == 0x149 || o == 0x144 || o == 0x150) { // BRA, BRX, CALL, RET
+        const char *nm = o == 0x147 ? "BRA" : o == 0x149 ? "BRX" : o == 0x144 ? "CALL" : "RET";
+        if (in->form() != 4) { unsup(std::string(nm) + " form"); end_insn(); return; }
+        int64_t off = int64_t(F(32, 50) << 14) >> 14; // signed byte offset from the next instruction
         unsigned pp = unsigned(F(87, 3));
         bool ppn = Bt(90);
-        if (pp != PT || ppn) { unsup("BRA with a predicate operand"); end_insn(); return; }
-        if (Bt(32)) guess("BRA bit 32 (.U?)");
-        int64_t target = int64_t(i) + 1 + off / 16;
-        if (off % 16 || target < 0 || target >= int64_t(prog.code.size()) || block_of[size_t(target)] < 0) {
-            unsup("branch target outside the program");
-            end_insn();
-            return;
+        bool uni = o == 0x147 && Bt(32);
+        if ((pp != PT || ppn) && !uni) {
+            // In every sample this field equals the guard predicate + 2 and names no predicate the
+            // program sets: a hint, not a condition (SHADER_ISA.md).
+            if (o != 0x147) { unsup(std::string(nm) + " with a predicate operand"); end_insn(); return; }
+            guess("BRA bits 87..90 treated as a hint");
+            pp = PT;
+            ppn = false;
         }
-        guess("BRA");
-        if (dispatch && !term) {
-            uint32_t tv = uint32_t(block_of[size_t(target)]);
-            if (guarded) {
-                uint32_t nv = next_pc_value(i);
-                b.op_void(spv::OpStore, {pc_var, sel(tU(), P(gp, gn), cu(tv), cu(nv))});
-                b.op_void(spv::OpBranch, {l_swmerge});
-                term = true;
-            } else {
-                jump_to(tv);
+        if (off % 16) { unsup("misaligned branch offset"); end_insn(); return; }
+        guess(nm);
+        uint32_t cond = 0;
+        if (guarded) cond = P(gp, gn);
+        if (uni) {
+            uint32_t up = P(pp, ppn, true);
+            cond = cond ? op(spv::OpLogicalAnd, tB(), {cond, up}) : up;
+        }
+        uint32_t target = 0; // instruction index (SPIR-V value)
+        if (o == 0x147 || o == 0x144) {
+            int64_t t = int64_t(i) + 1 + off / 16;
+            if (t < 0 || t >= int64_t(prog.code.size()) || block_of[size_t(t)] < 0) {
+                unsup("branch target outside the program");
+                end_insn();
+                return;
             }
+            target = cu(uint32_t(t));
+            if (o == 0x144) F(86, 1); // CALL: .NOINC-style flag (return address set by the code)
+        } else {
+            // BRX / RET: target byte = next + offset + Ra, relative to the code start
+            // (SHADER_ISA.md: next + offset is 0 in every sample, Ra holds a code offset).
+            unsigned ra = unsigned(F(24, 8));
+            if (o == 0x150) { F(86, 1); }
+            int64_t base = (int64_t(i) + 1) * 16 + off;
+            uint32_t byte = op(spv::OpIAdd, tU(), {R(ra), cu(uint32_t(base))});
+            target = op(spv::OpShiftRightLogical, tU(), {byte, cu(4)});
+        }
+        if (dispatch && !term) {
+            uint32_t v = target;
+            if (cond) v = sel(tU(), cond, target, cu(next_pc_value(i)));
+            b.op_void(spv::OpStore, {pc_var, v});
+            b.op_void(spv::OpBranch, {l_swmerge});
+            term = true;
         }
         end_insn();
         return;
@@ -1462,15 +1493,22 @@ void Tr::analyse_cfg() {
     leader[0] = true;
     for (size_t i = 0; i + 1 < n; i++) {
         const Insn &x = prog.code[i];
-        if (x.op() == 0x147) {
+        unsigned o = x.op();
+        bool always = x.pred() == PT && !x.pred_neg();
+        if (o == 0x147 || o == 0x144) { // BRA, CALL: static target
             dispatch = true;
-            int64_t off = int64_t(x.bits(32, 48) << 16) >> 16;
+            int64_t off = int64_t(x.bits(32, 50) << 14) >> 14;
             int64_t t = int64_t(i) + 1 + off / 16;
             if (off % 16 == 0 && t >= 0 && t < int64_t(n)) leader[size_t(t)] = true;
             leader[i + 1] = true;
         }
-        unsigned o = x.op();
-        if (o == 0x149 || o == 0x144 || o == 0x150 || o == 0x14a) dispatch = true; // BRX/CALL/RET/JMP
+        if (o == 0x149 || o == 0x150) { // BRX, RET: dynamic target
+            dispatch = true;
+            leader[i + 1] = true;
+        }
+        // Code after an unconditional transfer can only be reached by a jump: a leader. This
+        // also gives the targets of jump tables (switch cases) and return points.
+        if (always && (o == 0x147 || o == 0x149 || o == 0x150 || o == 0x14d || o == 0x15b)) leader[i + 1] = true;
     }
     block_of.assign(n, -1);
     int nb = 0;
@@ -1516,7 +1554,7 @@ void Tr::emit_code() {
         if (block_of[i] >= 0) blocks.push_back({b.id(), i});
     std::vector<uint32_t> sw = {pcv, l_default};
     for (size_t k = 0; k < blocks.size(); k++) {
-        sw.push_back(uint32_t(k));
+        sw.push_back(uint32_t(blocks[k].second));
         sw.push_back(blocks[k].first);
     }
     b.op_void(spv::OpSelectionMerge, {l_swmerge, 0});
@@ -1526,7 +1564,7 @@ void Tr::emit_code() {
         term = false;
         size_t end = k + 1 < blocks.size() ? blocks[k + 1].second : n - 1;
         for (size_t i = blocks[k].second; i < end; i++) emit_one(i);
-        if (!term) jump_to(k + 1 < blocks.size() ? uint32_t(k + 1) : 0xffffffffu);
+        if (!term) jump_to(k + 1 < blocks.size() ? uint32_t(blocks[k + 1].second) : 0xffffffffu);
     }
     // Default: a pc that names no block (falls off the end): leave the loop.
     b.label(l_default);
