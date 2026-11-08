@@ -180,6 +180,19 @@ event, a service answer) does not complete as on the console. Next: find what se
 (the stores into objects of that class) and what it waits for; the pump main+0x24a900 is called
 with x1 = 0x4c4b4 and returns 0 each time.
 
+### PS5 (2026-11-08, latest)
+
+- liftcheck on the console after this session's lifter changes: PASS (48,816 vectors).
+- `platform/ps5/host_ps5.c`, `titles/mkw` (PPSA99203) and `tools/ps5/build-mkw.sh`: the port
+  builds as a title (302 MB eboot; lifted objects 369 MB, cached in `$MKW_WORK_DIR/base/ps5-obj`).
+  Not run yet.
+- Game files on the console: exefs uploaded to `/data/mkw/base/exefs` (FTP, ~14 MB/s). The RomFS
+  goes as one image (`build/tools/romfstest --image <romfs> | curl -T - .../romfs.img`, no local
+  copy: the Mac has under 4 GB free). The first attempt stopped after ~10 minutes (curl error 55)
+  and the console then dropped off the network entirely (no ping): crash or rest mode, unknown.
+  /data had 566 GiB free. Next attempt: check rest-mode settings, and upload in pieces (e.g.
+  1 GiB parts appended, or resumable with `curl -C -`) so one failure does not lose the transfer.
+
 ## Next three steps
 
 1. Find why the default-texture descriptions have no data (above) and continue the boot.
