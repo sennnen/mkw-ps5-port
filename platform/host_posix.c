@@ -105,7 +105,8 @@ void host_watch_arm(void) {
     const char *e = getenv("MKW_WATCH");
     if (!e || watch_page) return;
     char *end;
-    watch_addr = strtoull(e, &end, 0);
+    int relative = *e == '+';  /* "+offset": relative to the guest reservation base */
+    watch_addr = strtoull(e + relative, &end, 0) + (relative ? rt_layout.code : 0);
     watch_len = *end == ',' ? strtoull(end + 1, 0, 0) : 8;
     watch_page = watch_addr & ~(uint64_t)(sysconf(_SC_PAGESIZE) - 1);
     watch_protect(1);

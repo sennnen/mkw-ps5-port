@@ -148,21 +148,22 @@ by the SDK's own code, the rest by native slots), and the first NVN call that ne
 
 ### Game threads running (2026-11-08, latest)
 
-The boot now runs the game's own start-up across ~35 guest threads: graphics set-up on the null
-NVN backend (`runtime/nvn.c`), native hid, 25 file opens from RomFS (system config, heap
-definitions, GymlArchive, agl/gsys resources, uber-shader archives), ~1,500 lines of NVN set-up.
-Fixed on the way: a self-deadlock in svcArbitrateLock, an unlocked guest memory map, NVN pool
-fields not where the SDK keeps them.
+The boot now runs well into the game's start-up: in 10 s it makes ~1,800 IPC requests and ~1,300
+RomFS reads (~170 MB) across ~45 guest threads, on the null NVN backend. Done since the last
+entry: per-core priority scheduling (`sched.c`; the game depends on it), default-texture storage
+sizes (device fields the SDK's layout code reads), accounts/network/friends (offline), the audio
+renderer service with a null update in the SDK's expected layout, hwopus sizes, transfer memory,
+a jump-table resolver fix, the memory-map lock, and diagnostics (lifter `--trace`, watchpoints,
+native call counts, deterministic reservation when the host allows it).
 
-**Where it stops (no crash, no fatal):** a loader thread (0x40009) waits forever for the game's
-resource cache entry for the default texture named "" (entries 27-31 of the 32 default-texture
-names at main+0x32a6310 are empty strings in the binary). Every default texture is created as a
-placeholder without data because each type's description object (built by the code at
-main+0x7cca90) has a null data pointer at +0 and a null pointer at [+24]+16; the second "" lookup
-then waits for the placeholder to become ready. On the console those pointers are set, presumably
-from the `agl`/`gsys` resource archives loaded just before. Next: find who fills them (candidate:
-main+0x7cdf44 and the archive loading it does). Tools for this: `MKW_LIFT_TRACE_main=<offsets>`
-with `build-mac.sh --relift` (entry/exit logs), `MKW_TRACE_FS=1`, the watchdog (`MKW_SECONDS`).
+**Where it stops:** a crash on the loader thread (0x40009): code at main+0xa1ab0c reads the game
+singleton (global main+0x33d2548, created by main+0x77adc0, 0xd908 bytes) field +0x830, which is
+still null, and dereferences it (main+0xcc2bc4 reads +0x28). The singleton's initialiser
+(main+0x782954) zeroes +0x830; a write watch (`MKW_WATCH=+0x1347af1b8,8`, relative to the
+reservation) shows nothing writes it before the crash. A similar class at main+0xb95e14 sets its
+own +0x830 to a sub-object; for the singleton, whatever should do this has not run - some earlier
+answer from the runtime probably differs from the console. Next: find the code that sets it (the
+96 `str x, [x, #2096]` sites in main; trace the ones reached).
 
 ## Next three steps
 
