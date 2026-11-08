@@ -141,3 +141,15 @@ long host_read_at(const char *path, uint64_t off, void *buf, size_t n) {
 
 /* No controller on the Mac yet: nothing pressed. */
 void host_input(HostInput *out) { memset(out, 0, sizeof *out); }
+
+/* Recursive lock for the guest memory map (runtime/memory.c). */
+static pthread_mutex_t map_lock;
+static pthread_once_t map_once = PTHREAD_ONCE_INIT;
+static void map_lock_init(void) {
+    pthread_mutexattr_t a;
+    pthread_mutexattr_init(&a);
+    pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&map_lock, &a);
+}
+void host_map_lock(void) { pthread_once(&map_once, map_lock_init); pthread_mutex_lock(&map_lock); }
+void host_map_unlock(void) { pthread_mutex_unlock(&map_lock); }

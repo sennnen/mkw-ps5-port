@@ -81,11 +81,16 @@ static void device_single_handle(CpuState *c) { ret(c, c->x[1] & 0xfffff); }
 static void device_sampler_handle(CpuState *c) { ret(c, (c->x[1] & 0xfff) << 20); }
 
 /* ---- memory pools ----
- * State lives in the pool object itself (every nvnMemoryPool function is native): 0 tag,
- * 8 CPU storage, 16 size, 24 flags, 32 GPU address. GPU addresses come from a counter (null
- * backend); pools are also listed host-side for GPU -> CPU address translation. */
+ * State is kept where the SDK's own driver keeps it, because game code reads some NVN struct
+ * fields inline instead of calling the accessors (seen: default textures). Layout from the SDK's
+ * accessors: +16 u32 flags (low 22 bits; bit 0 set = no CPU mapping, Map returns NULL), +24 GPU
+ * address (GetBufferAddress), +48 CPU pointer (Map), +56 size (GetSize). The runtime's own tag
+ * sits at +0, which no accessor reads. GPU addresses come from a counter (null backend); pools are
+ * also listed host-side for GPU -> CPU translation. */
 #define POOL_TAG 0x4c4f4f504c4c554eull  /* "NULLPOOL" */
-typedef struct { uint64_t tag, storage, size, flags, gpu; } Pool;
+typedef struct { uint64_t tag, unused8; uint32_t flags, pad20; uint64_t gpu, unused32, unused40, storage, size; } Pool;
+_Static_assert(__builtin_offsetof(Pool, flags) == 16 && __builtin_offsetof(Pool, gpu) == 24 &&
+               __builtin_offsetof(Pool, storage) == 48 && __builtin_offsetof(Pool, size) == 56, "SDK pool layout");
 static uint64_t next_gpu = 0x100000000ull;
 static struct { uint64_t gpu, size, storage; } pools[4096];
 static int npools;
@@ -93,21 +98,23 @@ static int npools;
 static void pool_initialize(CpuState *c) {  /* (pool, builder) -> bool */
     uint64_t b = c->x[1];
     Pool *p = gptr(c->x[0]);
+    memset(p, 0, sizeof *p);
     p->tag = POOL_TAG;
     p->storage = SDK(c, "nvnMemoryPoolBuilderGetMemory", b);
     p->size = SDK(c, "nvnMemoryPoolBuilderGetSize", b);
-    p->flags = (uint32_t)SDK(c, "nvnMemoryPoolBuilderGetFlags", b);
+    p->flags = (uint32_t)SDK(c, "nvnMemoryPoolBuilderGetFlags", b) & 0x3fffff;
     host_sync_lock();
     p->gpu = next_gpu;
     next_gpu += (p->size + 0xffff) & ~0xffffull;
     if (npools < 4096) { pools[npools].gpu = p->gpu; pools[npools].size = p->size; pools[npools++].storage = p->storage; }
     host_sync_unlock();
-    rt_log("nvn: memory pool 0x%llx bytes at 0x%llx, flags 0x%llx -> gpu 0x%llx", (unsigned long long)p->size,
-           (unsigned long long)p->storage, (unsigned long long)p->flags, (unsigned long long)p->gpu);
+    rt_log("nvn: memory pool 0x%llx bytes at 0x%llx, flags 0x%x -> gpu 0x%llx", (unsigned long long)p->size,
+           (unsigned long long)p->storage, p->flags, (unsigned long long)p->gpu);
     ret(c, 1);
 }
-/* A pool the game never initialised reads as zeros, as the SDK's own getters would (they just
- * load fields: GetBufferAddress = [pool+24], Map = [pool+48]); logged the first few times. */
+
+/* A pool the game never initialised reads as zeros, as the SDK's own getters would; logged the
+ * first few times. */
 static const Pool zero_pool;
 static const Pool *pool(CpuState *c) {
     const Pool *p = gptr(c->x[0]);
@@ -118,7 +125,7 @@ static const Pool *pool(CpuState *c) {
     }
     return p;
 }
-static void pool_map(CpuState *c) { ret(c, pool(c)->storage); }
+static void pool_map(CpuState *c) { const Pool *p = pool(c); ret(c, p->flags & 1 ? 0 : p->storage); }
 static void pool_buffer_address(CpuState *c) { ret(c, pool(c)->gpu); }
 static void pool_size(CpuState *c) { ret(c, pool(c)->size); }
 static void pool_flags(CpuState *c) { ret(c, pool(c)->flags); }

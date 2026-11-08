@@ -269,6 +269,7 @@ int lift_module(const ModuleConfig &cfg) {
             spec.jump_tables = &jts;
             spec.compact = cfg.compact;
             spec.abi_sync = true;
+            spec.trace = cfg.trace.count(fn.begin) != 0;
             if (fn.stub) body += std::format("/* PLT stub: {} */\n", stub_sym[fn.begin]);
             body += lift_function(spec, total);
             defined.insert(fn.name);

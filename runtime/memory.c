@@ -64,29 +64,36 @@ void mem_init(uint64_t base, uint64_t size) {
     regions[1] = (MemRegion){SPACE_END, 0 - SPACE_END, MS_INACCESSIBLE, 0, MP_NONE};
 }
 
+/* The map is shared by all guest threads: every entry point holds the (recursive) map lock. */
 void mem_set(uint64_t base, uint64_t size, uint32_t state, uint32_t perm) {
     if (!size) return;
+    host_map_lock();
     set_range(base, size, state, perm);
+    host_map_unlock();
 }
 
 uint64_t mem_alloc(uint64_t size, uint64_t align, uint32_t state, uint32_t perm) {
     if (align < 0x4000) align = 0x4000;  /* host page */
+    host_map_lock();
     uint64_t a = (pool_next + align - 1) & ~(align - 1);
     size = (size + 0x3fff) & ~0x3fffull;
     if (a + size > pool_base + pool_size) rt_fatal("guest memory exhausted: %llu bytes wanted", (unsigned long long)size);
     if (host_commit((void *)(uintptr_t)a, size) != 0) rt_fatal("host commit of %llu bytes failed", (unsigned long long)size);
     pool_next = a + size;
     mem_set(a, size, state, perm);
+    host_map_unlock();
     return a;
 }
 
 void mem_query(uint64_t addr, MemRegion *out) {
+    host_map_lock();
     for (int i = 0; i < nregions; i++)
-        if (addr >= regions[i].base && (u128)addr < rend(&regions[i])) { *out = regions[i]; return; }
+        if (addr >= regions[i].base && (u128)addr < rend(&regions[i])) { *out = regions[i]; host_map_unlock(); return; }
     rt_fatal("memory map: no region holds 0x%llx", (unsigned long long)addr);
 }
 
 uint64_t mem_heap_set(uint64_t size) {
+    host_map_lock();
     if (size > rt_layout.heap_size) rt_fatal("heap of %llu MiB requested; region is %llu MiB",
                                              (unsigned long long)(size >> 20), (unsigned long long)(rt_layout.heap_size >> 20));
     if (size > heap_size_now) {
@@ -97,11 +104,13 @@ uint64_t mem_heap_set(uint64_t size) {
         mem_set(rt_layout.heap + size, heap_size_now - size, MS_FREE, MP_NONE);  /* host pages kept */
     }
     heap_size_now = size;
+    host_map_unlock();
     return rt_layout.heap;
 }
 
 int mem_set_perm(uint64_t base, uint64_t size, uint32_t perm) {
     /* Keep each covered region's state; only the permission changes. */
+    host_map_lock();
     u128 a = base, end = (u128)base + size;
     while (a < end) {
         MemRegion r;
@@ -110,6 +119,7 @@ int mem_set_perm(uint64_t base, uint64_t size, uint32_t perm) {
         set_range((uint64_t)a, (uint64_t)(stop - a), r.state, perm);
         a = stop;
     }
+    host_map_unlock();
     return 0;
 }
 

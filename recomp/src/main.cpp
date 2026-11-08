@@ -67,6 +67,13 @@ int main(int argc, char **argv) {
             else if (k == "--stubs") cfg.stubs = v;
             else if (k == "--out") cfg.out = v;
             else if (k == "--per-file") cfg.per_file = std::stoul(v);
+            else if (k == "--trace") {  // comma-separated hex offsets of functions to trace on entry
+                for (size_t a = 0; a < v.size();) {
+                    size_t b = v.find(',', a);
+                    cfg.trace.insert(std::stoull(v.substr(a, b - a), nullptr, 16));
+                    a = b == std::string::npos ? v.size() : b + 1;
+                }
+            }
             else { std::fprintf(stderr, "unknown option %s\n", k.c_str()); return 2; }
         }
         if (cfg.name.empty() || cfg.image.empty() || cfg.funcs.empty() || cfg.out.empty()) {

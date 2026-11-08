@@ -17,7 +17,9 @@ for m in rtld main subsdk0 sdk; do
     [ -f "$W/$m.stubs" ] || python3 -I tools/loader/importuse.py "$EXEFS" "$m" --stubs "$W/$m.stubs" >/dev/null
     if [ $relift = 1 ] || [ ! -f "$W/lifted/$m/${m}_functable.c" ]; then
         mkdir -p "$W/lifted/$m"
-        build/mkw-lift module --name "$m" --image "$W/$m.img" --funcs "$W/$m.funcs" --stubs "$W/$m.stubs" --out "$W/lifted/$m"
+        trace_var="MKW_LIFT_TRACE_$m"
+        build/mkw-lift module --name "$m" --image "$W/$m.img" --funcs "$W/$m.funcs" --stubs "$W/$m.stubs" --out "$W/lifted/$m" \
+            ${!trace_var:+--trace ${!trace_var}}
     fi
 done
 FLAGS="-O1 -std=c11 -ffp-contract=off -w -I $MKW_ROOT/recomp/rt"

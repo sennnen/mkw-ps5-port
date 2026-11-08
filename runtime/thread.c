@@ -150,10 +150,15 @@ void thread_dump_all(void) {
         rt_log("thread 0x%x prio %d: %s%s at 0x%llx, entry %s", t->handle, t->priority, t->exited ? "exited " : "",
                kinds[t->wait_kind & 3], (unsigned long long)(t->wait_kind == 2 ? t->wait_key : t->wait_addr), module_symbolize(t->entry));
         if (!t->exited && t->c) rt_backtrace(t->c);
+        if (t->wait_kind == 3) {  /* address wait: the word and its neighbourhood */
+            const int32_t *w = (const int32_t *)(uintptr_t)(t->wait_addr & ~0xfull);
+            rt_log("  words at 0x%llx: %d %d %d %d %d %d %d %d", (unsigned long long)(t->wait_addr & ~0xfull), w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+        }
         if (!t->exited && t->c && getenv("MKW_DUMP_X23")) {
             uint64_t v = t->c->x[23];
             MemRegion mr;
             mem_query(v, &mr);
+            rt_log("  x23=0x%llx (region state 0x%x perm %u)", (unsigned long long)v, mr.state, mr.perm);
             if ((mr.perm & MP_R) && mr.state != MS_FREE) {
                 const uint32_t *w = (const uint32_t *)(uintptr_t)v;
                 rt_log("  x23=0x%llx: %08x %08x %08x %08x %08x %08x %08x %08x", (unsigned long long)v, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);

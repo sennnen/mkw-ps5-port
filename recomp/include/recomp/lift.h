@@ -33,6 +33,8 @@ struct FunctionSpec {
     // Sync registers at calls, returns and tail calls by the AArch64 calling convention (D-021).
     // Off (strict): every exit stores every written register, as the snippet tests require.
     bool abi_sync = false;
+    // Call rt_trace_enter(c, address) on entry (diagnostics; mkw-lift module --trace).
+    bool trace = false;
 };
 
 // Emit one C function. Unsupported instructions become rt_unimplemented() calls (fail loudly

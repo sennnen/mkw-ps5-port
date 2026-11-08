@@ -29,6 +29,8 @@ int host_list_dir(const char *path, void (*cb)(void *ctx, const char *name, int 
 long host_read_at(const char *path, uint64_t off, void *buf, size_t n);  /* bytes read, -1 on error */
 typedef struct HostInput { uint64_t buttons; int32_t sticks[4]; } HostInput;  /* Switch button bits, sticks -32767..32767 */
 void host_input(HostInput *out);                 /* current controller state (zero if none) */
+void host_map_lock(void);                        /* recursive; guards the guest memory map */
+void host_map_unlock(void);
 void host_install_crash_handler(void);           /* per host thread (alternate signal stack) */
 void rt_crash(int sig, uint64_t fault_addr);     /* called by the host's crash handler */        /* with the sync lock held; ~0 = no deadline; 1 on timeout */
 

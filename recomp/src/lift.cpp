@@ -78,7 +78,8 @@ public:
             }
         }
         out_ += "@SO@\n";
-        return std::format("void {}(CpuState *c) {{\n", spec_.name) + cache_registers(out_, spec_.abi_sync) + "}\n";
+        std::string enter = spec_.trace ? std::format("    rt_trace_enter(c, RT_PC(0x{:x}ull));\n", spec_.begin - spec_.image_base) : "";
+        return std::format("void {}(CpuState *c) {{\n", spec_.name) + enter + cache_registers(out_, spec_.abi_sync) + "}\n";
     }
 
 private:
@@ -380,7 +381,8 @@ private:
             if (!pac && op4 != 0) return false;
             unsigned r = pac ? 30 : rn;
             mnem_ = pac ? "retaa/retab" : "ret";
-            body_ = std::format("@RO@ c->pc = {}; return;", X(r));
+            body_ = spec_.trace ? std::format("@RO@ rt_trace_exit(c, RT_PC(0x{:x}ull)); c->pc = {}; return;", spec_.begin - spec_.image_base, X(r))
+                                : std::format("@RO@ c->pc = {}; return;", X(r));
             return true;
         }
         if (base == 0b0000 || base == 0b0001) {
