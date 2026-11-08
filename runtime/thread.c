@@ -1,3 +1,4 @@
+#include <stdio.h>
 /* Guest threads: each one is a host thread running lifted code on its own CpuState. Handles come
  * from kobj.c (waiting on a thread handle waits for its exit). 0xFFFF8000 is Horizon's pseudo-handle
  * for the current thread.
@@ -34,6 +35,7 @@ GuestThread *thread_new(int priority, int core, CpuState *c) {
     t->core_mask = 1ull << core;
     t->c = c;
     t->run_core = -1;
+    t->cv = host_cond_new();
     t->exit_event = kevent_new("thread exit");
     t->handle = kobj_thread_handle(t);
     return t;
@@ -84,7 +86,7 @@ static _Noreturn void thread_finish(GuestThread *t) {
     sched_release_locked(t);
     t->exited = 1;
     host_sync_unlock();
-    rt_log("thread 0x%x exits", t->handle);
+    rt_vlog("thread 0x%x exits", t->handle);
     kevent_signal(t->exit_event);
     pthread_exit(0);
 }
@@ -94,6 +96,7 @@ static void *thread_main(void *p) {
     CpuState *c = t->c;
     thread_set_current(t);
     host_install_crash_handler();
+    host_thread_started();
     sched_acquire(t);
     rt_thread_enter(c);
     GuestFn f = ft_lookup(t->entry);
@@ -117,7 +120,7 @@ int thread_svc(CpuState *c, uint32_t n) {
         nc->sp = t->stack_top;
         nc->tpidrro_el0 = t->tlr;
         nc->fpcr = c->fpcr;
-        rt_log("svcCreateThread(entry %s, prio %d, core %d) = 0x%x", module_symbolize(t->entry), t->priority, t->core, t->handle);
+        rt_vlog("svcCreateThread(entry %s, prio %d, core %d) = 0x%x", module_symbolize(t->entry), t->priority, t->core, t->handle);
         c->x[0] = R_SUCCESS;
         c->x[1] = t->handle;
         return 1;
@@ -151,8 +154,48 @@ int thread_svc(CpuState *c, uint32_t n) {
 
 /* Every thread's state, for the boot's watchdog: what it waits on and its guest call stack. Blocked
  * threads are inside an SVC, where their registers are fully synced, so the stacks are exact. */
-void thread_dump_all(void) {
+void thread_dump(int summary_only) {
     static const char *const kinds[] = {"running", "mutex", "condvar", "address"};
+    /* A consistent snapshot: first one line per live thread taken under the sync lock, then the
+     * detailed (unlocked) dump. */
+    host_sync_lock();
+    char line[8192];
+    int n = 0;
+    for (int i = 0; i < nthreads && n < (int)sizeof line - 64; i++) {
+        GuestThread *t = &threads[i];
+        if (!t->started || t->exited) continue;
+        n += snprintf(line + n, sizeof line - (size_t)n, " %x:%s%s%d", t->handle,
+                      t->run_core >= 0 ? "C" : t->sched_ready ? "R" : "W", t->wait_kind ? kinds[t->wait_kind & 3] : "",
+                      t->run_core >= 0 ? t->run_core : t->priority);
+        if (t->wait_kind == 1 && t->wait_addr)  /* mutex: the lock word holds the owner's handle (bit 30: waiters) */
+            n += snprintf(line + n, sizeof line - (size_t)n, "(owner %x)", *(const uint32_t *)(uintptr_t)t->wait_addr & ~0x40000000u);
+    }
+    char cores[256];
+    sched_cores_text(cores, sizeof cores);
+    host_sync_unlock();
+    rt_log("cores:%s", cores);
+    /* Core time since the last snapshot, for threads that held a core over 1 s of it. */
+    {
+        static uint64_t last[1024];
+        char busy[512];
+        int b = 0;
+        for (int i = 0; i < nthreads && i < 1024 && b < (int)sizeof busy - 32; i++) {
+            GuestThread *t = &threads[i];
+            uint64_t ns = t->core_ns + (t->run_core >= 0 ? host_ticks_ns() - t->core_since : 0);
+            if (ns - last[i] > 1000000000ull) b += snprintf(busy + b, sizeof busy - (size_t)b, " %x:%llums", t->handle, (unsigned long long)((ns - last[i]) / 1000000));
+            last[i] = ns;
+        }
+        rt_log("core time (threads over 1 s since last):%s", busy);
+    }
+    /* In lines of at most ~200 characters (the console log cuts longer lines). */
+    for (int at = 0, part = 0; at < n; part++) {
+        int end = at + 200 < n ? at + 200 : n;
+        while (end < n && line[end] != ' ') end--;
+        if (end <= at) end = n;
+        rt_log("threads%s:%.*s", part ? " (cont.)" : " (C core / R ready / W waiting; core or priority)", end - at, line + at);
+        at = end;
+    }
+    if (summary_only) return;
     for (int i = 0; i < nthreads; i++) {
         GuestThread *t = &threads[i];
         if (!t->started) continue;
@@ -195,4 +238,12 @@ void thread_dump_all(void) {
             }
         }
     }
+}
+
+void thread_dump_all(void) { thread_dump(0); }
+
+void thread_wake(GuestThread *t) { if (t && t->cv) host_cond_signal(t->cv); }
+void thread_wake_event_waiters(void) {
+    for (int i = 0; i < nthreads; i++)
+        if (threads[i].event_wait) host_cond_signal(threads[i].cv);
 }

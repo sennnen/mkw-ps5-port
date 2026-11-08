@@ -81,7 +81,7 @@ static void svc_get_info(CpuState *c) {
         rt_fatal("svcGetInfo type %u (handle 0x%llx, subtype %llu): not implemented; caller %s", type,
                  (unsigned long long)c->x[2], (unsigned long long)sub, ft_describe(c->x[30]));
     }
-    rt_log("svcGetInfo(%u, sub %llu) = 0x%llx", type, (unsigned long long)sub, (unsigned long long)v);
+    rt_vlog("svcGetInfo(%u, sub %llu) = 0x%llx", type, (unsigned long long)sub, (unsigned long long)v);
     c->x[0] = R_SUCCESS;
     c->x[1] = v;
 }
@@ -114,8 +114,13 @@ void rt_svc(CpuState *c, uint32_t imm) {
     GuestThread *t = thread_current();
     if (t) t->in_runtime++;  /* never preempted asynchronously inside the kernel (sched.c) */
     if (trace < 0 || !t || (trace && t->handle != (uint32_t)trace)) {
+        uint64_t lr = c->x[30];
         svc_dispatch(c, imm);
-        if (t) t->in_runtime--;
+        if (t) {
+            uint32_t *h = t->hist[t->nhist++ & 7];
+            h[0] = imm; h[1] = (uint32_t)c->x[0]; h[2] = (uint32_t)lr;
+            t->in_runtime--;
+        }
         return;
     }
     uint64_t a0 = c->x[0], a1 = c->x[1], a2 = c->x[2], a3 = c->x[3], lr = c->x[30];
@@ -167,7 +172,7 @@ static void svc_dispatch(CpuState *c, uint32_t imm) {
             }
             mem_set(addr, size, MS_FREE, MP_NONE);
         }
-        rt_log("svc%sPhysicalMemory(0x%llx, 0x%llx)", imm == 0x2c ? "Map" : "Unmap", (unsigned long long)addr, (unsigned long long)size);
+        rt_vlog("svc%sPhysicalMemory(0x%llx, 0x%llx)", imm == 0x2c ? "Map" : "Unmap", (unsigned long long)addr, (unsigned long long)size);
         c->x[0] = R_SUCCESS;
         return;
     }
@@ -231,7 +236,7 @@ static void svc_dispatch(CpuState *c, uint32_t imm) {
         int core = (int)(int32_t)c->x[1];
         if (core >= 0) t->core = core;  /* -1: keep, -2/-3: process default (keep) */
         if (c->x[2]) t->core_mask = c->x[2];
-        rt_log("svcSetThreadCoreMask(thread 0x%x, ideal %d, mask 0x%llx)", t->handle, core, (unsigned long long)c->x[2]);
+        rt_vlog("svcSetThreadCoreMask(thread 0x%x, ideal %d, mask 0x%llx)", t->handle, core, (unsigned long long)c->x[2]);
         c->x[0] = R_SUCCESS;
         return;
     }

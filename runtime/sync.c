@@ -50,6 +50,11 @@ static int block(GuestThread *t, int64_t timeout_ns) {
     sched_release_locked(t);
     int r = block_inner(t, timeout_ns);
     sched_acquire_locked(t);
+    /* Taking a core back can wait, with the sync lock released: a timed-out thread may be woken
+     * meanwhile (a condition variable signalled and its mutex handed over). Then it was not a
+     * timeout: reporting one would leave the thread owning a lock it believes it lacks (seen: a
+     * worker waiting forever on a mutex whose word named itself). */
+    if (r && t->woken) r = 0;
     return r;
 }
 static int block_inner(GuestThread *t, int64_t timeout_ns) {
@@ -62,7 +67,7 @@ static int block_inner(GuestThread *t, int64_t timeout_ns) {
             rt_fatal("thread 0x%x waits forever (kind %d at 0x%llx) and no other thread is running", t->handle,
                      t->wait_kind, (unsigned long long)(t->wait_kind == W_CONDVAR ? t->wait_key : t->wait_addr));
         }
-        if (host_sync_wait(deadline) && !t->woken) return 1;
+        if (host_cond_wait(t->cv, deadline) && !t->woken) return 1;
     }
     return 0;
 }
@@ -74,7 +79,7 @@ static void unlock_word(uint64_t addr) {
     if (!w) { store(addr, 0); return; }
     store(addr, w->handle | (n > 1 ? HAS_WAITERS : 0));
     w->woken = 1;
-    host_sync_wake_all();
+    thread_wake(w);
 }
 
 /* A woken condition-variable waiter takes its lock now if free, else queues for it. */
@@ -86,6 +91,7 @@ static void cv_to_mutex(GuestThread *t) {
         if (v == 0) {
             if (__atomic_compare_exchange_n(word(addr), &v, tag, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
                 t->woken = 1;
+                thread_wake(t);
                 return;
             }
             continue;
@@ -110,6 +116,18 @@ int sync_svc(CpuState *c, uint32_t n) {
             host_sync_unlock();
             c->x[0] = R_SUCCESS;
             return 1;
+        }
+        if (owner == tag) {  /* waiting for a lock it owns: a wake-up was lost; say how it got here */
+            static int said;
+            if (said++ < 3) {
+                rt_log("sync: thread 0x%x arbitrates for lock 0x%llx that it owns; its last SVCs (oldest first):", tag,
+                       (unsigned long long)addr);
+                for (uint32_t i = 0; i < 8; i++) {
+                    const uint32_t *h = self->hist[(self->nhist + i) & 7];
+                    rt_log("  svc 0x%02x -> 0x%x (lr low 0x%x)", h[0], h[1], h[2]);
+                }
+                rt_backtrace(c);
+            }
         }
         if (!kobj_thread_locked(owner) && owner != 0) {  /* the sync lock is held here */
             host_sync_unlock();
@@ -178,7 +196,6 @@ int sync_svc(CpuState *c, uint32_t n) {
         int left;
         best_waiter(W_CONDVAR, key, &left);
         if (!left) store(key, 0);
-        host_sync_wake_all();
         host_sync_unlock();
         c->x[0] = R_SUCCESS;
         return 1;
@@ -249,8 +266,8 @@ int sync_svc(CpuState *c, uint32_t n) {
                 GuestThread *w = best_waiter(W_ADDRESS, addr, 0);
                 if (!w) break;
                 w->woken = 1;
+                thread_wake(w);
             }
-            host_sync_wake_all();
         }
         host_sync_unlock();
         c->x[0] = r;

@@ -172,9 +172,43 @@ long host_read_at(const char *path, uint64_t off, void *buf, size_t n) {
 /* ---- synchronisation ---- */
 static pthread_mutex_t sync_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t sync_cond = PTHREAD_COND_INITIALIZER;
-void host_sync_lock(void) { pthread_mutex_lock(&sync_lock); }
+/* Critical sections under this lock are short; a contended pthread mutex costs a kernel call
+ * (expensive on the PS5), so try for a while in user space first. */
+void host_sync_lock(void) {
+    for (int i = 0; i < 256; i++) {
+        if (pthread_mutex_trylock(&sync_lock) == 0) return;
+#if defined(__x86_64__)
+        __builtin_ia32_pause();
+#elif defined(__aarch64__)
+        __asm__ __volatile__("yield");
+#endif
+    }
+    pthread_mutex_lock(&sync_lock);
+}
 void host_sync_unlock(void) { pthread_mutex_unlock(&sync_lock); }
 void host_sync_wake_all(void) { pthread_cond_broadcast(&sync_cond); }
+/* Per-thread wake-ups on the sync lock (runtime: each guest thread waits on its own, so a wake
+ * reaches only the threads whose state changed instead of every sleeping thread). */
+void *host_cond_new(void) {
+    pthread_cond_t *cv = malloc(sizeof *cv);
+    pthread_cond_init(cv, 0);
+    return cv;
+}
+void host_cond_signal(void *cv) { pthread_cond_signal((pthread_cond_t *)cv); }
+int host_cond_wait(void *cv, uint64_t deadline_ns) {  /* sync lock held; 1 if the deadline passed */
+    if (deadline_ns == ~0ull) { pthread_cond_wait((pthread_cond_t *)cv, &sync_lock); return 0; }
+    uint64_t now = host_ticks_ns();
+    if (now >= deadline_ns) return 1;
+    uint64_t rel = deadline_ns - now;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += (time_t)(rel / 1000000000ull);
+    ts.tv_nsec += (long)(rel % 1000000000ull);
+    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+    pthread_cond_timedwait((pthread_cond_t *)cv, &sync_lock, &ts);
+    return host_ticks_ns() >= deadline_ns;
+}
+
 int host_sync_wait(uint64_t deadline_ns) {
     if (deadline_ns == ~0ull) { pthread_cond_wait(&sync_cond, &sync_lock); return 0; }
     uint64_t now = host_ticks_ns();
@@ -254,4 +288,51 @@ void host_preempt_install(void (*handler)(void *ucontext)) {
     sigaction(SIGUSR2, &sa, 0);
 }
 void host_preempt_signal(uintptr_t host_thread) { if (host_thread) pthread_kill((pthread_t)host_thread, SIGUSR2); }
-uint64_t host_signal_pc(const void *uc) { return (uint64_t)((const ucontext_t *)uc)->uc_mcontext.mc_rip; }
+/* The interrupted pc; when it is in a system library (at or above 0x800000000, e.g. libkernel's
+ * system-call stubs), the first return address on the stack that lies in the title instead, so
+ * a profile names our caller. The walk reads the leaf's return slot, then the rbp chain (the
+ * runtime is built with frame pointers), only inside the next MiB of stack. */
+uint64_t host_signal_pc(const void *uc) {
+    const mcontext_t *m = &((const ucontext_t *)uc)->uc_mcontext;
+    uint64_t pc = (uint64_t)m->mc_rip;
+    if (pc < 0x800000000ull) return pc;
+    uint64_t sp = (uint64_t)m->mc_rsp, bp = (uint64_t)m->mc_rbp;
+    uint64_t r = *(const uint64_t *)(uintptr_t)sp;
+    if (r >= 0x400000 && r < 0x800000000ull) return r | 1;  /* odd: "called from" */
+    for (int i = 0; i < 12 && bp > sp && bp < sp + (1u << 20) && !(bp & 7); i++) {
+        r = ((const uint64_t *)(uintptr_t)bp)[1];
+        if (r >= 0x400000 && r < 0x800000000ull) return r | 1;
+        bp = ((const uint64_t *)(uintptr_t)bp)[0];
+    }
+    return pc;
+}
+
+/* Vulkan on the PS5: RADV is linked into the title (tools/ps5/build-mkw.sh); its loader-less entry
+ * point is the ICD one. */
+void *vk_icdGetInstanceProcAddr(void *instance, const char *name);
+void *host_vk_get_instance_proc_addr(void) { return (void *)vk_icdGetInstanceProcAddr; }
+
+/* Thread placement: log a new host thread's CPU mask and widen it to every CPU the title may use.
+ * The FreeBSD affinity calls answer nothing in a title; the console's own scePthread calls take a
+ * 64-bit CPU mask (signatures as in the PS4/PS5 SDKs, UNVERIFIED). The usable set is probed once:
+ * each CPU 0-15 the call accepts on its own. */
+int scePthreadGetaffinity(pthread_t thread, uint64_t *mask);
+int scePthreadSetaffinity(pthread_t thread, uint64_t mask);
+static uint64_t usable;
+static int probed;
+void host_thread_started(void) {
+    static int logged;
+    pthread_t self = pthread_self();
+    uint64_t before = 0;
+    int g = scePthreadGetaffinity(self, &before);
+    if (!probed) {
+        probed = 1;
+        for (int i = 0; i < 16; i++)
+            if (scePthreadSetaffinity(self, 1ull << i) == 0) usable |= 1ull << i;
+        rt_log("host: CPUs a title thread may run on: mask 0x%llx (get returned 0x%x, mask 0x%llx)",
+               (unsigned long long)usable, g, (unsigned long long)before);
+    }
+    int r = usable ? scePthreadSetaffinity(self, usable) : -1;
+    if (logged++ < 6) rt_log("host: thread started with CPU mask 0x%llx; widened to 0x%llx: %s", (unsigned long long)before,
+                             (unsigned long long)usable, r == 0 ? "yes" : "no");
+}

@@ -28,6 +28,7 @@ static void *watchdog(void *p) {
         for (int k = 0, n = 0; k < 256; k++)
             if (rt_stat_svc_by_number[k] > 100) n += snprintf(top + n, sizeof top - (size_t)n, " 0x%02x:%llu", k, (unsigned long long)rt_stat_svc_by_number[k]);
         rt_log("  SVCs by number:%s", top);
+        thread_dump(1);
         for (int k = 0; k < 16 && rt_sleep_stats[k].lr; k++)
             if (rt_sleep_stats[k].count > 100)
                 rt_log("  SleepThread from %s: %llu calls, last %lld ns", module_symbolize(rt_sleep_stats[k].lr),
@@ -35,6 +36,7 @@ static void *watchdog(void *p) {
     }
     host_sleep_ns((uint64_t)(s % 10 ? s % 10 : 10) * 1000000000ull);
     sched_sample_running();
+    sched_profile_report();
     rt_log("watchdog: native calls:");
     native_dump_counts();
     rt_log("watchdog: %u s elapsed; thread states:", s);
@@ -129,10 +131,21 @@ int boot_main(const char *dir, unsigned seconds) {
     thread_set_current(t);
     sched_acquire(t);
     host_install_crash_handler();
+    host_thread_started();
     rt_thread_enter(&c);
     GuestFn entry = ft_lookup(mods[0].base);
     pthread_t wd;
     if (watchdog_seconds) pthread_create(&wd, 0, watchdog, 0);
+    /* Profiler: MKW_PROFILE=1, or a file "profile.txt" next to the exefs (how the PS5 title is told). */
+    {
+        char flag[512];
+        snprintf(flag, sizeof flag, "%s/../profile.txt", dir);
+        char probe;
+        rt_profile = (getenv("MKW_PROFILE") && *getenv("MKW_PROFILE") == '1') || host_read_at(flag, 0, &probe, 1) >= 0;
+        snprintf(flag, sizeof flag, "%s/../verbose.txt", dir);
+        rt_verbose = (getenv("MKW_VERBOSE") && *getenv("MKW_VERBOSE") == '1') || host_read_at(flag, 0, &probe, 1) >= 0;
+        sched_profile_start();
+    }
     rt_log("calling rtld entry");
     entry(&c);
     rt_fatal("rtld returned");

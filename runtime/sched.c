@@ -1,3 +1,4 @@
+#include <stdio.h>
 /* Guest scheduling on host threads, modelled on Horizon's per-core priority scheduler, because the
  * game relies on it: threads pinned to the same core never run at the same time, and the highest-
  * priority ready thread on a core runs (seen: a loader thread at priority 48 on core 0 must not
@@ -27,6 +28,11 @@
 #define NCORES 6
 static GuestThread *running[NCORES];
 static uint64_t ready_seq;
+static int nwaiting;  /* threads ready but without a core (under the lock; read racily as a hint) */
+/* Per core: the best (lowest) priority among threads waiting for a core they may use there, 64 when
+ * none. Written under the lock whenever the waiting set changes; read without it by the fast
+ * paths of sched_check and sched_yield_guest. */
+static int want[NCORES] = {64, 64, 64, 64, 64, 64};
 
 #include <stdlib.h>
 static int one_core = -1;  /* MKW_ONE_CORE=1: every thread on core 0 (diagnostics: full serialisation) */
@@ -84,24 +90,59 @@ static void request_preempt(GuestThread *t) {
     if (!victim->in_runtime) host_preempt_signal(victim->host);
 }
 
+static void recompute_want(void) {
+    int w[NCORES] = {64, 64, 64, 64, 64, 64};
+    if (nwaiting)
+        for (int i = 0; i < thread_count(); i++) {
+            GuestThread *u = thread_at(i);
+            if (!u->sched_ready || u->exited) continue;
+            for (int k = 0; k < NCORES; k++)
+                if (u->priority < w[k] && allowed(u, k)) w[k] = u->priority;
+        }
+    for (int k = 0; k < NCORES; k++) __atomic_store_n(&want[k], w[k], __ATOMIC_RELAXED);
+}
+
 void sched_acquire_locked(GuestThread *t) {
     if (t->run_core >= 0) return;
     t->sched_ready = 1;
+    nwaiting++;
     t->sched_seq = ++ready_seq;
     int k;
-    if (pick_core(t) < 0) request_preempt(t);
-    while ((k = pick_core(t)) < 0) host_sync_wait(~0ull);
+    if ((k = pick_core(t)) < 0) {
+        recompute_want();
+        request_preempt(t);
+        while ((k = pick_core(t)) < 0) host_cond_wait(t->cv, ~0ull);
+        running[k] = t;
+        t->run_core = k;
+        t->core_since = host_ticks_ns();
+        t->sched_ready = 0;
+        nwaiting--;
+        recompute_want();
+        return;
+    }
     running[k] = t;
     t->run_core = k;
+    t->core_since = host_ticks_ns();
     t->sched_ready = 0;
+    nwaiting--;
 }
 
 void sched_release_locked(GuestThread *t) {
     t->preempt = 0;
     if (t->run_core < 0) return;
-    running[t->run_core] = 0;
+    int k = t->run_core;
+    running[k] = 0;
     t->run_core = -1;
-    host_sync_wake_all();
+    t->core_ns += host_ticks_ns() - t->core_since;
+    /* Wake the thread this core now goes to (the best ready one allowed on it). The others stay
+     * asleep; one that loses the race asks again through the preemption resender. */
+    GuestThread *best = 0;
+    for (int i = 0; i < thread_count(); i++) {
+        GuestThread *u = thread_at(i);
+        if (!u->sched_ready || u->exited || !allowed(u, k)) continue;
+        if (!best || u->priority < best->priority || (u->priority == best->priority && u->sched_seq < best->sched_seq)) best = u;
+    }
+    if (best) thread_wake(best);
 }
 
 void sched_acquire(GuestThread *t) { host_sync_lock(); sched_acquire_locked(t); host_sync_unlock(); }
@@ -111,6 +152,10 @@ void sched_release(GuestThread *t) { host_sync_lock(); sched_release_locked(t); 
  * priority wants it, or if this thread's affinity no longer allows its core. */
 void sched_check(GuestThread *t) {
     if (!t) return;
+    /* Fast path, without the lock: nobody is waiting for a core and the affinity still allows this
+     * one. A thread that becomes ready meanwhile is handled by the preemption request it makes. */
+    int k = t->run_core;
+    if (!t->preempt && k >= 0 && allowed(t, k) && __atomic_load_n(&want[k], __ATOMIC_RELAXED) >= t->priority) return;
     host_sync_lock();
     t->preempt = 0;
     if (outranked(t)) {
@@ -122,8 +167,29 @@ void sched_check(GuestThread *t) {
 
 /* The preemption signal, on the interrupted thread. Only lifted code is interrupted: it holds no
  * runtime lock, so taking the sync lock here is safe. */
+/* Sampling profiler (rt_profile): host pcs of the threads holding cores, every 2 ms, counted in
+ * 16-byte buckets; sched_profile_report() prints the hottest. */
+int rt_profile;
+int rt_verbose;
+#define PROF_SLOTS 65536
+static struct { uint64_t pc, n; } prof[PROF_SLOTS];
+static uint64_t prof_total;
+static void prof_add(uint64_t pc) {
+    uint64_t key = pc >> 4, h = (key * 0x9e3779b97f4a7c15ull) >> 48;
+    for (int i = 0; i < 64; i++, h = (h + 1) & (PROF_SLOTS - 1)) {
+        uint64_t cur = __atomic_load_n(&prof[h].pc, __ATOMIC_RELAXED);
+        if (cur == 0) {
+            uint64_t z = 0;
+            if (!__atomic_compare_exchange_n(&prof[h].pc, &z, key, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED) && z != key) continue;
+            cur = key;
+        }
+        if (cur == key) { __atomic_add_fetch(&prof[h].n, 1, __ATOMIC_RELAXED); __atomic_add_fetch(&prof_total, 1, __ATOMIC_RELAXED); return; }
+    }
+}
+
 static void on_preempt(void *uc) {
     GuestThread *t = thread_current();
+    if (rt_profile) prof_add(host_signal_pc(uc));
     if (t && t->sample) { t->sample_pc = host_signal_pc(uc); t->sample = 0; }
     if (!t || t->in_runtime || !ft_host_pc_is_lifted(host_signal_pc(uc))) return;
     t->in_runtime++;
@@ -136,12 +202,15 @@ static void *preempt_resender(void *arg) {
     (void)arg;
     for (;;) {
         host_sleep_ns(1000000);
+        if (!__atomic_load_n(&nwaiting, __ATOMIC_RELAXED)) continue;  /* nothing waits for a core */
         host_sync_lock();
         /* Every ready thread still without a core asks again: the threads holding the cores it may
          * use can have changed since it became ready. */
         for (int i = 0; i < thread_count(); i++) {
             GuestThread *t = thread_at(i);
-            if (t->sched_ready && !t->exited && pick_core(t) < 0) request_preempt(t);
+            if (!t->sched_ready || t->exited) continue;
+            if (pick_core(t) < 0) request_preempt(t);
+            else thread_wake(t);  /* a core it may take is free: make sure it is awake */
         }
         for (int k = 0; k < NCORES; k++) {
             GuestThread *r = running[k];
@@ -174,6 +243,9 @@ static void preempt_init(void) {
 /* svcSleepThread(0 / -1 / -2): yield to other ready threads of the same priority (to the back of
  * the queue). */
 void sched_yield_guest(GuestThread *t) {
+    /* Nobody of the same or higher priority waits for this core: yielding changes nothing. */
+    int k = t->run_core;
+    if (k >= 0 && !t->preempt && __atomic_load_n(&want[k], __ATOMIC_RELAXED) > t->priority) return;
     host_sync_lock();
     sched_release_locked(t);
     sched_acquire_locked(t);
@@ -206,4 +278,55 @@ void sched_sample_running(void) {
                (unsigned long long)th[k]->c->x[19], (unsigned long long)th[k]->c->x[20],
                (unsigned long long)(th[k]->c->x[20] - rt_layout.code), (unsigned long long)th[k]->c->x[21]);
     }
+}
+
+static void *profiler(void *arg) {
+    (void)arg;
+    for (;;) {
+        host_sleep_ns(2000000);
+        host_sync_lock();
+        for (int k = 0; k < NCORES; k++)
+            if (running[k]) host_preempt_signal(running[k]->host);
+        host_sync_unlock();
+    }
+    return 0;
+}
+
+void sched_profile_start(void) {
+    if (!rt_profile) return;
+    preempt_init();
+    pthread_t th;
+    pthread_create(&th, 0, profiler, 0);
+    pthread_detach(th);
+    rt_log("profiler: sampling the threads holding cores every 2 ms");
+}
+
+static int prof_cmp(const void *a, const void *b) {
+    uint64_t x = ((const uint64_t *)a)[1], y = ((const uint64_t *)b)[1];
+    return x < y ? 1 : x > y ? -1 : 0;
+}
+void sched_profile_report(void) {
+    if (!rt_profile) return;
+    static uint64_t top[PROF_SLOTS][2];
+    int n = 0;
+    for (int i = 0; i < PROF_SLOTS; i++) if (prof[i].n) { top[n][0] = prof[i].pc << 4; top[n][1] = prof[i].n; n++; }
+    qsort(top, (size_t)n, sizeof top[0], prof_cmp);
+    rt_log("profile: %llu samples, %d distinct 16-byte buckets; hottest:", (unsigned long long)prof_total, n);
+    for (int i = 0; i < n && i < 80; i++) {
+        Dl_info info = {0};
+        int ok = dladdr((void *)(uintptr_t)top[i][0], &info) && info.dli_sname;
+        rt_log("  prof %6.2f%% 0x%llx %s%s+0x%llx", 100.0 * (double)top[i][1] / (double)(prof_total ? prof_total : 1),
+               (unsigned long long)top[i][0], ft_host_pc_is_lifted(top[i][0]) ? "L " : "R ", ok ? info.dli_sname : "?",
+               ok ? (unsigned long long)(top[i][0] - (uint64_t)(uintptr_t)info.dli_saddr) : 0ull);
+    }
+}
+
+/* Diagnostics (sync lock held): which thread each core is given to, and the waiting summary. */
+int sched_cores_text(char *out, int size) {
+    int n = 0;
+    for (int k = 0; k < NCORES && n < size; k++)
+        n += snprintf(out + n, (size_t)(size - n), " %d:%x", k, running[k] ? running[k]->handle : 0);
+    if (n < size) n += snprintf(out + n, (size_t)(size - n), " waiting %d want", nwaiting);
+    for (int k = 0; k < NCORES && n < size; k++) n += snprintf(out + n, (size_t)(size - n), " %d", want[k]);
+    return n;
 }

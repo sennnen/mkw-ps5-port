@@ -68,7 +68,7 @@ static void device_initialize(CpuState *c) {
 static void device_get_integer(CpuState *c) {
     uint64_t prop = c->x[1], out = c->x[2];
     SDK(c, "nvnDeviceGetInteger", c->x[0], prop, out);
-    rt_log("nvn: nvnDeviceGetInteger(%llu) = %d", (unsigned long long)prop, *(int32_t *)gptr(out));
+    rt_vlog("nvn: nvnDeviceGetInteger(%llu) = %d", (unsigned long long)prop, *(int32_t *)gptr(out));
 }
 
 /* Device settings that only matter to the renderer: recorded nowhere yet (null backend). */
@@ -115,7 +115,7 @@ static void pool_initialize(CpuState *c) {  /* (pool, builder) -> bool */
     next_gpu += (p->size + 0xffff) & ~0xffffull;
     if (npools < 4096) { pools[npools].gpu = p->gpu; pools[npools].size = p->size; pools[npools++].storage = p->storage; }
     host_sync_unlock();
-    rt_log("nvn: memory pool 0x%llx bytes at 0x%llx, flags 0x%x -> gpu 0x%llx", (unsigned long long)p->size,
+    rt_vlog("nvn: memory pool 0x%llx bytes at 0x%llx, flags 0x%x -> gpu 0x%llx", (unsigned long long)p->size,
            (unsigned long long)p->storage, p->flags, (unsigned long long)p->gpu);
     ret(c, 1);
 }
@@ -140,13 +140,31 @@ static void pool_finalize(CpuState *c) { ((Pool *)gptr(c->x[0]))->tag = 0; }
 
 /* ---- queues, syncs, command buffers (null: nothing executes) ---- */
 static uint64_t frames;
-static void queue_present(CpuState *c) {  /* (queue, window, texture index) */
-    (void)c;
-    if (++frames % 60 == 1) rt_log("nvn: present, frame %llu", (unsigned long long)frames);
+/* Execution lives in nvn_vk.c (D-029). */
+void nvnvk_begin(void *rec);
+uint64_t nvnvk_end(void *rec);
+void nvnvk_targets(void *rec, uint32_t n, const uint64_t *colors);
+void nvnvk_clear(void *rec, uint32_t index, const float *rgba, uint32_t mask);
+void nvnvk_copy(void *rec, uint64_t src, const int32_t *sr, uint64_t dst, const int32_t *dr);
+void nvnvk_call(void *rec, uint64_t handle);
+void nvnvk_submit(CpuState *c, uint32_t n, const uint64_t *handles);
+void nvnvk_present(CpuState *c, uint64_t tex);
+void nvnvk_count_draw(void);
+void nvnvk_count_dispatch(void);
+typedef struct { uint32_t w, h, layers, format; } TexInfo;
+void nvnvk_set_tex_info(TexInfo (*f)(CpuState *c, uint64_t tex));
+
+static void queue_present(CpuState *c);  /* (queue, window, texture index), below the window code */
+static void queue_submit(CpuState *c) {  /* (queue, int count, const NVNcommandHandle*) */
+    uint32_t n = (uint32_t)c->x[1];
+    uint64_t h[64];
+    if (n > 64) n = 64;
+    memcpy(h, gptr(c->x[2]), n * 8);
+    nvnvk_submit(c, n, h);
 }
 /* Command buffers: state in the object (every nvnCommandBuffer function is native). Nothing is
  * recorded, so memory handed in is never used: "used" is 0 and "free" is all of it. */
-typedef struct { uint64_t tag, cmd_size, ctrl_size, callback, callback_data; uint32_t row_stride, image_stride, recording; } Cmd;
+typedef struct { uint64_t tag, cmd_size, ctrl_size, callback, callback_data; uint32_t row_stride, image_stride, recording; void *rec; } Cmd;
 static Cmd *cmd(CpuState *c) {
     Cmd *b = gptr(c->x[0]);
     if (b->tag != OBJ_TAG) rt_fatal("nvn: %s on an uninitialised command buffer", native_name(c->pc));
@@ -164,12 +182,36 @@ static void cmd_set_callback(CpuState *c) { cmd(c)->callback = c->x[1]; }
 static void cmd_set_callback_data(CpuState *c) { cmd(c)->callback_data = c->x[1]; }
 static void cmd_set_row_stride(CpuState *c) { cmd(c)->row_stride = (uint32_t)c->x[1]; }
 static void cmd_set_image_stride(CpuState *c) { cmd(c)->image_stride = (uint32_t)c->x[1]; }
-static void cmd_begin_recording(CpuState *c) { cmd(c)->recording = 1; }
+static void *rec(Cmd *b) { if (!b->rec) b->rec = calloc(1, 8); return b->rec; }
+static void cmd_begin_recording(CpuState *c) { Cmd *b = cmd(c); b->recording = 1; nvnvk_begin(rec(b)); }
 static void cmd_end_recording(CpuState *c) {  /* -> NVNcommandHandle */
-    static uint64_t next = 0x1000;
-    cmd(c)->recording = 0;
-    ret(c, __atomic_add_fetch(&next, 1, __ATOMIC_RELAXED));
+    Cmd *b = cmd(c);
+    b->recording = 0;
+    ret(c, nvnvk_end(rec(b)));
 }
+/* (cmd, int n, const NVNtexture* const* colors, views, const NVNtexture* depth, depth view) */
+static void cmd_set_render_targets(CpuState *c) {
+    uint32_t n = (uint32_t)c->x[1];
+    uint64_t col[8] = {0};
+    if (n > 8) n = 8;
+    if (c->x[2]) memcpy(col, gptr(c->x[2]), n * 8);
+    nvnvk_targets(rec(cmd(c)), n, col);
+}
+static void cmd_clear_color(CpuState *c) {  /* (cmd, int index, const float* rgba, int mask) */
+    nvnvk_clear(rec(cmd(c)), (uint32_t)c->x[1], gptr(c->x[2]), (uint32_t)c->x[3]);
+}
+/* (cmd, src, src view, const NVNcopyRegion* src region, dst, dst view, dst region, int flags);
+ * NVNcopyRegion = int x, y, z, width, height, depth. */
+static void cmd_copy_texture(CpuState *c) {
+    if (!c->x[3] || !c->x[6]) return;
+    nvnvk_copy(rec(cmd(c)), c->x[1], gptr(c->x[3]), c->x[4], gptr(c->x[6]));
+}
+static void cmd_call_commands(CpuState *c) {  /* (cmd, int n, const NVNcommandHandle*) */
+    const uint64_t *h = gptr(c->x[2]);
+    for (uint64_t i = 0; i < c->x[1] && i < 64; i++) nvnvk_call(rec(cmd(c)), h[i]);
+}
+static void cmd_draw(CpuState *c) { (void)c; nvnvk_count_draw(); }
+static void cmd_dispatch(CpuState *c) { (void)c; nvnvk_count_dispatch(); }
 static void cmd_command_size(CpuState *c) { ret(c, cmd(c)->cmd_size); }
 static void cmd_control_size(CpuState *c) { ret(c, cmd(c)->ctrl_size); }
 static void cmd_get_callback(CpuState *c) { ret(c, cmd(c)->callback); }
@@ -296,6 +338,24 @@ static void window_acquire(CpuState *c) {  /* (window, sync, int* index) -> NVNw
     *(int32_t *)gptr(c->x[2]) = (int32_t)(w->next++ % (active ? active : 1));
     ret(c, 0);  /* success (NVN 1 value) */
 }
+static void queue_present(CpuState *c) {  /* (queue, window, int texture index) */
+    Win *w = gptr(c->x[1]);
+    uint64_t tex = w && w->tag == OBJ_TAG ? SDK(c, "nvnWindowBuilderGetTexture", w->builder, c->x[2]) : 0;
+    if (++frames % 120 == 1) rt_log("nvn: present, frame %llu", (unsigned long long)frames);
+    nvnvk_present(c, tex);
+}
+/* Size, layers and format of an NVN texture, from its builder copy (nvn_vk.c). */
+static TexInfo texture_info(CpuState *c, uint64_t tex) {
+    TexInfo t = {0};
+    Obj *o = gptr(tex);
+    if (!o || o->tag != OBJ_TAG) return t;
+    t.w = (uint32_t)SDK(c, "nvnTextureBuilderGetWidth", o->builder);
+    t.h = (uint32_t)SDK(c, "nvnTextureBuilderGetHeight", o->builder);
+    t.layers = (uint32_t)SDK(c, "nvnTextureBuilderGetDepth", o->builder);
+    t.format = (uint32_t)SDK(c, "nvnTextureBuilderGetFormat", o->builder);
+    if (t.layers > 64) t.layers = 1;  /* 3D textures are not render targets here */
+    return t;
+}
 static void window_get_interval(CpuState *c) { ret(c, ((Win *)gptr(c->x[0]))->interval); }
 static void window_set_interval(CpuState *c) { ((Win *)gptr(c->x[0]))->interval = (uint32_t)c->x[1]; }
 static void window_get_active(CpuState *c) { Win *w = gptr(c->x[0]); ret(c, w->active ? w->active : SDK(c, "nvnWindowBuilderGetNumTextures", w->builder)); }
@@ -421,7 +481,7 @@ static const NvnNative natives[] = {
     {"nvnQueueInitialize", ret_true},
     {"nvnQueueFinalize", ignored},
     {"nvnQueueSetDebugLabel", ignored},
-    {"nvnQueueSubmitCommands", ignored},
+    {"nvnQueueSubmitCommands", queue_submit},
     {"nvnQueueFlush", ignored},
     {"nvnQueueFinish", ignored},
     {"nvnQueuePresentTexture", queue_present},
@@ -519,6 +579,10 @@ static const NvnNative natives[] = {
     {"nvnWindowSetHdrDisplayMetadata", ignored},
     {"nvnWindowSetHdrContentMetadata", ignored},
     {"nvnCommandBufferEndRecording", cmd_end_recording},
+    {"nvnCommandBufferSetRenderTargets", cmd_set_render_targets},
+    {"nvnCommandBufferClearColor", cmd_clear_color},
+    {"nvnCommandBufferCopyTextureToTexture", cmd_copy_texture},
+    {"nvnCommandBufferCallCommands", cmd_call_commands},
     {0, 0},
 };
 
@@ -542,6 +606,9 @@ static uint64_t resolve(CpuState *c, const char *name, uint64_t name_addr) {
         if (strcmp(natives[i].name, name) == 0) return native_function(name, natives[i].fn);
     /* Command-buffer recording with nothing to return: nothing to do in the null backend. Getters
      * and anything returning a value stay fatal until written. */
+    if (strncmp(name, "nvnCommandBufferDraw", 20) == 0 || strncmp(name, "nvnCommandBufferMultiDraw", 25) == 0)
+        return native_function(name, cmd_draw);
+    if (strncmp(name, "nvnCommandBufferDispatch", 24) == 0) return native_function(name, cmd_dispatch);
     if (strncmp(name, "nvnCommandBuffer", 16) == 0 && !strstr(name, "Get") && !strstr(name, "Is"))
         return native_function(name, ignored);
     /* Object getters with a builder getter of the same name read the builder copy. */
@@ -589,6 +656,7 @@ static void nvrm_choose_kind(CpuState *c) {
 }
 
 void nvn_install(void) {
+    nvnvk_set_tex_info(texture_info);
     native_override("sdk", "NvRmGpuDeviceChooseKind", nvrm_choose_kind);
     real_bootstrap_loader = ft_lookup(rt_export("sdk", "nvnBootstrapLoader"));
     native_override("sdk", "nvnBootstrapLoader", bootstrap_loader);

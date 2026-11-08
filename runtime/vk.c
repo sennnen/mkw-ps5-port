@@ -1,0 +1,239 @@
+/* Vulkan core for the graphics backend (D-029): one instance, device and graphics queue, and on
+ * the PS5 a swapchain on the TV (VK_KHR_display on VideoOut, the RADV driver linked into the
+ * title). On the Mac the same code runs headless on MoltenVK, for development: frames are
+ * rendered and can be checked by reading them back, nothing is shown.
+ *
+ * Vulkan is loaded through host_vk_get_instance_proc_addr (platform layer) with VK_NO_PROTOTYPES;
+ * every function used is listed in VK_FNS. Queue submission and presentation are serialised by
+ * vk_lock (NVN work arrives from several game threads). */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "vk.h"
+
+#define X(n) PFN_vk##n vk##n;
+VK_FNS(X)
+#undef X
+
+Vk vk;
+static int vk_state;  /* 0 not tried, 1 ready, -1 failed */
+
+#include <pthread.h>
+static pthread_mutex_t lock_m = PTHREAD_MUTEX_INITIALIZER;
+void vk_lock(void) { pthread_mutex_lock(&lock_m); }
+void vk_unlock(void) { pthread_mutex_unlock(&lock_m); }
+
+static int has_ext(const VkExtensionProperties *e, uint32_t n, const char *name) {
+    for (uint32_t i = 0; i < n; i++) if (!strcmp(e[i].extensionName, name)) return 1;
+    return 0;
+}
+
+static int load(VkInstance inst) {
+    PFN_vkGetInstanceProcAddr gipa = (PFN_vkGetInstanceProcAddr)host_vk_get_instance_proc_addr();
+    if (!gipa) return 0;
+    int ok = 1;
+    /* Global commands come back only for a null instance, instance commands only for a real one;
+     * keep what each query gives. Display/swapchain commands are optional (headless). */
+#define X(n) { PFN_vk##n f = (PFN_vk##n)gipa(inst, "vk" #n); if (f) vk##n = f; }
+    VK_FNS(X)
+#undef X
+    if (inst) {
+#define REQ(n) if (!vk##n) { rt_log("vk: missing vk" #n); ok = 0; }
+        REQ(CreateDevice) REQ(GetDeviceQueue) REQ(QueueSubmit) REQ(CreateImage) REQ(CmdBlitImage) REQ(CmdClearColorImage)
+#undef REQ
+    }
+    return inst ? ok : vkCreateInstance != 0;
+}
+
+static int create_display_swapchain(void) {
+    uint32_t n = 1;
+    VkDisplayPropertiesKHR disp;
+    if (vkGetPhysicalDeviceDisplayPropertiesKHR(vk.phys, &n, &disp) < 0 || n < 1) { rt_log("vk: no display"); return 0; }
+    VkDisplayModePropertiesKHR modes[8];
+    uint32_t nm = 8;
+    vkGetDisplayModePropertiesKHR(vk.phys, disp.display, &nm, modes);
+    if (!nm) { rt_log("vk: display has no modes"); return 0; }
+    rt_log("vk: display %s %ux%u, mode %ux%u at %.2f Hz", disp.displayName ? disp.displayName : "?",
+           disp.physicalResolution.width, disp.physicalResolution.height, modes[0].parameters.visibleRegion.width,
+           modes[0].parameters.visibleRegion.height, modes[0].parameters.refreshRate / 1000.0);
+    VkDisplaySurfaceCreateInfoKHR si = {.sType = VK_STRUCTURE_TYPE_DISPLAY_SURFACE_CREATE_INFO_KHR,
+                                        .displayMode = modes[0].displayMode,
+                                        .transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
+                                        .alphaMode = VK_DISPLAY_PLANE_ALPHA_OPAQUE_BIT_KHR,
+                                        .imageExtent = modes[0].parameters.visibleRegion};
+    if (vkCreateDisplayPlaneSurfaceKHR(vk.inst, &si, NULL, &vk.surface)) { rt_log("vk: no display surface"); return 0; }
+    VkSurfaceCapabilitiesKHR caps;
+    vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vk.phys, vk.surface, &caps);
+    vk.extent = caps.currentExtent.width ? caps.currentExtent : modes[0].parameters.visibleRegion;
+    uint32_t images = caps.minImageCount + 1;
+    if (caps.maxImageCount && images > caps.maxImageCount) images = caps.maxImageCount;
+    VkSwapchainCreateInfoKHR sc = {.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+                                   .surface = vk.surface,
+                                   .minImageCount = images,
+                                   .imageFormat = VK_FORMAT_B8G8R8A8_UNORM,
+                                   .imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+                                   .imageExtent = vk.extent,
+                                   .imageArrayLayers = 1,
+                                   .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                                   .preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
+                                   .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+                                   .presentMode = VK_PRESENT_MODE_FIFO_KHR,
+                                   .clipped = VK_TRUE};
+    if (vkCreateSwapchainKHR(vk.dev, &sc, NULL, &vk.swapchain)) { rt_log("vk: vkCreateSwapchainKHR failed"); return 0; }
+    vk.nswap = 8;
+    vkGetSwapchainImagesKHR(vk.dev, vk.swapchain, &vk.nswap, vk.swap);
+    VkSemaphoreCreateInfo semi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    vkCreateSemaphore(vk.dev, &semi, NULL, &vk.acquired);
+    vkCreateSemaphore(vk.dev, &semi, NULL, &vk.rendered);
+    rt_log("vk: swapchain %ux%u, %u images", vk.extent.width, vk.extent.height, vk.nswap);
+    return 1;
+}
+
+int vk_init(void) {
+    vk_lock();
+    if (vk_state) { vk_unlock(); return vk_state > 0; }
+    vk_state = -1;
+    if (!load(VK_NULL_HANDLE)) { rt_log("vk: no Vulkan loader"); vk_unlock(); return 0; }
+    uint32_t nie = 0;
+    vkEnumerateInstanceExtensionProperties(NULL, &nie, NULL);
+    VkExtensionProperties *ie = calloc(nie + 1, sizeof *ie);
+    vkEnumerateInstanceExtensionProperties(NULL, &nie, ie);
+    const char *iext[4];
+    uint32_t ni = 0;
+    VkInstanceCreateFlags iflags = 0;
+    if (has_ext(ie, nie, "VK_KHR_display") && has_ext(ie, nie, "VK_KHR_surface")) {
+        iext[ni++] = "VK_KHR_surface";
+        iext[ni++] = "VK_KHR_display";
+        vk.display = 1;
+    }
+    if (has_ext(ie, nie, "VK_KHR_portability_enumeration")) {  /* MoltenVK */
+        iext[ni++] = "VK_KHR_portability_enumeration";
+        iflags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+    }
+    free(ie);
+    VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "mkw", .apiVersion = VK_API_VERSION_1_3};
+    VkInstanceCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .flags = iflags, .pApplicationInfo = &app,
+                                .enabledExtensionCount = ni, .ppEnabledExtensionNames = iext};
+    VkResult r = vkCreateInstance(&ici, NULL, &vk.inst);
+    if (r) { rt_log("vk: vkCreateInstance failed (%d)", r); vk_unlock(); return 0; }
+    if (!load(vk.inst)) { vk_unlock(); return 0; }
+    uint32_t npd = 1;
+    vkEnumeratePhysicalDevices(vk.inst, &npd, &vk.phys);
+    if (!npd) { rt_log("vk: no GPU"); vk_unlock(); return 0; }
+    VkPhysicalDeviceProperties props;
+    vkGetPhysicalDeviceProperties(vk.phys, &props);
+    VkQueueFamilyProperties qf[16];
+    uint32_t nq = 16;
+    vkGetPhysicalDeviceQueueFamilyProperties(vk.phys, &nq, qf);
+    vk.family = ~0u;
+    for (uint32_t i = 0; i < nq; i++)
+        if (qf[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) { vk.family = i; break; }
+    uint32_t nde = 0;
+    vkEnumerateDeviceExtensionProperties(vk.phys, NULL, &nde, NULL);
+    VkExtensionProperties *de = calloc(nde + 1, sizeof *de);
+    vkEnumerateDeviceExtensionProperties(vk.phys, NULL, &nde, de);
+    const char *dext[4];
+    uint32_t nd = 0;
+    if (vk.display && has_ext(de, nde, "VK_KHR_swapchain")) dext[nd++] = "VK_KHR_swapchain";
+    else vk.display = 0;
+    if (has_ext(de, nde, "VK_KHR_portability_subset")) dext[nd++] = "VK_KHR_portability_subset";
+    free(de);
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo qci = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = vk.family,
+                                   .queueCount = 1, .pQueuePriorities = &prio};
+    VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci,
+                              .enabledExtensionCount = nd, .ppEnabledExtensionNames = dext};
+    r = vkCreateDevice(vk.phys, &dci, NULL, &vk.dev);
+    if (r) { rt_log("vk: vkCreateDevice failed (%d)", r); vk_unlock(); return 0; }
+    vkGetDeviceQueue(vk.dev, vk.family, 0, &vk.queue);
+    vkGetPhysicalDeviceMemoryProperties(vk.phys, &vk.mem);
+    VkCommandPoolCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                                   .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = vk.family};
+    vkCreateCommandPool(vk.dev, &pci, NULL, &vk.pool);
+    VkCommandBufferAllocateInfo cai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = vk.pool,
+                                       .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+    vkAllocateCommandBuffers(vk.dev, &cai, &vk.cmd);
+    VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    vkCreateFence(vk.dev, &fci, NULL, &vk.fence);
+    rt_log("vk: %s, Vulkan %u.%u, queue family %u%s", props.deviceName, VK_VERSION_MAJOR(props.apiVersion),
+           VK_VERSION_MINOR(props.apiVersion), vk.family, vk.display ? ", display" : ", headless");
+    if (vk.display && !create_display_swapchain()) vk.display = 0;
+    vk_state = 1;
+    vk_unlock();
+    return 1;
+}
+
+uint32_t vk_memory_type(uint32_t bits, VkMemoryPropertyFlags want) {
+    for (uint32_t i = 0; i < vk.mem.memoryTypeCount; i++)
+        if ((bits >> i & 1) && (vk.mem.memoryTypes[i].propertyFlags & want) == want) return i;
+    return ~0u;
+}
+
+void vk_barrier(VkCommandBuffer cb, VkImage img, VkImageLayout from, VkImageLayout to, VkImageAspectFlags aspect) {
+    VkImageMemoryBarrier b = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                              .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+                              .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                              .oldLayout = from, .newLayout = to,
+                              .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                              .image = img,
+                              .subresourceRange = {aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS}};
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+}
+
+/* One-shot command buffer: begin, (caller records), submit and wait. Called with vk_lock held. */
+VkCommandBuffer vk_begin(void) {
+    vkResetCommandBuffer(vk.cmd, 0);
+    VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                   .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    vkBeginCommandBuffer(vk.cmd, &bi);
+    return vk.cmd;
+}
+
+void vk_submit_wait(VkCommandBuffer cb, VkSemaphore wait, VkSemaphore signal) {
+    vkEndCommandBuffer(cb);
+    VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = wait ? 1 : 0, .pWaitSemaphores = &wait,
+                       .pWaitDstStageMask = &stage, .commandBufferCount = 1, .pCommandBuffers = &cb,
+                       .signalSemaphoreCount = signal ? 1 : 0, .pSignalSemaphores = &signal};
+    vkQueueSubmit(vk.queue, 1, &si, vk.fence);
+    vkWaitForFences(vk.dev, 1, &vk.fence, VK_TRUE, UINT64_MAX);
+    vkResetFences(vk.dev, 1, &vk.fence);
+}
+
+/* Show an image (colour, in TRANSFER_SRC_OPTIMAL layout or `layout`) on the display, scaled to
+ * the screen. Headless: nothing. Called with vk_lock held, outside any open command buffer. */
+void vk_present_image(VkImage src, uint32_t w, uint32_t h, VkImageLayout layout) {
+    static uint64_t presents;
+    presents++;
+    if (!vk.display) return;
+    uint32_t index;
+    VkResult r = vkAcquireNextImageKHR(vk.dev, vk.swapchain, UINT64_MAX, vk.acquired, VK_NULL_HANDLE, &index);
+    if (r < 0) { if (presents < 5) rt_log("vk: acquire failed (%d)", r); return; }
+    VkCommandBuffer cb = vk_begin();
+    VkImage dst = vk.swap[index];
+    vk_barrier(cb, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+    VkClearColorValue black = {{0, 0, 0, 1}};
+    VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdClearColorImage(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
+    if (src) {
+        if (layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) vk_barrier(cb, src, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+        /* Fit, keeping the aspect ratio. */
+        uint32_t W = vk.extent.width, H = vk.extent.height, dw = W, dh = (uint32_t)((uint64_t)W * h / w);
+        if (dh > H) { dh = H; dw = (uint32_t)((uint64_t)H * w / h); }
+        int32_t x0 = (int32_t)(W - dw) / 2, y0 = (int32_t)(H - dh) / 2;
+        VkImageBlit blit = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                            .srcOffsets = {{0, 0, 0}, {(int32_t)w, (int32_t)h, 1}},
+                            .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                            .dstOffsets = {{x0, y0, 0}, {x0 + (int32_t)dw, y0 + (int32_t)dh, 1}}};
+        vkCmdBlitImage(cb, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
+                       VK_FILTER_LINEAR);
+        if (layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) vk_barrier(cb, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, layout, VK_IMAGE_ASPECT_COLOR_BIT);
+    }
+    vk_barrier(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_ASPECT_COLOR_BIT);
+    vk_submit_wait(cb, vk.acquired, vk.rendered);
+    VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &vk.rendered,
+                           .swapchainCount = 1, .pSwapchains = &vk.swapchain, .pImageIndices = &index};
+    r = vkQueuePresentKHR(vk.queue, &pi);
+    if (r < 0 && presents < 5) rt_log("vk: present failed (%d)", r);
+}

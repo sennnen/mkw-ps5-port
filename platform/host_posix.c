@@ -66,9 +66,43 @@ void *host_read_file(const char *path, size_t *size) {
 #include <pthread.h>
 static pthread_mutex_t sync_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t sync_cond = PTHREAD_COND_INITIALIZER;
-void host_sync_lock(void) { pthread_mutex_lock(&sync_lock); }
+/* Critical sections under this lock are short; a contended pthread mutex costs a kernel call
+ * (expensive on the PS5), so try for a while in user space first. */
+void host_sync_lock(void) {
+    for (int i = 0; i < 256; i++) {
+        if (pthread_mutex_trylock(&sync_lock) == 0) return;
+#if defined(__x86_64__)
+        __builtin_ia32_pause();
+#elif defined(__aarch64__)
+        __asm__ __volatile__("yield");
+#endif
+    }
+    pthread_mutex_lock(&sync_lock);
+}
 void host_sync_unlock(void) { pthread_mutex_unlock(&sync_lock); }
 void host_sync_wake_all(void) { pthread_cond_broadcast(&sync_cond); }
+/* Per-thread wake-ups on the sync lock (runtime: each guest thread waits on its own, so a wake
+ * reaches only the threads whose state changed instead of every sleeping thread). */
+void *host_cond_new(void) {
+    pthread_cond_t *cv = malloc(sizeof *cv);
+    pthread_cond_init(cv, 0);
+    return cv;
+}
+void host_cond_signal(void *cv) { pthread_cond_signal((pthread_cond_t *)cv); }
+int host_cond_wait(void *cv, uint64_t deadline_ns) {  /* sync lock held; 1 if the deadline passed */
+    if (deadline_ns == ~0ull) { pthread_cond_wait((pthread_cond_t *)cv, &sync_lock); return 0; }
+    uint64_t now = host_ticks_ns();
+    if (now >= deadline_ns) return 1;
+    uint64_t rel = deadline_ns - now;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += (time_t)(rel / 1000000000ull);
+    ts.tv_nsec += (long)(rel % 1000000000ull);
+    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+    pthread_cond_timedwait((pthread_cond_t *)cv, &sync_lock, &ts);
+    return host_ticks_ns() >= deadline_ns;
+}
+
 int host_sync_wait(uint64_t deadline_ns) {  /* deadline on host_ticks_ns's clock; ~0 = none. 1 on timeout */
     if (deadline_ns == ~0ull) { pthread_cond_wait(&sync_cond, &sync_lock); return 0; }
     uint64_t now = host_ticks_ns();
@@ -249,3 +283,16 @@ uint64_t host_signal_pc(const void *uc) {
     return ((const ucontext_t *)uc)->uc_mcontext->__ss.__rip;
 #endif
 }
+
+/* Vulkan on the Mac: the loader (MoltenVK behind it), headless. */
+void *host_vk_get_instance_proc_addr(void) {
+    static void *f;
+    if (!f) {
+        void *lib = dlopen("libvulkan.1.dylib", RTLD_NOW);
+        if (!lib) lib = dlopen("/opt/homebrew/lib/libvulkan.1.dylib", RTLD_NOW);
+        if (lib) f = dlsym(lib, "vkGetInstanceProcAddr");
+    }
+    return f;
+}
+
+void host_thread_started(void) {}  /* the Mac schedules host threads freely */

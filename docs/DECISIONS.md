@@ -300,3 +300,26 @@ IDirectory (`runtime/services_save.c`). Offline services added on the way, all a
 there" or dropping data: aoc:u (no add-on content), prepo:u (play reports dropped), friend
 play-history key and list-cache queries, acc IManagerForApplication, time:u 200 (network clock not
 accurate), hid 214 (vibration dropped), audio renderer time limit and voice drop.
+
+## D-029 (2026-11-08) Graphics backend: NVN recorded on the host, replayed on Vulkan
+
+NVN command buffers are recorded into host-side segments (`runtime/nvn_vk.c`); `EndRecording`
+returns a handle naming a segment, `QueueSubmitCommands` replays segments into a Vulkan command
+buffer, `QueuePresentTexture` shows the window texture on the screen. The Vulkan core
+(`runtime/vk.c`) runs on RADV with VK_KHR_display on VideoOut on the PS5 (3840x2160 at 59.94 Hz)
+and headless on MoltenVK on the Mac. Executed so far: render-target selection, colour clears,
+texture copies, present; draws and dispatches are counted until the shader translator exists.
+Render-target images are approximated as RGBA16F until NVN formats are mapped.
+
+## D-030 (2026-11-08) Per-thread wake-ups instead of one broadcast
+
+Every runtime wake (mutex hand-off, address signal, event, released core) used to broadcast one
+condition variable shared by all ~100 guest threads; each woke, took the global lock, found
+nothing and slept again. That thundering herd was the dominant cost (Mac ~10 presents/s, PS5
+start-up 60-110 s with a stall at one worker phase). Each guest thread now waits on its own
+condition variable, and wakes go only to the threads whose state changed (the granted waiter,
+the signalled waiters, event waiters, the best ready thread for a released core; the 1 ms
+resender wakes ready threads when a core they may use is free). Result: Mac ~68 presents/s;
+PS5 start-up ~20 s and the main loop running. Also: a timed wait that is woken while taking its
+core back now reports success (it was reported as a timeout, leaving the thread owning a mutex
+it believed it lacked), and scheduler fast paths skip the lock when no thread outranks the caller.

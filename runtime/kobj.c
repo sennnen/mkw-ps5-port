@@ -68,7 +68,7 @@ uint32_t kevent_readable_handle(KEvent *e) {
 void kevent_signal(KEvent *e) {
     host_sync_lock();
     e->signalled = 1;
-    host_sync_wake_all();
+    thread_wake_event_waiters();
     host_sync_unlock();
 }
 
@@ -198,7 +198,10 @@ static void wait_sync(CpuState *c) {
             rt_backtrace(c);
             rt_fatal("svcWaitSynchronization: endless wait with no other thread to signal it");
         }
-        if (host_sync_wait(deadline)) break;
+        self->event_wait = 1;
+        int timed_out = host_cond_wait(self->cv, deadline);
+        self->event_wait = 0;
+        if (timed_out) break;
     }
     sched_acquire_locked(self);
     host_sync_unlock();
@@ -221,7 +224,7 @@ int kobj_svc(CpuState *c, uint32_t n) {
         HandleEntry *he = handle_get((uint32_t)c->x[0]);
         uint32_t r = R_SUCCESS;
         if (!he || (n == 0x11 && he->kind != H_WRITABLE) || (n == 0x17 && he->kind != H_READABLE)) r = R_INVALID_HANDLE;
-        else if (n == 0x11) { he->e->signalled = 1; host_sync_wake_all(); }
+        else if (n == 0x11) { he->e->signalled = 1; thread_wake_event_waiters(); }
         else if (n == 0x17 && !he->e->signalled) r = R_INVALID_STATE;
         else he->e->signalled = 0;
         host_sync_unlock();

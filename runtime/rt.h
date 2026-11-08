@@ -22,6 +22,9 @@ int host_commit(void *addr, size_t size);        /* make [addr, addr+size) reada
 uint64_t host_ticks_ns(void);                    /* monotonic nanoseconds */
 void *host_read_file(const char *path, size_t *size);
 void host_sync_lock(void);
+void *host_cond_new(void);
+void host_cond_signal(void *cv);
+int host_cond_wait(void *cv, uint64_t deadline_ns);  /* on the sync lock; 1 if the deadline passed */
 void host_sync_unlock(void);
 void host_sync_wake_all(void);
 int host_sync_wait(uint64_t deadline_ns);
@@ -36,6 +39,7 @@ void *host_thread_stack(size_t size);            /* memory for one (NULL: the th
 void host_install_crash_handler(void);
 /* Asynchronous preemption (sched.c): a signal interrupts a thread running lifted code. */
 uintptr_t host_thread_self(void);
+void host_thread_started(void);                         /* placement of a new host thread (PS5: CPU mask) */
 void host_preempt_install(void (*handler)(void *ucontext));  /* process-wide */
 void host_preempt_signal(uintptr_t host_thread);
 uint64_t host_signal_pc(const void *ucontext);              /* the interrupted host instruction */
@@ -132,18 +136,31 @@ typedef struct GuestThread {
     uintptr_t host;
     volatile int in_runtime;
     volatile int preempt;
+    uint32_t hist[8][3];        /* diagnostics: the last SVCs (number, result, lr low bits), ring */
+    uint32_t nhist;
+    uint64_t core_ns, core_since;  /* time spent holding a core */
+    void *cv;                   /* its own wake-up (host_cond_*), waited on with the sync lock */
+    int event_wait;             /* inside svcWaitSynchronization (woken by any event signal) */
     volatile int sample;        /* diagnostics: record the host pc at the next preemption signal */
     volatile uint64_t sample_pc;
 } GuestThread;
-void sched_sample_running(void);  /* diagnostics: log where each thread holding a core is executing */
+void sched_sample_running(void);
+extern int rt_verbose;            /* per-call log lines (MKW_VERBOSE=1, or game/verbose.txt on the PS5) */
+#define rt_vlog(...) do { if (rt_verbose) rt_log(__VA_ARGS__); } while (0)
+extern int rt_profile;            /* sampling profiler on (MKW_PROFILE=1, or game/profile.txt on the PS5) */
+void sched_profile_start(void);
+void sched_profile_report(void);  /* diagnostics: log where each thread holding a core is executing */
 void sched_acquire_locked(GuestThread *t);
 void sched_release_locked(GuestThread *t);
 void sched_acquire(GuestThread *t);
 void sched_release(GuestThread *t);
 void sched_check(GuestThread *t);       /* at SVC entry: yield to higher priority */
 void sched_yield_guest(GuestThread *t);
-int sched_core_of(const GuestThread *t);   /* the core it holds, or -1 */
-GuestThread *thread_new(int priority, int core, CpuState *c);  /* registers it and gives it a handle */
+int sched_core_of(const GuestThread *t);
+int sched_cores_text(char *out, int size);  /* diagnostics, sync lock held */   /* the core it holds, or -1 */
+GuestThread *thread_new(int priority, int core, CpuState *c);
+void thread_wake(GuestThread *t);          /* sync lock held: wake this thread if it waits */
+void thread_wake_event_waiters(void);      /* sync lock held: every thread in svcWaitSynchronization */  /* registers it and gives it a handle */
 void thread_set_current(GuestThread *t);
 GuestThread *thread_current(void);
 GuestThread *thread_by_handle(uint32_t handle);
@@ -151,6 +168,7 @@ GuestThread *thread_at(int i);
 uint64_t thread_tlr_alloc(void);         /* a zeroed 0x200-byte thread-local region */           /* i < thread_count(), or 0 */
 int thread_svc(CpuState *c, uint32_t n);
 void thread_dump_all(void);
+void thread_dump(int summary_only);
 extern uint64_t rt_stat_svc_by_number[256];
 typedef struct SleepStat { uint64_t lr, count; int64_t last_ns; } SleepStat;
 extern SleepStat rt_sleep_stats[16];

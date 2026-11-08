@@ -16,7 +16,7 @@ for m in rtld main subsdk0 sdk; do
     "$MKW_ROOT/tools/build/compile-lifted.sh" "$W/lifted/$m" "$OBJ/$m" 4 -O1
 done
 # Runtime, PS5 host layer, boot code and the title's main.
-RFLAGS="-O2 -std=c11 -ffp-contract=off -mfma -mcx16 -Wall -Wno-unused-function -I $MKW_ROOT/recomp/rt -I $MKW_ROOT/runtime"
+RFLAGS="-O2 -fno-omit-frame-pointer -std=c11 -ffp-contract=off -mfma -mcx16 -Wall -Wno-unused-function -I $MKW_ROOT/recomp/rt -I $MKW_ROOT/runtime -I $MKW_WORK_DIR/vk-include"
 for f in "$MKW_ROOT"/runtime/*.c "$MKW_ROOT/platform/ps5/host_ps5.c" "$MKW_ROOT/titles/mkw/mkw.c"; do
     $CC $RFLAGS -c "$f" -o "$OBJ/runtime/$(basename "$f" .c).o"
 done

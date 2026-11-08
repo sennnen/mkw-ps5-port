@@ -1,0 +1,58 @@
+/* Vulkan core (runtime/vk.c, D-029). */
+#ifndef MKW_VK_H
+#define MKW_VK_H
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan.h>
+
+#include "rt.h"
+
+#define VK_FNS(X)                                                                                         \
+    X(GetInstanceProcAddr) X(CreateInstance) X(EnumerateInstanceExtensionProperties)                      \
+    X(EnumeratePhysicalDevices) X(GetPhysicalDeviceProperties) X(GetPhysicalDeviceQueueFamilyProperties)  \
+    X(GetPhysicalDeviceMemoryProperties) X(GetPhysicalDeviceFormatProperties)                             \
+    X(EnumerateDeviceExtensionProperties) X(CreateDevice) X(GetDeviceQueue)                               \
+    X(CreateCommandPool) X(AllocateCommandBuffers) X(ResetCommandBuffer) X(BeginCommandBuffer)            \
+    X(EndCommandBuffer) X(QueueSubmit) X(QueueWaitIdle) X(CreateFence) X(WaitForFences) X(ResetFences)    \
+    X(CreateSemaphore) X(CmdPipelineBarrier) X(CmdClearColorImage) X(CmdClearDepthStencilImage)           \
+    X(CmdBlitImage) X(CmdCopyImage) X(CmdCopyBufferToImage) X(CmdCopyImageToBuffer)                       \
+    X(CreateImage) X(DestroyImage) X(GetImageMemoryRequirements) X(AllocateMemory) X(FreeMemory)          \
+    X(BindImageMemory) X(CreateBuffer) X(DestroyBuffer) X(GetBufferMemoryRequirements) X(BindBufferMemory) \
+    X(MapMemory) X(UnmapMemory)                                                                           \
+    X(GetPhysicalDeviceDisplayPropertiesKHR) X(GetDisplayModePropertiesKHR)                               \
+    X(CreateDisplayPlaneSurfaceKHR) X(GetPhysicalDeviceSurfaceCapabilitiesKHR) X(CreateSwapchainKHR)      \
+    X(GetSwapchainImagesKHR) X(AcquireNextImageKHR) X(QueuePresentKHR)
+
+#define X(n) extern PFN_vk##n vk##n;
+VK_FNS(X)
+#undef X
+
+typedef struct {
+    VkInstance inst;
+    VkPhysicalDevice phys;
+    VkPhysicalDeviceMemoryProperties mem;
+    VkDevice dev;
+    uint32_t family;
+    VkQueue queue;
+    VkCommandPool pool;
+    VkCommandBuffer cmd;
+    VkFence fence;
+    int display;  /* 1: presenting to a screen (PS5) */
+    VkSurfaceKHR surface;
+    VkSwapchainKHR swapchain;
+    VkExtent2D extent;
+    VkImage swap[8];
+    uint32_t nswap;
+    VkSemaphore acquired, rendered;
+} Vk;
+extern Vk vk;
+
+void *host_vk_get_instance_proc_addr(void);  /* platform: PFN_vkGetInstanceProcAddr, or NULL */
+int vk_init(void);                             /* once; 0 when Vulkan is unavailable */
+void vk_lock(void);
+void vk_unlock(void);
+uint32_t vk_memory_type(uint32_t type_bits, VkMemoryPropertyFlags want);
+void vk_barrier(VkCommandBuffer cb, VkImage img, VkImageLayout from, VkImageLayout to, VkImageAspectFlags aspect);
+VkCommandBuffer vk_begin(void);
+void vk_submit_wait(VkCommandBuffer cb, VkSemaphore wait, VkSemaphore signal);
+void vk_present_image(VkImage src, uint32_t w, uint32_t h, VkImageLayout layout);
+#endif

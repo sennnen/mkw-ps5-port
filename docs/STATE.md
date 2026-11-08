@@ -227,6 +227,16 @@ of RomFS streamed). Nothing is drawn yet: the null backend executes no draws. Wh
 - Diagnostics: `MKW_SHADER_PROBE=n` describes the first n programs' shader data;
   `MKW_SHADER_DUMP=k MKW_SHADER_DUMP_DIR=dir` writes program k's control sections.
 
+### Display and speed (2026-11-08, latest)
+
+- PS5: the title drives the TV through Vulkan (RADV, VK_KHR_display, 3840x2160 at 59.94 Hz) and
+  shows the game's window texture at each present (D-029). Only clears and copies execute so
+  far; draws are counted (shader translator in progress in its own session, `gfx/shader/`).
+- Speed (D-030): Mac ~68 presents/s; PS5 start-up ~20 s, main loop presenting, ~1 GB of RomFS
+  streamed in two minutes. The title stops cleanly (no exit(), so no crash reports).
+- Diagnostics: profiler (`MKW_PROFILE=1` or `game/profile.txt`), verbose logs (`MKW_VERBOSE=1`
+  or `game/verbose.txt`), per-10 s thread/core snapshots in the watchdog.
+
 ## Next three steps
 
 1. PS5 speed: the title reaches the main loop and presents (confirmed 2026-11-08), but start-up
