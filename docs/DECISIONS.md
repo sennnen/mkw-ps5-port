@@ -343,3 +343,17 @@ spirv-opt, not from the translator.
 
 Revisit when: game shaders are verified against frame captures (the reference pairs cover few
 opcodes); performance of the generated code matters on the PS5 (then emit SSA directly).
+
+## D-033 (2026-11-08) Indirect transfers: one hash table and per-site inline caches
+
+Indirect calls and jumps from lifted code (BLR, BR, PLT stubs) find their target in one
+open-addressing hash table (`runtime/functable.c`) holding lifted functions, overrides and native
+slots; runtime entries are marked by bit 0 of the key, so one lock-free probe answers which
+function and whether it is runtime code. Whole-module game builds define `RT_INLINE_CACHE`: each
+call site caches the table entry it first resolved and calls the lifted function directly while
+the target equals the entry's key. Only lifted functions are cached; overrides set the runtime bit
+so cached sites fall back to the slow path; a filled cache is never rewritten (no cross-core
+cache-line traffic on polymorphic sites). The table may not grow once a cache is filled
+(checked: fatal). Mac: ~78 -> ~96-108 presents/s (docs/PERF.md). Tracing and statistics
+(`MKW_TRACE`, `MKW_INDIRECT_STATS`) disable caching so every transfer is seen. Test:
+`runtime-functable`.

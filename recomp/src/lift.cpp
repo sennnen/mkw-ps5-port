@@ -322,12 +322,12 @@ private:
         // on every iteration, as the hardware does (a spin-wait on another thread's store must see it).
         if (inside(target)) return std::format("{}goto L_{:x};", target <= pc_ ? "RT_LOOP_BARRIER(); " : "", target);
         if (spec_.function_at) if (auto f = spec_.function_at(target)) return std::format("@TO@ {}(c); return;", *f);
-        return std::format("@TO@ rt_branch_indirect(c, {}); return;", pcv(target));
+        return std::format("@TO@ RT_BRANCH_INDIRECT(c, {}); return;", pcv(target));
     }
     std::string call(uint64_t target) {
         std::string ret = std::format("gx30 = {}; ", pcv(pc_ + 4));
         if (spec_.function_at) if (auto f = spec_.function_at(target)) return ret + std::format("@CO@ {}(c); @CI@", *f);
-        return ret + std::format("@CO@ rt_call_indirect(c, {}); @CI@", pcv(target));
+        return ret + std::format("@CO@ RT_CALL_INDIRECT(c, {}); @CI@", pcv(target));
     }
 
     bool branch_sys(uint32_t w) {
@@ -397,14 +397,14 @@ private:
                     std::set<uint64_t> uniq(jt->begin(), jt->end());
                     std::string sw = std::format("{}switch ({} - {}) {{ ", *uniq.begin() <= pc_ ? "RT_LOOP_BARRIER(); " : "", X(rn), pcv(0));
                     for (uint64_t t : uniq) sw += std::format("case 0x{:x}: goto L_{:x}; ", t - spec_.image_base, t);
-                    body_ = sw + std::format("default: @TO@ rt_branch_indirect(c, {}); return; }}", X(rn));
+                    body_ = sw + std::format("default: @TO@ RT_BRANCH_INDIRECT(c, {}); return; }}", X(rn));
                 } else {
-                    body_ = std::format("@TO@ rt_branch_indirect(c, {}); return;", X(rn));
+                    body_ = std::format("@TO@ RT_BRANCH_INDIRECT(c, {}); return;", X(rn));
                 }
             }
             else {
                 mnem_ = pac ? "blraa" : "blr";
-                body_ = std::format("{{ uint64_t t = {}; gx30 = {}; @CO@ rt_call_indirect(c, t); @CI@ }}", X(rn), pcv(pc_ + 4));
+                body_ = std::format("{{ uint64_t t = {}; gx30 = {}; @CO@ RT_CALL_INDIRECT(c, t); @CI@ }}", X(rn), pcv(pc_ + 4));
             }
             return true;
         }

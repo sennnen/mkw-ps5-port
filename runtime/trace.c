@@ -172,5 +172,7 @@ __attribute__((noinline)) void rt_watch_store(uint64_t a, unsigned n, uint64_t v
     rt_log("store watch: %u bytes at 0x%llx = 0x%llx by %s (thread 0x%x)", n, (unsigned long long)a, (unsigned long long)v, fn, t ? t->handle : 0);
 }
 #else
-void store_watch_init(void) {}
+void store_watch_init(void) {
+    if (getenv("MKW_STORE_WATCH")) rt_log("store watch: not in this build (Mac: tools/boot/build-mac.sh --store-watch)");
+}
 #endif

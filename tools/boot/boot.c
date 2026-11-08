@@ -39,6 +39,7 @@ static void *watchdog(void *p) {
     sched_profile_report();
     rt_log("watchdog: native calls:");
     native_dump_counts();
+    ft_dump_stats();
     rt_log("watchdog: %u s elapsed; thread states:", s);
     thread_dump_all();
     rt_log("watchdog: exiting");

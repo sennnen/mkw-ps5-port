@@ -23,3 +23,9 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
              COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_SOURCE_DIR}/tests/lifter/run_tests.py
                      --lift $<TARGET_FILE:mkw-lift> --out ${CMAKE_BINARY_DIR}/lifter-tests)
 endif()
+
+# Runtime function table and the lifted code's inline cache (runtime/functable.c, recomp/rt/cpu.h).
+add_executable(functable-test tests/runtime/functable_test.c runtime/functable.c)
+target_include_directories(functable-test PRIVATE recomp/rt runtime)
+target_compile_options(functable-test PRIVATE -Wall -Wno-unused-function)
+add_test(NAME runtime-functable COMMAND functable-test)

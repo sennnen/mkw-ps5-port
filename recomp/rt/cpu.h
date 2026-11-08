@@ -53,6 +53,30 @@ typedef struct RtFunction { uint64_t addr; void (*fn)(struct CpuState *); } RtFu
 /* Provided by the runtime (or the test harness). Unknown transfers fail loudly there. */
 void rt_call_indirect(CpuState *c, uint64_t target);      /* BLR, or BL to an unlifted target */
 void rt_branch_indirect(CpuState *c, uint64_t target);    /* BR / tail jumps out of a function */
+
+/* Lifted code makes indirect calls and jumps through these macros. Whole-module game builds define
+ * RT_INLINE_CACHE: each site keeps a pointer to the runtime function-table entry it last resolved
+ * (filled once, by the runtime) and calls the function directly while the target matches. Only
+ * lifted functions are cached (a runtime entry's key has bit 0 set, so it never equals a target),
+ * so overrides, native slots, tracing and the fatal message for a missing function all stay in
+ * rt_call_indirect / rt_branch_indirect (docs/PERF.md). Other builds call those directly. */
+#ifdef RT_INLINE_CACHE
+typedef struct RtFtEntry { uint64_t key; void (*fn)(struct CpuState *); } RtFtEntry;
+void rt_call_cached(CpuState *c, uint64_t target, const RtFtEntry **ic);
+void rt_branch_cached(CpuState *c, uint64_t target, const RtFtEntry **ic);
+#define RT_IC_TRANSFER_(slow, c, target) do {                                                  \
+        static const RtFtEntry *ic_;                                                           \
+        uint64_t t_ = (target);                                                                \
+        const RtFtEntry *e_ = __atomic_load_n(&ic_, __ATOMIC_RELAXED);                         \
+        if (__builtin_expect(e_ != 0 && e_->key == t_, 1)) { (c)->pc = t_; e_->fn(c); }        \
+        else slow((c), t_, &ic_);                                                              \
+    } while (0)
+#define RT_CALL_INDIRECT(c, target) RT_IC_TRANSFER_(rt_call_cached, c, target)
+#define RT_BRANCH_INDIRECT(c, target) RT_IC_TRANSFER_(rt_branch_cached, c, target)
+#else
+#define RT_CALL_INDIRECT(c, target) rt_call_indirect((c), (target))
+#define RT_BRANCH_INDIRECT(c, target) rt_branch_indirect((c), (target))
+#endif
 void rt_svc(CpuState *c, uint32_t imm);
 void rt_brk(CpuState *c, uint32_t imm, uint64_t pc);
 void rt_unimplemented(CpuState *c, uint64_t pc, uint32_t insn);

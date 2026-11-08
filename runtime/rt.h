@@ -88,6 +88,7 @@ GuestFn ft_lookup(uint64_t addr);
 int ft_is_runtime(uint64_t addr);       /* a native slot or an override (runtime code), not lifted code */
 int ft_host_pc_is_lifted(uint64_t pc);  /* host code address inside the lifted modules' code */
 const char *ft_describe(uint64_t addr);  /* "module+offset" for messages */
+void ft_dump_stats(void);                /* MKW_INDIRECT_STATS=1: indirect transfers per target */
 
 /* ---- threads ---- */
 void rt_thread_enter(CpuState *c);       /* applies the guest FPCR to the host (D-017) */
@@ -183,9 +184,8 @@ int romfs_read(uint64_t off, void *buf, uint64_t n); /* 0 on success */
 
 /* ---- native functions with guest addresses (native.c) ---- */
 uint64_t native_function(const char *name, GuestFn fn);   /* a guest address that runs fn */
-GuestFn native_lookup(uint64_t addr);
 const char *native_name(uint64_t addr);
-int native_lookup_quiet(uint64_t addr);                    /* is it a native slot (no counting) */
+void native_count(uint64_t addr, int core);                /* count a call if addr is a native slot */
 void native_dump_counts(void);                             /* calls per native function */
 void native_override(const char *module, const char *symbol, GuestFn fn);
 void gfx_install(void);                                    /* graphics boundary (gfx.c) */
