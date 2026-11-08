@@ -92,6 +92,11 @@ void rt_trace_enter(CpuState *c, uint64_t addr) {
                        (unsigned long long)q[2], (unsigned long long)q[3]);
             }
     }
+    if (getenv("MKW_TRACE_VT_X0")) {  /* the vtable of the object in x0 */
+        MemRegion r;
+        mem_query(c->x[0], &r);
+        if ((r.perm & MP_R) && r.state != MS_FREE) rt_log("  x0 vtable %s", module_symbolize(*(uint64_t *)(uintptr_t)c->x[0]));
+    }
     if (getenv("MKW_TRACE_DUMP_X1")) {
         MemRegion r;
         mem_query(c->x[1], &r);

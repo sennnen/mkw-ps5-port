@@ -166,6 +166,11 @@ path covered):
 - The main thread is meanwhile in a wait loop (main+0xe56e20, `this` = A+0x258) pumping
   main+0x24a900 and waiting for field +288 of object A+0x258+56 (at reservation +0x4842d898),
   which is only ever zeroed (main+0xcaedc4).
+Tracing all 848 functions of `main` that store to +288, filtered to calls receiving that wait object
+(`MKW_TRACE_MATCH`), finds only its set-up routine main+0xcaedc4 (which zeroes it twice). The setter
+is therefore either never reached or writes through a derived pointer, a pair store or a register
+offset (not covered by that scan). The wait object's class has two virtual methods (vtable
+main+0x3260410), neither touching +288.
 So both threads wait on a completion that never arrives: some earlier asynchronous step (a job, an
 event, a service answer) does not complete as on the console. Next: find what sets that +288 flag
 (the stores into objects of that class) and what it waits for; the pump main+0x24a900 is called
