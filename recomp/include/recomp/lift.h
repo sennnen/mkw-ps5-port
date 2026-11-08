@@ -30,6 +30,9 @@ struct FunctionSpec {
     const std::map<uint64_t, std::vector<uint64_t>> *jump_tables = nullptr;
     // Emit only a short address comment per instruction (whole-module builds).
     bool compact = false;
+    // Sync registers at calls, returns and tail calls by the AArch64 calling convention (D-021).
+    // Off (strict): every exit stores every written register, as the snippet tests require.
+    bool abi_sync = false;
 };
 
 // Emit one C function. Unsupported instructions become rt_unimplemented() calls (fail loudly

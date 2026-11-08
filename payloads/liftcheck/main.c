@@ -73,7 +73,7 @@ int main(void) {
         memset(&cs, 0, sizeof cs);
         memcpy(cs.x, t.x, sizeof t.x);
         cs.sp = t.sp;
-        set_nzcv(&cs, (unsigned)(t.nzcv >> 28));
+        set_nzcv(&cs.f, (unsigned)(t.nzcv >> 28));
         memcpy(cs.vreg, t.q, sizeof t.q);
         cs.pc = g_end;
         g_bad = 0;
@@ -83,7 +83,7 @@ int main(void) {
         for (int i = 0; i < 31 && !why; i++)
             if (i != 18 && i != 28 && cs.x[i] != g->x[i]) { why = "register"; reg = i; }
         if (!why && cs.sp != g->sp) why = "sp";
-        if (!why && get_nzcv(&cs) != g->nzcv) why = "nzcv";
+        if (!why && get_nzcv(&cs.f) != g->nzcv) why = "nzcv";
         if (!why && fnv1a(cs.vreg, sizeof cs.vreg) != g->q_hash) why = "vector registers";
         if (!why && fnv1a(mem, MEM_SIZE) != g->mem_hash) why = "memory";
         if (!why && cs.pc != g_end) why = "exit point";

@@ -93,7 +93,7 @@ int main(int argc, char **argv) {
             CpuState cs; memset(&cs, 0, sizeof cs);
             memcpy(ns.x, t.x, sizeof t.x); memcpy(cs.x, t.x, sizeof t.x);
             ns.sp = cs.sp = t.sp;
-            ns.nzcv = t.nzcv; set_nzcv(&cs, (unsigned)(t.nzcv >> 28));
+            ns.nzcv = t.nzcv; set_nzcv(&cs.f, (unsigned)(t.nzcv >> 28));
             memcpy(ns.q, t.q, sizeof t.q); memcpy(cs.vreg, t.q, sizeof t.q);
 
             memcpy(g_mem, mem_init, MEM_SIZE);
@@ -111,7 +111,7 @@ int main(int argc, char **argv) {
                 if (ns.x[r] != cs.x[r]) { bad = 1; snprintf(why, sizeof why, "x%d native %llx lifted %llx", r, (unsigned long long)ns.x[r], (unsigned long long)cs.x[r]); }
             }
             if (!bad && ns.sp != cs.sp) { bad = 1; snprintf(why, sizeof why, "sp native %llx lifted %llx", (unsigned long long)ns.sp, (unsigned long long)cs.sp); }
-            if (!bad && (ns.nzcv & 0xf0000000u) != get_nzcv(&cs)) { bad = 1; snprintf(why, sizeof why, "nzcv native %llx lifted %llx", (unsigned long long)(ns.nzcv & 0xf0000000u), (unsigned long long)get_nzcv(&cs)); }
+            if (!bad && (ns.nzcv & 0xf0000000u) != get_nzcv(&cs.f)) { bad = 1; snprintf(why, sizeof why, "nzcv native %llx lifted %llx", (unsigned long long)(ns.nzcv & 0xf0000000u), (unsigned long long)get_nzcv(&cs.f)); }
             for (int r = 0; r < 32 && !bad; r++)
                 if (memcmp(ns.q[r], cs.vreg[r], 16)) { bad = 1; snprintf(why, sizeof why, "q%d differs", r); }
             if (!bad) for (int i = 0; i < MEM_SIZE; i++) if (mem_native[i] != g_mem[i]) { bad = 1; snprintf(why, sizeof why, "memory differs at +%d (native %02x lifted %02x)", i, mem_native[i], g_mem[i]); break; }

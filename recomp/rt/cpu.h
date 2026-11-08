@@ -18,11 +18,15 @@
 extern "C" {
 #endif
 
+/* NZCV as four bytes. Lifted functions keep a local copy (register caching, D-021) and pass its
+ * address to the inline flag helpers, which the compiler then keeps in host registers. */
+typedef struct Flags { uint8_t n, z, c, v; } Flags;
+
 typedef struct CpuState {
     uint64_t x[31];   /* x0..x30 */
     uint64_t sp;
     uint64_t pc;      /* set on indirect transfers and returns; otherwise unused */
-    uint8_t n, z, c, v;
+    Flags f;
     uint32_t fpcr, fpsr;
     uint64_t tpidr_el0, tpidrro_el0;
     /* Local exclusive monitor (LDXR/STXR), see rt_store_exclusive. */
@@ -55,7 +59,14 @@ uint64_t rt_read_sysreg(CpuState *c, uint32_t enc);
 void rt_write_sysreg(CpuState *c, uint32_t enc, uint64_t v);
 
 /* ---- memory ---- */
+/* Game builds define RT_MEM_IDENTITY: guest addresses are host addresses (D-020), so no offset
+ * is added and nothing is reloaded per access. Test builds keep the offset (liftcheck relocates
+ * the test layout on the console). */
+#ifdef RT_MEM_IDENTITY
+#define MEM(a) ((uint8_t *)(uintptr_t)(uint64_t)(a))
+#else
 #define MEM(a) ((uint8_t *)(uintptr_t)((uint64_t)(a) + (uint64_t)rt_mem_offset))
+#endif
 static inline uint8_t  rd8(uint64_t a)  { return *MEM(a); }
 static inline uint16_t rd16(uint64_t a) { uint16_t v; memcpy(&v, MEM(a), 2); return v; }
 static inline uint32_t rd32(uint64_t a) { uint32_t v; memcpy(&v, MEM(a), 4); return v; }
@@ -66,29 +77,29 @@ static inline void wr32(uint64_t a, uint32_t v) { memcpy(MEM(a), &v, 4); }
 static inline void wr64(uint64_t a, uint64_t v) { memcpy(MEM(a), &v, 8); }
 
 /* ---- flags ---- */
-static inline uint64_t add64_flags(CpuState *c, uint64_t a, uint64_t b, unsigned cin) {
+static inline uint64_t add64_flags(Flags *c, uint64_t a, uint64_t b, unsigned cin) {
     unsigned __int128 u = (unsigned __int128)a + b + cin;
     uint64_t r = (uint64_t)u;
     c->n = r >> 63; c->z = r == 0; c->c = (uint8_t)(u >> 64);
     c->v = (uint8_t)((~(a ^ b) & (a ^ r)) >> 63);
     return r;
 }
-static inline uint32_t add32_flags(CpuState *c, uint32_t a, uint32_t b, unsigned cin) {
+static inline uint32_t add32_flags(Flags *c, uint32_t a, uint32_t b, unsigned cin) {
     uint64_t u = (uint64_t)a + b + cin;
     uint32_t r = (uint32_t)u;
     c->n = r >> 31; c->z = r == 0; c->c = (uint8_t)(u >> 32);
     c->v = (uint8_t)((~(a ^ b) & (a ^ r)) >> 31);
     return r;
 }
-static inline void logic64_flags(CpuState *c, uint64_t r) { c->n = r >> 63; c->z = r == 0; c->c = 0; c->v = 0; }
-static inline void logic32_flags(CpuState *c, uint32_t r) { c->n = r >> 31; c->z = r == 0; c->c = 0; c->v = 0; }
-static inline void set_nzcv(CpuState *c, unsigned nzcv) {
+static inline void logic64_flags(Flags *c, uint64_t r) { c->n = r >> 63; c->z = r == 0; c->c = 0; c->v = 0; }
+static inline void logic32_flags(Flags *c, uint32_t r) { c->n = r >> 31; c->z = r == 0; c->c = 0; c->v = 0; }
+static inline void set_nzcv(Flags *c, unsigned nzcv) {
     c->n = (nzcv >> 3) & 1; c->z = (nzcv >> 2) & 1; c->c = (nzcv >> 1) & 1; c->v = nzcv & 1;
 }
-static inline uint64_t get_nzcv(const CpuState *c) {
+static inline uint64_t get_nzcv(const Flags *c) {
     return ((uint64_t)c->n << 31) | ((uint64_t)c->z << 30) | ((uint64_t)c->c << 29) | ((uint64_t)c->v << 28);
 }
-static inline int cond_holds(const CpuState *c, unsigned cond) {
+static inline int cond_holds(const Flags *c, unsigned cond) {
     int r;
     switch (cond >> 1) {
     case 0: r = c->z; break;                          /* EQ/NE */

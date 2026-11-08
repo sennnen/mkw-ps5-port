@@ -184,3 +184,23 @@ Risks, to watch for in Phase 2: code that assumes Horizon's address ranges (e.g.
 pointer lies in the heap region the kernel reported; we report our own ranges, so this holds), and
 anything relying on 4 KiB page granularity (host pages are 16 KiB). The `MEM()` indirection stays
 in the generated code so a non-zero offset remains possible.
+
+## D-021 (2026-11-08) Register caching with calling-convention syncs
+
+Each lifted function keeps the guest registers it uses (x0-x30, SP, NZCV) in C locals and writes
+them back to `CpuState` only at sync points. In whole-module builds (`abi_sync`), syncs follow
+the AArch64 procedure call standard: at a call, store x0-x8, x18, x19-x30 and SP and reload
+x0-x8 and x18; at a return, store x0-x8, x18-x29 and SP; tail calls and indirect jumps use the
+call set; NZCV is stored only at full sync points (falling off the end, SVC, traps). The game's
+compiled code never relies on x9-x17 or flags across calls. Code that does not follow the
+convention (setjmp/longjmp, context switches, C++ exception landing pads) needs runtime support in
+any case and will be handled there. The snippet tests run in strict mode (every exit stores every
+written register), so they test instruction semantics, not the convention.
+
+Measured on one 1,500-function file (PS5, -O1): uncached 7.30 MB of code; caching with full syncs
+10.15 MB (every call stored and reloaded everything); calling-convention syncs 8.68 MB; plus flags
+only at full syncs and cold NaN paths 8.07 MB; plus identity guest memory (below) 7.21 MB. The
+largest single cost found was not the register file but `rt_mem_offset`, reloaded before every
+guest memory access because any guest store might alias it: game builds now define
+`RT_MEM_IDENTITY` (guest address = host address, D-020) and compile `MEM(a)` to a plain cast.
+Further size work (vector lane code, call overhead) is deferred to performance tuning.

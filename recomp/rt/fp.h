@@ -58,11 +58,11 @@ static inline void wvd(CpuState *c, int n, int lane, uint64_t v) { memcpy(c->vre
 #define FP_TEMPLATE(T, U, BITS, QBIT, DNAN, TOU, FROMU)                                                 \
 static inline int isnan_##BITS(U u) { return (u & ~((U)1 << (BITS - 1))) > ((U)DNAN & ~(U)QBIT & ~((U)1 << (BITS-1))); } \
 static inline int issnan_##BITS(U u) { return isnan_##BITS(u) && !(u & (U)QBIT); }                       \
-static inline U fp_nan1_##BITS(const CpuState *c, U ua) {                                                \
+__attribute__((noinline, cold)) static U fp_nan1_##BITS(const CpuState *c, U ua) {                                                \
     if (c->fpcr & FPCR_DN) return (U)DNAN;                                                               \
     return isnan_##BITS(ua) ? (ua | (U)QBIT) : (U)DNAN;                                                  \
 }                                                                                                        \
-static inline U fp_nan2_##BITS(const CpuState *c, U ua, U ub) {                                          \
+__attribute__((noinline, cold)) static U fp_nan2_##BITS(const CpuState *c, U ua, U ub) {                                          \
     if (!isnan_##BITS(ua) && !isnan_##BITS(ub)) return (U)DNAN;  /* invalid operation */                 \
     if (c->fpcr & FPCR_DN) return (U)DNAN;                                                               \
     if (issnan_##BITS(ua)) return ua | (U)QBIT;                                                          \
@@ -152,7 +152,7 @@ static inline U fp_rint_##BITS(const CpuState *c, T a, int rm) {                
     }                                                                                                    \
 }                                                                                                        \
 /* FPCompare -> NZCV: unordered 0011, equal 0110, less 1000, greater 0010. */                           \
-static inline void fp_cmp_##BITS(CpuState *c, T a, T b) {                                                \
+static inline void fp_cmp_##BITS(Flags *c, T a, T b) {                                                \
     if (a != a || b != b) set_nzcv(c, 3);                                                                \
     else if (a == b) set_nzcv(c, 6);                                                                     \
     else if (a < b) set_nzcv(c, 8);                                                                      \

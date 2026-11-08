@@ -6,6 +6,7 @@
 #include <cinttypes>
 #include <cstring>
 #include <format>
+#include <regex>
 #include <vector>
 
 namespace recomp {
@@ -55,7 +56,8 @@ public:
         if (spec_.jump_tables)
             for (auto &[br, ts] : *spec_.jump_tables)
                 if (inside(br)) for (uint64_t t : ts) if (inside(t)) labels_.insert(t);
-        out_ += std::format("void {}(CpuState *c) {{\n", spec_.name);
+        // The body is generated first; register caching (D-021) then declares locals for the
+        // registers it uses and expands the @SO@ (sync out) / @SI@ (sync in) markers.
         for (size_t i = 0; i < n; i++) {
             pc_ = spec_.begin + i * 4;
             uint32_t w = words_[i];
@@ -66,7 +68,7 @@ public:
             stats_.instructions++;
             if (!ok) {
                 stats_.unimplemented++;
-                body_ = std::format("rt_unimplemented(c, {}, 0x{:08x}u); return;", pcv(pc_), w);
+                body_ = std::format("@SO@ rt_unimplemented(c, {}, 0x{:08x}u); return;", pcv(pc_), w);
             }
             if (spec_.compact) {
                 out_ += std::format("/*{:x}*/ {}\n", pc_, body_);
@@ -75,11 +77,70 @@ public:
                 if (!body_.empty()) out_ += "    " + body_ + "\n";
             }
         }
-        out_ += "}\n";
-        return out_;
+        out_ += "@SO@\n";
+        return std::format("void {}(CpuState *c) {{\n", spec_.name) + cache_registers(out_, spec_.abi_sync) + "}\n";
     }
 
 private:
+    // Register caching (D-021): guest registers live in C locals (gx0..gx30, gsp, gF) inside a
+    // function and are written back to CpuState at sync points (calls, indirect branches, returns,
+    // SVC, traps), then reloaded after calls. Only registers the function uses are cached; only
+    // those it writes are stored back.
+    static std::string cache_registers(const std::string &body, bool abi) {
+        static const std::regex use_re(R"(\bgx(\d+)\b)"), def_re(R"(\bgx(\d+) = )");
+        std::set<int> used, written;
+        for (auto it = std::sregex_iterator(body.begin(), body.end(), use_re); it != std::sregex_iterator(); ++it)
+            used.insert(std::stoi((*it)[1]));
+        for (auto it = std::sregex_iterator(body.begin(), body.end(), def_re); it != std::sregex_iterator(); ++it)
+            written.insert(std::stoi((*it)[1]));
+        bool sp = body.find("gsp") != std::string::npos, sp_w = body.find("gsp = ") != std::string::npos;
+        bool fl = body.find("gF") != std::string::npos;
+        // Calls (@CO@/@CI@) follow the AArch64 procedure call standard: store argument/result
+        // registers x0-x8, the platform register x18, the callee-saved x19-x29 and SP (so the
+        // values callees save on the stack are right for unwinding); reload only x0-x8 and x18
+        // afterwards (callees preserve x19-x29 and SP; x9-x17, x30 and NZCV are dead across a call
+        // in compiled code). Everything else (@SO@/@SI@: SVC, returns, indirect jumps, traps) syncs
+        // all cached registers.
+        auto at_call_out = [](int r) { return r <= 8 || r >= 18; };
+        auto at_call_in = [](int r) { return r <= 8 || r == 18; };
+        // Returns (@RO@) store what the caller can see: results x0-x8, x18, x19-x29 and SP. Tail
+        // calls and indirect jumps use the call set (@CO@, which includes x30: the callee returns
+        // through it). NZCV is synced only at full sync points (falling off the end, SVC, traps).
+        auto at_ret = [](int r) { return r <= 8 || (r >= 18 && r <= 29); };
+        std::string decl, out, in, cout, cin, rout;
+        for (int r : used) {
+            decl += std::format("    uint64_t gx{0} = c->x[{0}];\n", r);
+            in += std::format("gx{0} = c->x[{0}]; ", r);
+            if (at_call_in(r)) cin += std::format("gx{0} = c->x[{0}]; ", r);
+        }
+        for (int r : written) {
+            out += std::format("c->x[{0}] = gx{0}; ", r);
+            if (at_ret(r)) rout += std::format("c->x[{0}] = gx{0}; ", r);
+            if (at_call_out(r) && r != 30) cout += std::format("c->x[{0}] = gx{0}; ", r);
+            if (r == 30) cout += "c->x[30] = gx30; ";
+        }
+        if (sp) { decl += "    uint64_t gsp = c->sp;\n"; in += "gsp = c->sp; "; }
+        if (sp_w) { out += "c->sp = gsp; "; cout += "c->sp = gsp; "; rout += "c->sp = gsp; "; }
+        if (fl) { decl += "    Flags gF = c->f;\n"; in += "gF = c->f; "; out += "c->f = gF; "; }
+        if (!abi) { cout = out; cin = in; rout = out; }
+        std::string r;
+        r.reserve(body.size() + decl.size() + 64);
+        r += decl;
+        size_t pos = 0;
+        while (true) {
+            size_t a = body.find('@', pos);
+            if (a == std::string::npos) { r.append(body, pos, std::string::npos); break; }
+            r.append(body, pos, a - pos);
+            if (body.compare(a, 4, "@SO@") == 0) { r += out; pos = a + 4; }
+            else if (body.compare(a, 4, "@SI@") == 0) { r += in; pos = a + 4; }
+            else if (body.compare(a, 4, "@CO@") == 0) { r += cout; pos = a + 4; }
+            else if (body.compare(a, 4, "@CI@") == 0) { r += cin; pos = a + 4; }
+            else if (body.compare(a, 4, "@RO@") == 0) { r += rout; pos = a + 4; }
+            else { r += '@'; pos = a + 1; }
+        }
+        return r;
+    }
+
     const FunctionSpec &spec_;
     LiftStats &stats_;
     std::vector<uint32_t> words_;
@@ -100,19 +161,19 @@ private:
     }
 
     // ---- register access ----
-    static std::string X(unsigned r) { return r == 31 ? std::string("0ull") : std::format("c->x[{}]", r); }
-    static std::string W(unsigned r) { return r == 31 ? std::string("0u") : std::format("(uint32_t)c->x[{}]", r); }
-    static std::string XSP(unsigned r) { return r == 31 ? std::string("c->sp") : std::format("c->x[{}]", r); }
-    static std::string WSP(unsigned r) { return r == 31 ? std::string("(uint32_t)c->sp") : std::format("(uint32_t)c->x[{}]", r); }
+    static std::string X(unsigned r) { return r == 31 ? std::string("0ull") : std::format("gx{}", r); }
+    static std::string W(unsigned r) { return r == 31 ? std::string("0u") : std::format("(uint32_t)gx{}", r); }
+    static std::string XSP(unsigned r) { return r == 31 ? std::string("gsp") : std::format("gx{}", r); }
+    static std::string WSP(unsigned r) { return r == 31 ? std::string("(uint32_t)gsp") : std::format("(uint32_t)gx{}", r); }
     static std::string R(unsigned r, bool sf) { return sf ? X(r) : W(r); }
     static std::string RSP(unsigned r, bool sf) { return sf ? XSP(r) : WSP(r); }
     // Write; for 32-bit results the upper half is zeroed.
     static std::string set(unsigned r, bool sf, const std::string &e) {
         if (r == 31) return std::format("(void)({});", e);
-        return sf ? std::format("c->x[{}] = {};", r, e) : std::format("c->x[{}] = (uint32_t)({});", r, e);
+        return sf ? std::format("gx{} = {};", r, e) : std::format("gx{} = (uint32_t)({});", r, e);
     }
     static std::string set_sp(unsigned r, bool sf, const std::string &e) {
-        if (r == 31) return sf ? std::format("c->sp = {};", e) : std::format("c->sp = (uint32_t)({});", e);
+        if (r == 31) return sf ? std::format("gsp = {};", e) : std::format("gsp = (uint32_t)({});", e);
         return set(r, sf, e);
     }
     static const char *T(bool sf) { return sf ? "uint64_t" : "uint32_t"; }
@@ -145,8 +206,8 @@ private:
 
     std::string addsub(bool sf, bool sub, bool setflags, const std::string &a, const std::string &b) {
         if (setflags) {
-            return sub ? std::format("{}(c, {}, ~({})({}), 1)", sf ? "add64_flags" : "add32_flags", a, T(sf), b)
-                       : std::format("{}(c, {}, {}, 0)", sf ? "add64_flags" : "add32_flags", a, b);
+            return sub ? std::format("{}(&gF, {}, ~({})({}), 1)", sf ? "add64_flags" : "add32_flags", a, T(sf), b)
+                       : std::format("{}(&gF, {}, {}, 0)", sf ? "add64_flags" : "add32_flags", a, b);
         }
         return std::format("({})({} {} {})", T(sf), a, sub ? "-" : "+", b);
     }
@@ -155,7 +216,7 @@ private:
     bool lift(uint32_t w) {
         if (bits(w, 31, 16) == 0) {  // UDF #imm16: the game's deliberate traps
             mnem_ = "udf";
-            body_ = std::format("rt_udf(c, {}, {}); return;", pcv(pc_), bits(w, 15, 0));
+            body_ = std::format("@SO@ rt_udf(c, {}, {}); return;", pcv(pc_), bits(w, 15, 0));
             return true;
         }
         uint32_t op0 = bits(w, 28, 25);
@@ -202,7 +263,7 @@ private:
             mnem_ = std::format("{} (imm)", names[opc]);
             std::string e = std::format("({})({} {} {})", T(sf), R(rn, sf), ops[opc], hex(wmask));
             if (opc == 3) {
-                body_ = std::format("{{ {} r = {}; {}(c, r); {} }}", T(sf), e, sf ? "logic64_flags" : "logic32_flags", set(rd, sf, "r"));
+                body_ = std::format("{{ {} r = {}; {}(&gF, r); {} }}", T(sf), e, sf ? "logic64_flags" : "logic32_flags", set(rd, sf, "r"));
             } else {
                 body_ = set_sp(rd, sf, e);
             }
@@ -252,13 +313,13 @@ private:
     // ---- branches, exception generation, system ----
     std::string goto_or_leave(uint64_t target) {
         if (inside(target)) return std::format("goto L_{:x};", target);
-        if (spec_.function_at) if (auto f = spec_.function_at(target)) return std::format("{}(c); return;", *f);
-        return std::format("rt_branch_indirect(c, {}); return;", pcv(target));
+        if (spec_.function_at) if (auto f = spec_.function_at(target)) return std::format("@CO@ {}(c); return;", *f);
+        return std::format("@CO@ rt_branch_indirect(c, {}); return;", pcv(target));
     }
     std::string call(uint64_t target) {
-        std::string ret = std::format("c->x[30] = {}; ", pcv(pc_ + 4));
-        if (spec_.function_at) if (auto f = spec_.function_at(target)) return ret + std::format("{}(c);", *f);
-        return ret + std::format("rt_call_indirect(c, {});", pcv(target));
+        std::string ret = std::format("gx30 = {}; ", pcv(pc_ + 4));
+        if (spec_.function_at) if (auto f = spec_.function_at(target)) return ret + std::format("@CO@ {}(c); @CI@", *f);
+        return ret + std::format("@CO@ rt_call_indirect(c, {}); @CI@", pcv(target));
     }
 
     bool branch_sys(uint32_t w) {
@@ -287,14 +348,14 @@ private:
             unsigned cond = bits(w, 3, 0);
             uint64_t t = pc_ + sext(bits(w, 23, 5) << 2, 21);
             mnem_ = std::format("b.{}", kCond[cond]);
-            body_ = cond >= 14 ? goto_or_leave(t) : std::format("if (cond_holds(c, {})) {{ {} }}", cond, goto_or_leave(t));
+            body_ = cond >= 14 ? goto_or_leave(t) : std::format("if (cond_holds(&gF, {})) {{ {} }}", cond, goto_or_leave(t));
             return true;
         }
         if (bits(w, 31, 24) == 0b11010100) {  // exception generation
             unsigned opc = bits(w, 23, 21), ll = bits(w, 1, 0), imm = bits(w, 20, 5);
             if (bits(w, 4, 2)) return false;
-            if (opc == 0 && ll == 1) { mnem_ = "svc"; body_ = std::format("rt_svc(c, {});", imm); return true; }
-            if (opc == 1 && ll == 0) { mnem_ = "brk"; body_ = std::format("rt_brk(c, {}, {}); return;", imm, pcv(pc_)); return true; }
+            if (opc == 0 && ll == 1) { mnem_ = "svc"; body_ = std::format("@SO@ rt_svc(c, {}); @SI@", imm); return true; }
+            if (opc == 1 && ll == 0) { mnem_ = "brk"; body_ = std::format("@SO@ rt_brk(c, {}, {}); return;", imm, pcv(pc_)); return true; }
             return false;
         }
         if (bits(w, 31, 22) == 0b1101010100) return system(w);
@@ -314,7 +375,7 @@ private:
             if (!pac && op4 != 0) return false;
             unsigned r = pac ? 30 : rn;
             mnem_ = pac ? "retaa/retab" : "ret";
-            body_ = std::format("c->pc = {}; return;", X(r));
+            body_ = std::format("@RO@ c->pc = {}; return;", X(r));
             return true;
         }
         if (base == 0b0000 || base == 0b0001) {
@@ -327,14 +388,14 @@ private:
                     std::set<uint64_t> uniq(jt->begin(), jt->end());
                     std::string sw = std::format("switch ({} - {}) {{ ", X(rn), pcv(0));
                     for (uint64_t t : uniq) sw += std::format("case 0x{:x}: goto L_{:x}; ", t - spec_.image_base, t);
-                    body_ = sw + std::format("default: rt_branch_indirect(c, {}); return; }}", X(rn));
+                    body_ = sw + std::format("default: @CO@ rt_branch_indirect(c, {}); return; }}", X(rn));
                 } else {
-                    body_ = std::format("rt_branch_indirect(c, {}); return;", X(rn));
+                    body_ = std::format("@CO@ rt_branch_indirect(c, {}); return;", X(rn));
                 }
             }
             else {
                 mnem_ = pac ? "blraa" : "blr";
-                body_ = std::format("{{ uint64_t t = {}; c->x[30] = {}; rt_call_indirect(c, t); }}", X(rn), pcv(pc_ + 4));
+                body_ = std::format("{{ uint64_t t = {}; gx30 = {}; @CO@ rt_call_indirect(c, t); @CI@ }}", X(rn), pcv(pc_ + 4));
             }
             return true;
         }
@@ -380,12 +441,12 @@ private:
             else if (op0 == 3 && op1 == 3 && crn == 13 && crm == 0 && op2 == 3) reg = "tpidrro_el0";
             if (L) {
                 mnem_ = "mrs " + (reg.empty() ? std::format("s{}_{}_c{}_c{}_{}", op0, op1, crn, crm, op2) : reg);
-                if (reg == "nzcv") body_ = set(rt, true, "get_nzcv(c)");
+                if (reg == "nzcv") body_ = set(rt, true, "get_nzcv(&gF)");
                 else if (!reg.empty()) body_ = set(rt, true, std::format("(uint64_t)c->{}", reg));
                 else body_ = set(rt, true, std::format("rt_read_sysreg(c, 0x{:x})", enc));
             } else {
                 mnem_ = "msr " + (reg.empty() ? std::format("s{}_{}_c{}_c{}_{}", op0, op1, crn, crm, op2) : reg);
-                if (reg == "nzcv") body_ = std::format("set_nzcv(c, (unsigned)({} >> 28));", X(rt));
+                if (reg == "nzcv") body_ = std::format("set_nzcv(&gF, (unsigned)({} >> 28));", X(rt));
                 else if (reg == "fpcr") body_ = std::format("c->fpcr = (uint32_t){}; rt_fpcr_apply(c->fpcr);", X(rt));
                 else if (reg == "fpsr") body_ = std::format("c->fpsr = (uint32_t){};", X(rt));
                 else if (!reg.empty()) body_ = std::format("c->{} = {};", reg, X(rt));
@@ -409,7 +470,7 @@ private:
         if (kind == 2) v = std::format("(uint64_t)(int64_t)({}){}", st[size], v);
         if (kind == 3) v = std::format("(uint32_t)(int32_t)({}){}", st[size], v);
         if (rt == 31) return std::format("(void){};", v);
-        return kind == 3 ? std::format("c->x[{}] = (uint32_t){};", rt, v) : std::format("c->x[{}] = {};", rt, v);
+        return kind == 3 ? std::format("gx{} = (uint32_t){};", rt, v) : std::format("gx{} = {};", rt, v);
     }
     // SIMD&FP register access of `bytes` (1..16). Loads zero the rest of the register.
     static std::string fp_access(unsigned bytes, bool load, unsigned rt, const char *a) {
@@ -822,7 +883,7 @@ private:
         bool zero = opc & 8;
         if (zero && rm) return false;
         mnem_ = std::format("fcmp{}{}", (opc & 16) ? "e" : "", zero ? " (zero)" : "");
-        body_ = std::format("fp_cmp_{}(c, {}, {});", fb(type), fr(type, rn), zero ? (type ? "0.0" : "0.0f") : fr(type, rm));
+        body_ = std::format("fp_cmp_{}(&gF, {}, {});", fb(type), fr(type, rn), zero ? (type ? "0.0" : "0.0f") : fr(type, rm));
         return true;
     }
 
@@ -830,7 +891,7 @@ private:
         unsigned type = bits(w, 23, 22), rn = bits(w, 9, 5), rm = bits(w, 20, 16), cond = bits(w, 15, 12), nzcv = bits(w, 3, 0);
         if (type > 1) return false;
         mnem_ = bit(w, 4) ? "fccmpe" : "fccmp";
-        body_ = std::format("if (cond_holds(c, {})) fp_cmp_{}(c, {}, {}); else set_nzcv(c, {});", cond, fb(type), fr(type, rn), fr(type, rm), nzcv);
+        body_ = std::format("if (cond_holds(&gF, {})) fp_cmp_{}(&gF, {}, {}); else set_nzcv(&gF, {});", cond, fb(type), fr(type, rn), fr(type, rm), nzcv);
         return true;
     }
 
@@ -839,7 +900,7 @@ private:
         if (type > 1) return false;
         mnem_ = "fcsel";
         std::string mask = type ? "" : " & 0xffffffffu";
-        body_ = fw(type, rd, std::format("cond_holds(c, {}) ? (rvd(c, {}, 0){}) : (rvd(c, {}, 0){})", cond, rn, mask, rm, mask));
+        body_ = fw(type, rd, std::format("cond_holds(&gF, {}) ? (rvd(c, {}, 0){}) : (rvd(c, {}, 0){})", cond, rn, mask, rm, mask));
         return true;
     }
 
@@ -1000,7 +1061,7 @@ private:
                 std::string m = shifted(R(rm, sf), shift, imm6, sf);
                 if (N) m = std::format("~({})({})", T(sf), m);
                 std::string e = std::format("({})({} {} {})", T(sf), R(rn, sf), ops[opc], m);
-                if (opc == 3) body_ = std::format("{{ {} r = {}; {}(c, r); {} }}", T(sf), e, sf ? "logic64_flags" : "logic32_flags", set(rd, sf, "r"));
+                if (opc == 3) body_ = std::format("{{ {} r = {}; {}(&gF, r); {} }}", T(sf), e, sf ? "logic64_flags" : "logic32_flags", set(rd, sf, "r"));
                 else body_ = set(rd, sf, e);
                 return true;
             }
@@ -1025,8 +1086,8 @@ private:
             bool sub = bit(w, 30), s = bit(w, 29);
             mnem_ = std::format("{}{}", sub ? "sbc" : "adc", s ? "s" : "");
             std::string b = sub ? std::format("~({})({})", T(sf), R(rm, sf)) : R(rm, sf);
-            if (s) body_ = set(rd, sf, std::format("{}(c, {}, {}, c->c)", sf ? "add64_flags" : "add32_flags", R(rn, sf), b));
-            else body_ = set(rd, sf, std::format("({})({} + {} + c->c)", T(sf), R(rn, sf), b));
+            if (s) body_ = set(rd, sf, std::format("{}(&gF, {}, {}, gF.c)", sf ? "add64_flags" : "add32_flags", R(rn, sf), b));
+            else body_ = set(rd, sf, std::format("({})({} + {} + gF.c)", T(sf), R(rn, sf), b));
             return true;
         }
         if (op2 == 0b0010) {  // conditional compare
@@ -1035,7 +1096,7 @@ private:
             unsigned cond = bits(w, 15, 12), nzcv = bits(w, 3, 0);
             std::string b = imm ? hex(rm) : R(rm, sf);
             mnem_ = std::format("{} ({})", sub ? "ccmp" : "ccmn", imm ? "imm" : "reg");
-            body_ = std::format("if (cond_holds(c, {})) {{ (void){}; }} else set_nzcv(c, {});", cond, addsub(sf, sub, true, R(rn, sf), b), nzcv);
+            body_ = std::format("if (cond_holds(&gF, {})) {{ (void){}; }} else set_nzcv(&gF, {});", cond, addsub(sf, sub, true, R(rn, sf), b), nzcv);
             return true;
         }
         if (op2 == 0b0100) {  // conditional select
@@ -1047,7 +1108,7 @@ private:
             if (op == 0 && o2 == 1) alt = std::format("({})({} + 1)", T(sf), alt);
             if (op == 1 && o2 == 0) alt = std::format("({})~({})", T(sf), alt);
             if (op == 1 && o2 == 1) alt = std::format("({})(0 - ({}))", T(sf), alt);
-            body_ = set(rd, sf, std::format("cond_holds(c, {}) ? ({}){} : ({}){}", cond, T(sf), R(rn, sf), T(sf), alt));
+            body_ = set(rd, sf, std::format("cond_holds(&gF, {}) ? ({}){} : ({}){}", cond, T(sf), R(rn, sf), T(sf), alt));
             return true;
         }
         if (op2 == 0b0110) {
