@@ -9,7 +9,7 @@ set -euo pipefail
 name=${1:?usage: build-title.sh <name>}
 [ -f "$MKW_ROOT/titles/$name/$name.c" ] || { echo "no titles/$name/$name.c" >&2; exit 2; }
 mkdir -p "$MKW_ROOT/build/ps5/titles"
-colima status >/dev/null 2>&1 || colima start
+colima status >/dev/null 2>&1 || colima start --memory 4  # signing a ~300 MB title needs more than the 2 GiB default
 
 docker run --rm -v "$MKW_VOLUME:/work" -v "$MKW_ROOT:/mkw:ro" -v "$MKW_ROOT/build/ps5/titles:/out" \
     -w /work/PS5_Vulkan -e NAME="$name" "$MKW_IMAGE" bash -euo pipefail -c '

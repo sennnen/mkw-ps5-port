@@ -1,6 +1,6 @@
 # State
 
-Last updated: 2026-11-08 (Phase 2: the game reaches its main loop). Read this and DECISIONS.md first.
+Last updated: 2026-11-08, evening (three parallel sessions merged; draw path v1). Read this and DECISIONS.md first.
 
 ## Phase 0: exit criteria met (2026-11-07)
 
@@ -265,16 +265,51 @@ constant-buffer operands, scheduling bits), program-header parser, and a transla
   parsing BNSH for reflection. Each needs a reference: game shaders have no SPIR-V twin, so the
   check becomes run-time comparison against captures or careful hand verification.
 
+### Session of 2026-11-08 evening: the three side sessions merged (textures, shaders, CPU)
+
+The desktop app's data was lost mid-session; the work survived in three worktrees and is now all on
+main (the worktree branches are merged and can be deleted).
+- **Textures** (D-032, docs/TEXTURES.md): `gfx/texture` (nvtex): NVN format table checked against
+  the SDK, block-linear layout, ASTC decoder bit-exact against the M1 GPU; the full RomFS survey
+  passes (88,015 textures, 0 failures). The Vulkan backend now creates images with real formats
+  and uploads guest contents (unswizzle, ASTC decode on the PS5) for textures it reads.
+- **Shaders** (D-031, D-034): translator coverage over the 10,493 unique programs: lax 98.6% of
+  instructions, 5,279 programs (50.3%) end to end, all spirv-val clean; strict 40.3% / 29
+  programs. Top blockers: LDG (2,151 programs), F2I destination types (977), ops 0xb63/0xb6f/0xb69,
+  LEA bits, TEX forms. `nvsh cache` builds the offline cache (`$MKW_WORK_DIR/shaders.cache`,
+  275 MB); in the game 91.5% of program stages are in it and 68% are translated.
+- **CPU** (D-033, docs/PERF.md): hash-table function lookup and inline caches at indirect call
+  sites: Mac ~78 -> ~96-108 presents/s. PS5 (same build plus the draw path, draws off): first
+  present within ~15 s, main loop at ~12-24 presents/s, 1.15 GB of RomFS in 110 s, clean stop.
+- **Draw path v1** (D-035): NVN draw state and draws recorded and replayed on Vulkan (dynamic
+  rendering, pipelines, descriptors, staging). Opt-in (`MKW_DRAWS=1` / `game/draws.txt`). On the
+  Mac 7% of draws execute; frames are still black because every scene draw needs an untranslated
+  shader (the final composite into the window runs every frame and samples empty targets). Frame
+  dumps: `MKW_FRAME_DUMP=<dir>`. Diagnostics every 600 presents: draws per render target and why
+  skipped.
+- Lost with the app data and rebuilt: the Mac object caches, the PS5 payload SDK's `target/`
+  (restored from the pinned release zip and fork revision; `libps5platform.a` built with Homebrew
+  clang 23, regex warnings relaxed, Mac copy only), the Colima VM, build image and RADV volume
+  (`tools/ps5/container-setup.sh`; the VM now starts with 4 GiB, which signing the title needs).
+
+### Known problems
+
+- With draws on, about half the Mac runs stall at one point (a priority-30 thread spins on core 1
+  and starves a ready thread pinned there) once command buffers report memory used (D-035).
+- 8.5% of the program stages the game sets are not in the shader cache (extractor misses them).
+- `nvnDeviceGetTimestampInNanoseconds` must return 0 (real values slow the game ~30%).
+- Mesh-shader draws (DrawMeshTasks), indirect draws, compute dispatches: counted, not executed.
+- 3D render targets are not drawn into (no 2D views of 3D images on Metal).
+
 ## Next three steps
 
-1. PS5 speed: the title reaches the main loop and presents (confirmed 2026-11-08), but start-up
-   takes ~90 s (Mac ~15 s) and it presents about once every few seconds (Mac ~8 per second).
-   Find where the time goes (scheduler lock contention, the 1 ms preemption resender, RomFS
-   image reads, lifted-code quality on x86). The run limit is read from
-   `/app0/game/seconds.txt` (upload with curl to the title folder; default 120).
-2. Graphics backend groundwork: record NVN command buffers (draws, state, bindings) instead of
-   ignoring them; present window textures to a real display (PS5 Vulkan via PS5_Vulkan; Mac
-   window); CPU clears/copies for a first visible frame.
-3. Shader translator (first version done, `gfx/shader/`): uniform-register loads (op 0xab9),
-   IPA bit 76, texture sampling with bindless handles, then control flow; measure with
-   `nvsh survey` on the BFSHA archives (above). This is the long pole for real frames.
+1. Shaders, the long pole for pixels: LDG, F2I, ops 0xb63/0xb6f/0xb69, LEA and TEX forms
+   (`nvsh survey <corpus> --lax`); then rebuild the cache and look at the frame dumps with
+   `MKW_DRAWS=1`. Also find the 8.5% of programs missing from the corpus.
+2. Draw path correctness once draws show something: verify the texture-handle slot rule (bank 2,
+   32 + 8 x slot), stage enums, blend/compare enums and viewport origin against frames; then the
+   stall with command buffers marked used; indirect and mesh draws; uniform data without copies
+   (import guest pools with VK_EXT_external_memory_host).
+3. PS5 speed: profile a PS5 run (`game/profile.txt`) now that the indirect-call path is cheap;
+   candidates are the hot NVN natives (40M BindTexture/min) and scheduler paths. Upload
+   `shaders.cache` to /app0/game and try draws on the console once the Mac shows frames.

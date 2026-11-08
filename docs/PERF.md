@@ -10,7 +10,7 @@ rate of `nvnQueuePresentTexture` calls in the main loop (the watchdog's per-10 s
 |---|---|---|---|
 | Per-core scheduling, one shared condition variable | ~8-10 | start-up 60-110 s, presents every few s | D-025 |
 | Per-thread wake-ups | ~68 | start-up ~20 s | D-030 |
-| Function table as a hash table, inline caches at indirect call sites | ~96-108 (from ~78) | not measured yet | D-033 |
+| Function table as a hash table, inline caches at indirect call sites | ~96-108 (from ~78) | first present ~15 s, ~12-24 presents/s | D-033 |
 
 ## Indirect calls and jumps (D-033)
 
@@ -58,3 +58,10 @@ nvnDeviceGetTextureHandle 40M, BindUniformBuffer 22M, nvnBufferGetAddress 16M, B
 6.9M, DrawElementsInstanced 4.7M, BindVertexBuffer 4.0M. These are native calls through the
 runtime (`runtime_call`): the next CPU candidates are making them cheaper (no lock, no
 in_runtime bookkeeping for leaf natives) and the scheduler paths in the profiler output.
+
+PS5, 2026-11-08 (title PPSA99203, draws off, 120 s): first present within 15 s; presents per 10 s
+240 early in the main loop, 120 while the RomFS streams (~1.15 GB in 110 s); clean stop. No PS5
+number for the build before D-033 exists in the same conditions.
+
+Lesson: `nvnDeviceGetTimestampInNanoseconds` returning the recorded counter timestamps (instead
+of 0) slowed the Mac from ~102 to ~72 presents/s: the game paces on the GPU time it sees.

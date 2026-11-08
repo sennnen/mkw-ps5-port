@@ -24,7 +24,7 @@ $CC $RFLAGS -DMKW_BOOT_NO_MAIN -c "$MKW_ROOT/tools/boot/boot.c" -o "$OBJ/runtime
 echo "objects: $(du -sh "$OBJ" | cut -f1)"
 
 mkdir -p "$W/ps5-title"
-colima status >/dev/null 2>&1 || colima start
+colima status >/dev/null 2>&1 || colima start --memory 4  # signing a ~300 MB title needs more than the 2 GiB default
 docker run --rm -v "$MKW_VOLUME:/work" -v "$MKW_ROOT:/mkw:ro" -v "$OBJ:/obj:ro" -v "$W/ps5-title:/out" \
     -w /work/PS5_Vulkan "$MKW_IMAGE" bash -euo pipefail -c '
 root=$PWD

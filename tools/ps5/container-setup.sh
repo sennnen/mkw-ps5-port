@@ -6,7 +6,7 @@
 set -euo pipefail
 . "$(dirname "$0")/env.sh"
 
-colima status >/dev/null 2>&1 || colima start
+colima status >/dev/null 2>&1 || colima start --memory 4  # signing a ~300 MB title needs more than the 2 GiB default
 docker build -t "$MKW_IMAGE" "$MKW_ROOT/platform/ps5/docker"
 docker volume create "$MKW_VOLUME" >/dev/null
 
