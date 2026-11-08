@@ -204,3 +204,14 @@ largest single cost found was not the register file but `rt_mem_offset`, reloade
 guest memory access because any guest store might alias it: game builds now define
 `RT_MEM_IDENTITY` (guest address = host address, D-020) and compile `MEM(a)` to a plain cast.
 Further size work (vector lane code, call overhead) is deferred to performance tuning.
+
+## D-022 (2026-11-08) The game's own rtld does the linking
+
+Instead of a native dynamic linker, the runtime lifts `rtld` like any module and starts the
+process the way Horizon does: modules placed contiguously in guest memory (rtld, main, subsdk0,
+sdk), regions reported through svcQueryMemory, `rtld`'s entry called with x0 = 0 and x1 = a thread
+handle. `rtld` then relocates and links everything exactly as on the console (including lazy
+binding of `main`'s PLT) and hands over to `nn::init::Start` with its real callbacks. The runtime
+only implements the few SVCs `rtld` uses. Verified on the Mac by `tools/boottest`: every symbol
+relocation of main, subsdk0 and sdk matches an independent lookup, and all 266,547 of main's
+packed relative relocations land inside the modules.

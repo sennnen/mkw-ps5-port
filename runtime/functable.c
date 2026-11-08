@@ -1,0 +1,89 @@
+/* Guest address -> lifted (or native) function. Each module's generated table is registered at
+ * the module's load address; native overrides replace entries by address. Indirect calls and
+ * tail jumps (BLR, BR, PLT stubs through the GOT) all come here. An address with no function is a
+ * fatal error naming the address: there is no interpreter fallback (brief, principle 1). */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "rt.h"
+
+typedef struct { uint64_t addr; GuestFn fn; const char *module; uint64_t base; } Entry;
+static Entry *tab;
+static size_t ntab, cap;
+static int sorted = 1;
+
+typedef struct { char name[32]; uint64_t base, size; } ModRange;
+static ModRange mods[16];
+static int nmods;
+
+void ft_register(const char *module, uint64_t base, const RtFunction *t, size_t n) {
+    if (ntab + n > cap) {
+        cap = (ntab + n) * 2;
+        tab = realloc(tab, cap * sizeof *tab);
+        if (!tab) rt_fatal("function table: out of memory");
+    }
+    uint64_t hi = 0;
+    for (size_t i = 0; i < n; i++) {
+        tab[ntab++] = (Entry){base + t[i].addr, t[i].fn, module, base};
+        if (t[i].addr > hi) hi = t[i].addr;
+    }
+    if (nmods < 16) {
+        strncpy(mods[nmods].name, module, sizeof mods[0].name - 1);
+        mods[nmods].base = base;
+        mods[nmods].size = hi + 4;
+        nmods++;
+    }
+    sorted = 0;
+}
+
+static int cmp(const void *a, const void *b) {
+    uint64_t x = ((const Entry *)a)->addr, y = ((const Entry *)b)->addr;
+    return x < y ? -1 : x > y;
+}
+
+static Entry *find(uint64_t addr) {
+    if (!sorted) { qsort(tab, ntab, sizeof *tab, cmp); sorted = 1; }
+    size_t lo = 0, hi = ntab;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (tab[mid].addr < addr) lo = mid + 1; else hi = mid;
+    }
+    return lo < ntab && tab[lo].addr == addr ? &tab[lo] : 0;
+}
+
+void ft_override(uint64_t addr, GuestFn fn, const char *name) {
+    Entry *e = find(addr);
+    if (e) e->fn = fn;
+    else {
+        ft_register(name, 0, &(RtFunction){addr, fn}, 1);
+    }
+}
+
+GuestFn ft_lookup(uint64_t addr) {
+    Entry *e = find(addr);
+    return e ? e->fn : 0;
+}
+
+const char *ft_describe(uint64_t addr) {
+    static char buf[96];
+    for (int i = 0; i < nmods; i++)
+        if (addr >= mods[i].base && addr - mods[i].base < mods[i].size + 0x1000000) {
+            snprintf(buf, sizeof buf, "%s+0x%llx", mods[i].name, (unsigned long long)(addr - mods[i].base));
+            return buf;
+        }
+    snprintf(buf, sizeof buf, "0x%llx", (unsigned long long)addr);
+    return buf;
+}
+
+void rt_call_indirect(CpuState *c, uint64_t target) {
+    GuestFn f = ft_lookup(target);
+    if (!f) rt_fatal("call to %s: no function there (from x30 = %s)", ft_describe(target), ft_describe(c->x[30]));
+    f(c);
+}
+
+void rt_branch_indirect(CpuState *c, uint64_t target) {
+    GuestFn f = ft_lookup(target);
+    if (!f) rt_fatal("jump to %s: no function there (x30 = %s)", ft_describe(target), ft_describe(c->x[30]));
+    f(c);
+}

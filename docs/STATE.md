@@ -94,12 +94,23 @@ Tools (all write to `MKW_WORK_DIR`, outside the repo): `tools/loader/nso.py`, `m
 - `titles/vmprobe` (PPSA99202): probes `sceKernelReserveVirtualRange`, fixed-address reservations,
   direct-memory mapping inside a reservation and aliasing. Written, not yet built or run.
 
+## Runtime (started 2026-11-08)
+
+- `runtime/`: guest memory map (QueryMemory view of one reservation, D-020), NSO loader with its
+  own LZ4 decoder, function tables and indirect calls, SVCs 0x02/0x03/0x06/0x26/0x27/0x29,
+  system registers (counter at an assumed 19.2 MHz), traps. `platform/host_posix.c` for the Mac.
+- `tools/boottest/run.sh`: lifts `rtld`, builds it with the runtime for the Mac, and boots it against
+  the real modules: `rtld` links everything and reaches `nn::init::Start`; all symbol relocations
+  and relative relocations check out (D-022).
+- Lifter: register caching (D-021); full PS5 build of `main`: 217 MB of code (230 MB before).
+- vmprobe: titles get one 16 GiB reservation, hints honoured below 1 TiB, 12 GiB of direct memory
+  (HARDWARE.md); guest addresses are host addresses (D-020).
+
 ## Next three steps
 
-1. Build and run vmprobe
-   (`tools/ps5/build-title.sh vmprobe`, `run-title.py build/ps5/titles/PPSA99202 --tag vmprobe
-   --pull vmprobe.json`) and settle D-002.
-2. Register caching in the lifter (locals within a function, written back at calls, indirect
-   branches and returns), with the differential tests; re-measure code size.
-3. Runtime skeleton for a first boot: loader (relocations incl. RELR, GOT -> native `nn::`
-   thunks), guest threads applying FPCR -> MXCSR, `nn::os` basics, loud stubs for the rest.
+1. Continue the boot on the Mac: lift `sdk` (and then `main`) for the Mac, call the real
+   `nn::init::Start`, and implement SVCs and SDK functions as the boot asks for them (every gap
+   aborts with its name). Thread-local region (TPIDRRO_EL0) layout per Horizon.
+2. PS5 platform layer (`platform/ps5`): reservation, direct memory, file reading from the console's
+   storage, logging to klog; a title that links the runtime with the lifted modules.
+3. Native overrides at the `nn::` boundary (D-012) where the SDK would talk to services.

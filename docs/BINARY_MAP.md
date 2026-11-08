@@ -137,6 +137,24 @@ B-key return-address signing):
 No FDEs overlap. Most gaps are alignment padding; the large ones hold the PLT (1,209 stubs in
 `main`) and code without unwind info, still to be examined.
 
+## Start-up (read from rtld, 2026-11-08)
+
+- **`rtld` is the process entry** (`main`+0 is a `udf`; `main`'s first function is at +0x20). Entry
+  registers: `x0` = 0 for a normal start, `x1` = main thread handle.
+- `rtld` clears its BSS, relocates itself, then finds the other modules by walking the address space
+  with **svcQueryMemory**, taking every region with state 3 (Code) and execute permission (other
+  than itself) as a module. It relocates and links them, using **svcSetMemoryPermission** for RELRO.
+  It calls **svcGetInfo type 33** once and uses the value as an alignment mask (value - 1): the page
+  size (runtime answers 0x1000; assumption).
+- It then calls **`nn::init::Start(thread_handle, rtld_base + 0x20000, f1, f2, f3)`** in `sdk`: the
+  second argument is where `main` sits (modules are contiguous and `main` follows `rtld`), and the
+  callbacks are `rtld`+0x1698, +0x1340, +0x13c0. After that, `rtld` spins (`b .`).
+- `sdk` calls back into `main` through `nninitStartup` and `nnMain`, and imports `main`'s
+  `malloc`/`free` family. `main` is lazily bound (its PLT slots resolve on first call through the
+  stub); `sdk` and `subsdk0` are bind-now.
+- SVCs `rtld` uses (Switch 1 numbering): 0x02 SetMemoryPermission, 0x03 SetMemoryAttribute,
+  0x06 QueryMemory, 0x26 Break, 0x27 OutputDebugString, 0x28 ReturnFromException, 0x29 GetInfo.
+
 ## Floating-point control
 
 - **`main` turns on flush-to-zero.** Two functions do `mrs x8, fpcr; orr x8, x8, #0x1000000; msr
