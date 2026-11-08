@@ -87,7 +87,7 @@ int main(void) {
     jkv("reserve_count_of_largest", "%d", nheld);
     for (int i = 0; i < nheld; i++) sceKernelMunmap(held[i], chunk);
 
-    /* ---- fixed addresses: could guest addresses be used as host addresses? ---- */
+    /* ---- chosen addresses (hints): could guest addresses be used as host addresses? ---- */
     static const uint64_t fixed[] = {0x08000000ull, 0x80000000ull, 0x100000000ull, 0x800000000ull,
                                      0x1000000000ull, 0x2000000000ull, 0x4000000000ull, 0x8000000000ull,
                                      0x10000000000ull, 0x100000000000ull};
@@ -95,7 +95,9 @@ int main(void) {
     for (size_t i = 0; i < sizeof fixed / sizeof fixed[0]; i++) {
         for (int shift = 36; shift >= 30; shift -= 2) {
             void *p = (void *)(uintptr_t)fixed[i];
-            int r = sceKernelReserveVirtualRange(&p, (size_t)1 << shift, PS5_KERNEL_MAP_FIXED, 0x10000);
+            /* A hint, not MAP_FIXED: a fixed mapping would silently replace whatever the process
+             * already has there. The address is usable only if the kernel returns it unchanged. */
+            int r = sceKernelReserveVirtualRange(&p, (size_t)1 << shift, 0, 0x10000);
             if (r == 0 && (uint64_t)(uintptr_t)p == fixed[i]) {
                 say("fixed 0x%llx: 2^%d ok", (unsigned long long)fixed[i], shift);
                 fprintf(J, "%s\"0x%llx\": %d", i ? ", " : "", (unsigned long long)fixed[i], shift);

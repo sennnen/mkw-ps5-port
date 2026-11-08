@@ -78,6 +78,14 @@ Quirks found while setting this up:
   memory as direct and flexible memory (framegen: 12,592 MiB of direct memory in a game). The
   guest address space needs a different route: next probe is `sceKernelReserveVirtualRange` plus
   `sceKernelMapDirectMemory`, and how large a contiguous range a title can reserve.
+- **Title process, console calls (vmprobe, 2026-11-08):** `sceKernelReserveVirtualRange` grants
+  one contiguous **16 GiB** (2^34) reservation (2^35 and up refused with `0x8002000c`; only one of
+  that size at a time). Address hints are honoured below 1 TiB: 1-64 GiB ranges were placed
+  exactly at `0x8000000`, `0x100000000`, `0x1000000000`, `0x4000000000`, `0x8000000000`; at and
+  above `0x10000000000` refused. Direct memory: 12,288 MiB in all, 12,224 MiB allocatable by one
+  title (15 pieces); flexible memory 448 MiB configured, 419 MiB free. Mapping 256 MiB of direct
+  memory at a fixed offset inside a reservation works and reads back; a second (alias) view of
+  the same physical memory works too.
 - Why it matters: the Switch 2 guest address space is reported as 39 bits (Eden NX2 notes,
   unverified), with the game's heap and modules spread across it. Lifted code reaches guest
   memory as `host = guest + base` (DECISIONS D-002); that needs one contiguous host range covering

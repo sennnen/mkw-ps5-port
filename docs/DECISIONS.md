@@ -171,3 +171,16 @@ operation on the halved larger operand so `(3 - a*b) / 2` is rounded once (the o
 Unallocated encodings inside function ranges (the game's `0xe7ffdefe` after returns) lift to
 `rt_unimplemented`, an abort with address and encoding, matching the hardware's undefined
 instruction exception. They are not counted as missing lifter work.
+
+## D-020 (2026-11-08) Guest addresses are host addresses (settles D-002)
+
+The runtime implements every call that hands the game an address (module loading, heap, memory
+mapping, stacks, thread-local storage, GPU memory pools), so it chooses the guest layout. It
+reserves one 16 GiB range with `sceKernelReserveVirtualRange` (the most a title can get,
+HARDWARE.md), maps direct memory into it as the game asks, and gives the game the host
+addresses themselves. `rt_mem_offset` is then 0 and `MEM(a)` is `a`: no translation on any memory
+access. 16 GiB covers the Switch 2's 9 GB game budget with room for alignment and guard gaps.
+Risks, to watch for in Phase 2: code that assumes Horizon's address ranges (e.g. checks that a
+pointer lies in the heap region the kernel reported; we report our own ranges, so this holds), and
+anything relying on 4 KiB page granularity (host pages are 16 KiB). The `MEM()` indirection stays
+in the generated code so a non-zero offset remains possible.
