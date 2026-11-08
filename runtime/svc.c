@@ -103,6 +103,7 @@ static void sleep_stat(uint64_t lr, int64_t ns) {
 void rt_svc(CpuState *c, uint32_t imm) {
     __atomic_add_fetch(&rt_stat_svcs, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&rt_stat_svc_by_number[imm & 255], 1, __ATOMIC_RELAXED);
+    sched_check(thread_current());
     if (kobj_svc(c, imm) || thread_svc(c, imm) || sync_svc(c, imm)) return;
     switch (imm) {
     case 0x01:  /* SetHeapSize(size) -> w0 result, x1 heap address */
@@ -166,7 +167,14 @@ void rt_svc(CpuState *c, uint32_t imm) {
     case 0x0b: {  /* SleepThread(ns): 0, -1, -2 are yields */
         int64_t ns = (int64_t)c->x[0];
         sleep_stat(c->x[30], ns);
-        if (ns > 0) host_sleep_ns((uint64_t)ns);
+        GuestThread *self = thread_current();
+        if (ns > 0) {
+            sched_release(self);
+            host_sleep_ns((uint64_t)ns);
+            sched_acquire(self);
+        } else {
+            sched_yield_guest(self);
+        }
         return;
     }
     case 0x0c: {  /* GetThreadPriority(handle x1) -> w0, w1 priority */
@@ -197,12 +205,13 @@ void rt_svc(CpuState *c, uint32_t imm) {
         int core = (int)(int32_t)c->x[1];
         if (core >= 0) t->core = core;  /* -1: keep, -2/-3: process default (keep) */
         if (c->x[2]) t->core_mask = c->x[2];
+        rt_log("svcSetThreadCoreMask(thread 0x%x, ideal %d, mask 0x%llx)", t->handle, core, (unsigned long long)c->x[2]);
         c->x[0] = R_SUCCESS;
         return;
     }
     case 0x10: {  /* GetCurrentProcessorNumber -> w0 */
         GuestThread *t = thread_current();
-        c->x[0] = t ? (uint32_t)t->core : 0;
+        c->x[0] = t ? (uint32_t)(t->run_core >= 0 ? t->run_core : t->core) : 0;
         return;
     }
     case 0x25: {  /* GetThreadId(handle x1) -> w0, x1 id */

@@ -42,8 +42,17 @@ static GuestThread *best_waiter(int kind, uint64_t addr, int *count) {
     return best;
 }
 
-/* Wait (sync lock held) until woken or the deadline; 1 if it timed out still waiting. */
+/* Wait (sync lock held) until woken or the deadline; 1 if it timed out still waiting. The core is
+ * given up while blocked and taken again before returning. */
+static int block_inner(GuestThread *t, int64_t timeout_ns);
 static int block(GuestThread *t, int64_t timeout_ns) {
+    if (t->woken || timeout_ns == 0) return block_inner(t, timeout_ns);
+    sched_release_locked(t);
+    int r = block_inner(t, timeout_ns);
+    sched_acquire_locked(t);
+    return r;
+}
+static int block_inner(GuestThread *t, int64_t timeout_ns) {
     uint64_t deadline = timeout_ns < 0 ? ~0ull : host_ticks_ns() + (uint64_t)timeout_ns;
     while (!t->woken) {
         if (timeout_ns == 0) return 1;

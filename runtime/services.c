@@ -52,6 +52,7 @@ static const ServiceDef services[] = {
     {"nifm:u", nifm_service},
     {"friend:u", friend_service},
     {"aud:u", aud_service},
+    {"hwopus", hwopus_service},
     {0, 0},
 };
 

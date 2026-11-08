@@ -33,6 +33,7 @@ GuestThread *thread_new(int priority, int core, CpuState *c) {
     t->core = core;
     t->core_mask = 1ull << core;
     t->c = c;
+    t->run_core = -1;
     t->exit_event = kevent_new("thread exit");
     t->handle = kobj_thread_handle(t);
     return t;
@@ -77,6 +78,7 @@ uint64_t thread_tlr_alloc(void) {
 
 static _Noreturn void thread_finish(GuestThread *t) {
     host_sync_lock();
+    sched_release_locked(t);
     t->exited = 1;
     host_sync_unlock();
     rt_log("thread 0x%x exits", t->handle);
@@ -89,6 +91,7 @@ static void *thread_main(void *p) {
     CpuState *c = t->c;
     thread_set_current(t);
     host_install_crash_handler();
+    sched_acquire(t);
     rt_thread_enter(c);
     GuestFn f = ft_lookup(t->entry);
     if (!f) rt_fatal("thread entry %s: no function there", ft_describe(t->entry));

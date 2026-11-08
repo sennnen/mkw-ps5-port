@@ -180,15 +180,18 @@ static void wait_sync(CpuState *c) {
         ev[i] = he->e;
     }
     uint64_t deadline = timeout < 0 ? ~0ull : host_ticks_ns() + (uint64_t)timeout;
+    GuestThread *self = thread_current();
     for (;;) {
         for (int i = 0; i < n; i++)
             if (ev[i]->signalled) {
+                sched_acquire_locked(self);
                 host_sync_unlock();
                 c->x[0] = R_SUCCESS;
                 c->x[1] = (uint64_t)i;
                 return;
             }
         if (timeout == 0) break;
+        sched_release_locked(self);  /* blocking: the core goes to another thread */
         if (deadline == ~0ull && thread_running_count() <= 1) {
             host_sync_unlock();
             for (int i = 0; i < n; i++) rt_log("  waiting on 0x%x (%s)", hs[i], ev[i]->name);
@@ -197,6 +200,7 @@ static void wait_sync(CpuState *c) {
         }
         if (host_sync_wait(deadline)) break;
     }
+    sched_acquire_locked(self);
     host_sync_unlock();
     c->x[0] = R_TIMED_OUT;
 }

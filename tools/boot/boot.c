@@ -114,6 +114,7 @@ int main(int argc, char **argv) {
     c.sp = stack + stack_size;
     c.tpidrro_el0 = t->tlr = thread_tlr_alloc();
     thread_set_current(t);
+    sched_acquire(t);
     host_install_crash_handler();
     rt_thread_enter(&c);
     GuestFn entry = ft_lookup(mods[0].base);

@@ -114,7 +114,17 @@ typedef struct GuestThread {
     uint32_t wait_tag;
     uint64_t wait_seq;      /* arrival order, for FIFO among equal priorities */
     int woken;              /* set by the waker: lock granted / address signalled */
+    /* Scheduling (sched.c), under the host sync lock. */
+    int run_core;           /* guest core held while executing guest code, -1 when not */
+    int sched_ready;        /* waiting for a core */
+    uint64_t sched_seq;     /* when it became ready (FIFO among equal priorities) */
 } GuestThread;
+void sched_acquire_locked(GuestThread *t);
+void sched_release_locked(GuestThread *t);
+void sched_acquire(GuestThread *t);
+void sched_release(GuestThread *t);
+void sched_check(GuestThread *t);       /* at SVC entry: yield to higher priority */
+void sched_yield_guest(GuestThread *t);
 GuestThread *thread_new(int priority, int core, CpuState *c);  /* registers it and gives it a handle */
 void thread_set_current(GuestThread *t);
 GuestThread *thread_current(void);
@@ -223,6 +233,7 @@ void acc_service(CpuState *c, IpcCtx *x);
 void nifm_service(CpuState *c, IpcCtx *x);
 void friend_service(CpuState *c, IpcCtx *x);
 void aud_service(CpuState *c, IpcCtx *x);
+void hwopus_service(CpuState *c, IpcCtx *x);
 extern char rt_romfs_dir[1024];  /* the extracted RomFS (set by the boot code) */
 _Noreturn void ipc_unimplemented(CpuState *c, IpcCtx *x);
 
