@@ -9,6 +9,7 @@ Nothing in this table is vendored into the repository; paths are configured in
 | Apple Clang (Xcode) | 21.0.0 | Apache-2.0 WITH LLVM-exception | Builds and runs the Mac differential harness | No |
 | CMake, Ninja | 4.4.3, system | BSD-3-Clause, Apache-2.0 | Build | No |
 | Python 3 (stdlib only) | 3.15.0 | PSF | Test generation, tools | No |
+| zstd (Homebrew) | 1.5.7 | BSD-3-Clause | `textool` reads the RomFS's `.zs` archives (gfx/texture) | No (tool only) |
 | ps5-payload-dev/sdk (as installed by the PS5_PayloadSDK fork) | v0.42 base, fork `b83202be` | **GPL-3.0-or-later** | Toolchain for payloads and titles (CRT, libc stubs, headers) | **Yes**: payloads and titles |
 | mihawk-99/PS5_Vulkan | `5b5e4fc2d80` | **GPL-3.0-or-later** | Title link recipe, app CRT, packaging/signing tool, `libc.prx` (D-007) | **Yes**: titles |
 | mihawk-99/PS5_Mesa (RADV, PS5 winsys) | `7b59ef27c1b` (Mesa 26.2.0) | MIT | The Vulkan driver, linked into titles | Yes: titles |
