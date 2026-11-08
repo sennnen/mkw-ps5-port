@@ -169,7 +169,11 @@ path covered):
 Tracing all 848 functions of `main` that store to +288, filtered to calls receiving that wait object
 (`MKW_TRACE_MATCH`), finds only its set-up routine main+0xcaedc4 (which zeroes it twice). The setter
 is therefore either never reached or writes through a derived pointer, a pair store or a register
-offset (not covered by that scan). The wait object's class has two virtual methods (vtable
+offset (not covered by that scan). A second pass over 2,859 functions with pair, unscaled or
+vector stores covering +288 finds none receiving the object either, so the flag is written through
+a derived pointer (e.g. an atomic on an address computed elsewhere) or by code not yet reached.
+Next idea: watch the flag with MKW_STORE_WATCH (all store paths are covered now) across a longer run,
+and identify what the pump main+0x24a900 waits on (it returns 0 every ~50 ms). The wait object's class has two virtual methods (vtable
 main+0x3260410), neither touching +288.
 So both threads wait on a completion that never arrives: some earlier asynchronous step (a job, an
 event, a service answer) does not complete as on the console. Next: find what sets that +288 flag
