@@ -24,6 +24,14 @@ static void *watchdog(void *p) {
         rt_log("watchdog %u s: %llu SVCs, %llu IPC requests, RomFS %llu reads / %llu MB; main thread near %s", t,
                (unsigned long long)rt_stat_svcs, (unsigned long long)rt_stat_ipc, (unsigned long long)rt_stat_romfs_reads,
                (unsigned long long)(rt_stat_romfs_bytes >> 20), m && m->c ? module_symbolize(m->c->x[30]) : "?");
+        char top[256] = "";
+        for (int k = 0, n = 0; k < 256; k++)
+            if (rt_stat_svc_by_number[k] > 100) n += snprintf(top + n, sizeof top - (size_t)n, " 0x%02x:%llu", k, (unsigned long long)rt_stat_svc_by_number[k]);
+        rt_log("  SVCs by number:%s", top);
+        for (int k = 0; k < 16 && rt_sleep_stats[k].lr; k++)
+            if (rt_sleep_stats[k].count > 100)
+                rt_log("  SleepThread from %s: %llu calls, last %lld ns", module_symbolize(rt_sleep_stats[k].lr),
+                       (unsigned long long)rt_sleep_stats[k].count, (long long)rt_sleep_stats[k].last_ns);
     }
     host_sleep_ns((uint64_t)(s % 10 ? s % 10 : 10) * 1000000000ull);
     rt_log("watchdog: %u s elapsed; thread states:", s);
@@ -82,6 +90,7 @@ int main(int argc, char **argv) {
     ft_register("sdk", mods[3].base, mkw_functable_sdk, mkw_functable_sdk_count);
     gfx_install();  /* after the lifted tables: overrides replace their entries */
     hid_install();
+    trace_install();
 
     /* Main thread, as the NPDM describes it: priority, core, stack size; plus its thread-local
      * region (TPIDRRO_EL0). */

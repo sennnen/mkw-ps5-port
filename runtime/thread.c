@@ -150,5 +150,32 @@ void thread_dump_all(void) {
         rt_log("thread 0x%x prio %d: %s%s at 0x%llx, entry %s", t->handle, t->priority, t->exited ? "exited " : "",
                kinds[t->wait_kind & 3], (unsigned long long)(t->wait_kind == 2 ? t->wait_key : t->wait_addr), module_symbolize(t->entry));
         if (!t->exited && t->c) rt_backtrace(t->c);
+        if (!t->exited && t->c && getenv("MKW_DUMP_X23")) {
+            uint64_t v = t->c->x[23];
+            MemRegion mr;
+            mem_query(v, &mr);
+            if ((mr.perm & MP_R) && mr.state != MS_FREE) {
+                const uint32_t *w = (const uint32_t *)(uintptr_t)v;
+                rt_log("  x23=0x%llx: %08x %08x %08x %08x %08x %08x %08x %08x", (unsigned long long)v, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+            }
+        }
+        if (!t->exited && t->c) {  /* registers that point at strings (names of what it works on) */
+            for (int r = 19; r <= 28; r++) {
+                uint64_t v = t->c->x[r];
+                MemRegion mr;
+                mem_query(v, &mr);
+                if (!(mr.perm & MP_R) || mr.state == MS_FREE) continue;
+                for (int off = 0; off <= 16; off += 8) {
+                    uint64_t p = *(uint64_t *)(uintptr_t)(v + off);
+                    MemRegion pr;
+                    mem_query(p, &pr);
+                    if (!(pr.perm & MP_R) || pr.state == MS_FREE) continue;
+                    const unsigned char *str = (const unsigned char *)(uintptr_t)p;
+                    int n = 0;
+                    while (n < 80 && str[n] >= 0x20 && str[n] < 0x7f) n++;
+                    if (n >= 4 && str[n] == 0) rt_log("  x%d+%d -> \"%.*s\"", r, off, n, str);
+                }
+            }
+        }
     }
 }

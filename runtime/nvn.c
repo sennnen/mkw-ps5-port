@@ -12,6 +12,8 @@
 
 #include "rt.h"
 
+#define OBJ_TAG 0x4a424f4c4c554eull  /* "NULLOBJ": marks objects the null backend initialised */
+
 static GuestFn real_bootstrap_loader;
 static uint64_t real_get_proc_address;
 
@@ -104,16 +106,23 @@ static void pool_initialize(CpuState *c) {  /* (pool, builder) -> bool */
            (unsigned long long)p->storage, (unsigned long long)p->flags, (unsigned long long)p->gpu);
     ret(c, 1);
 }
-static Pool *pool(CpuState *c) {
-    Pool *p = gptr(c->x[0]);
-    if (p->tag != POOL_TAG) rt_fatal("nvn: %s on an uninitialised pool", native_name(c->pc));
+/* A pool the game never initialised reads as zeros, as the SDK's own getters would (they just
+ * load fields: GetBufferAddress = [pool+24], Map = [pool+48]); logged the first few times. */
+static const Pool zero_pool;
+static const Pool *pool(CpuState *c) {
+    const Pool *p = gptr(c->x[0]);
+    if (p->tag != POOL_TAG) {
+        static int warned;
+        if (warned++ < 5) rt_log("nvn: %s on an uninitialised pool 0x%llx: zeros", native_name(c->pc), (unsigned long long)c->x[0]);
+        return &zero_pool;
+    }
     return p;
 }
 static void pool_map(CpuState *c) { ret(c, pool(c)->storage); }
 static void pool_buffer_address(CpuState *c) { ret(c, pool(c)->gpu); }
 static void pool_size(CpuState *c) { ret(c, pool(c)->size); }
 static void pool_flags(CpuState *c) { ret(c, pool(c)->flags); }
-static void pool_finalize(CpuState *c) { pool(c)->tag = 0; }
+static void pool_finalize(CpuState *c) { ((Pool *)gptr(c->x[0]))->tag = 0; }
 
 /* ---- queues, syncs, command buffers (null: nothing executes) ---- */
 static uint64_t frames;
@@ -121,16 +130,44 @@ static void queue_present(CpuState *c) {  /* (queue, window, texture index) */
     (void)c;
     if (++frames % 60 == 1) rt_log("nvn: present, frame %llu", (unsigned long long)frames);
 }
+/* Command buffers: state in the object (every nvnCommandBuffer function is native). Nothing is
+ * recorded, so memory handed in is never used: "used" is 0 and "free" is all of it. */
+typedef struct { uint64_t tag, cmd_size, ctrl_size, callback, callback_data; uint32_t row_stride, image_stride, recording; } Cmd;
+static Cmd *cmd(CpuState *c) {
+    Cmd *b = gptr(c->x[0]);
+    if (b->tag != OBJ_TAG) rt_fatal("nvn: %s on an uninitialised command buffer", native_name(c->pc));
+    return b;
+}
+static void cmd_initialize(CpuState *c) {  /* (cmd, device) -> bool */
+    Cmd *b = gptr(c->x[0]);
+    memset(b, 0, sizeof *b);
+    b->tag = OBJ_TAG;
+    ret(c, 1);
+}
+static void cmd_add_command_memory(CpuState *c) { cmd(c)->cmd_size += c->x[3]; }   /* (cmd, pool, offset, size) */
+static void cmd_add_control_memory(CpuState *c) { cmd(c)->ctrl_size += c->x[2]; }   /* (cmd, memory, size) */
+static void cmd_set_callback(CpuState *c) { cmd(c)->callback = c->x[1]; }
+static void cmd_set_callback_data(CpuState *c) { cmd(c)->callback_data = c->x[1]; }
+static void cmd_set_row_stride(CpuState *c) { cmd(c)->row_stride = (uint32_t)c->x[1]; }
+static void cmd_set_image_stride(CpuState *c) { cmd(c)->image_stride = (uint32_t)c->x[1]; }
+static void cmd_begin_recording(CpuState *c) { cmd(c)->recording = 1; }
 static void cmd_end_recording(CpuState *c) {  /* -> NVNcommandHandle */
     static uint64_t next = 0x1000;
+    cmd(c)->recording = 0;
     ret(c, __atomic_add_fetch(&next, 1, __ATOMIC_RELAXED));
 }
+static void cmd_command_size(CpuState *c) { ret(c, cmd(c)->cmd_size); }
+static void cmd_control_size(CpuState *c) { ret(c, cmd(c)->ctrl_size); }
+static void cmd_get_callback(CpuState *c) { ret(c, cmd(c)->callback); }
+static void cmd_get_callback_data(CpuState *c) { ret(c, cmd(c)->callback_data); }
+static void cmd_row_stride(CpuState *c) { ret(c, cmd(c)->row_stride); }
+static void cmd_image_stride(CpuState *c) { ret(c, cmd(c)->image_stride); }
+static void cmd_is_recording(CpuState *c) { ret(c, cmd(c)->recording); }
 
 /* ---- objects made from builders ----
  * The object's first 16 bytes hold a tag and a guest copy of the builder it was made from; its
  * getters forward to the SDK's builder getters on that copy ("nvnTextureGetWidth" ->
  * "nvnTextureBuilderGetWidth"), so values come back exactly as the SDK would compute them. */
-#define OBJ_TAG 0x4a424f4c4c554eull  /* "NULLOBJ" */
 typedef struct { uint64_t tag, builder; } Obj;
 
 static void obj_from_builder(CpuState *c) {  /* (object, builder) -> bool */
@@ -191,6 +228,15 @@ static void program_set_shaders(CpuState *c) {  /* (program, count, const NVNsha
     ret(c, 1);
 }
 
+static uint64_t programs_built;
+static void program_from_builder(CpuState *c) {  /* (program, builder) -> bool */
+    uint64_t builder = c->x[1];
+    uint64_t n = SDK(c, "nvnProgramBuilderGetShaderCount", builder);
+    if (++programs_built % 100 == 1)
+        rt_log("nvn: nvnProgramInitializeFromBuilder #%llu (%llu shaders)", (unsigned long long)programs_built, (unsigned long long)n);
+    obj_from_builder(c);
+}
+
 /* Windows: textures rotate; acquisition always succeeds at once. */
 typedef struct { uint64_t tag, builder; uint32_t next, interval, active; } Win;
 static void window_initialize(CpuState *c) {
@@ -213,6 +259,70 @@ static void window_get_interval(CpuState *c) { ret(c, ((Win *)gptr(c->x[0]))->in
 static void window_set_interval(CpuState *c) { ((Win *)gptr(c->x[0]))->interval = (uint32_t)c->x[1]; }
 static void window_get_active(CpuState *c) { Win *w = gptr(c->x[0]); ret(c, w->active ? w->active : SDK(c, "nvnWindowBuilderGetNumTextures", w->builder)); }
 static void window_set_active(CpuState *c) { ((Win *)gptr(c->x[0]))->active = (uint32_t)c->x[1]; }
+
+/* GPU address -> CPU pointer through the pool table (0 if not CPU-visible). */
+static void *gpu_cpu(uint64_t gpu, uint64_t size) {
+    host_sync_lock();
+    for (int i = 0; i < npools; i++)
+        if (gpu >= pools[i].gpu && gpu + size <= pools[i].gpu + pools[i].size && pools[i].storage) {
+            uint64_t a = pools[i].storage + (gpu - pools[i].gpu);
+            host_sync_unlock();
+            return gptr(a);
+        }
+    host_sync_unlock();
+    return 0;
+}
+static void *gpu_cpu_or_die(CpuState *c, uint64_t gpu, uint64_t size) {
+    void *p = gpu_cpu(gpu, size);
+    if (!p) rt_fatal("nvn: %s: GPU address 0x%llx (+0x%llx) is not in a CPU-visible pool", native_name(c->pc),
+                     (unsigned long long)gpu, (unsigned long long)size);
+    return p;
+}
+
+/* Commands whose results the CPU can read: carried out when recorded (null backend). Reports
+ * are 16 bytes {u64 value, u64 timestamp} (the NVN 1 counter layout; UNVERIFIED for NVN 2). */
+static void cmd_report_counter(CpuState *c) {  /* (cmd, counter type, buffer address) */
+    uint64_t *r = gpu_cpu_or_die(c, c->x[2], 16);
+    r[0] = 0;
+    r[1] = host_ticks_ns();
+}
+static void cmd_report_value(CpuState *c) {  /* (cmd, uint32 value, buffer address) */
+    uint64_t *r = gpu_cpu_or_die(c, c->x[2], 16);
+    r[0] = (uint32_t)c->x[1];
+    r[1] = host_ticks_ns();
+}
+static void cmd_copy_buffer(CpuState *c) {  /* (cmd, src address, dst address, size, flags) */
+    if (!c->x[3]) return;
+    memmove(gpu_cpu_or_die(c, c->x[2], c->x[3]), gpu_cpu_or_die(c, c->x[1], c->x[3]), c->x[3]);
+}
+static void cmd_clear_buffer(CpuState *c) {  /* (cmd, address, size, uint32 value) */
+    uint32_t *d = gpu_cpu_or_die(c, c->x[1], c->x[2]), v = (uint32_t)c->x[3];
+    for (uint64_t i = 0; i < c->x[2] / 4; i++) d[i] = v;
+}
+
+/* Events: a 32-bit value in a memory pool (builder storage: pool, offset). The null backend
+ * applies command-buffer signals when they are recorded, so CPU waits on them complete. Signal
+ * modes are the NVN 1 ones (0 write, 1 add): UNVERIFIED for NVN 2. */
+static uint32_t *event_word(CpuState *c, uint64_t event) {
+    Obj *o = gptr(event);
+    if (o->tag != OBJ_TAG) rt_fatal("nvn: %s on an uninitialised event", native_name(c->pc));
+    uint64_t pool_obj = SDK(c, "nvnEventBuilderGetMemoryPool", o->builder);
+    uint64_t off = SDK(c, "nvnEventBuilderGetMemoryOffset", o->builder);
+    uint64_t p = pool_cpu(pool_obj, off);
+    if (!p) rt_fatal("nvn: event without CPU-visible storage");
+    return gptr(p);
+}
+static void event_apply(uint32_t *w, uint64_t mode, uint32_t value) {
+    if (mode == 1) __atomic_add_fetch(w, value, __ATOMIC_SEQ_CST);
+    else __atomic_store_n(w, value, __ATOMIC_SEQ_CST);
+}
+static void event_get_value(CpuState *c) { ret(c, __atomic_load_n(event_word(c, c->x[0]), __ATOMIC_SEQ_CST)); }
+static void event_signal(CpuState *c) {  /* (event, mode, value) */
+    event_apply(event_word(c, c->x[0]), c->x[1], (uint32_t)c->x[2]);
+}
+static void cmd_signal_event(CpuState *c) {  /* (cmd, event, mode, location, flags, value) */
+    event_apply(event_word(c, c->x[1]), c->x[2], (uint32_t)c->x[5]);
+}
 
 /* ---- the table ---- */
 typedef struct { const char *name; GuestFn fn; } NvnNative;
@@ -274,7 +384,34 @@ static const NvnNative natives[] = {
     {"nvnSyncFinalize", ignored},
     {"nvnSyncSetDebugLabel", ignored},
     {"nvnSyncWait", ret_zero},          /* NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED (NVN 1 value) */
-    {"nvnCommandBufferInitialize", ret_true},
+    {"nvnCommandBufferInitialize", cmd_initialize},
+    {"nvnCommandBufferAddCommandMemory", cmd_add_command_memory},
+    {"nvnCommandBufferAddControlMemory", cmd_add_control_memory},
+    {"nvnCommandBufferSetMemoryCallback", cmd_set_callback},
+    {"nvnCommandBufferSetMemoryCallbackData", cmd_set_callback_data},
+    {"nvnCommandBufferSetCopyRowStride", cmd_set_row_stride},
+    {"nvnCommandBufferSetCopyImageStride", cmd_set_image_stride},
+    {"nvnCommandBufferBeginRecording", cmd_begin_recording},
+    {"nvnCommandBufferGetCommandMemorySize", cmd_command_size},
+    {"nvnCommandBufferGetCommandMemoryUsed", ret_zero},
+    {"nvnCommandBufferGetCommandMemoryFree", cmd_command_size},
+    {"nvnCommandBufferGetControlMemorySize", cmd_control_size},
+    {"nvnCommandBufferGetControlMemoryUsed", ret_zero},
+    {"nvnCommandBufferGetControlMemoryFree", cmd_control_size},
+    {"nvnCommandBufferGetMemoryCallback", cmd_get_callback},
+    {"nvnCommandBufferGetMemoryCallbackData", cmd_get_callback_data},
+    {"nvnCommandBufferGetCopyRowStride", cmd_row_stride},
+    {"nvnCommandBufferGetCopyImageStride", cmd_image_stride},
+    {"nvnCommandBufferIsRecording", cmd_is_recording},
+    {"nvnEventInitialize", obj_from_builder},
+    {"nvnEventFinalize", obj_finalize},
+    {"nvnEventGetValue", event_get_value},
+    {"nvnEventSignal", event_signal},
+    {"nvnCommandBufferSignalEvent", cmd_signal_event},
+    {"nvnCommandBufferReportCounter", cmd_report_counter},
+    {"nvnCommandBufferReportValue", cmd_report_value},
+    {"nvnCommandBufferCopyBufferToBuffer", cmd_copy_buffer},
+    {"nvnCommandBufferClearBuffer", cmd_clear_buffer},
     {"nvnSamplerPoolInitialize", desc_pool_initialize},
     {"nvnTexturePoolInitialize", desc_pool_initialize},
     {"nvnSamplerPoolGetMemoryPool", desc_pool_mem_pool},
@@ -295,6 +432,8 @@ static const NvnNative natives[] = {
     {"nvnTextureGetTextureAddress", texture_address},
     {"nvnTextureGetDebugID", debug_id},
     {"nvnTextureFlushTexels", ignored},
+    {"nvnTextureWriteTexels", ignored},          /* uploads: nothing to write to in the null backend */
+    {"nvnTextureWriteTexelsStrided", ignored},
     {"nvnTextureInvalidateTexels", ignored},
     {"nvnSamplerInitialize", obj_from_builder},
     {"nvnSamplerFinalize", obj_finalize},
@@ -309,6 +448,7 @@ static const NvnNative natives[] = {
     {"nvnBufferInvalidateMappedRange", ignored},
     {"nvnBufferGetDebugID", debug_id},
     {"nvnProgramInitialize", ret_true},
+    {"nvnProgramInitializeFromBuilder", program_from_builder},
     {"nvnProgramFinalize", ignored},
     {"nvnProgramSetDebugLabel", ignored},
     {"nvnProgramSetShaders", program_set_shaders},
@@ -352,7 +492,7 @@ static uint64_t resolve(CpuState *c, const char *name, uint64_t name_addr) {
     if (strncmp(name, "nvnCommandBuffer", 16) == 0 && !strstr(name, "Get") && !strstr(name, "Is"))
         return native_function(name, ignored);
     /* Object getters with a builder getter of the same name read the builder copy. */
-    static const char *const from_builder[] = {"nvnTextureGet", "nvnSamplerGet", "nvnBufferGet", "nvnWindowGet", 0};
+    static const char *const from_builder[] = {"nvnTextureGet", "nvnSamplerGet", "nvnBufferGet", "nvnWindowGet", "nvnEventGet", 0};
     for (int i = 0; from_builder[i]; i++)
         if (strncmp(name, from_builder[i], strlen(from_builder[i])) == 0) return native_function(name, obj_get_from_builder);
     for (int i = 0; lifted_prefixes[i]; i++)

@@ -118,6 +118,9 @@ GuestThread *thread_at(int i);
 uint64_t thread_tlr_alloc(void);         /* a zeroed 0x200-byte thread-local region */           /* i < thread_count(), or 0 */
 int thread_svc(CpuState *c, uint32_t n);
 void thread_dump_all(void);
+extern uint64_t rt_stat_svc_by_number[256];
+typedef struct SleepStat { uint64_t lr, count; int64_t last_ns; } SleepStat;
+extern SleepStat rt_sleep_stats[16];
 extern uint64_t rt_stat_svcs, rt_stat_ipc, rt_stat_romfs_bytes, rt_stat_romfs_reads;  /* activity counters */             /* state and stack of every thread */ /* create/start/exit; 0 if not one of them */
 int sync_svc(CpuState *c, uint32_t n);   /* mutex, condition variable and address arbitration */
 void host_sleep_ns(uint64_t ns);
@@ -135,6 +138,7 @@ void native_override(const char *module, const char *symbol, GuestFn fn);
 void gfx_install(void);                                    /* graphics boundary (gfx.c) */
 void nvn_install(void);                                    /* NVN (nvn.c) */
 void hid_install(void);                                    /* input (hid.c) */
+void trace_install(void);                                  /* diagnostic wrappers (trace.c) */
 uint64_t guest_call_fn(CpuState *c, GuestFn f, int n, const uint64_t *args);
 uint64_t guest_call(CpuState *c, uint64_t fn, int n, const uint64_t *args);
 #define GCALL(c, fn, ...) guest_call((c), (fn), (int)(sizeof((uint64_t[]){__VA_ARGS__}) / 8), (uint64_t[]){__VA_ARGS__})

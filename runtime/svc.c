@@ -79,10 +79,24 @@ static void svc_get_info(CpuState *c) {
     c->x[1] = v;
 }
 
-uint64_t rt_stat_svcs, rt_stat_ipc;
+uint64_t rt_stat_svcs, rt_stat_ipc, rt_stat_svc_by_number[256];
+
+/* Who sleeps how often (for the boot watchdog's report). */
+SleepStat rt_sleep_stats[16];
+static void sleep_stat(uint64_t lr, int64_t ns) {
+    for (int i = 0; i < 16; i++) {
+        uint64_t cur = __atomic_load_n(&rt_sleep_stats[i].lr, __ATOMIC_RELAXED);
+        if (cur == lr || (cur == 0 && __atomic_compare_exchange_n(&rt_sleep_stats[i].lr, &cur, lr, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) || cur == lr) {
+            __atomic_add_fetch(&rt_sleep_stats[i].count, 1, __ATOMIC_RELAXED);
+            rt_sleep_stats[i].last_ns = ns;
+            return;
+        }
+    }
+}
 
 void rt_svc(CpuState *c, uint32_t imm) {
     __atomic_add_fetch(&rt_stat_svcs, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&rt_stat_svc_by_number[imm & 255], 1, __ATOMIC_RELAXED);
     if (kobj_svc(c, imm) || thread_svc(c, imm) || sync_svc(c, imm)) return;
     switch (imm) {
     case 0x01:  /* SetHeapSize(size) -> w0 result, x1 heap address */
@@ -144,6 +158,7 @@ void rt_svc(CpuState *c, uint32_t imm) {
     }
     case 0x0b: {  /* SleepThread(ns): 0, -1, -2 are yields */
         int64_t ns = (int64_t)c->x[0];
+        sleep_stat(c->x[30], ns);
         if (ns > 0) host_sleep_ns((uint64_t)ns);
         return;
     }
