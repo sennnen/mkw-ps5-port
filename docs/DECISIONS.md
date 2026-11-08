@@ -344,6 +344,24 @@ spirv-opt, not from the translator.
 Revisit when: game shaders are verified against frame captures (the reference pairs cover few
 opcodes); performance of the generated code matters on the PS5 (then emit SSA directly).
 
+## D-032 (2026-11-08) Textures in the Vulkan backend: real formats, guest contents uploaded on first read
+
+Each NVN texture the GPU touches gets a Vulkan image with the format, type, levels and layers that
+`gfx/texture` derives from its NVN format (docs/TEXTURES.md), replacing the RGBA16F stand-in of
+D-029 (kept only for formats with no host equivalent, logged). The texture's description is read
+from its builder copy; the builder's field offsets were read from the SDK's getters and setters
+(runtime/nvn_vk.h). A texture first used as a source (a copy source now, sampled textures once
+draws execute) has its guest memory unswizzled from block-linear and uploaded; ASTC is decoded on
+the CPU where the host has no ASTC (the PS5). Render targets keep what the GPU draws and are
+never read back. `nvnTextureWriteTexels` writes into the texture's memory in its GPU layout, as
+the driver does, and marks the image for another upload at its next read. Copies use
+vkCmdCopyImage when formats and sizes match, a blit when the host can blit both formats, and are
+skipped (logged) otherwise.
+
+Not yet: texture views (level/layer ranges, format reinterpretation), detecting CPU writes that
+bypass WriteTexels (the game writing pool memory directly after first use), and sparse textures.
+Revisit when draws sample textures: then a view per (texture, view) pair and a staleness check.
+
 ## D-033 (2026-11-08) Indirect transfers: one hash table and per-site inline caches
 
 Indirect calls and jumps from lifted code (BLR, BR, PLT stubs) find their target in one

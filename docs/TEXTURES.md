@@ -9,6 +9,14 @@ that tells the alternatives apart; **unverified** = assumption.
 
 ## Runtime use
 
+In the port (`runtime/nvn_vk.c`, D-032): each NVN texture the GPU touches gets a Vulkan image with
+the format, type, levels and layers from this library; a texture first used as a source has its
+guest memory unswizzled (and ASTC decoded on the PS5) and uploaded; `nvnTextureWriteTexels` writes
+block-linear into the texture's memory (as the driver does) and marks the image for another upload.
+The texture's description comes from its builder copy (field offsets in `runtime/nvn_vk.h`,
+verified from the SDK's getters).
+
+
 ```c
 #include "nvtex.h"
 nvtex_desc d = {.format = fmt, .width = w, .height = h, .depth = 1, .layers = n, .levels = L};
@@ -157,9 +165,40 @@ error colour, magenta, on the M1 and by the specification). Counts in the survey
 shows them as something else (transparent black is a common hardware choice), a capture will tell;
 `textool scan` reports them separately.
 
-## Survey (textool scan, whole RomFS)
+## Survey (textool scan, whole RomFS, 2026-11-08)
 
-Filled in from the full run; see STATE.md for the date.
+58,382 candidate files (230 archives opened), 58,329 BNTX files, **88,015 textures: every level
+offset, layer stride and total size matches the model, every level unswizzles, every ASTC block
+decodes; 0 failures, 0 unknown formats** (15 minutes with 4 threads on the M1).
+
+| Format | NVN | Textures | Levels | ASTC blocks | All-zero blocks |
+|---|---|---|---|---|---|
+| R16 | 6 | 16,726 | 167,260 | | |
+| RGBA_ASTC_8x8 | 128 | 25,459 | 203,836 | 123.4M | 469,853 |
+| RGBA_ASTC_8x8_SRGB | 142 | 21,464 | 166,396 | 294.0M | 322,863 |
+| RGBA_ASTC_4x4_SRGB | 135 | 4,913 | 4,981 | 43.5M | 329,600 |
+| RGBA_ASTC_6x6 | 125 | 4,172 | 28,400 | 8.6M | 152,624 |
+| RGTC1_UNORM (BC4) | 73 | 3,771 | 28,807 | | |
+| BPTC_UFLOAT (BC6H) | 80 | 3,478 | 25,381 | | |
+| RGBA_ASTC_6x6_SRGB | 139 | 3,290 | 23,722 | 17.0M | 180,667 |
+| RGTC2_UNORM (BC5) | 75 | 1,490 | 10,309 | | |
+| RGBA_DXT1_SRGB (BC1) | 70 | 1,259 | 8,401 | | |
+| RG16 | 18 | 682 | 6,820 | | |
+| RGBA_ASTC_5x5 | 123 | 451 | 3,665 | 4.0M | 22,479 |
+| RGBA16F | 41 | 353 | 353 | | |
+| BPTC_UNORM / _SRGB (BC7) | 77, 78 | 200 + 157 | 3,787 | | |
+| R8 | 1 | 78 | 705 | | |
+| RGBA_ASTC_4x4 | 121 | 53 | 119 | 1.7M | 2,408 |
+| others (R8UI, RG8, RGBA8, RGBA16, RGBA32F, DXT1, DXT5_SRGB, RGTC2_SNORM) | | 20 | | | |
+
+- ASTC is 66% of the textures and almost all of the texel data; the PS5 decodes it on the CPU
+  (the decoder is the cost to watch at load time). 0.30% of ASTC blocks are all zero (the open
+  point above): 1.48M of 492M.
+- Texture types (nn::gfx ImageDimension): 2D 86,919, 1D 1, 3D 12, cube map 1,083.
+- Packaged layouts (block height, depth, width log2): 0,0,0 36,316; 4,0,0 25,812; 3,0,0 9,132;
+  2,0,0 7,074; 1,0,0 5,926; 3,0,4 2,731; 4,0,3 1,023; 0,4,0 1. The SDK's default block choice
+  equals the file's for 77,753 textures and differs for 10,262, so the packaged layout must be
+  used.
 
 ## Commands
 

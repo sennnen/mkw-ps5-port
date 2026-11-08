@@ -141,18 +141,7 @@ static void pool_finalize(CpuState *c) { ((Pool *)gptr(c->x[0]))->tag = 0; }
 /* ---- queues, syncs, command buffers (null: nothing executes) ---- */
 static uint64_t frames;
 /* Execution lives in nvn_vk.c (D-029). */
-void nvnvk_begin(void *rec);
-uint64_t nvnvk_end(void *rec);
-void nvnvk_targets(void *rec, uint32_t n, const uint64_t *colors);
-void nvnvk_clear(void *rec, uint32_t index, const float *rgba, uint32_t mask);
-void nvnvk_copy(void *rec, uint64_t src, const int32_t *sr, uint64_t dst, const int32_t *dr);
-void nvnvk_call(void *rec, uint64_t handle);
-void nvnvk_submit(CpuState *c, uint32_t n, const uint64_t *handles);
-void nvnvk_present(CpuState *c, uint64_t tex);
-void nvnvk_count_draw(void);
-void nvnvk_count_dispatch(void);
-typedef struct { uint32_t w, h, layers, format; } TexInfo;
-void nvnvk_set_tex_info(TexInfo (*f)(CpuState *c, uint64_t tex));
+#include "nvn_vk.h"
 
 static void queue_present(CpuState *c);  /* (queue, window, texture index), below the window code */
 static void queue_submit(CpuState *c) {  /* (queue, int count, const NVNcommandHandle*) */
@@ -344,18 +333,47 @@ static void queue_present(CpuState *c) {  /* (queue, window, int texture index) 
     if (++frames % 120 == 1) rt_log("nvn: present, frame %llu", (unsigned long long)frames);
     nvnvk_present(c, tex);
 }
-/* Size, layers and format of an NVN texture, from its builder copy (nvn_vk.c). */
+/* An NVN texture's description for the backend, from its builder copy (nvn_vk.h). */
 static TexInfo texture_info(CpuState *c, uint64_t tex) {
     TexInfo t = {0};
     Obj *o = gptr(tex);
     if (!o || o->tag != OBJ_TAG) return t;
-    t.w = (uint32_t)SDK(c, "nvnTextureBuilderGetWidth", o->builder);
-    t.h = (uint32_t)SDK(c, "nvnTextureBuilderGetHeight", o->builder);
-    t.layers = (uint32_t)SDK(c, "nvnTextureBuilderGetDepth", o->builder);
-    t.format = (uint32_t)SDK(c, "nvnTextureBuilderGetFormat", o->builder);
-    if (t.layers > 64) t.layers = 1;  /* 3D textures are not render targets here */
+    uint64_t b = o->builder;
+    t.w = (uint32_t)SDK(c, "nvnTextureBuilderGetWidth", b);
+    t.h = (uint32_t)SDK(c, "nvnTextureBuilderGetHeight", b);
+    t.depth = (uint32_t)SDK(c, "nvnTextureBuilderGetDepth", b);
+    t.levels = (uint32_t)SDK(c, "nvnTextureBuilderGetLevels", b);
+    t.format = (uint32_t)SDK(c, "nvnTextureBuilderGetFormat", b);
+    t.target = (uint32_t)SDK(c, "nvnTextureBuilderGetTarget", b);
+    t.samples = (uint32_t)SDK(c, "nvnTextureBuilderGetSamples", b);
+    t.flags = (uint32_t)SDK(c, "nvnTextureBuilderGetFlags", b);
+    t.stride = (uint32_t)SDK(c, "nvnTextureBuilderGetStride", b);
+    /* nvnTextureBuilderGetPackagedTextureLayout writes the value through a pointer and returns
+     * whether one is set; the field it reads (+84) is read here directly (nvn_vk.h). */
+    uint16_t pl;
+    memcpy(&pl, gptr(b + 84), 2);
+    t.packaged = (pl & 0xf) != 0;
+    t.layout = pl >> 4;
+    t.storage = pool_cpu(SDK(c, "nvnTextureBuilderGetMemoryPool", b), SDK(c, "nvnTextureBuilderGetMemoryOffset", b));
+    t.storage_size = SDK(c, "nvnTextureBuilderGetStorageSize", b);
     return t;
 }
+/* nvnTextureWriteTexels(texture, view, const NVNcopyRegion*, const void* data) and the Strided form
+ * (..., ptrdiff_t row stride, ptrdiff_t image stride): the CPU writes texels into the texture's
+ * memory, laid out as the GPU reads it (block-linear), as NVN does; the backend uploads the image
+ * again at its next use. A view (level/layer selection) is not decoded yet: level 0, layer 0
+ * (UNVERIFIED for views; logged). */
+static void write_texels(CpuState *c, uint64_t row_stride, uint64_t image_stride) {
+    uint64_t tex = c->x[0];
+    const int32_t *r = gptr(c->x[2]);  /* x, y, z, width, height, depth */
+    if (!r || !c->x[3]) return;
+    static int view_logged;
+    if (c->x[1] && !view_logged++) rt_log("nvn: WriteTexels with a texture view: level 0 / layer 0 assumed");
+    TexInfo t = texture_info(c, tex);
+    if (nvnvk_write_texels(&t, r, gptr(c->x[3]), row_stride, image_stride) == 0) nvnvk_texture_written(tex);
+}
+static void texture_write_texels(CpuState *c) { write_texels(c, 0, 0); }
+static void texture_write_texels_strided(CpuState *c) { write_texels(c, c->x[4], c->x[5]); }
 static void window_get_interval(CpuState *c) { ret(c, ((Win *)gptr(c->x[0]))->interval); }
 static void window_set_interval(CpuState *c) { ((Win *)gptr(c->x[0]))->interval = (uint32_t)c->x[1]; }
 static void window_get_active(CpuState *c) { Win *w = gptr(c->x[0]); ret(c, w->active ? w->active : SDK(c, "nvnWindowBuilderGetNumTextures", w->builder)); }
@@ -545,8 +563,8 @@ static const NvnNative natives[] = {
     {"nvnTextureGetTextureAddress", texture_address},
     {"nvnTextureGetDebugID", debug_id},
     {"nvnTextureFlushTexels", ignored},
-    {"nvnTextureWriteTexels", ignored},          /* uploads: nothing to write to in the null backend */
-    {"nvnTextureWriteTexelsStrided", ignored},
+    {"nvnTextureWriteTexels", texture_write_texels},
+    {"nvnTextureWriteTexelsStrided", texture_write_texels_strided},
     {"nvnTextureInvalidateTexels", ignored},
     {"nvnSamplerInitialize", obj_from_builder},
     {"nvnSamplerFinalize", obj_finalize},
