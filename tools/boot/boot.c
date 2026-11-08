@@ -8,7 +8,29 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <pthread.h>
+
 #include "rt.h"
+
+/* Time limit (MKW_SECONDS, default 60): report what every thread is doing, then exit. A game that
+ * runs or waits forever would otherwise never return. */
+static void *watchdog(void *p) {
+    (void)p;
+    const char *e = getenv("MKW_SECONDS");
+    unsigned s = e && *e ? (unsigned)atoi(e) : 60;
+    for (unsigned t = 10; t < s; t += 10) {
+        host_sleep_ns(10ull * 1000000000ull);
+        GuestThread *m = thread_at(0);
+        rt_log("watchdog %u s: %llu SVCs, %llu IPC requests, RomFS %llu reads / %llu MB; main thread near %s", t,
+               (unsigned long long)rt_stat_svcs, (unsigned long long)rt_stat_ipc, (unsigned long long)rt_stat_romfs_reads,
+               (unsigned long long)(rt_stat_romfs_bytes >> 20), m && m->c ? module_symbolize(m->c->x[30]) : "?");
+    }
+    host_sleep_ns((uint64_t)(s % 10 ? s % 10 : 10) * 1000000000ull);
+    rt_log("watchdog: %u s elapsed; thread states:", s);
+    thread_dump_all();
+    rt_log("watchdog: exiting");
+    host_exit(0);
+}
 
 uintptr_t rt_mem_offset = 0;
 uint64_t rt_image_base = 0;
@@ -59,6 +81,7 @@ int main(int argc, char **argv) {
     ft_register("subsdk0", mods[2].base, mkw_functable_subsdk0, mkw_functable_subsdk0_count);
     ft_register("sdk", mods[3].base, mkw_functable_sdk, mkw_functable_sdk_count);
     gfx_install();  /* after the lifted tables: overrides replace their entries */
+    hid_install();
 
     /* Main thread, as the NPDM describes it: priority, core, stack size; plus its thread-local
      * region (TPIDRRO_EL0). */
@@ -83,6 +106,8 @@ int main(int argc, char **argv) {
     host_install_crash_handler();
     rt_thread_enter(&c);
     GuestFn entry = ft_lookup(mods[0].base);
+    pthread_t wd;
+    pthread_create(&wd, 0, watchdog, 0);
     rt_log("calling rtld entry");
     entry(&c);
     rt_fatal("rtld returned");

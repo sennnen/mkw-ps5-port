@@ -27,6 +27,8 @@ void host_sync_wake_all(void);
 int host_sync_wait(uint64_t deadline_ns);
 int host_list_dir(const char *path, void (*cb)(void *ctx, const char *name, int is_dir, uint64_t size), void *ctx);
 long host_read_at(const char *path, uint64_t off, void *buf, size_t n);  /* bytes read, -1 on error */
+typedef struct HostInput { uint64_t buttons; int32_t sticks[4]; } HostInput;  /* Switch button bits, sticks -32767..32767 */
+void host_input(HostInput *out);                 /* current controller state (zero if none) */
 void host_install_crash_handler(void);           /* per host thread (alternate signal stack) */
 void rt_crash(int sig, uint64_t fault_addr);     /* called by the host's crash handler */        /* with the sync lock held; ~0 = no deadline; 1 on timeout */
 
@@ -88,6 +90,7 @@ int kobj_svc(CpuState *c, uint32_t n);             /* event and wait SVCs; 0 if 
 struct GuestThread;
 uint32_t kobj_thread_handle(struct GuestThread *t); /* a handle that names the thread (waitable: exit) */
 struct GuestThread *kobj_thread(uint32_t handle);
+struct GuestThread *kobj_thread_locked(uint32_t handle);  /* caller holds the sync lock */
 int thread_count(void);
 int thread_running_count(void);             /* started and not exited */
 
@@ -113,7 +116,9 @@ GuestThread *thread_current(void);
 GuestThread *thread_by_handle(uint32_t handle);
 GuestThread *thread_at(int i);
 uint64_t thread_tlr_alloc(void);         /* a zeroed 0x200-byte thread-local region */           /* i < thread_count(), or 0 */
-int thread_svc(CpuState *c, uint32_t n); /* create/start/exit; 0 if not one of them */
+int thread_svc(CpuState *c, uint32_t n);
+void thread_dump_all(void);
+extern uint64_t rt_stat_svcs, rt_stat_ipc, rt_stat_romfs_bytes, rt_stat_romfs_reads;  /* activity counters */             /* state and stack of every thread */ /* create/start/exit; 0 if not one of them */
 int sync_svc(CpuState *c, uint32_t n);   /* mutex, condition variable and address arbitration */
 void host_sleep_ns(uint64_t ns);
 
@@ -128,6 +133,13 @@ GuestFn native_lookup(uint64_t addr);
 const char *native_name(uint64_t addr);
 void native_override(const char *module, const char *symbol, GuestFn fn);
 void gfx_install(void);                                    /* graphics boundary (gfx.c) */
+void nvn_install(void);                                    /* NVN (nvn.c) */
+void hid_install(void);                                    /* input (hid.c) */
+uint64_t guest_call_fn(CpuState *c, GuestFn f, int n, const uint64_t *args);
+uint64_t guest_call(CpuState *c, uint64_t fn, int n, const uint64_t *args);
+#define GCALL(c, fn, ...) guest_call((c), (fn), (int)(sizeof((uint64_t[]){__VA_ARGS__}) / 8), (uint64_t[]){__VA_ARGS__})
+#define GCALLF(c, f, ...) guest_call_fn((c), (f), (int)(sizeof((uint64_t[]){__VA_ARGS__}) / 8), (uint64_t[]){__VA_ARGS__})
+uint64_t guest_alloc(uint64_t size);                       /* zeroed guest memory for runtime-made objects */
 
 /* ---- IPC (D-023) ---- */
 typedef struct IpcBuffer { uint64_t addr, size; } IpcBuffer;

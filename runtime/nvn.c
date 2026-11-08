@@ -1,0 +1,402 @@
+/* NVN (D-024). The game asks for every NVN function by name. Struct-only functions (builders and
+ * state objects) are the SDK's own lifted code; everything that creates GPU objects, touches GPU
+ * memory or submits work is native here. Native code reads builders through the SDK's own
+ * builder getters (nvn_sdk), so it never depends on their layout.
+ *
+ * Backend: null. Objects are tracked, memory pools hand back their CPU storage, command buffers
+ * record nothing, waits complete at once. This lets the game boot on the Mac; the Vulkan backend
+ * replaces the bodies, not the boundary. Any NVN function not listed below is fatal on its first
+ * call and names itself. */
+#include <stdio.h>
+#include <string.h>
+
+#include "rt.h"
+
+static GuestFn real_bootstrap_loader;
+static uint64_t real_get_proc_address;
+
+/* ---- the SDK's own functions, by NVN name ---- */
+static uint64_t name_page;
+static uint64_t sdk_fn(CpuState *c, const char *name) {
+    static struct { char name[64]; uint64_t addr; } cache[256];
+    static int n;
+    for (int i = 0; i < n; i++) if (strcmp(cache[i].name, name) == 0) return cache[i].addr;
+    if (!name_page) name_page = guest_alloc(0x1000);
+    snprintf((char *)(uintptr_t)name_page, 0x1000, "%s", name);
+    uint64_t a = GCALL(c, real_get_proc_address, 0, name_page);
+    if (!a) rt_fatal("nvn: the SDK has no %s", name);
+    if (n < 256) { snprintf(cache[n].name, sizeof cache[n].name, "%s", name); cache[n++].addr = a; }
+    return a;
+}
+#define SDK(c, name, ...) GCALL((c), sdk_fn((c), (name)), __VA_ARGS__)
+
+static void ret(CpuState *c, uint64_t v) { c->x[0] = v; }
+static void *gptr(uint64_t a) { return (void *)(uintptr_t)a; }
+
+/* ---- device ---- */
+/* nvnDeviceInitialize(NVNdevice*, const NVNdeviceBuilder*) -> NVNboolean. The device struct
+ * (0x3000 bytes, the game's allocation) is cleared and the fields the SDK's nvnDeviceGetInteger
+ * reads are filled. The SDK copies those from a GPU-characteristics block it gets from the graphics
+ * server (sdk+0x5bf100); the values below are placeholders, UNVERIFIED, to be replaced by what the
+ * game is seen to query and what the PS5 backend needs. */
+static void device_initialize(CpuState *c) {
+    uint8_t *d = gptr(c->x[0]);
+    memset(d, 0, 0x3000);
+    struct { int off; uint32_t v; } f[] = {
+        {40, 0},        /* property 43 = this << 10 */
+        {176, 1},       /* count from the characteristics' unit list */
+        {180, 8},       /* per-unit count (property 55 = [176] * [180]) */
+        {196, 0x10000}, /* the SDK stores max(value, 0x10000) at 200 */
+        {200, 0x10000},
+    };
+    for (size_t i = 0; i < sizeof f / sizeof f[0]; i++) memcpy(d + f[i].off, &f[i].v, 4);
+    rt_log("nvn: nvnDeviceInitialize (null device)");
+    ret(c, 1);
+}
+
+/* nvnDeviceGetInteger(device, property, int* out): the SDK's own code (a constant table plus the
+ * fields above), logged so the properties the game really uses are known. */
+static void device_get_integer(CpuState *c) {
+    uint64_t prop = c->x[1], out = c->x[2];
+    SDK(c, "nvnDeviceGetInteger", c->x[0], prop, out);
+    rt_log("nvn: nvnDeviceGetInteger(%llu) = %d", (unsigned long long)prop, *(int32_t *)gptr(out));
+}
+
+/* Device settings that only matter to the renderer: recorded nowhere yet (null backend). */
+static void accept(CpuState *c) {
+    rt_log("nvn: %s accepted", native_name(c->pc));
+}
+
+static void ret_true(CpuState *c) { ret(c, 1); }
+static void ret_zero(CpuState *c) { ret(c, 0); }
+static void ignored(CpuState *c) { (void)c; }
+
+static void device_timestamp_ns(CpuState *c) { ret(c, host_ticks_ns()); }
+/* Combined texture/sampler handles: texture id in the low 20 bits, sampler id above (the NVN 1
+ * convention; the null backend only needs them unique and decodable). */
+static void device_texture_handle(CpuState *c) { ret(c, (c->x[1] & 0xfffff) | (c->x[2] & 0xfff) << 20); }
+static void device_single_handle(CpuState *c) { ret(c, c->x[1] & 0xfffff); }
+static void device_sampler_handle(CpuState *c) { ret(c, (c->x[1] & 0xfff) << 20); }
+
+/* ---- memory pools ----
+ * State lives in the pool object itself (every nvnMemoryPool function is native): 0 tag,
+ * 8 CPU storage, 16 size, 24 flags, 32 GPU address. GPU addresses come from a counter (null
+ * backend); pools are also listed host-side for GPU -> CPU address translation. */
+#define POOL_TAG 0x4c4f4f504c4c554eull  /* "NULLPOOL" */
+typedef struct { uint64_t tag, storage, size, flags, gpu; } Pool;
+static uint64_t next_gpu = 0x100000000ull;
+static struct { uint64_t gpu, size, storage; } pools[4096];
+static int npools;
+
+static void pool_initialize(CpuState *c) {  /* (pool, builder) -> bool */
+    uint64_t b = c->x[1];
+    Pool *p = gptr(c->x[0]);
+    p->tag = POOL_TAG;
+    p->storage = SDK(c, "nvnMemoryPoolBuilderGetMemory", b);
+    p->size = SDK(c, "nvnMemoryPoolBuilderGetSize", b);
+    p->flags = (uint32_t)SDK(c, "nvnMemoryPoolBuilderGetFlags", b);
+    host_sync_lock();
+    p->gpu = next_gpu;
+    next_gpu += (p->size + 0xffff) & ~0xffffull;
+    if (npools < 4096) { pools[npools].gpu = p->gpu; pools[npools].size = p->size; pools[npools++].storage = p->storage; }
+    host_sync_unlock();
+    rt_log("nvn: memory pool 0x%llx bytes at 0x%llx, flags 0x%llx -> gpu 0x%llx", (unsigned long long)p->size,
+           (unsigned long long)p->storage, (unsigned long long)p->flags, (unsigned long long)p->gpu);
+    ret(c, 1);
+}
+static Pool *pool(CpuState *c) {
+    Pool *p = gptr(c->x[0]);
+    if (p->tag != POOL_TAG) rt_fatal("nvn: %s on an uninitialised pool", native_name(c->pc));
+    return p;
+}
+static void pool_map(CpuState *c) { ret(c, pool(c)->storage); }
+static void pool_buffer_address(CpuState *c) { ret(c, pool(c)->gpu); }
+static void pool_size(CpuState *c) { ret(c, pool(c)->size); }
+static void pool_flags(CpuState *c) { ret(c, pool(c)->flags); }
+static void pool_finalize(CpuState *c) { pool(c)->tag = 0; }
+
+/* ---- queues, syncs, command buffers (null: nothing executes) ---- */
+static uint64_t frames;
+static void queue_present(CpuState *c) {  /* (queue, window, texture index) */
+    (void)c;
+    if (++frames % 60 == 1) rt_log("nvn: present, frame %llu", (unsigned long long)frames);
+}
+static void cmd_end_recording(CpuState *c) {  /* -> NVNcommandHandle */
+    static uint64_t next = 0x1000;
+    ret(c, __atomic_add_fetch(&next, 1, __ATOMIC_RELAXED));
+}
+
+/* ---- objects made from builders ----
+ * The object's first 16 bytes hold a tag and a guest copy of the builder it was made from; its
+ * getters forward to the SDK's builder getters on that copy ("nvnTextureGetWidth" ->
+ * "nvnTextureBuilderGetWidth"), so values come back exactly as the SDK would compute them. */
+#define OBJ_TAG 0x4a424f4c4c554eull  /* "NULLOBJ" */
+typedef struct { uint64_t tag, builder; } Obj;
+
+static void obj_from_builder(CpuState *c) {  /* (object, builder) -> bool */
+    Obj *o = gptr(c->x[0]);
+    o->tag = OBJ_TAG;
+    o->builder = guest_alloc(256);
+    memcpy(gptr(o->builder), gptr(c->x[1]), 256);  /* builders are under 0x70 bytes (their SetDefaults) */
+    ret(c, 1);
+}
+static Obj *obj(CpuState *c) {
+    Obj *o = gptr(c->x[0]);
+    if (o->tag != OBJ_TAG) rt_fatal("nvn: %s on an uninitialised object", native_name(c->pc));
+    return o;
+}
+static uint64_t builder_get(CpuState *c, const char *getter) {
+    Obj *o = obj(c);
+    return SDK(c, getter, o->builder, c->x[1], c->x[2], c->x[3]);
+}
+static void obj_get_from_builder(CpuState *c) {  /* nvnXGetY -> nvnXBuilderGetY on the copy */
+    const char *n = native_name(c->pc), *g = strstr(n, "Get");
+    char b[96];
+    snprintf(b, sizeof b, "%.*sBuilder%s", (int)(g - n), n, g);
+    ret(c, builder_get(c, b));
+}
+static void obj_finalize(CpuState *c) { ((Obj *)gptr(c->x[0]))->tag = 0; }
+
+/* GPU address of (pool, offset) and its CPU storage. */
+static uint64_t pool_gpu(uint64_t pool_obj, uint64_t off) { Pool *p = gptr(pool_obj); return p ? p->gpu + off : 0; }
+static uint64_t pool_cpu(uint64_t pool_obj, uint64_t off) { Pool *p = gptr(pool_obj); return p && p->storage ? p->storage + off : 0; }
+
+static void buffer_address(CpuState *c) {
+    ret(c, pool_gpu(builder_get(c, "nvnBufferBuilderGetMemoryPool"), builder_get(c, "nvnBufferBuilderGetMemoryOffset")));
+}
+static void buffer_map(CpuState *c) {
+    ret(c, pool_cpu(builder_get(c, "nvnBufferBuilderGetMemoryPool"), builder_get(c, "nvnBufferBuilderGetMemoryOffset")));
+}
+static void texture_address(CpuState *c) {
+    ret(c, pool_gpu(builder_get(c, "nvnTextureBuilderGetMemoryPool"), builder_get(c, "nvnTextureBuilderGetMemoryOffset")));
+}
+static uint64_t next_debug_id = 1;
+static void debug_id(CpuState *c) { ret(c, __atomic_fetch_add(&next_debug_id, 1, __ATOMIC_RELAXED)); }
+
+/* Texture and sampler pools: (pool, memory pool, offset, count) -> bool; state in the object. */
+typedef struct { uint64_t tag, mem_pool, offset, count; } DescPool;
+static void desc_pool_initialize(CpuState *c) {
+    DescPool *p = gptr(c->x[0]);
+    p->tag = OBJ_TAG; p->mem_pool = c->x[1]; p->offset = c->x[2]; p->count = (uint32_t)c->x[3];
+    ret(c, 1);
+}
+static void desc_pool_mem_pool(CpuState *c) { ret(c, ((DescPool *)gptr(c->x[0]))->mem_pool); }
+static void desc_pool_offset(CpuState *c) { ret(c, ((DescPool *)gptr(c->x[0]))->offset); }
+static void desc_pool_size(CpuState *c) { ret(c, ((DescPool *)gptr(c->x[0]))->count); }
+
+/* Programs: shaders are recorded for the shader translator (Phase 3); nothing runs. */
+static uint64_t shader_sets;
+static void program_set_shaders(CpuState *c) {  /* (program, count, const NVNshaderData*) -> bool */
+    if (++shader_sets % 100 == 1) rt_log("nvn: nvnProgramSetShaders #%llu (%llu stages)", (unsigned long long)shader_sets, (unsigned long long)c->x[1]);
+    ret(c, 1);
+}
+
+/* Windows: textures rotate; acquisition always succeeds at once. */
+typedef struct { uint64_t tag, builder; uint32_t next, interval, active; } Win;
+static void window_initialize(CpuState *c) {
+    Win *w = gptr(c->x[0]);
+    obj_from_builder(c);
+    w->next = 0;
+    w->interval = (uint32_t)SDK(c, "nvnWindowBuilderGetPresentInterval", w->builder);
+    w->active = (uint32_t)SDK(c, "nvnWindowBuilderGetNumActiveTextures", w->builder);
+    rt_log("nvn: window with %llu textures", (unsigned long long)SDK(c, "nvnWindowBuilderGetNumTextures", w->builder));
+    ret(c, 1);
+}
+static void window_acquire(CpuState *c) {  /* (window, sync, int* index) -> NVNwindowAcquireTextureResult */
+    Win *w = gptr(c->x[0]);
+    uint32_t n = (uint32_t)SDK(c, "nvnWindowBuilderGetNumTextures", w->builder);
+    uint32_t active = w->active ? w->active : n;
+    *(int32_t *)gptr(c->x[2]) = (int32_t)(w->next++ % (active ? active : 1));
+    ret(c, 0);  /* success (NVN 1 value) */
+}
+static void window_get_interval(CpuState *c) { ret(c, ((Win *)gptr(c->x[0]))->interval); }
+static void window_set_interval(CpuState *c) { ((Win *)gptr(c->x[0]))->interval = (uint32_t)c->x[1]; }
+static void window_get_active(CpuState *c) { Win *w = gptr(c->x[0]); ret(c, w->active ? w->active : SDK(c, "nvnWindowBuilderGetNumTextures", w->builder)); }
+static void window_set_active(CpuState *c) { ((Win *)gptr(c->x[0]))->active = (uint32_t)c->x[1]; }
+
+/* ---- the table ---- */
+typedef struct { const char *name; GuestFn fn; } NvnNative;
+static const NvnNative natives[] = {
+    {"nvnDeviceInitialize", device_initialize},
+    {"nvnDeviceGetInteger", device_get_integer},
+    {"nvnDeviceSetWindowOriginMode", accept},
+    {"nvnDeviceSetDepthMode", accept},
+    {"nvnDeviceSetDebugLabel", ignored},
+    {"nvnDeviceSetIntermediateShaderCache", accept},
+    {"nvnDeviceInstallDebugCallback", accept},
+    {"nvnDeviceGetCurrentTimestampInNanoseconds", device_timestamp_ns},
+    {"nvnDeviceGetTimestampInNanoseconds", ret_zero},
+    {"nvnDeviceGetTextureHandle", device_texture_handle},
+    {"nvnDeviceGetTexelFetchHandle", device_single_handle},
+    {"nvnDeviceGetImageHandle", device_single_handle},
+    {"nvnDeviceGetSeparateTextureHandle", device_single_handle},
+    {"nvnDeviceGetSeparateSamplerHandle", device_sampler_handle},
+    {"nvnDeviceRegisterFastClearColor", ret_true},
+    {"nvnDeviceRegisterFastClearColorIndex", ret_true},
+    {"nvnDeviceRegisterFastClearColori", ret_true},
+    {"nvnDeviceRegisterFastClearColoriIndex", ret_true},
+    {"nvnDeviceRegisterFastClearColorui", ret_true},
+    {"nvnDeviceRegisterFastClearColoruiIndex", ret_true},
+    {"nvnDeviceRegisterFastClearDepth", ret_true},
+    {"nvnDeviceRegisterFastClearStencil", ret_true},
+    {"nvnDeviceSetAutomaticCheckpointsEnable", ignored},
+    {"nvnDeviceSetAutomaticCheckpointsMask", ignored},
+    {"nvnDeviceSetAutomaticCheckpointsSamplingInterval", ignored},
+    {"nvnDeviceSetAutomaticCheckpointsByDebugGroup", ignored},
+    {"nvnDeviceSetCheckpointCallStacksEnable", ignored},
+    {"nvnDeviceSetCheckpointMaxCallStacksDepth", ignored},
+    {"nvnMemoryPoolInitialize", pool_initialize},
+    {"nvnMemoryPoolSetDebugLabel", ignored},
+    {"nvnMemoryPoolFinalize", pool_finalize},
+    {"nvnMemoryPoolMap", pool_map},
+    {"nvnMemoryPoolFlushMappedRange", ignored},
+    {"nvnMemoryPoolInvalidateMappedRange", ignored},
+    {"nvnMemoryPoolGetBufferAddress", pool_buffer_address},
+    {"nvnMemoryPoolMapVirtual", ret_true},
+    {"nvnMemoryPoolGetSize", pool_size},
+    {"nvnMemoryPoolGetFlags", pool_flags},
+    {"nvnQueueInitialize", ret_true},
+    {"nvnQueueFinalize", ignored},
+    {"nvnQueueSetDebugLabel", ignored},
+    {"nvnQueueSubmitCommands", ignored},
+    {"nvnQueueFlush", ignored},
+    {"nvnQueueFinish", ignored},
+    {"nvnQueuePresentTexture", queue_present},
+    {"nvnQueueGetError", ret_zero},
+    {"nvnQueueGetTotalCommandMemoryUsed", ret_zero},
+    {"nvnQueueGetTotalControlMemoryUsed", ret_zero},
+    {"nvnQueueGetTotalComputeMemoryUsed", ret_zero},
+    {"nvnQueueGetTotalRayTracingMemoryUsed", ret_zero},
+    {"nvnQueueResetMemoryUsageCounts", ignored},
+    {"nvnQueueFenceSync", ignored},
+    {"nvnQueueWaitSync", ignored},
+    {"nvnSyncInitialize", ret_true},
+    {"nvnSyncFinalize", ignored},
+    {"nvnSyncSetDebugLabel", ignored},
+    {"nvnSyncWait", ret_zero},          /* NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED (NVN 1 value) */
+    {"nvnCommandBufferInitialize", ret_true},
+    {"nvnSamplerPoolInitialize", desc_pool_initialize},
+    {"nvnTexturePoolInitialize", desc_pool_initialize},
+    {"nvnSamplerPoolGetMemoryPool", desc_pool_mem_pool},
+    {"nvnTexturePoolGetMemoryPool", desc_pool_mem_pool},
+    {"nvnSamplerPoolGetMemoryOffset", desc_pool_offset},
+    {"nvnTexturePoolGetMemoryOffset", desc_pool_offset},
+    {"nvnSamplerPoolGetSize", desc_pool_size},
+    {"nvnTexturePoolGetSize", desc_pool_size},
+    {"nvnSamplerPoolRegisterSampler", ignored},
+    {"nvnSamplerPoolRegisterSamplerBuilder", ignored},
+    {"nvnTexturePoolRegisterTexture", ignored},
+    {"nvnTexturePoolRegisterImage", ignored},
+    {"nvnSamplerPoolSetDebugLabel", ignored}, {"nvnTexturePoolSetDebugLabel", ignored},
+    {"nvnSamplerPoolFinalize", ignored}, {"nvnTexturePoolFinalize", ignored},
+    {"nvnTextureInitialize", obj_from_builder},
+    {"nvnTextureFinalize", obj_finalize},
+    {"nvnTextureSetDebugLabel", ignored},
+    {"nvnTextureGetTextureAddress", texture_address},
+    {"nvnTextureGetDebugID", debug_id},
+    {"nvnTextureFlushTexels", ignored},
+    {"nvnTextureInvalidateTexels", ignored},
+    {"nvnSamplerInitialize", obj_from_builder},
+    {"nvnSamplerFinalize", obj_finalize},
+    {"nvnSamplerSetDebugLabel", ignored},
+    {"nvnSamplerGetDebugID", debug_id},
+    {"nvnBufferInitialize", obj_from_builder},
+    {"nvnBufferFinalize", obj_finalize},
+    {"nvnBufferSetDebugLabel", ignored},
+    {"nvnBufferGetAddress", buffer_address},
+    {"nvnBufferMap", buffer_map},
+    {"nvnBufferFlushMappedRange", ignored},
+    {"nvnBufferInvalidateMappedRange", ignored},
+    {"nvnBufferGetDebugID", debug_id},
+    {"nvnProgramInitialize", ret_true},
+    {"nvnProgramFinalize", ignored},
+    {"nvnProgramSetDebugLabel", ignored},
+    {"nvnProgramSetShaders", program_set_shaders},
+    {"nvnProgramSetShadersExt", program_set_shaders},
+    {"nvnProgramSetSampleShading", ignored},
+    {"nvnWindowInitialize", window_initialize},
+    {"nvnWindowFinalize", obj_finalize},
+    {"nvnWindowSetDebugLabel", ignored},
+    {"nvnWindowAcquireTexture", window_acquire},
+    {"nvnWindowGetPresentInterval", window_get_interval},
+    {"nvnWindowSetPresentInterval", window_set_interval},
+    {"nvnWindowGetNumActiveTextures", window_get_active},
+    {"nvnWindowSetNumActiveTextures", window_set_active},
+    {"nvnWindowSetCrop", ignored},
+    {"nvnWindowSetHdrDisplayMetadata", ignored},
+    {"nvnWindowSetHdrContentMetadata", ignored},
+    {"nvnCommandBufferEndRecording", cmd_end_recording},
+    {0, 0},
+};
+
+/* Struct-only families: the lifted SDK implementation is used (setters and getters on the
+ * caller's struct; read from their SDK code). */
+static const char *const lifted_prefixes[] = {
+    "nvnDeviceBuilder", "nvnQueueBuilder", "nvnTextureBuilder", "nvnSamplerBuilder", "nvnBufferBuilder",
+    "nvnMemoryPoolBuilder", "nvnWindowBuilder", "nvnBlendState", "nvnChannelMaskState", "nvnColorState",
+    "nvnDepthStencilState", "nvnMultisampleState", "nvnPolygonState", "nvnVertexAttribState",
+    "nvnVertexStreamState", "nvnTextureView", "nvnProgramBuilder", "nvnEventBuilder", "nvnRayTracing", 0,
+};
+
+static void unimplemented(CpuState *c) {
+    const char *name = native_name(c->pc);
+    rt_backtrace(c);
+    rt_fatal("NVN function %s not implemented (from %s)", name ? name : "?", ft_describe(c->x[30]));
+}
+
+static uint64_t resolve(CpuState *c, const char *name, uint64_t name_addr) {
+    for (int i = 0; natives[i].name; i++)
+        if (strcmp(natives[i].name, name) == 0) return native_function(name, natives[i].fn);
+    /* Command-buffer recording with nothing to return: nothing to do in the null backend. Getters
+     * and anything returning a value stay fatal until written. */
+    if (strncmp(name, "nvnCommandBuffer", 16) == 0 && !strstr(name, "Get") && !strstr(name, "Is"))
+        return native_function(name, ignored);
+    /* Object getters with a builder getter of the same name read the builder copy. */
+    static const char *const from_builder[] = {"nvnTextureGet", "nvnSamplerGet", "nvnBufferGet", "nvnWindowGet", 0};
+    for (int i = 0; from_builder[i]; i++)
+        if (strncmp(name, from_builder[i], strlen(from_builder[i])) == 0) return native_function(name, obj_get_from_builder);
+    for (int i = 0; lifted_prefixes[i]; i++)
+        if (strncmp(name, lifted_prefixes[i], strlen(lifted_prefixes[i])) == 0) {
+            uint64_t real = GCALL(c, real_get_proc_address, 0, name_addr);
+            if (real) return real;
+        }
+    return native_function(name, unimplemented);
+}
+
+static void get_proc_address(CpuState *c) {  /* (NVNdevice*, const char* name) -> function pointer */
+    const char *name = gptr(c->x[1]);
+    uint64_t f = resolve(c, name, c->x[1]);
+    rt_log("nvn: %s -> %s", name, module_symbolize(f));
+    ret(c, f);
+}
+
+static void bootstrap_loader(CpuState *c) {  /* (const char* name) -> function pointer */
+    const char *name = gptr(c->x[0]);
+    if (!real_get_proc_address) {
+        uint64_t s = guest_alloc(64);
+        strcpy(gptr(s), "nvnDeviceGetProcAddress");
+        real_get_proc_address = GCALLF(c, real_bootstrap_loader, s);
+    }
+    rt_log("nvn: nvnBootstrapLoader(\"%s\")", name);
+    if (strcmp(name, "nvnDeviceGetProcAddress") == 0) ret(c, native_function(name, get_proc_address));
+    else ret(c, resolve(c, name, c->x[0]));
+}
+
+/* NvRmGpuDeviceChooseKind(device, const attributes*, uint32_t* kind) -> error: the driver layer
+ * under NVN, called by the SDK's own texture-layout code (sdk+0x5bee00). Answering it natively
+ * lets that code compute storage sizes and alignments as on the console. The kind is the GPU's
+ * page "kind" (memory layout/compression class); 0x06 is the generic kind on Ampere-class GPUs
+ * (UNVERIFIED for this GPU; only the null backend sees it). */
+static void nvrm_choose_kind(CpuState *c) {
+    static int logged;
+    const uint32_t *a = gptr(c->x[1]);
+    if (logged++ < 3) rt_log("nvn: NvRmGpuDeviceChooseKind(attributes %08x %08x %08x %08x %08x %08x)", a[0], a[1], a[2], a[3], a[4], a[5]);
+    *(uint32_t *)gptr(c->x[2]) = 0x06;
+    ret(c, 0);
+}
+
+void nvn_install(void) {
+    native_override("sdk", "NvRmGpuDeviceChooseKind", nvrm_choose_kind);
+    real_bootstrap_loader = ft_lookup(rt_export("sdk", "nvnBootstrapLoader"));
+    native_override("sdk", "nvnBootstrapLoader", bootstrap_loader);
+}

@@ -139,3 +139,16 @@ int thread_svc(CpuState *c, uint32_t n) {
         return 0;
     }
 }
+
+/* Every thread's state, for the boot's watchdog: what it waits on and its guest call stack. Blocked
+ * threads are inside an SVC, where their registers are fully synced, so the stacks are exact. */
+void thread_dump_all(void) {
+    static const char *const kinds[] = {"running", "mutex", "condvar", "address"};
+    for (int i = 0; i < nthreads; i++) {
+        GuestThread *t = &threads[i];
+        if (!t->started) continue;
+        rt_log("thread 0x%x prio %d: %s%s at 0x%llx, entry %s", t->handle, t->priority, t->exited ? "exited " : "",
+               kinds[t->wait_kind & 3], (unsigned long long)(t->wait_kind == 2 ? t->wait_key : t->wait_addr), module_symbolize(t->entry));
+        if (!t->exited && t->c) rt_backtrace(t->c);
+    }
+}

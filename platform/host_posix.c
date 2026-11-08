@@ -138,3 +138,6 @@ long host_read_at(const char *path, uint64_t off, void *buf, size_t n) {
     ssize_t r = pread(fd, buf, n, (off_t)off);
     return (long)r;
 }
+
+/* No controller on the Mac yet: nothing pressed. */
+void host_input(HostInput *out) { memset(out, 0, sizeof *out); }

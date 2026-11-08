@@ -212,7 +212,11 @@ static void file_path(int i, char *buf, size_t cap) {
     snprintf(buf, cap, "%s/%s", d, files[i].name);
 }
 
+uint64_t rt_stat_romfs_bytes, rt_stat_romfs_reads;
+
 int romfs_read(uint64_t off, void *buf, uint64_t n) {
+    __atomic_add_fetch(&rt_stat_romfs_bytes, n, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&rt_stat_romfs_reads, 1, __ATOMIC_RELAXED);
     uint8_t *out = buf;
     if (off + n > total_size || off + n < off) return -1;
     if (off < data_offset) {

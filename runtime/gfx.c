@@ -13,6 +13,7 @@
 
 #include "rt.h"
 
+
 static struct {
     uint64_t alloc_fn, free_fn, realloc_fn, alloc_user;   /* nv::SetGraphicsAllocator */
     uint64_t dt_alloc_fn, dt_free_fn, dt_realloc_fn, dt_user;
@@ -22,30 +23,7 @@ static struct {
     int nvn_requested;
 } g;
 
-/* Call a guest function from native code on the same thread (arguments x0..x3; returns x0). */
-static uint64_t guest_call_fn(CpuState *c, GuestFn f, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
-    uint64_t saved[31];
-    memcpy(saved, c->x, sizeof saved);
-    c->x[0] = a0; c->x[1] = a1; c->x[2] = a2; c->x[3] = a3;
-    f(c);
-    uint64_t r = c->x[0];
-    memcpy(c->x, saved, sizeof saved);
-    return r;
-}
-
-static uint64_t guest_call(CpuState *c, uint64_t fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
-    uint64_t saved[31];
-    memcpy(saved, c->x, sizeof saved);
-    c->x[0] = a0; c->x[1] = a1; c->x[2] = a2; c->x[3] = a3;
-    GuestFn f = ft_lookup(fn);
-    if (!f) rt_fatal("guest_call: no function at %s", ft_describe(fn));
-    f(c);
-    uint64_t r = c->x[0];
-    memcpy(c->x, saved, sizeof saved);
-    return r;
-}
-
-static uint64_t guest_object(uint64_t size) { return mem_alloc((size + 0xfff) & ~0xfffull, 0x1000, MS_NORMAL, MP_R | MP_W); }
+static uint64_t guest_object(uint64_t size) { return guest_alloc(size); }
 
 /* ---- nv:: ---- */
 static void nv_set_allocator(CpuState *c) {
@@ -104,77 +82,8 @@ static void vi_get_vsync_event(CpuState *c) {  /* (os::SystemEventType*, Display
      * clear mode 1 = auto). */
     uint64_t attach = rt_export("sdk", "_ZN2nn2os33AttachReadableHandleToSystemEventEPNS0_15SystemEventTypeEjbNS0_14EventClearModeE");
     if (!attach) rt_fatal("gfx: sdk has no nn::os::AttachReadableHandleToSystemEvent");
-    guest_call(c, attach, c->x[0], kevent_readable_handle(g.vsync), 1, 1);
+    GCALL(c, attach, c->x[0], kevent_readable_handle(g.vsync), 1, 1);
     c->x[0] = 0;
-}
-
-/* ---- NVN (D-024) ----
- * The SDK's own loader gives the real function for each name. Functions that only fill in
- * client-side structs (builders, state objects: pure CPU code in the SDK) keep the lifted SDK
- * code; functions that reach the GPU, its memory or the driver are native (the table below).
- * Until those exist, the native entries are fatal on first call and name themselves. */
-static GuestFn real_bootstrap_loader;
-static uint64_t real_get_proc_address;
-
-typedef struct { const char *name; GuestFn fn; } NvnNative;
-static void nvn_unimplemented(CpuState *c);
-static const NvnNative nvn_native[] = {
-    {"nvnDeviceInitialize", nvn_unimplemented},
-    {0, 0},
-};
-
-/* Struct-only families: the lifted SDK implementation is used. Decided per prefix from reading
- * their SDK code (setters and getters on the caller's struct); anything else is native. */
-static const char *const nvn_lifted_prefixes[] = {
-    "nvnDeviceBuilder", "nvnQueueBuilder", "nvnTextureBuilder", "nvnSamplerBuilder", "nvnBufferBuilder",
-    "nvnMemoryPoolBuilder", "nvnWindowBuilder", "nvnBlendState", "nvnChannelMaskState", "nvnColorState",
-    "nvnDepthStencilState", "nvnMultisampleState", "nvnPolygonState", "nvnVertexAttribState",
-    "nvnVertexStreamState", 0,
-};
-
-static void nvn_unimplemented(CpuState *c) {
-    const char *name = native_name(c->pc);
-    rt_backtrace(c);
-    rt_fatal("NVN function %s not implemented (from %s)", name ? name : "?", ft_describe(c->x[30]));
-}
-
-static int nvn_is_lifted(const char *name) {
-    for (int i = 0; nvn_lifted_prefixes[i]; i++)
-        if (strncmp(name, nvn_lifted_prefixes[i], strlen(nvn_lifted_prefixes[i])) == 0) return 1;
-    return 0;
-}
-
-static uint64_t nvn_resolve(CpuState *c, const char *name, uint64_t name_addr) {
-    for (int i = 0; nvn_native[i].name; i++)
-        if (strcmp(nvn_native[i].name, name) == 0) return native_function(name, nvn_native[i].fn);
-    if (nvn_is_lifted(name)) {
-        uint64_t real = guest_call(c, real_get_proc_address, 0, name_addr, 0, 0);
-        if (real) return real;
-    }
-    return native_function(name, nvn_unimplemented);
-}
-
-static void nvn_get_proc_address(CpuState *c) {  /* (NVNdevice*, const char* name) -> function pointer */
-    const char *name = (const char *)(uintptr_t)c->x[1];
-    g.nvn_requested++;
-    uint64_t f = nvn_resolve(c, name, c->x[1]);
-    uint64_t real = guest_call(c, real_get_proc_address, 0, c->x[1], 0, 0);
-    rt_log("gfx: nvn %s -> %s (sdk %s)", name, module_symbolize(f), ft_describe(real));
-    c->x[0] = f;
-}
-
-static void nvn_bootstrap_loader(CpuState *c) {  /* (const char* name) -> function pointer */
-    const char *name = (const char *)(uintptr_t)c->x[0];
-    if (!real_get_proc_address) {
-        static const char gpa[] = "nvnDeviceGetProcAddress";
-        uint64_t s = mem_alloc(0x1000, 0x1000, MS_NORMAL, MP_R | MP_W);
-        memcpy((void *)(uintptr_t)s, gpa, sizeof gpa);
-        real_get_proc_address = guest_call_fn(c, real_bootstrap_loader, s, 0, 0, 0);
-        rt_log("gfx: the SDK's nvnDeviceGetProcAddress is %s", module_symbolize(real_get_proc_address));
-    }
-    rt_log("gfx: nvnBootstrapLoader(\"%s\")", name);
-    if (strcmp(name, "nvnDeviceGetProcAddress") == 0) c->x[0] = native_function(name, nvn_get_proc_address);
-    else c->x[0] = nvn_resolve(c, name, c->x[0]);
 }
 
 void gfx_install(void) {
@@ -186,6 +95,5 @@ void gfx_install(void) {
     native_override("sdk", "_ZN2nn2vi11CreateLayerEPPNS0_5LayerEPNS0_7DisplayE", vi_create_layer);
     native_override("sdk", "_ZN2nn2vi15GetNativeWindowEPPvPNS0_5LayerE", vi_get_native_window);
     native_override("sdk", "_ZN2nn2vi20GetDisplayVsyncEventEPNS_2os15SystemEventTypeEPNS0_7DisplayE", vi_get_vsync_event);
-    real_bootstrap_loader = ft_lookup(rt_export("sdk", "nvnBootstrapLoader"));
-    native_override("sdk", "nvnBootstrapLoader", nvn_bootstrap_loader);
+    nvn_install();
 }

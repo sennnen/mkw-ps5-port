@@ -56,3 +56,20 @@ void native_override(const char *module, const char *symbol, GuestFn fn) {
     if (!a) rt_fatal("native_override: %s has no export %s", module, symbol);
     ft_override(a, fn, symbol);
 }
+
+/* Zeroed guest memory for objects the runtime makes (display handles, strings for SDK calls). */
+uint64_t guest_alloc(uint64_t size) {
+    static uint64_t page, used, cap;
+    size = (size + 15) & ~15ull;
+    host_sync_lock();
+    if (used + size > cap) {
+        cap = size > 0x10000 ? (size + 0xfff) & ~0xfffull : 0x10000;
+        page = mem_alloc(cap, 0x1000, MS_NORMAL, MP_R | MP_W);
+        used = 0;
+    }
+    uint64_t a = page + used;
+    used += size;
+    host_sync_unlock();
+    memset((void *)(uintptr_t)a, 0, size);
+    return a;
+}

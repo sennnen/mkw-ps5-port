@@ -65,6 +65,7 @@ void rt_crash(int sig, uint64_t fault_addr) {
     rt_log("CRASH: signal %d at address 0x%llx (%s; guest region state 0x%x perm %u), thread 0x%x", sig,
            (unsigned long long)fault_addr, module_symbolize(fault_addr), r.state, r.perm, t ? t->handle : 0);
     if (t && t->c) {
+        rt_log("  last indirect target %s", module_symbolize(t->c->pc));
         for (int i = 0; i < 31; i += 4)
             rt_log("  x%-2d %016llx %016llx %016llx %016llx", i, (unsigned long long)t->c->x[i], (unsigned long long)t->c->x[i + 1],
                    (unsigned long long)(i + 2 < 31 ? t->c->x[i + 2] : t->c->sp), (unsigned long long)(i + 3 < 31 ? t->c->x[i + 3] : 0));

@@ -2,6 +2,7 @@
  * numbers follow Switch 1 (switchbrew's am list) until a request shows otherwise; each one that a
  * Switch 2 boot has actually used is noted in BINARY_MAP.md. Unknown commands are fatal. */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "rt.h"
@@ -52,6 +53,9 @@ OBJ("ICommonStateGetter", common_state_getter) {
     case 6: ipc_out_u32(x, 1); return;   /* GetPerformanceMode -> u32: 1 boost (docked) */
     case 9: ipc_out_u32(x, 1); return;   /* GetCurrentFocusState -> u8: 1 in focus */
     case 900: return;  /* SetRequestExitToLibraryAppletAtExecuteNextProgramEnabled: no in, no out */
+    case 66:           /* SetCpuBoostMode(u32) (nn::applet::SetCpuBoostMode in the backtrace): no effect here */
+        rt_log("am: SetCpuBoostMode(%u)", x->req.nargs ? x->req.args[0] : 0);
+        return;
     default: ipc_unimplemented(c, x);
     }
 }
@@ -104,6 +108,20 @@ OBJ("ILibraryAppletCreator", library_applet_creator) {
 
 OBJ("IApplicationFunctions", application_functions) {
     switch (x->req.cmd) {
+    case 1:   /* PopLaunchParameter(u32 kind) -> IStorage: none (0x680, no data in the channel) */
+        x->result = 0x680;
+        return;
+    case 21: {  /* GetDesiredLanguage -> u64 language code (a string such as "en-GB"), from MKW_LANGUAGE */
+        const char *lang = getenv("MKW_LANGUAGE");
+        char code[8] = {0};
+        snprintf(code, sizeof code, "%s", lang && *lang ? lang : "en-GB");
+        uint64_t v;
+        memcpy(&v, code, 8);
+        rt_log("am: desired language %s", code);
+        ipc_out_u64(x, v);
+        return;
+    }
+    case 40: ipc_out_u32(x, 1); return;  /* NotifyRunning -> bool */
     case 130:  /* GetGpuErrorDetectedSystemEvent -> copy handle. Never signalled. */
         x->copy[x->ncopy++] = event_handle(&am.gpu_error_detected, "am:GpuErrorDetected");
         return;

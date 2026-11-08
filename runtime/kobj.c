@@ -86,10 +86,14 @@ uint32_t kobj_thread_handle(GuestThread *t) {
     return h;
 }
 
+GuestThread *kobj_thread_locked(uint32_t h) {  /* with the sync lock already held */
+    HandleEntry *he = handle_get(h);
+    return he && he->kind == H_THREAD ? he->t : 0;
+}
+
 GuestThread *kobj_thread(uint32_t h) {
     host_sync_lock();
-    HandleEntry *he = handle_get(h);
-    GuestThread *t = he && he->kind == H_THREAD ? he->t : 0;
+    GuestThread *t = kobj_thread_locked(h);
     host_sync_unlock();
     return t;
 }

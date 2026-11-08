@@ -79,7 +79,10 @@ static void svc_get_info(CpuState *c) {
     c->x[1] = v;
 }
 
+uint64_t rt_stat_svcs, rt_stat_ipc;
+
 void rt_svc(CpuState *c, uint32_t imm) {
+    __atomic_add_fetch(&rt_stat_svcs, 1, __ATOMIC_RELAXED);
     if (kobj_svc(c, imm) || thread_svc(c, imm) || sync_svc(c, imm)) return;
     switch (imm) {
     case 0x01:  /* SetHeapSize(size) -> w0 result, x1 heap address */
@@ -206,6 +209,7 @@ void rt_svc(CpuState *c, uint32_t imm) {
         if (!se) rt_backtrace(c);
         if (!se) rt_fatal("svcSendSyncRequest: unknown handle 0x%llx", (unsigned long long)c->x[0]);
         uint32_t *msg = (uint32_t *)(uintptr_t)c->tpidrro_el0;
+        __atomic_add_fetch(&rt_stat_ipc, 1, __ATOMIC_RELAXED);
         ipc_dispatch(c, se, msg);
         c->x[0] = R_SUCCESS;
         return;

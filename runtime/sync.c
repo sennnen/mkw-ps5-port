@@ -102,7 +102,7 @@ int sync_svc(CpuState *c, uint32_t n) {
             c->x[0] = R_SUCCESS;
             return 1;
         }
-        if (!kobj_thread(owner) && owner != 0) {
+        if (!kobj_thread_locked(owner) && owner != 0) {  /* the sync lock is held here */
             host_sync_unlock();
             c->x[0] = R_INVALID_HANDLE;
             return 1;
