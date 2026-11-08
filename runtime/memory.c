@@ -48,9 +48,17 @@ static void set_range(uint64_t base, uint64_t size, uint32_t state, uint32_t per
     }
 }
 
+Layout rt_layout;
+static uint64_t heap_size_now;
+
+/* The reservation is split the way Horizon describes a process: code (modules, then small
+ * allocations), heap, alias, stack, and the rest for later mappings. Sizes are choices of ours;
+ * the game is told them through svcGetInfo and only needs them consistent (D-020). */
 void mem_init(uint64_t base, uint64_t size) {
+    const uint64_t G = 1ull << 30;
+    rt_layout = (Layout){base, 1 * G, base + 1 * G, 10 * G, base + 11 * G, 2 * G, base + 13 * G, 1 * G, base + 14 * G, size - 14 * G};
     pool_base = pool_next = base;
-    pool_size = size;
+    pool_size = rt_layout.code_size;
     nregions = 2;
     regions[0] = (MemRegion){0, SPACE_END, MS_FREE, 0, MP_NONE};
     regions[1] = (MemRegion){SPACE_END, 0 - SPACE_END, MS_INACCESSIBLE, 0, MP_NONE};
@@ -78,6 +86,20 @@ void mem_query(uint64_t addr, MemRegion *out) {
     rt_fatal("memory map: no region holds 0x%llx", (unsigned long long)addr);
 }
 
+uint64_t mem_heap_set(uint64_t size) {
+    if (size > rt_layout.heap_size) rt_fatal("heap of %llu MiB requested; region is %llu MiB",
+                                             (unsigned long long)(size >> 20), (unsigned long long)(rt_layout.heap_size >> 20));
+    if (size > heap_size_now) {
+        if (host_commit((void *)(uintptr_t)(rt_layout.heap + heap_size_now), size - heap_size_now))
+            rt_fatal("host commit for the heap failed");
+        mem_set(rt_layout.heap + heap_size_now, size - heap_size_now, MS_NORMAL, MP_R | MP_W);
+    } else if (size < heap_size_now) {
+        mem_set(rt_layout.heap + size, heap_size_now - size, MS_FREE, MP_NONE);  /* host pages kept */
+    }
+    heap_size_now = size;
+    return rt_layout.heap;
+}
+
 int mem_set_perm(uint64_t base, uint64_t size, uint32_t perm) {
     /* Keep each covered region's state; only the permission changes. */
     u128 a = base, end = (u128)base + size;
@@ -97,3 +119,6 @@ void mem_dump(void) {
                (unsigned long long)regions[i].size, regions[i].state, regions[i].perm & MP_R ? 'r' : '-',
                regions[i].perm & MP_W ? 'w' : '-', regions[i].perm & MP_X ? 'x' : '-');
 }
+
+/* Committed guest memory: modules and small allocations in the code region, plus the heap. */
+uint64_t mem_used(void) { return (pool_next - pool_base) + heap_size_now; }

@@ -155,6 +155,14 @@ No FDEs overlap. Most gaps are alignment padding; the large ones hold the PLT (1
 - SVCs `rtld` uses (Switch 1 numbering): 0x02 SetMemoryPermission, 0x03 SetMemoryAttribute,
   0x06 QueryMemory, 0x26 Break, 0x27 OutputDebugString, 0x28 ReturnFromException, 0x29 GetInfo.
 
+### SDK start-up as observed (Mac boot, 2026-11-08)
+
+In order: `nn::init::Start` -> OS initialisation (`nnosInitialize`, sdk+0x14e1a0) -> svcGetInfo 11
+(random entropy, subtypes 2 and 3) -> an address-space table filled from svcGetInfo 4/5 (heap),
+2/3 (alias), **29/30** (an unknown address/size pair; Switch 2), 12/13 (ASLR) -> 14/15 (stack) ->
+svcGetThreadPriority (main thread) -> svcGetInfo 28 (alias extra size, inferred) -> 22/21 (used and
+total non-system memory) -> **svcConnectToNamedPort("sm:")**, the first IPC.
+
 ## Floating-point control
 
 - **`main` turns on flush-to-zero.** Two functions do `mrs x8, fpcr; orr x8, x8, #0x1000000; msr

@@ -215,3 +215,17 @@ binding of `main`'s PLT) and hands over to `nn::init::Start` with its real callb
 only implements the few SVCs `rtld` uses. Verified on the Mac by `tools/boottest`: every symbol
 relocation of main, subsdk0 and sdk matches an independent lookup, and all 266,547 of main's
 packed relative relocations land inside the modules.
+
+## D-023 (2026-11-08) Services are native at the IPC boundary (refines D-012)
+
+The whole SDK runs lifted (2026-11-08: its start-up runs on the Mac through `nn::init::Start`, OS
+initialisation and the address-space setup, until it connects to `sm:`). Its client code already
+speaks to services through IPC messages in the thread's message buffer. So the runtime implements
+services natively at that boundary: svcConnectToNamedPort / svcSendSyncRequest are answered by
+native service implementations that parse the request and write the reply, for exactly the
+services and commands the game uses (every other one is fatal, naming service and command).
+This keeps the SDK's own client logic exact (no hand re-creation of its C++ objects), and is still
+native code, not a simulated kernel. Hot paths that IPC would make slow or that need host APIs
+(NVN2 graphics, audio rendering, HID input) are replaced at the `nn::` / `nvn` function level
+(D-012), where that is the better boundary. Message layout: Switch 1 HIPC/CMIF (and TIPC) until
+the Switch 2 messages logged at run time say otherwise.

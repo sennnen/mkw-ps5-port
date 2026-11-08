@@ -106,11 +106,20 @@ Tools (all write to `MKW_WORK_DIR`, outside the repo): `tools/loader/nso.py`, `m
 - vmprobe: titles get one 16 GiB reservation, hints honoured below 1 TiB, 12 GiB of direct memory
   (HARDWARE.md); guest addresses are host addresses (D-020).
 
+## Mac boot (2026-11-08)
+
+All four modules lifted (sdk now with all 9,637 PLT stubs) and built natively for the Mac
+(`tools/boot/build-mac.sh --run`, about 9 minutes from scratch, seconds incrementally). The boot runs
+rtld, then the SDK's start-up, until `svcConnectToNamedPort("sm:")`. Implemented on the way:
+svcGetInfo 2-8, 11-15, 18, 21, 22, 28-30, 33 (several inferred, labelled in svc.c), SetHeapSize,
+thread priority/core/ID SVCs, a thread table, NPDM parsing (main thread priority 44, core 0, 1 MiB
+stack). `MKW_TRACE=1` logs every indirect call and jump.
+
 ## Next three steps
 
-1. Continue the boot on the Mac: lift `sdk` (and then `main`) for the Mac, call the real
-   `nn::init::Start`, and implement SVCs and SDK functions as the boot asks for them (every gap
-   aborts with its name). Thread-local region (TPIDRRO_EL0) layout per Horizon.
+1. IPC (D-023): handles and sessions, svcConnectToNamedPort/svcSendSyncRequest, the HIPC/CMIF
+   message format (log the first real messages to confirm it on Switch 2), then `sm:` and each
+   service the boot asks for.
 2. PS5 platform layer (`platform/ps5`): reservation, direct memory, file reading from the console's
    storage, logging to klog; a title that links the runtime with the lifted modules.
 3. Native overrides at the `nn::` boundary (D-012) where the SDK would talk to services.

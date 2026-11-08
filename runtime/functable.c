@@ -28,13 +28,16 @@ void ft_register(const char *module, uint64_t base, const RtFunction *t, size_t 
         tab[ntab++] = (Entry){base + t[i].addr, t[i].fn, module, base};
         if (t[i].addr > hi) hi = t[i].addr;
     }
-    if (nmods < 16) {
-        strncpy(mods[nmods].name, module, sizeof mods[0].name - 1);
-        mods[nmods].base = base;
-        mods[nmods].size = hi + 4;
-        nmods++;
-    }
+    (void)hi;
     sorted = 0;
+}
+
+void ft_module(const char *module, uint64_t base, uint64_t size) {
+    if (nmods >= 16) return;
+    strncpy(mods[nmods].name, module, sizeof mods[0].name - 1);
+    mods[nmods].base = base;
+    mods[nmods].size = size;
+    nmods++;
 }
 
 static int cmp(const void *a, const void *b) {
@@ -68,7 +71,7 @@ GuestFn ft_lookup(uint64_t addr) {
 const char *ft_describe(uint64_t addr) {
     static char buf[96];
     for (int i = 0; i < nmods; i++)
-        if (addr >= mods[i].base && addr - mods[i].base < mods[i].size + 0x1000000) {
+        if (addr >= mods[i].base && addr - mods[i].base < mods[i].size) {
             snprintf(buf, sizeof buf, "%s+0x%llx", mods[i].name, (unsigned long long)(addr - mods[i].base));
             return buf;
         }
@@ -76,13 +79,25 @@ const char *ft_describe(uint64_t addr) {
     return buf;
 }
 
+static int trace = -1;
+static void trace_jump(const char *kind, uint64_t target, uint64_t x30) {
+    if (trace < 0) trace = getenv("MKW_TRACE") != 0;
+    if (trace) {
+        char a[96];
+        snprintf(a, sizeof a, "%s", ft_describe(target));
+        rt_log("%s %s (x30 %s)", kind, a, ft_describe(x30));
+    }
+}
+
 void rt_call_indirect(CpuState *c, uint64_t target) {
+    trace_jump("call", target, c->x[30]);
     GuestFn f = ft_lookup(target);
     if (!f) rt_fatal("call to %s: no function there (from x30 = %s)", ft_describe(target), ft_describe(c->x[30]));
     f(c);
 }
 
 void rt_branch_indirect(CpuState *c, uint64_t target) {
+    trace_jump("jump", target, c->x[30]);
     GuestFn f = ft_lookup(target);
     if (!f) rt_fatal("jump to %s: no function there (x30 = %s)", ft_describe(target), ft_describe(c->x[30]));
     f(c);

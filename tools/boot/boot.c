@@ -1,0 +1,84 @@
+/* boot: start the game on a POSIX host (the Mac) the way Horizon starts it, with every module
+ * lifted: place rtld, main, subsdk0 and sdk contiguously, call rtld's entry, and let it run. The
+ * runtime aborts at the first thing it does not implement, naming it; that is the work list.
+ *
+ *   boot <exefs dir>
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "rt.h"
+
+uintptr_t rt_mem_offset = 0;
+uint64_t rt_image_base = 0;
+
+#define MODULES(X) X(rtld) X(main) X(subsdk0) X(sdk)
+#define DECL(m) extern const RtFunction mkw_functable_##m[]; extern const unsigned long mkw_functable_##m##_count; extern uint64_t mkw_base_##m;
+MODULES(DECL)
+
+static void *read_or_die(const char *dir, const char *name, size_t *len) {
+    char path[512];
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    void *f = host_read_file(path, len);
+    if (!f) rt_fatal("cannot read %s", path);
+    return f;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 2) { fprintf(stderr, "usage: boot <exefs dir>\n"); return 2; }
+    const char *dir = argv[1];
+    const uint64_t span = 16ull << 30;
+    uint8_t *res = host_reserve(span);
+    if (!res) rt_fatal("cannot reserve 16 GiB");
+    mem_init((uint64_t)(uintptr_t)res, span);
+
+    const char *names[4] = {"rtld", "main", "subsdk0", "sdk"};
+    void *files[4];
+    size_t lens[4];
+    uint64_t total = 0;
+    for (int i = 0; i < 4; i++) {
+        files[i] = read_or_die(dir, names[i], &lens[i]);
+        total += nso_image_size(files[i], lens[i]);
+    }
+    uint64_t at = mem_alloc(total, 0x200000, MS_FREE, MP_NONE);
+    Module mods[4];
+    for (int i = 0; i < 4; i++) {
+        if (nso_load(files[i], lens[i], at, names[i], &mods[i])) rt_fatal("cannot load %s", names[i]);
+        free(files[i]);
+        rt_log("loaded %-8s at 0x%llx size 0x%llx", names[i], (unsigned long long)mods[i].base, (unsigned long long)mods[i].size);
+        at += mods[i].size;
+    }
+    mkw_base_rtld = mods[0].base;
+    mkw_base_main = mods[1].base;
+    mkw_base_subsdk0 = mods[2].base;
+    mkw_base_sdk = mods[3].base;
+    for (int i = 0; i < 4; i++) ft_module(names[i], mods[i].base, mods[i].size);
+    ft_register("rtld", mods[0].base, mkw_functable_rtld, mkw_functable_rtld_count);
+    ft_register("main", mods[1].base, mkw_functable_main, mkw_functable_main_count);
+    ft_register("subsdk0", mods[2].base, mkw_functable_subsdk0, mkw_functable_subsdk0_count);
+    ft_register("sdk", mods[3].base, mkw_functable_sdk, mkw_functable_sdk_count);
+
+    /* Main thread, as the NPDM describes it: priority, core, stack size; plus its thread-local
+     * region (TPIDRRO_EL0). */
+    size_t nlen;
+    void *nf = read_or_die(dir, "main.npdm", &nlen);
+    Npdm npdm;
+    if (npdm_parse(nf, nlen, &npdm)) rt_fatal("main.npdm: not a META header");
+    free(nf);
+    rt_log("main thread: priority %d, core %d, stack 0x%x", npdm.main_priority, npdm.main_core, npdm.main_stack_size);
+    const uint64_t stack_size = npdm.main_stack_size;
+    uint64_t stack = mem_alloc(stack_size, 0x4000, MS_STACK, MP_R | MP_W);
+    uint64_t tlr = mem_alloc(0x4000, 0x4000, MS_THREADLOCAL, MP_R | MP_W);
+    static CpuState c;
+    c.x[0] = 0;
+    c.x[1] = 0x10001;  /* main thread handle */
+    c.sp = stack + stack_size;
+    c.tpidrro_el0 = tlr;
+    thread_set_current(thread_register(0x10001, npdm.main_priority, npdm.main_core, &c));
+    rt_thread_enter(&c);
+    GuestFn entry = ft_lookup(mods[0].base);
+    rt_log("calling rtld entry");
+    entry(&c);
+    rt_fatal("rtld returned");
+}

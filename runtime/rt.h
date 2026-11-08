@@ -30,6 +30,11 @@ enum { MP_NONE = 0, MP_R = 1, MP_W = 2, MP_X = 4 };
 typedef struct MemRegion { uint64_t base, size; uint32_t state, attr, perm; } MemRegion;
 
 void mem_init(uint64_t base, uint64_t size);     /* the reservation guest memory comes from */
+/* Horizon-style regions carved from the reservation (sizes in rt_layout, memory.c). */
+typedef struct Layout { uint64_t code, code_size, heap, heap_size, alias, alias_size, stack, stack_size, other, other_size; } Layout;
+extern Layout rt_layout;
+uint64_t mem_heap_set(uint64_t size);
+uint64_t mem_used(void);            /* svcSetHeapSize: commit or shrink the heap */
 uint64_t mem_alloc(uint64_t size, uint64_t align, uint32_t state, uint32_t perm);
 void mem_set(uint64_t base, uint64_t size, uint32_t state, uint32_t perm);
 void mem_query(uint64_t addr, MemRegion *out);
@@ -49,11 +54,28 @@ uint64_t module_export(const Module *m, const char *symbol);   /* 0 if not expor
 /* ---- function tables ---- */
 typedef void (*GuestFn)(CpuState *);
 void ft_register(const char *module, uint64_t base, const RtFunction *table, size_t n);
+void ft_module(const char *module, uint64_t base, uint64_t size);  /* address range, for messages */
 void ft_override(uint64_t addr, GuestFn fn, const char *name);
 GuestFn ft_lookup(uint64_t addr);
 const char *ft_describe(uint64_t addr);  /* "module+offset" for messages */
 
 /* ---- threads ---- */
 void rt_thread_enter(CpuState *c);       /* applies the guest FPCR to the host (D-017) */
+typedef struct GuestThread {
+    uint32_t handle;
+    uint64_t id;
+    int priority, core;
+    uint64_t core_mask;
+    CpuState *c;
+} GuestThread;
+GuestThread *thread_register(uint32_t handle, int priority, int core, CpuState *c);
+void thread_set_current(GuestThread *t);
+GuestThread *thread_current(void);
+GuestThread *thread_by_handle(uint32_t handle);
+void host_sleep_ns(uint64_t ns);
+
+/* ---- program metadata (main.npdm) ---- */
+typedef struct Npdm { int main_priority, main_core; uint32_t main_stack_size; uint8_t flags; } Npdm;
+int npdm_parse(const void *file, size_t len, Npdm *out);
 
 #endif

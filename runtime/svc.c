@@ -28,25 +28,58 @@ static void svc_query_memory(CpuState *c) {
     c->x[1] = 0;
 }
 
+/* svcGetInfo. Type numbers are the Switch 1 ones (type 33 is confirmed by rtld's use of it as the
+ * page size; the rest are assumed until the game's use confirms them). */
+#define PROGRAM_ID 0x0400c3f00006e000ull   /* from main.npdm (BINARY_MAP.md) */
 static void svc_get_info(CpuState *c) {
-    /* w1 = type, x2 = handle, x3 = subtype -> w0 result, x1 value */
     uint32_t type = (uint32_t)c->x[1];
+    uint64_t sub = c->x[3], v;
     switch (type) {
-    case 33:
-        /* Used by rtld as an alignment granule (value - 1 is a mask): the page size. 4 KiB is an
-         * assumption (Switch page size; every module segment is 4 KiB aligned). Unverified for
-         * Switch 2. */
-        c->x[0] = R_SUCCESS;
-        c->x[1] = 0x1000;
-        return;
-    default:
-        rt_fatal("svcGetInfo type %u (handle 0x%llx, subtype %llu): not implemented; caller %s", type,
-                 (unsigned long long)c->x[2], (unsigned long long)c->x[3], ft_describe(c->x[30]));
+    case 2: v = rt_layout.alias; break;            /* AliasRegionAddress */
+    case 3: v = rt_layout.alias_size; break;       /* AliasRegionSize */
+    case 4: v = rt_layout.heap; break;             /* HeapRegionAddress */
+    case 5: v = rt_layout.heap_size; break;        /* HeapRegionSize */
+    case 6: v = 9ull << 30; break;                 /* TotalMemorySize: 9 GiB for games (secondary source; unverified) */
+    case 7: v = mem_used(); break;                 /* UsedMemorySize */
+    case 8: v = 0; break;                          /* DebuggerAttached */
+    case 21: v = 9ull << 30; break;                /* TotalNonSystemMemorySize (same assumption as 6) */
+    case 22: v = mem_used(); break;                /* UsedNonSystemMemorySize */
+    case 11: {                                     /* RandomEntropy, subtype 0..3 */
+        if (sub > 3) goto bad;
+        v = host_ticks_ns() * 0x9e3779b97f4a7c15ull ^ (sub * 0xd1b54a32d192ed03ull);
+        break;
     }
+    case 12: v = rt_layout.code; break;            /* AslrRegionAddress: the whole reservation */
+    case 13: v = rt_layout.code_size + rt_layout.heap_size + rt_layout.alias_size + rt_layout.stack_size + rt_layout.other_size; break;
+    case 14: v = rt_layout.stack; break;           /* StackRegionAddress */
+    case 15: v = rt_layout.stack_size; break;      /* StackRegionSize */
+    case 18: v = PROGRAM_ID; break;                /* ProgramId */
+    /* 28: asked right after the alias region's address and size; in late Switch 1 firmware it is
+     * AliasRegionExtraSize. We give no extra alias space (inference from context). */
+    case 28: v = 0; break;
+    /* 29/30: an address/size pair the SDK stores between the alias and ASLR regions in its
+     * address-space table (sdk+0x14e5c0), where the Switch 1 SDK keeps the stack region. Answered
+     * with our stack region: an assumption until the game's use of it confirms it (BINARY_MAP.md). */
+    case 29: v = rt_layout.stack; break;
+    case 30: v = rt_layout.stack_size; break;
+    case 33: v = 0x1000; break;                    /* page size, as rtld uses it (assumption: 4 KiB) */
+    default:
+    bad:
+        rt_fatal("svcGetInfo type %u (handle 0x%llx, subtype %llu): not implemented; caller %s", type,
+                 (unsigned long long)c->x[2], (unsigned long long)sub, ft_describe(c->x[30]));
+    }
+    rt_log("svcGetInfo(%u, sub %llu) = 0x%llx", type, (unsigned long long)sub, (unsigned long long)v);
+    c->x[0] = R_SUCCESS;
+    c->x[1] = v;
 }
 
 void rt_svc(CpuState *c, uint32_t imm) {
     switch (imm) {
+    case 0x01:  /* SetHeapSize(size) -> w0 result, x1 heap address */
+        rt_log("svcSetHeapSize(0x%llx)", (unsigned long long)c->x[1]);
+        c->x[1] = mem_heap_set(c->x[1]);
+        c->x[0] = R_SUCCESS;
+        return;
     case 0x02:  /* SetMemoryPermission(addr, size, perm) */
         mem_set_perm(c->x[0], c->x[1], (uint32_t)c->x[2]);
         c->x[0] = R_SUCCESS;
@@ -57,6 +90,59 @@ void rt_svc(CpuState *c, uint32_t imm) {
     case 0x06:
         svc_query_memory(c);
         return;
+    case 0x0b: {  /* SleepThread(ns): 0, -1, -2 are yields */
+        int64_t ns = (int64_t)c->x[0];
+        if (ns > 0) host_sleep_ns((uint64_t)ns);
+        return;
+    }
+    case 0x0c: {  /* GetThreadPriority(handle x1) -> w0, w1 priority */
+        GuestThread *t = thread_by_handle((uint32_t)c->x[1]);
+        if (!t) rt_fatal("svcGetThreadPriority: unknown handle 0x%llx", (unsigned long long)c->x[1]);
+        c->x[0] = R_SUCCESS;
+        c->x[1] = (uint32_t)t->priority;
+        return;
+    }
+    case 0x0d: {  /* SetThreadPriority(handle x0, priority w1) */
+        GuestThread *t = thread_by_handle((uint32_t)c->x[0]);
+        if (!t) rt_fatal("svcSetThreadPriority: unknown handle 0x%llx", (unsigned long long)c->x[0]);
+        t->priority = (int)(uint32_t)c->x[1];
+        c->x[0] = R_SUCCESS;
+        return;
+    }
+    case 0x0e: {  /* GetThreadCoreMask(handle x2) -> w0, w1 core, x2 mask */
+        GuestThread *t = thread_by_handle((uint32_t)c->x[2]);
+        if (!t) rt_fatal("svcGetThreadCoreMask: unknown handle 0x%llx", (unsigned long long)c->x[2]);
+        c->x[0] = R_SUCCESS;
+        c->x[1] = (uint32_t)t->core;
+        c->x[2] = t->core_mask;
+        return;
+    }
+    case 0x0f: {  /* SetThreadCoreMask(handle x0, core w1, mask x2) */
+        GuestThread *t = thread_by_handle((uint32_t)c->x[0]);
+        if (!t) rt_fatal("svcSetThreadCoreMask: unknown handle 0x%llx", (unsigned long long)c->x[0]);
+        int core = (int)(int32_t)c->x[1];
+        if (core >= 0) t->core = core;  /* -1: keep, -2/-3: process default (keep) */
+        if (c->x[2]) t->core_mask = c->x[2];
+        c->x[0] = R_SUCCESS;
+        return;
+    }
+    case 0x10: {  /* GetCurrentProcessorNumber -> w0 */
+        GuestThread *t = thread_current();
+        c->x[0] = t ? (uint32_t)t->core : 0;
+        return;
+    }
+    case 0x25: {  /* GetThreadId(handle x1) -> w0, x1 id */
+        GuestThread *t = thread_by_handle((uint32_t)c->x[1]);
+        if (!t) rt_fatal("svcGetThreadId: unknown handle 0x%llx", (unsigned long long)c->x[1]);
+        c->x[0] = R_SUCCESS;
+        c->x[1] = t->id;
+        return;
+    }
+    case 0x1f: {  /* ConnectToNamedPort(name x1) -> w0, w1 session handle */
+        char name[16] = {0};
+        memcpy(name, (const void *)(uintptr_t)c->x[1], 12);
+        rt_fatal("svcConnectToNamedPort(\"%s\") from %s: IPC not implemented yet", name, ft_describe(c->x[30]));
+    }
     case 0x26:  /* Break(reason, info, size) */
         rt_fatal("svcBreak(reason 0x%llx, info 0x%llx, size 0x%llx) from %s", (unsigned long long)c->x[0],
                  (unsigned long long)c->x[1], (unsigned long long)c->x[2], ft_describe(c->x[30]));

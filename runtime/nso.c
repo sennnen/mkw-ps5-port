@@ -111,3 +111,15 @@ uint64_t module_export(const Module *m, const char *symbol) {
     }
     return 0;
 }
+
+/* NPDM META header (Switch 1 layout, values checked against main.npdm: flags 0x37, priority 44,
+ * core 0, 1 MiB stack). */
+int npdm_parse(const void *file, size_t len, Npdm *out) {
+    const uint8_t *f = file;
+    if (len < 0x80 || memcmp(f, "META", 4)) return -1;
+    out->flags = f[0xc];
+    out->main_priority = f[0xe];
+    out->main_core = f[0xf];
+    out->main_stack_size = u32le(f + 0x1c);
+    return 0;
+}

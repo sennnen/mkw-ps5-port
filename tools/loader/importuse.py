@@ -36,11 +36,10 @@ def main():
     for off, kind, symi, add, tag in m.relocs:
         if kind in ("JUMP_SLOT", "GLOB_DAT", "ABS64") and symi:
             s = m.syms[symi]
-            if s["shndx"] == 0:
-                if kind == "JUMP_SLOT":
-                    slot_sym[off] = s["name"]
-                else:
-                    gotrefs[s["name"]] += 1
+            if kind == "JUMP_SLOT":
+                slot_sym[off] = s["name"]  # imports, and a shared library's calls to its own exports
+            elif s["shndx"] == 0:
+                gotrefs[s["name"]] += 1
     # PLT stubs.
     stub_sym = {}
     for i in range(n - 3):
