@@ -66,6 +66,7 @@ int main(int argc, char **argv) {
     Npdm npdm;
     if (npdm_parse(nf, nlen, &npdm)) rt_fatal("main.npdm: not a META header");
     rt_npdm = npdm;
+    snprintf(rt_romfs_dir, sizeof rt_romfs_dir, "%s/../romfs", dir);
     free(nf);
     rt_log("main thread: priority %d, core %d, stack 0x%x", npdm.main_priority, npdm.main_core, npdm.main_stack_size);
     const uint64_t stack_size = npdm.main_stack_size;
@@ -78,6 +79,7 @@ int main(int argc, char **argv) {
     c.sp = stack + stack_size;
     c.tpidrro_el0 = t->tlr = thread_tlr_alloc();
     thread_set_current(t);
+    host_install_crash_handler();
     rt_thread_enter(&c);
     GuestFn entry = ft_lookup(mods[0].base);
     rt_log("calling rtld entry");

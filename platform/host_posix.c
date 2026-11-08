@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -70,4 +71,70 @@ int host_sync_wait(uint64_t deadline_ns) {  /* deadline on host_ticks_ns's clock
     if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
     pthread_cond_timedwait(&sync_cond, &sync_lock, &ts);
     return host_ticks_ns() >= deadline_ns;
+}
+
+/* Crashes: report the faulting address and the guest's view (runtime hook), then exit. Runs on an
+ * alternate stack per thread so stack overflows are reported too. */
+#include <signal.h>
+static void on_crash(int sig, siginfo_t *si, void *uc) {
+    (void)uc;
+    rt_crash(sig, (uint64_t)(uintptr_t)si->si_addr);
+    _exit(128 + sig);
+}
+void host_install_crash_handler(void) {
+    static _Thread_local char alt[64 * 1024];
+    stack_t ss = {.ss_sp = alt, .ss_size = sizeof alt};
+    sigaltstack(&ss, 0);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_crash;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigaction(SIGSEGV, &sa, 0);
+    sigaction(SIGBUS, &sa, 0);
+    sigaction(SIGILL, &sa, 0);
+}
+
+/* Directory listing and positional reads for the file-system services. */
+#include <dirent.h>
+int host_list_dir(const char *path, void (*cb)(void *ctx, const char *name, int is_dir, uint64_t size), void *ctx) {
+    DIR *d = opendir(path);
+    if (!d) return -1;
+    struct dirent *e;
+    char full[4096];
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.' && (!e->d_name[1] || (e->d_name[1] == '.' && !e->d_name[2]))) continue;
+        snprintf(full, sizeof full, "%s/%s", path, e->d_name);
+        struct stat st;
+        if (stat(full, &st)) continue;
+        cb(ctx, e->d_name, S_ISDIR(st.st_mode), (uint64_t)st.st_size);
+    }
+    closedir(d);
+    return 0;
+}
+
+/* Small cache of open descriptors keyed by path (read-only files are read many times). */
+#include <pthread.h>
+static struct { char path[1024]; int fd; uint64_t used; } fd_cache[64];
+static uint64_t fd_clock;
+static pthread_mutex_t fd_lock = PTHREAD_MUTEX_INITIALIZER;
+long host_read_at(const char *path, uint64_t off, void *buf, size_t n) {
+    pthread_mutex_lock(&fd_lock);
+    int slot = -1, victim = 0;
+    for (int i = 0; i < 64; i++) {
+        if (fd_cache[i].path[0] && strcmp(fd_cache[i].path, path) == 0) { slot = i; break; }
+        if (fd_cache[i].used < fd_cache[victim].used) victim = i;
+    }
+    if (slot < 0) {
+        int fd = open(path, O_RDONLY);
+        if (fd < 0) { pthread_mutex_unlock(&fd_lock); return -1; }
+        if (fd_cache[victim].path[0]) close(fd_cache[victim].fd);
+        snprintf(fd_cache[victim].path, sizeof fd_cache[victim].path, "%s", path);
+        fd_cache[victim].fd = fd;
+        slot = victim;
+    }
+    fd_cache[slot].used = ++fd_clock;
+    int fd = fd_cache[slot].fd;
+    pthread_mutex_unlock(&fd_lock);
+    ssize_t r = pread(fd, buf, n, (off_t)off);
+    return (long)r;
 }

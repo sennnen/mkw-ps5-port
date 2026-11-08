@@ -1,6 +1,6 @@
 # State
 
-Last updated: 2026-11-07, session 1 (Phase 1 started). Read this and DECISIONS.md first.
+Last updated: 2026-11-08 (Phase 2, Mac boot). Read this and DECISIONS.md first.
 
 ## Phase 0: exit criteria met (2026-11-07)
 
@@ -115,11 +115,30 @@ svcGetInfo 2-8, 11-15, 18, 21, 22, 28-30, 33 (several inferred, labelled in svc.
 thread priority/core/ID SVCs, a thread table, NPDM parsing (main thread priority 44, core 0, 1 MiB
 stack). `MKW_TRACE=1` logs every indirect call and jump.
 
+### Services and kernel objects (2026-11-08, later)
+
+The boot now runs the SDK's whole `nninitInitializeSdkModule` and `nn::time` start-up, and enters
+the game's own `nninitStartup` in `main`. Built on the way (all in `runtime/`):
+- IPC: HIPC/CMIF/TIPC parsing including receive-list (C) buffers, domains, control requests,
+  object replies (`ipc.c`, `hipc.c`); sm with the NPDM's service list enforced (`services.c`).
+- Services: `lm`, `appletOE` start-up (`applet.c`, new Switch 2 commands noted in BINARY_MAP.md),
+  `pctl`, `time:u` with its shared clock page (`services_time.c`), `fsp-srv` RomFS storage
+  (`services_fs.c`, not reached yet). Unimplemented services get a session whose first request
+  is fatal and names the command.
+- Kernel objects (`kobj.c`): events, waits, thread handles, shared memory; threads on host
+  pthreads (`thread.c`); mutex / condition variable / address arbitration SVCs (`sync.c`);
+  svcMapMemory; host commits widened to 16 KiB pages.
+- RomFS (`romfs.c`): the extracted RomFS (205,781 files) presented as a RomFS image built in
+  memory; `tools/romfstest` checks 1 in 53 files through the image's own hash tables (0 problems).
+- Diagnostics: symbolized guest backtraces (`module_symbolize`, `rt_backtrace`), a crash handler
+  with the guest view, `tools/loader/dis.py` (disassembly with symbol and PLT names).
+- Lifter: PLT0 (lazy-binding entry) is now a function; tail jumps sync x16/x17 (PLT stubs and
+  rtld's lazy resolver pass values in them); unchanged output files are not rewritten.
+
 ## Next three steps
 
-1. IPC (D-023): handles and sessions, svcConnectToNamedPort/svcSendSyncRequest, the HIPC/CMIF
-   message format (log the first real messages to confirm it on Switch 2), then `sm:` and each
-   service the boot asks for.
-2. PS5 platform layer (`platform/ps5`): reservation, direct memory, file reading from the console's
-   storage, logging to klog; a title that links the runtime with the lifted modules.
-3. Native overrides at the `nn::` boundary (D-012) where the SDK would talk to services.
+1. Continue the boot through `nninitStartup` and `nnMain`: `fsp-srv` (RomFS, then save data as a
+   host directory), then each service and SVC the game asks for.
+2. PS5 platform layer (`platform/ps5`): reservation, direct memory, threads, file reading from the
+   console's storage, logging to klog; a title that links the runtime with the lifted modules.
+3. Graphics: find where the game first touches NVN and plan the NVN-to-Vulkan layer (D-012).

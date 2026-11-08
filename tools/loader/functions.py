@@ -88,6 +88,14 @@ def main():
     mod0, = struct.unpack_from("<I", img, 4)
     hdr = mod0 + struct.unpack_from("<i", img, mod0 + 16)[0]
     ranges, bad, ncies = fde_ranges(img, hdr)
+    # PLT0 (the lazy-binding entry, no FDE): "stp x16, x30, [sp, #-16]!; adrp x16, ...; ldr x17,
+    # [x16, #..]; add x16, x16, #..; br x17". Lazily bound modules jump here on an import's first call.
+    for o in range(0, n.segments[0].size - 20, 4):
+        w = struct.unpack_from("<5I", img, o)
+        if w[0] == 0xa9bf7bf0 and w[1] & 0x9f00001f == 0x90000010 and w[4] == 0xd61f0220:
+            if not any(s <= o < e for s, e in ranges):
+                ranges.append((o, o + 0x20))
+                print(f"PLT0 at {o:x}")
     ranges.sort()
     text_end = n.segments[0].size
     covered = sum(e - s for s, e in ranges)

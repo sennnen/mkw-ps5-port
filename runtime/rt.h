@@ -24,11 +24,15 @@ void *host_read_file(const char *path, size_t *size);
 void host_sync_lock(void);
 void host_sync_unlock(void);
 void host_sync_wake_all(void);
-int host_sync_wait(uint64_t deadline_ns);        /* with the sync lock held; ~0 = no deadline; 1 on timeout */
+int host_sync_wait(uint64_t deadline_ns);
+int host_list_dir(const char *path, void (*cb)(void *ctx, const char *name, int is_dir, uint64_t size), void *ctx);
+long host_read_at(const char *path, uint64_t off, void *buf, size_t n);  /* bytes read, -1 on error */
+void host_install_crash_handler(void);           /* per host thread (alternate signal stack) */
+void rt_crash(int sig, uint64_t fault_addr);     /* called by the host's crash handler */        /* with the sync lock held; ~0 = no deadline; 1 on timeout */
 
 /* ---- guest memory map (Horizon MemoryState / MemoryPermission values; Switch 1 numbering,
  * which rtld's checks confirm for Code = 3: BINARY_MAP.md) ---- */
-enum { MS_FREE = 0x00, MS_CODE = 0x03, MS_CODEDATA = 0x04, MS_NORMAL = 0x05, MS_STACK = 0x0b,
+enum { MS_FREE = 0x00, MS_CODE = 0x03, MS_CODEDATA = 0x04, MS_NORMAL = 0x05, MS_SHARED = 0x06, MS_STACK = 0x0b,
        MS_THREADLOCAL = 0x0c, MS_INACCESSIBLE = 0x10 };
 enum { MP_NONE = 0, MP_R = 1, MP_W = 2, MP_X = 4 };
 typedef struct MemRegion { uint64_t base, size; uint32_t state, attr, perm; } MemRegion;
@@ -74,6 +78,11 @@ uint32_t kevent_readable_handle(KEvent *e);        /* a new handle to its readab
 void kevent_signal(KEvent *e);
 void kevent_clear(KEvent *e);
 int kobj_close(uint32_t handle);                   /* 0 if it was a kernel-object handle */
+/* Shared memory made by a service: data points at the current contents (the guest mapping while
+ * mapped, else the service's own copy), so the service always writes through it. */
+typedef struct KSharedMemory { char name[32]; uint64_t size; uint8_t *data, *backing; uint64_t mapped_at; } KSharedMemory;
+KSharedMemory *kshmem_new(const char *name, uint64_t size);
+uint32_t kshmem_handle(KSharedMemory *m);
 int kobj_svc(CpuState *c, uint32_t n);             /* event and wait SVCs; 0 if not one of them */
 struct GuestThread;
 uint32_t kobj_thread_handle(struct GuestThread *t); /* a handle that names the thread (waitable: exit) */
@@ -107,6 +116,11 @@ int thread_svc(CpuState *c, uint32_t n); /* create/start/exit; 0 if not one of t
 int sync_svc(CpuState *c, uint32_t n);   /* mutex, condition variable and address arbitration */
 void host_sleep_ns(uint64_t ns);
 
+/* ---- RomFS presented from an extracted directory (romfs.c) ---- */
+int romfs_open(const char *dir);                     /* builds the image's tables; 0 on success */
+uint64_t romfs_size(void);
+int romfs_read(uint64_t off, void *buf, uint64_t n); /* 0 on success */
+
 /* ---- IPC (D-023) ---- */
 typedef struct IpcBuffer { uint64_t addr, size; } IpcBuffer;
 typedef struct IpcRequest {
@@ -117,7 +131,8 @@ typedef struct IpcRequest {
     int send_pid, num_copy, num_move;
     uint64_t pid;
     uint32_t copy[16], move[16];
-    IpcBuffer x[16], a[16], b[16], w[16];
+    IpcBuffer x[16], a[16], b[16], w[16], cbuf[16];
+    int num_c;
     uint32_t domain_cmd, object_id;
     uint32_t *data, *args;   /* args: the command's raw input after the SFCI header */
     int nargs;
@@ -141,6 +156,8 @@ struct IpcCtx {
 #define MAX_DOMAIN_OBJECTS 64
 typedef struct Session {
     uint32_t handle;
+    struct Session *domain_of;  /* clones of a domain session share the original's object table */
+    int refs;                   /* clones pointing here: the slot stays until they close too */
     IpcObject obj;            /* the session's object (domain object 1 after conversion) */
     int is_domain;
     IpcObject domain[MAX_DOMAIN_OBJECTS];
@@ -154,17 +171,32 @@ void ipc_reply(const IpcRequest *r, uint32_t result, const uint32_t *out, int no
                const uint32_t *copy, int ncopy, int domain, const uint32_t *ids, int nids);
 void ipc_dispatch(CpuState *c, Session *se, uint32_t *msg);
 void ipc_return_object(IpcCtx *x, const char *name, ServiceHandler h, void *state);
+/* "Auto-select" buffers: the client fills one of A/X (input) or B/C (output) per buffer argument. */
+static inline IpcBuffer ipc_in_buffer(const IpcCtx *x, int i) {
+    if (i < x->req.num_a && x->req.a[i].size) return x->req.a[i];
+    return i < x->req.num_x ? x->req.x[i] : (IpcBuffer){0, 0};
+}
+static inline IpcBuffer ipc_out_buffer(const IpcCtx *x, int i) {
+    if (i < x->req.num_b && x->req.b[i].size) return x->req.b[i];
+    return i < x->req.num_c ? x->req.cbuf[i] : (IpcBuffer){0, 0};
+}
 static inline void ipc_out_u32(IpcCtx *x, uint32_t v) { x->out[x->nout++] = v; }
 static inline void ipc_out_u64(IpcCtx *x, uint64_t v) { x->out[x->nout++] = (uint32_t)v; x->out[x->nout++] = (uint32_t)(v >> 32); }
 static inline uint64_t ipc_arg_u64(const IpcCtx *x, int word) { return x->req.args[word] | (uint64_t)x->req.args[word + 1] << 32; }
 #define APPLET_RESOURCE_USER_ID 0x100ull  /* any nonzero id: one process, one applet (assumption) */
 Session *service_sm_session(void);
 void applet_oe_service(CpuState *c, IpcCtx *x);
+void pctl_service(CpuState *c, IpcCtx *x);
+void time_service(CpuState *c, IpcCtx *x);
+void fs_service(CpuState *c, IpcCtx *x);
+extern char rt_romfs_dir[1024];  /* the extracted RomFS (set by the boot code) */
 _Noreturn void ipc_unimplemented(CpuState *c, IpcCtx *x);
 
 /* ---- program metadata (main.npdm) ---- */
 typedef struct Npdm { int main_priority, main_core; uint32_t main_stack_size; uint8_t flags;
-                      uint64_t core_mask, priority_mask; } Npdm;
+                      uint64_t core_mask, priority_mask;
+                      uint32_t system_resource_size;
+                      char services[64][9]; int nservices; } Npdm;  /* client services from ACI0's SAC */
 extern Npdm rt_npdm;
 int npdm_parse(const void *file, size_t len, Npdm *out);
 

@@ -191,6 +191,7 @@ int npdm_parse(const void *file, size_t len, Npdm *out) {
     out->main_priority = f[0xe];
     out->main_core = f[0xf];
     out->main_stack_size = u32le(f + 0x1c);
+    out->system_resource_size = u32le(f + 0x14);  /* Switch 1 META layout; 0x10 (0x0c000000 here) is unknown */
     /* ACI0 kernel capabilities: ThreadInfo (low bits 0111) gives the priority and core ranges. */
     uint32_t aci = u32le(f + 0x70), aci_size = u32le(f + 0x74);
     out->core_mask = 1ull << out->main_core;
@@ -205,6 +206,21 @@ int npdm_parse(const void *file, size_t len, Npdm *out) {
                 for (unsigned cc = min_core; cc <= max_core && cc < 64; cc++) out->core_mask |= 1ull << cc;
                 for (unsigned pp = hi_prio; pp <= lo_prio && pp < 64; pp++) out->priority_mask |= 1ull << pp;
             }
+        }
+    }
+    /* ACI0 service access control: entries of a control byte (low 3 bits: name length - 1, bit 7:
+     * server) and the name. Client entries are the services this program may open. */
+    out->nservices = 0;
+    if (aci + 0x30 <= len && memcmp(f + aci, "ACI0", 4) == 0) {
+        uint32_t sac = aci + u32le(f + aci + 0x28), sac_size = u32le(f + aci + 0x2c);
+        for (uint32_t k = 0; k < sac_size && sac + k < len;) {
+            uint8_t ctl = f[sac + k];
+            unsigned n = (ctl & 7) + 1;
+            if (!(ctl & 0x80) && out->nservices < 64 && sac + k + 1 + n <= len) {
+                memcpy(out->services[out->nservices], f + sac + k + 1, n);
+                out->services[out->nservices++][n] = 0;
+            }
+            k += 1 + n;
         }
     }
     (void)aci_size;

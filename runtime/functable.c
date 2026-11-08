@@ -69,13 +69,15 @@ GuestFn ft_lookup(uint64_t addr) {
 }
 
 const char *ft_describe(uint64_t addr) {
-    static char buf[96];
+    static _Thread_local char bufs[4][96];  /* rotating: several calls may share one printf */
+    static _Thread_local int which;
+    char *buf = bufs[which = (which + 1) & 3];
     for (int i = 0; i < nmods; i++)
         if (addr >= mods[i].base && addr - mods[i].base < mods[i].size) {
-            snprintf(buf, sizeof buf, "%s+0x%llx", mods[i].name, (unsigned long long)(addr - mods[i].base));
+            snprintf(buf, sizeof bufs[0], "%s+0x%llx", mods[i].name, (unsigned long long)(addr - mods[i].base));
             return buf;
         }
-    snprintf(buf, sizeof buf, "0x%llx", (unsigned long long)addr);
+    snprintf(buf, sizeof bufs[0], "0x%llx", (unsigned long long)addr);
     return buf;
 }
 

@@ -44,7 +44,7 @@ uint64_t rt_read_sysreg(CpuState *c, uint32_t enc) {
     switch (enc) {
     case SYSREG(3, 3, 14, 0, 0): return CNTFRQ_HZ;                                     /* CNTFRQ_EL0 */
     case SYSREG(3, 3, 14, 0, 1):                                                         /* CNTPCT_EL0 */
-    case SYSREG(3, 3, 14, 0, 2): return host_ticks_ns() * (CNTFRQ_HZ / 1000) / 1000000; /* CNTVCT_EL0 */
+    case SYSREG(3, 3, 14, 0, 2): return (uint64_t)((unsigned __int128)host_ticks_ns() * CNTFRQ_HZ / 1000000000u); /* CNTVCT_EL0 (128-bit: no wrap after days of host uptime) */
     case SYSREG(3, 3, 0, 0, 7): return 4;                                                /* DCZID_EL0: 64-byte DC ZVA */
     default: rt_fatal("MRS of system register 0x%x not implemented (x30 %s)", enc, ft_describe(c->x[30]));
     }
@@ -55,3 +55,19 @@ void rt_write_sysreg(CpuState *c, uint32_t enc, uint64_t v) {
 }
 
 void rt_thread_enter(CpuState *c) { rt_fpcr_apply(c->fpcr); }
+
+/* A host fault while running guest code: say where, in guest terms. The guest registers in
+ * CpuState are as of the last sync point (calls, SVCs), so the backtrace is approximate. */
+void rt_crash(int sig, uint64_t fault_addr) {
+    GuestThread *t = thread_current();
+    MemRegion r;
+    mem_query(fault_addr, &r);
+    rt_log("CRASH: signal %d at address 0x%llx (%s; guest region state 0x%x perm %u), thread 0x%x", sig,
+           (unsigned long long)fault_addr, module_symbolize(fault_addr), r.state, r.perm, t ? t->handle : 0);
+    if (t && t->c) {
+        for (int i = 0; i < 31; i += 4)
+            rt_log("  x%-2d %016llx %016llx %016llx %016llx", i, (unsigned long long)t->c->x[i], (unsigned long long)t->c->x[i + 1],
+                   (unsigned long long)(i + 2 < 31 ? t->c->x[i + 2] : t->c->sp), (unsigned long long)(i + 3 < 31 ? t->c->x[i + 3] : 0));
+        rt_backtrace(t->c);
+    }
+}

@@ -22,6 +22,16 @@ lifter and runtime design emulate.
   reading the host's own sticky flags (MXCSR bits 0-5) and mapping them, which is cheap if ever needed.
 
 - Pointer authentication is not performed (D-004).
+- **Thread scheduling is the host's.** Guest priorities are recorded and decide which waiter a
+  released mutex goes to, but they do not preempt, and core masks are recorded but not applied
+  (`runtime/thread.c`). Horizon runs a strict per-core priority scheduler; code that relies on a
+  high-priority thread never being interrupted by a lower one on the same core could behave
+  differently. Not emulation; a fidelity risk to watch for (symptoms: races, priority inversion).
+- **Shared memory and svcMapMemory copy instead of aliasing.** With guest addresses equal to host
+  addresses (D-020) the runtime cannot portably map one page at two addresses, so a mapping moves
+  the contents (in at map, back at unmap). Exact for svcMapMemory (the source is inaccessible
+  while mapped) and for service shared memory mapped once; would be wrong for memory mapped twice
+  at once (fatal if it happens).
 - Host pages are 16 KiB, guest pages 4 KiB (D-002); any reliance on 4 KiB protection
   granularity will be listed here when found.
 

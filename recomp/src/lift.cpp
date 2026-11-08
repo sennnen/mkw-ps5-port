@@ -104,10 +104,12 @@ private:
         auto at_call_out = [](int r) { return r <= 8 || r >= 18; };
         auto at_call_in = [](int r) { return r <= 8 || r == 18; };
         // Returns (@RO@) store what the caller can see: results x0-x8, x18, x19-x29 and SP. Tail
-        // calls and indirect jumps use the call set (@CO@, which includes x30: the callee returns
-        // through it). NZCV is synced only at full sync points (falling off the end, SVC, traps).
+        // calls and indirect jumps (@TO@) use the call set (which includes x30: the callee returns
+        // through it) plus x16/x17, the intra-procedure-call registers: PLT stubs, PLT0 and rtld's
+        // lazy resolver pass values in them across exactly these jumps. NZCV is synced only at
+        // full sync points (falling off the end, SVC, traps).
         auto at_ret = [](int r) { return r <= 8 || (r >= 18 && r <= 29); };
-        std::string decl, out, in, cout, cin, rout;
+        std::string decl, out, in, cout, cin, rout, tout;
         for (int r : used) {
             decl += std::format("    uint64_t gx{0} = c->x[{0}];\n", r);
             in += std::format("gx{0} = c->x[{0}]; ", r);
@@ -118,11 +120,13 @@ private:
             if (at_ret(r)) rout += std::format("c->x[{0}] = gx{0}; ", r);
             if (at_call_out(r) && r != 30) cout += std::format("c->x[{0}] = gx{0}; ", r);
             if (r == 30) cout += "c->x[30] = gx30; ";
+            if (r == 16 || r == 17) tout += std::format("c->x[{0}] = gx{0}; ", r);
         }
         if (sp) { decl += "    uint64_t gsp = c->sp;\n"; in += "gsp = c->sp; "; }
         if (sp_w) { out += "c->sp = gsp; "; cout += "c->sp = gsp; "; rout += "c->sp = gsp; "; }
         if (fl) { decl += "    Flags gF = c->f;\n"; in += "gF = c->f; "; out += "c->f = gF; "; }
-        if (!abi) { cout = out; cin = in; rout = out; }
+        tout = cout + tout;
+        if (!abi) { cout = out; cin = in; rout = out; tout = out; }
         std::string r;
         r.reserve(body.size() + decl.size() + 64);
         r += decl;
@@ -136,6 +140,7 @@ private:
             else if (body.compare(a, 4, "@CO@") == 0) { r += cout; pos = a + 4; }
             else if (body.compare(a, 4, "@CI@") == 0) { r += cin; pos = a + 4; }
             else if (body.compare(a, 4, "@RO@") == 0) { r += rout; pos = a + 4; }
+            else if (body.compare(a, 4, "@TO@") == 0) { r += tout; pos = a + 4; }
             else { r += '@'; pos = a + 1; }
         }
         return r;
@@ -313,8 +318,8 @@ private:
     // ---- branches, exception generation, system ----
     std::string goto_or_leave(uint64_t target) {
         if (inside(target)) return std::format("goto L_{:x};", target);
-        if (spec_.function_at) if (auto f = spec_.function_at(target)) return std::format("@CO@ {}(c); return;", *f);
-        return std::format("@CO@ rt_branch_indirect(c, {}); return;", pcv(target));
+        if (spec_.function_at) if (auto f = spec_.function_at(target)) return std::format("@TO@ {}(c); return;", *f);
+        return std::format("@TO@ rt_branch_indirect(c, {}); return;", pcv(target));
     }
     std::string call(uint64_t target) {
         std::string ret = std::format("gx30 = {}; ", pcv(pc_ + 4));
@@ -388,9 +393,9 @@ private:
                     std::set<uint64_t> uniq(jt->begin(), jt->end());
                     std::string sw = std::format("switch ({} - {}) {{ ", X(rn), pcv(0));
                     for (uint64_t t : uniq) sw += std::format("case 0x{:x}: goto L_{:x}; ", t - spec_.image_base, t);
-                    body_ = sw + std::format("default: @CO@ rt_branch_indirect(c, {}); return; }}", X(rn));
+                    body_ = sw + std::format("default: @TO@ rt_branch_indirect(c, {}); return; }}", X(rn));
                 } else {
-                    body_ = std::format("@CO@ rt_branch_indirect(c, {}); return;", X(rn));
+                    body_ = std::format("@TO@ rt_branch_indirect(c, {}); return;", X(rn));
                 }
             }
             else {

@@ -4,6 +4,7 @@
  * WaitSynchronization returns the index of the first signalled handle or times out.
  * All state is under the host's one sync lock; waiters sleep on its condition. */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "rt.h"
@@ -20,8 +21,8 @@ struct KEvent {
     int signalled;
 };
 
-enum { H_FREE, H_READABLE, H_WRITABLE, H_THREAD };
-typedef struct { int kind; KEvent *e; GuestThread *t; } HandleEntry;  /* threads: e is the exit event */
+enum { H_FREE, H_READABLE, H_WRITABLE, H_THREAD, H_SHMEM };
+typedef struct { int kind; KEvent *e; GuestThread *t; KSharedMemory *m; } HandleEntry;  /* threads: e is the exit event */
 
 #define FIRST_HANDLE 0x40001u
 #define MAX_HANDLES 4096
@@ -45,6 +46,7 @@ static uint32_t handle_new(int kind, KEvent *e) {
             handles[i].kind = kind;
             handles[i].e = e;
             handles[i].t = 0;
+            handles[i].m = 0;
             return FIRST_HANDLE + (uint32_t)i;
         }
     rt_fatal("kernel handle table full");
@@ -90,6 +92,51 @@ GuestThread *kobj_thread(uint32_t h) {
     GuestThread *t = he && he->kind == H_THREAD ? he->t : 0;
     host_sync_unlock();
     return t;
+}
+
+KSharedMemory *kshmem_new(const char *name, uint64_t size) {
+    KSharedMemory *m = calloc(1, sizeof *m);
+    snprintf(m->name, sizeof m->name, "%s", name);
+    m->size = size;
+    m->backing = m->data = calloc(1, size);
+    return m;
+}
+
+uint32_t kshmem_handle(KSharedMemory *m) {
+    host_sync_lock();
+    uint32_t h = handle_new(H_SHMEM, 0);
+    handles[h - FIRST_HANDLE].m = m;
+    host_sync_unlock();
+    return h;
+}
+
+/* Map / unmap: with guest addresses equal to host addresses the pages cannot be aliased portably,
+ * so the contents move: into the guest range at map time (which then becomes `data`), back to the
+ * service's copy at unmap time. One mapping at a time. */
+static uint32_t shmem_svc(CpuState *c, int map) {
+    host_sync_lock();
+    HandleEntry *he = handle_get((uint32_t)c->x[0]);
+    KSharedMemory *m = he && he->kind == H_SHMEM ? he->m : 0;
+    host_sync_unlock();
+    uint64_t addr = c->x[1], size = c->x[2];
+    if (!m) return R_INVALID_HANDLE;
+    if (size != m->size) rt_fatal("%s: mapped with size 0x%llx, object is 0x%llx", m->name, (unsigned long long)size, (unsigned long long)m->size);
+    if (map) {
+        if (m->mapped_at) rt_fatal("%s: mapped twice", m->name);
+        if (host_commit((void *)(uintptr_t)addr, size)) rt_fatal("%s: host commit failed", m->name);
+        memcpy((void *)(uintptr_t)addr, m->backing, size);
+        mem_set(addr, size, MS_SHARED, (uint32_t)c->x[3] & (MP_R | MP_W));
+        m->mapped_at = addr;
+        m->data = (uint8_t *)(uintptr_t)addr;
+        rt_log("svcMapSharedMemory(%s) at 0x%llx", m->name, (unsigned long long)addr);
+    } else {
+        if (m->mapped_at != addr) return R_INVALID_STATE;
+        memcpy(m->backing, (void *)(uintptr_t)addr, size);
+        m->data = m->backing;
+        m->mapped_at = 0;
+        mem_set(addr, size, MS_FREE, MP_NONE);
+    }
+    return R_SUCCESS;
 }
 
 int kobj_close(uint32_t h) {
@@ -162,7 +209,9 @@ int kobj_svc(CpuState *c, uint32_t n) {
         c->x[0] = r;
         return 1;
     }
-    case 0x18: wait_sync(c); return 1;  /* WaitSynchronization(x1 handles, w2 count, x3 timeout ns) -> w1 index */
+    case 0x18: wait_sync(c); return 1;
+    case 0x13: c->x[0] = shmem_svc(c, 1); return 1;  /* MapSharedMemory(handle w0, addr x1, size x2, perm w3) */
+    case 0x14: c->x[0] = shmem_svc(c, 0); return 1;  /* UnmapSharedMemory(handle w0, addr x1, size x2) */  /* WaitSynchronization(x1 handles, w2 count, x3 timeout ns) -> w1 index */
     default: return 0;
     }
 }

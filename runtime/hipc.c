@@ -44,6 +44,13 @@ int ipc_parse(uint32_t *msg, IpcRequest *r, int domain) {
             lists[l][k].size = size_lo | (uint64_t)((p >> 24) & 15) << 32;
         }
     r->data = &msg[i];
+    /* Receive-list (C) descriptors follow the raw data: flag 2 is one descriptor, n > 2 is n - 2. */
+    unsigned cflag = (w1 >> 10) & 15;
+    r->num_c = cflag == 2 ? 1 : cflag > 2 ? (int)cflag - 2 : 0;
+    for (int k = 0, j = i + r->num_data_words; k < r->num_c; k++, j += 2) {
+        r->cbuf[k].addr = msg[j] | (uint64_t)(msg[j + 1] & 0xffff) << 32;
+        r->cbuf[k].size = msg[j + 1] >> 16;
+    }
     if (r->type >= 16) {  /* TIPC */
         r->tipc = 1;
         r->cmd = r->type - 16;

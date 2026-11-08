@@ -56,7 +56,8 @@ static void svc_get_info(CpuState *c) {
     case 13: v = rt_layout.code_size + rt_layout.heap_size + rt_layout.alias_size + rt_layout.stack_size + rt_layout.other_size; break;
     case 14: v = rt_layout.stack; break;           /* StackRegionAddress */
     case 15: v = rt_layout.stack_size; break;      /* StackRegionSize */
-    case 16: v = 0; break;                         /* SystemResourceSizeTotal: main.npdm META+0x8 is 0 */
+    case 16: v = rt_npdm.system_resource_size; break; /* SystemResourceSizeTotal: main.npdm META+0x14 (64 MiB);
+                                                       * nonzero enables the SDK's VammManager */
     case 17: v = 0; break;                         /* SystemResourceSizeUsed: none without a system resource */
     case 18: v = PROGRAM_ID; break;                /* ProgramId */
     /* 28: asked right after the alias region's address and size; in late Switch 1 firmware it is
@@ -96,6 +97,29 @@ void rt_svc(CpuState *c, uint32_t imm) {
     case 0x06:
         svc_query_memory(c);
         return;
+    case 0x2c: case 0x2d: {  /* MapPhysicalMemory / UnmapPhysicalMemory(addr x0, size x1): fresh zeroed
+        * memory in the alias region (used by the SDK's VammManager). */
+        uint64_t addr = c->x[0], size = c->x[1];
+        if ((addr | size) & 0xfff) { c->x[0] = 0xca01; return; }  /* invalid size/alignment (Switch 1 code) */
+        if (imm == 0x2c) {
+            if (host_commit((void *)(uintptr_t)addr, size)) rt_fatal("svcMapPhysicalMemory: host commit failed");
+            mem_set(addr, size, MS_NORMAL, MP_R | MP_W);
+            memset((void *)(uintptr_t)addr, 0, size);  /* fresh memory */
+        } else {
+            /* Only the parts that are mapped: clear them, so a later map is fresh, and free them. */
+            for (uint64_t a = addr; a < addr + size;) {
+                MemRegion r;
+                mem_query(a, &r);
+                uint64_t end = r.base + r.size < addr + size ? r.base + r.size : addr + size;
+                if (r.state == MS_NORMAL) memset((void *)(uintptr_t)a, 0, end - a);
+                a = end;
+            }
+            mem_set(addr, size, MS_FREE, MP_NONE);
+        }
+        rt_log("svc%sPhysicalMemory(0x%llx, 0x%llx)", imm == 0x2c ? "Map" : "Unmap", (unsigned long long)addr, (unsigned long long)size);
+        c->x[0] = R_SUCCESS;
+        return;
+    }
     case 0x04: case 0x05: {  /* MapMemory / UnmapMemory(dst x0, src x1, size x2): stack mirrors.
         * Horizon maps the same pages at dst and makes src inaccessible until the unmap, so nothing
         * can see both addresses at once: copying in at map time and back at unmap time is exact. */
@@ -179,6 +203,7 @@ void rt_svc(CpuState *c, uint32_t imm) {
         return;
     case 0x21: {  /* SendSyncRequest(handle w0): the request is in the thread's message buffer */
         Session *se = session_by_handle((uint32_t)c->x[0]);
+        if (!se) rt_backtrace(c);
         if (!se) rt_fatal("svcSendSyncRequest: unknown handle 0x%llx", (unsigned long long)c->x[0]);
         uint32_t *msg = (uint32_t *)(uintptr_t)c->tpidrro_el0;
         ipc_dispatch(c, se, msg);

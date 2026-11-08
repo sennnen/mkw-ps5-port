@@ -122,6 +122,20 @@ nfp:user ngc:u nifm:a nifm:s nim:eca nim:ecas notif:a nsd:a nsd:u nvdrv:a nvdrv:
 pctl:r pctl:s pl:u prepo:a2 prepo:m prepo:s prepo:u set:cal set:fd set:sys sm-lrf sm-shm sm:m
 ssl:s time:a time:r time:s time:su time:u`
 
+### Services the game may open: `main.npdm` ACI0 (authoritative)
+
+The NPDM's service access control list is what sm enforces, so it is the exact client set (43):
+`acc:u0 aoc:u apm appletOE aud:u auddmg:u audsmx:u banana bcat:u bsd:u caps:su caps:u csrng
+ectx:aw friend:u fsp-srv hid htc htc:tenv htcs hwopus imf irs ldn:u ldr:ro lm mii:u nfc:mf:u
+nfc:user nfp:user ngc:u nifm:u nim:eca notif:a nsd:u ntc pctl pl:u prepo:u set sfdnsres ssl
+time:u`. `banana` and `imf` are not Switch 1 names. Kernel capabilities: ThreadInfo priorities
+28-59, cores 0-5; handle table 72; MiscFlags 0x200. The runtime's sm refuses anything else, as
+the console does (the SDK relies on it: `nn::pctl` tries `pctl:s`, `pctl:a`, `pctl:r`, `pctl` in
+turn and keeps the one sm grants).
+
+sm's TIPC replies have a fixed layout: `nn::sm::GetServiceHandle` reads the result *after* the
+move-handle slot even when the request failed, so a refusal still carries a (zero) handle.
+
 ## Functions (`tools/loader/functions.py`)
 
 From `.eh_frame` (every FDE parsed; three CIEs, one of them `zPLRB`: C++ personality, LSDA,
@@ -162,6 +176,40 @@ In order: `nn::init::Start` -> OS initialisation (`nnosInitialize`, sdk+0x14e1a0
 2/3 (alias), **29/30** (an unknown address/size pair; Switch 2), 12/13 (ASLR) -> 14/15 (stack) ->
 svcGetThreadPriority (main thread) -> svcGetInfo 28 (alias extra size, inferred) -> 22/21 (used and
 total non-system memory) -> **svcConnectToNamedPort("sm:")**, the first IPC.
+
+Then `nninitInitializeSdkModule`: `nn::oe::Initialize`, `nn::aoc::Initialize`,
+`nn::err::InitializeContextWriterApi`, `nn::diag::InitializeApplicationAbortObserver`,
+`nn::pctl::Initialize`, `nn::fs::InitializeForApplication`; then `nninitStartup` (time
+initialisation first, then the game's own start-up in `main`), then `nnMain`.
+
+**Applet start-up (nn::oe::Initialize), as answered by the runtime:** appletOE command **10**
+(not in the Switch 1 list; pid + process handle + a u64 = 2) returns the application proxy.
+The proxy is asked for Switch 1 getters 0-4, 11, 20 and two new ones, **40** and **60** (no
+input, one object out; what they are is unknown until something calls them). Then:
+IWindowController 1 (applet resource user id), ICommonStateGetter 900, ISelfController 91
+(suspended-tick event), IApplicationFunctions 130 (GPU error event), ICommonStateGetter 0 / 1
+(message event, FocusStateChanged), IWindowController 10, ISelfController 13 and 16. Command
+numbers otherwise match Switch 1, and symbol names in the backtraces (for example
+`nn::oe::SetFocusHandlingMode` sending ISelfController 13) confirm them.
+
+**Kernel conventions read from the SDK's nn::os code:** a mutex word holds the owner's thread
+handle with bit 30 meaning "has waiters"; the thread handle lives at ThreadType+0x1b0; the current
+ThreadType pointer at TPIDRRO_EL0+0x1f8. After svcWaitProcessWideKeyAtomic the SDK assumes it
+holds the mutex on success and calls `Enter()` itself on 0xEA01 (timed out). The SDK uses LSE
+atomics (`cas`, `casa`, `casl`).
+
+**time:u shared memory** (0x1000 bytes, read by `nn::time::detail::SharedMemoryClient`): blocks
+of a u32 generation counter plus two entries, the reader taking entry `counter & 1`:
+0x00 steady clock {offset, source id}; 0x38 user and 0x80 network system clock contexts (0x20
+bytes each); 0xc8 automatic correction; **0xd0 continuous adjustment** {base ns, multiplier,
+shift, offset, clamp, source id} (0x38 each; newer than the Switch 1 layout I know). Current time
+= (system tick in ns + clamped adjustment) / 1e9 + context offset, valid only when the context's
+source id equals the adjustment's.
+
+**Lazy binding:** `main` binds imports lazily. A PLT stub's first call goes to PLT0 (no FDE; now
+added to the function list by `functions.py`), which pushes {x16 = GOT slot, x30} and jumps to
+rtld's resolver (rtld+0x1604); the resolver computes the import index from x16/x17 and tail-jumps
+to the target. Values travel in x16/x17 across these jumps.
 
 ## Floating-point control
 

@@ -88,6 +88,7 @@ static void *thread_main(void *p) {
     GuestThread *t = p;
     CpuState *c = t->c;
     thread_set_current(t);
+    host_install_crash_handler();
     rt_thread_enter(c);
     GuestFn f = ft_lookup(t->entry);
     if (!f) rt_fatal("thread entry %s: no function there", ft_describe(t->entry));
