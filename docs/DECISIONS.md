@@ -375,3 +375,42 @@ cache-line traffic on polymorphic sites). The table may not grow once a cache is
 (checked: fatal). Mac: ~78 -> ~96-108 presents/s (docs/PERF.md). Tracing and statistics
 (`MKW_TRACE`, `MKW_INDIRECT_STATS`) disable caching so every transfer is seen. Test:
 `runtime-functable`.
+
+## D-034 (2026-11-08) Shaders translated offline, looked up by the hash of their code
+
+The runtime does not link the translator. `nvsh cache` translates every program the RomFS
+extractor finds (`nvsh extract`) into one file of SPIR-V plus reflection, sorted by the FNV-1a hash
+of the program's header and code up to its closing branch-to-self (format and the hash in plain C:
+`gfx/shader/include/nvsh_cache.h`). The runtime (`runtime/shaders.c`) reads the index at start-up
+and a program's data on first use; `nvnProgramSetShaders` records each stage's hash and stage
+(from the program header) per program object. This keeps the brief's "shaders offline", keeps C++
+out of the title, and makes the cache a build product like the lifted C (outside the repository;
+on the PS5 at /app0/game/shaders.cache). The cache is built lax (documented unverified encodings
+accepted) and records the status per program. Mac, 40 s: 91.5% of the stages the game sets are in
+the cache, 68% translated; the 8.5% missing are programs the extractor does not find (to chase:
+archives it does not open, or code the game assembles).
+
+## D-035 (2026-11-08) Draw path v1: NVN state recorded by value, replayed with dynamic rendering; opt-in
+
+`runtime/nvn_vk.c` records draw state (program, vertex attribute/stream state, vertex, uniform and
+texture bindings, blend/colour/channel-mask/depth-stencil/polygon state as their words, viewport,
+scissor, depth range, texture and sampler pools) and draws, and replays them on Vulkan 1.3:
+dynamic rendering on the bound targets, one pipeline per (shaders, vertex input, state words,
+target formats), one descriptor set per draw (uniform banks from the bound buffers; driver bank 2
+synthesised with the bound texture handles at 32 + 8 x slot, inferred from where shaders read their
+handles; textures through the texture pool registrations), and uniform, vertex and index data
+copied into a per-submit staging buffer. State layouts come from the SDK's setters (nvn_vk.h);
+enum values are NVN 1's, consistent with every default the SDK writes (UNVERIFIED otherwise).
+Viewports keep NVN's memory layout: lower-left origin as given, upper-left flipped (negative
+height); NEAR_IS_MINUS_W depth uses VK_EXT_depth_clip_control where present.
+
+Draws execute only with `MKW_DRAWS=1` or `game/draws.txt`: today almost every scene draw needs a
+shader the translator cannot do yet, so frames stay black while costing speed (Mac ~36 presents/s
+with draws, ~105 without). With draws off, draw state is not recorded at all.
+
+Two things learnt on the way: (1) the game treats a command buffer whose memory-used getters
+return 0 as empty and never calls it, so with draws on the getters report a nominal non-zero
+amount; with that, about half the runs stall at the same point (a priority-30 thread spinning on
+core 1 for good, starving a ready thread pinned there): open, so the nominal amount is reported
+only with draws on. (2) `nvnDeviceGetTimestampInNanoseconds` must keep returning 0: returning the
+recorded timestamps made the game see "GPU time" and run ~30% slower (Mac 102 -> 72 presents/s).

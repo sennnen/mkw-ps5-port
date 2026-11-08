@@ -170,6 +170,7 @@ void sched_check(GuestThread *t) {
 /* Sampling profiler (rt_profile): host pcs of the threads holding cores, every 2 ms, counted in
  * 16-byte buckets; sched_profile_report() prints the hottest. */
 int rt_profile;
+int rt_draws;
 int rt_verbose;
 #define PROF_SLOTS 65536
 static struct { uint64_t pc, n; } prof[PROF_SLOTS];

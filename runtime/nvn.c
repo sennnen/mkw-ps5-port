@@ -146,6 +146,9 @@ static uint64_t frames;
 
 static void queue_present(CpuState *c);  /* (queue, window, texture index), below the window code */
 static void queue_submit(CpuState *c) {  /* (queue, int count, const NVNcommandHandle*) */
+    static int bt = -1;
+    if (bt < 0) bt = getenv("MKW_HANDLE_BT") ? atoi(getenv("MKW_HANDLE_BT")) : 0;
+    if (bt > 0 && nvnvk_presents() > 1500) { bt--; rt_log("handle bt: submit (x30 %s)", ft_describe(c->x[30])); rt_backtrace(c); }
     uint32_t n = (uint32_t)c->x[1];
     uint64_t h[64];
     if (n > 64) n = 64;
@@ -172,12 +175,16 @@ static void cmd_set_callback(CpuState *c) { cmd(c)->callback = c->x[1]; }
 static void cmd_set_callback_data(CpuState *c) { cmd(c)->callback_data = c->x[1]; }
 static void cmd_set_row_stride(CpuState *c) { cmd(c)->row_stride = (uint32_t)c->x[1]; }
 static void cmd_set_image_stride(CpuState *c) { cmd(c)->image_stride = (uint32_t)c->x[1]; }
-static void *rec(Cmd *b) { if (!b->rec) b->rec = calloc(1, 8); return b->rec; }
+static void *rec(Cmd *b) { if (!b->rec) b->rec = calloc(1, NVNVK_REC_SIZE); return b->rec; }
 static void cmd_begin_recording(CpuState *c) { Cmd *b = cmd(c); b->recording = 1; nvnvk_begin(rec(b)); }
 static void cmd_end_recording(CpuState *c) {  /* -> NVNcommandHandle */
     Cmd *b = cmd(c);
     b->recording = 0;
-    ret(c, nvnvk_end(rec(b)));
+    uint64_t h = nvnvk_end(rec(b));
+    static int bt = -1;
+    if (bt < 0) bt = getenv("MKW_HANDLE_BT") ? atoi(getenv("MKW_HANDLE_BT")) : 0;
+    if (bt > 0 && nvnvk_last_ops() > 1000) { bt--; rt_log("handle bt: end 0x%llx (x30 %s)", (unsigned long long)h, ft_describe(c->x[30])); rt_backtrace(c); }
+    ret(c, h);
 }
 /* (cmd, int n, const NVNtexture* const* colors, views, const NVNtexture* depth, depth view) */
 static void cmd_set_render_targets(CpuState *c) {
@@ -185,7 +192,7 @@ static void cmd_set_render_targets(CpuState *c) {
     uint64_t col[8] = {0};
     if (n > 8) n = 8;
     if (c->x[2]) memcpy(col, gptr(c->x[2]), n * 8);
-    nvnvk_targets(rec(cmd(c)), n, col);
+    nvnvk_targets(rec(cmd(c)), n, col, c->x[4]);
 }
 static void cmd_clear_color(CpuState *c) {  /* (cmd, int index, const float* rgba, int mask) */
     nvnvk_clear(rec(cmd(c)), (uint32_t)c->x[1], gptr(c->x[2]), (uint32_t)c->x[3]);
@@ -201,9 +208,123 @@ static void cmd_call_commands(CpuState *c) {  /* (cmd, int n, const NVNcommandHa
     for (uint64_t i = 0; i < c->x[1] && i < 64; i++) nvnvk_call(rec(cmd(c)), h[i]);
 }
 static void cmd_draw(CpuState *c) { (void)c; nvnvk_count_draw(); }
+
+/* ---- draw state and draws (recorded for nvn_vk.c; argument orders are NVN 1's C API, and the
+ * values the game passes are range-checked below as a sanity check of that assumption) ---- */
+static float fv(CpuState *c, int i) { float f; memcpy(&f, c->vreg[i], 4); return f; }
+static void cmd_clear_depth_stencil(CpuState *c) {  /* (cmd, float depth, bool depth mask, int stencil, int stencil mask) */
+    nvnvk_clear_ds(rec(cmd(c)), fv(c, 0), (uint32_t)(c->x[1] & 0xff), (uint32_t)c->x[2], (uint32_t)c->x[3]);
+}
+static void cmd_set_recording_mode(CpuState *c) {
+    static int n;
+    if (n++ < 6) rt_log("nvn: SetRecordingMode(0x%llx, 0x%llx, 0x%llx)", (unsigned long long)c->x[1], (unsigned long long)c->x[2], (unsigned long long)c->x[3]);
+}
+static void cmd_bind_program(CpuState *c) { nvnvk_program(rec(cmd(c)), c->x[1]); }  /* (cmd, program, stage bits) */
+static void cmd_bind_vattrib(CpuState *c) {  /* (cmd, int n, const NVNvertexAttribState*: 4 bytes each) */
+    uint32_t n = (uint32_t)c->x[1] > 16 ? 16 : (uint32_t)c->x[1];
+    uint32_t w[16] = {0};
+    if (c->x[2]) memcpy(w, gptr(c->x[2]), n * 4);
+    nvnvk_vattrib(rec(cmd(c)), n, w);
+}
+static void cmd_bind_vstream(CpuState *c) {  /* (cmd, int n, const NVNvertexStreamState*: stride, divisor) */
+    uint32_t n = (uint32_t)c->x[1] > 16 ? 16 : (uint32_t)c->x[1];
+    uint32_t w[32] = {0};
+    if (c->x[2]) memcpy(w, gptr(c->x[2]), n * 8);
+    nvnvk_vstream(rec(cmd(c)), n, w);
+}
+static void cmd_bind_vbuf(CpuState *c) { nvnvk_vbuf(rec(cmd(c)), (uint32_t)c->x[1], c->x[2], c->x[3]); }  /* (cmd, index, address, size) */
+static void cmd_bind_vbufs(CpuState *c) {  /* (cmd, first, count, const NVNbufferRange*) */
+    const uint64_t *r = gptr(c->x[3]);
+    for (uint64_t i = 0; r && i < c->x[2] && i < 16; i++) nvnvk_vbuf(rec(cmd(c)), (uint32_t)(c->x[1] + i), r[2 * i], r[2 * i + 1]);
+}
+static void cmd_bind_ubo(CpuState *c) { nvnvk_ubo(rec(cmd(c)), (uint32_t)c->x[1], (uint32_t)c->x[2], c->x[3], c->x[4]); }  /* (cmd, stage, index, address, size) */
+static void cmd_bind_ubos(CpuState *c) {  /* (cmd, stage, first, count, const NVNbufferRange*) */
+    const uint64_t *r = gptr(c->x[4]);
+    for (uint64_t i = 0; r && i < c->x[3] && i < 18; i++) nvnvk_ubo(rec(cmd(c)), (uint32_t)c->x[1], (uint32_t)(c->x[2] + i), r[2 * i], r[2 * i + 1]);
+}
+static void cmd_bind_texture(CpuState *c) { nvnvk_tex(rec(cmd(c)), (uint32_t)c->x[1], (uint32_t)c->x[2], c->x[3]); }  /* (cmd, stage, index, handle) */
+static void cmd_bind_textures(CpuState *c) {  /* (cmd, stage, first, count, const NVNtextureHandle*) */
+    const uint64_t *h = gptr(c->x[4]);
+    for (uint64_t i = 0; h && i < c->x[3] && i < 32; i++) nvnvk_tex(rec(cmd(c)), (uint32_t)c->x[1], (uint32_t)(c->x[2] + i), h[i]);
+}
+static uint32_t w32(uint64_t a, int i) { uint32_t v = 0; if (a) memcpy(&v, (const uint8_t *)gptr(a) + 4 * i, 4); return v; }
+static void cmd_bind_blend(CpuState *c) { nvnvk_state(rec(cmd(c)), NVNVK_BLEND, w32(c->x[1], 0), w32(c->x[1], 1)); }
+static void cmd_bind_color(CpuState *c) { nvnvk_state(rec(cmd(c)), NVNVK_COLOR, w32(c->x[1], 0), 0); }
+static void cmd_bind_cmask(CpuState *c) { nvnvk_state(rec(cmd(c)), NVNVK_CMASK, w32(c->x[1], 0), 0); }
+static void cmd_bind_depth(CpuState *c) { nvnvk_state(rec(cmd(c)), NVNVK_DEPTH, w32(c->x[1], 0), w32(c->x[1], 1)); }
+static void cmd_bind_poly(CpuState *c) { nvnvk_state(rec(cmd(c)), NVNVK_POLY, w32(c->x[1], 0), 0); }
+static void cmd_set_viewport(CpuState *c) {  /* (cmd, int x, y, w, h) */
+    float v[4] = {(float)(int32_t)c->x[1], (float)(int32_t)c->x[2], (float)(int32_t)c->x[3], (float)(int32_t)c->x[4]};
+    nvnvk_viewport(rec(cmd(c)), 0, v);
+}
+static void cmd_set_viewports(CpuState *c) {  /* (cmd, first, count, const float* xywh) */
+    const float *v = gptr(c->x[3]);
+    for (uint64_t i = 0; v && i < c->x[2] && i < 16; i++) nvnvk_viewport(rec(cmd(c)), (uint32_t)(c->x[1] + i), v + 4 * i);
+}
+static void cmd_set_scissor(CpuState *c) {  /* (cmd, int x, y, w, h) */
+    int32_t s4[4] = {(int32_t)c->x[1], (int32_t)c->x[2], (int32_t)c->x[3], (int32_t)c->x[4]};
+    nvnvk_scissor(rec(cmd(c)), 0, s4);
+}
+static void cmd_set_scissors(CpuState *c) {  /* (cmd, first, count, const int* xywh) */
+    const int32_t *v = gptr(c->x[3]);
+    for (uint64_t i = 0; v && i < c->x[2] && i < 16; i++) nvnvk_scissor(rec(cmd(c)), (uint32_t)(c->x[1] + i), v + 4 * i);
+}
+static void cmd_set_depth_range(CpuState *c) { nvnvk_depth_range(rec(cmd(c)), fv(c, 0), fv(c, 1)); }  /* (cmd, float near, float far) */
+static void cmd_set_texture_pool(CpuState *c) { nvnvk_pool(rec(cmd(c)), 0, c->x[1]); }
+static void cmd_set_sampler_pool(CpuState *c) { nvnvk_pool(rec(cmd(c)), 1, c->x[1]); }
+static void draw_check(const NvnvkDraw *d, const char *what) {
+    static int logged;
+    if (d->mode > 14 || d->index_type > 2 || d->count > (1u << 26)) {
+        if (logged++ < 8) rt_log("nvn: %s with implausible arguments (mode %u, type %u, count %u): argument order?", what, d->mode, d->index_type, d->count);
+    }
+}
+static void cmd_draw_arrays(CpuState *c) {  /* (cmd, mode, first, count) */
+    NvnvkDraw d = {.mode = (uint32_t)c->x[1], .first = (uint32_t)c->x[2], .count = (uint32_t)c->x[3], .instances = 1};
+    draw_check(&d, "DrawArrays");
+    nvnvk_draw(rec(cmd(c)), &d);
+}
+static void cmd_draw_arrays_instanced(CpuState *c) {  /* (cmd, mode, first, count, base instance, instance count) */
+    NvnvkDraw d = {.mode = (uint32_t)c->x[1], .first = (uint32_t)c->x[2], .count = (uint32_t)c->x[3], .base_instance = (uint32_t)c->x[4],
+                   .instances = (uint32_t)c->x[5]};
+    draw_check(&d, "DrawArraysInstanced");
+    nvnvk_draw(rec(cmd(c)), &d);
+}
+static void cmd_draw_elements(CpuState *c) {  /* (cmd, mode, type, count, index address) */
+    NvnvkDraw d = {.mode = (uint32_t)c->x[1], .index_type = (uint32_t)c->x[2], .count = (uint32_t)c->x[3], .index_addr = c->x[4],
+                   .indexed = 1, .instances = 1};
+    draw_check(&d, "DrawElements");
+    nvnvk_draw(rec(cmd(c)), &d);
+}
+static void cmd_draw_elements_base_vertex(CpuState *c) {  /* (cmd, mode, type, count, index address, base vertex) */
+    NvnvkDraw d = {.mode = (uint32_t)c->x[1], .index_type = (uint32_t)c->x[2], .count = (uint32_t)c->x[3], .index_addr = c->x[4],
+                   .base_vertex = (int32_t)c->x[5], .indexed = 1, .instances = 1};
+    draw_check(&d, "DrawElementsBaseVertex");
+    nvnvk_draw(rec(cmd(c)), &d);
+}
+static void cmd_draw_elements_instanced(CpuState *c) {  /* (cmd, mode, type, count, index address, base vertex, base instance, instances) */
+    NvnvkDraw d = {.mode = (uint32_t)c->x[1], .index_type = (uint32_t)c->x[2], .count = (uint32_t)c->x[3], .index_addr = c->x[4],
+                   .base_vertex = (int32_t)c->x[5], .base_instance = (uint32_t)c->x[6], .instances = (uint32_t)c->x[7], .indexed = 1};
+    draw_check(&d, "DrawElementsInstanced");
+    nvnvk_draw(rec(cmd(c)), &d);
+}
+static void device_set_origin(CpuState *c) { nvnvk_set_modes((int)c->x[1], -1); }
+static void device_set_depth_mode(CpuState *c) { nvnvk_set_modes(-1, (int)c->x[1]); }
 static void cmd_dispatch(CpuState *c) { (void)c; nvnvk_count_dispatch(); }
 static void cmd_command_size(CpuState *c) { ret(c, cmd(c)->cmd_size); }
 static void cmd_control_size(CpuState *c) { ret(c, cmd(c)->ctrl_size); }
+/* Memory "used" by what is recorded: the game skips command buffers that used none (D-035), and
+ * waits for memory to be returned when they look full. Commands are not written to guest memory,
+ * so the amount is nominal: one byte per recorded op, at most a quarter of the memory added. */
+static uint64_t used_of(Cmd *b, uint64_t size) {
+    if (!rt_draws) return 0;  /* without draws the old answer (nothing used): see D-035 on the stall */
+    uint64_t u = (uint64_t)nvnvk_rec_ops(rec(b));
+    if (size && u > size / 4) u = size / 4;
+    return u ? u : 0;
+}
+static void cmd_command_used(CpuState *c) { Cmd *b = cmd(c); ret(c, used_of(b, b->cmd_size)); }
+static void cmd_command_free(CpuState *c) { Cmd *b = cmd(c); ret(c, b->cmd_size - used_of(b, b->cmd_size)); }
+static void cmd_control_used(CpuState *c) { Cmd *b = cmd(c); ret(c, used_of(b, b->ctrl_size)); }
+static void cmd_control_free(CpuState *c) { Cmd *b = cmd(c); ret(c, b->ctrl_size - used_of(b, b->ctrl_size)); }
 static void cmd_get_callback(CpuState *c) { ret(c, cmd(c)->callback); }
 static void cmd_get_callback_data(CpuState *c) { ret(c, cmd(c)->callback_data); }
 static void cmd_row_stride(CpuState *c) { ret(c, cmd(c)->row_stride); }
@@ -239,6 +360,16 @@ static void obj_get_from_builder(CpuState *c) {  /* nvnXGetY -> nvnXBuilderGetY 
     ret(c, builder_get(c, b));
 }
 static void obj_finalize(CpuState *c) { ((Obj *)gptr(c->x[0]))->tag = 0; }
+static void texture_pool_register(CpuState *c) { nvnvk_register_texture(c->x[0], (uint32_t)c->x[1], c->x[2]); }  /* (pool, id, texture, view) */
+static void sampler_pool_register(CpuState *c) {  /* (pool, id, sampler): the sampler's builder copy (nvn_vk.c) */
+    Obj *o = gptr(c->x[2]);
+    if (!o || o->tag != OBJ_TAG) return;
+    uint32_t w[6];
+    const uint8_t *b = gptr(o->builder);
+    memcpy(w, b + 8, 16);
+    memcpy(w + 4, b + 44, 8);
+    nvnvk_register_sampler(c->x[0], (uint32_t)c->x[1], c->x[2], w);
+}
 
 /* GPU address of (pool, offset) and its CPU storage. */
 static uint64_t pool_gpu(uint64_t pool_obj, uint64_t off) { Pool *p = gptr(pool_obj); return p ? p->gpu + off : 0; }
@@ -408,6 +539,7 @@ static void *gpu_cpu(uint64_t gpu, uint64_t size) {
     host_sync_unlock();
     return 0;
 }
+void *nvn_gpu_cpu(uint64_t gpu, uint64_t size) { return gpu_cpu(gpu, size); }
 static void *gpu_cpu_or_die(CpuState *c, uint64_t gpu, uint64_t size) {
     void *p = gpu_cpu(gpu, size);
     if (!p) rt_fatal("nvn: %s: GPU address 0x%llx (+0x%llx) is not in a CPU-visible pool", native_name(c->pc),
@@ -477,13 +609,13 @@ static const NvnNative natives[] = {
     {"nvnTextureBuilderGetStorageSize", sdk_logged},
     {"nvnTextureBuilderGetStorageAlignment", sdk_logged},
     {"nvnDeviceGetInteger", device_get_integer},
-    {"nvnDeviceSetWindowOriginMode", accept},
-    {"nvnDeviceSetDepthMode", accept},
+    {"nvnDeviceSetWindowOriginMode", device_set_origin},
+    {"nvnDeviceSetDepthMode", device_set_depth_mode},
     {"nvnDeviceSetDebugLabel", ignored},
     {"nvnDeviceSetIntermediateShaderCache", accept},
     {"nvnDeviceInstallDebugCallback", accept},
     {"nvnDeviceGetCurrentTimestampInNanoseconds", device_timestamp_ns},
-    {"nvnDeviceGetTimestampInNanoseconds", ret_zero},
+    {"nvnDeviceGetTimestampInNanoseconds", ret_zero},  /* 0: GPU time reads as zero (the game paces on it; see D-035) */
     {"nvnDeviceGetTextureHandle", device_texture_handle},
     {"nvnDeviceGetTexelFetchHandle", device_single_handle},
     {"nvnDeviceGetImageHandle", device_single_handle},
@@ -541,11 +673,11 @@ static const NvnNative natives[] = {
     {"nvnCommandBufferSetCopyImageStride", cmd_set_image_stride},
     {"nvnCommandBufferBeginRecording", cmd_begin_recording},
     {"nvnCommandBufferGetCommandMemorySize", cmd_command_size},
-    {"nvnCommandBufferGetCommandMemoryUsed", ret_zero},
-    {"nvnCommandBufferGetCommandMemoryFree", cmd_command_size},
+    {"nvnCommandBufferGetCommandMemoryUsed", cmd_command_used},
+    {"nvnCommandBufferGetCommandMemoryFree", cmd_command_free},
     {"nvnCommandBufferGetControlMemorySize", cmd_control_size},
-    {"nvnCommandBufferGetControlMemoryUsed", ret_zero},
-    {"nvnCommandBufferGetControlMemoryFree", cmd_control_size},
+    {"nvnCommandBufferGetControlMemoryUsed", cmd_control_used},
+    {"nvnCommandBufferGetControlMemoryFree", cmd_control_free},
     {"nvnCommandBufferGetMemoryCallback", cmd_get_callback},
     {"nvnCommandBufferGetMemoryCallbackData", cmd_get_callback_data},
     {"nvnCommandBufferGetCopyRowStride", cmd_row_stride},
@@ -568,9 +700,9 @@ static const NvnNative natives[] = {
     {"nvnTexturePoolGetMemoryOffset", desc_pool_offset},
     {"nvnSamplerPoolGetSize", desc_pool_size},
     {"nvnTexturePoolGetSize", desc_pool_size},
-    {"nvnSamplerPoolRegisterSampler", ignored},
+    {"nvnSamplerPoolRegisterSampler", sampler_pool_register},
     {"nvnSamplerPoolRegisterSamplerBuilder", ignored},
-    {"nvnTexturePoolRegisterTexture", ignored},
+    {"nvnTexturePoolRegisterTexture", texture_pool_register},
     {"nvnTexturePoolRegisterImage", ignored},
     {"nvnSamplerPoolSetDebugLabel", ignored}, {"nvnTexturePoolSetDebugLabel", ignored},
     {"nvnSamplerPoolFinalize", ignored}, {"nvnTexturePoolFinalize", ignored},
@@ -615,6 +747,34 @@ static const NvnNative natives[] = {
     {"nvnWindowSetHdrContentMetadata", ignored},
     {"nvnCommandBufferEndRecording", cmd_end_recording},
     {"nvnCommandBufferSetRenderTargets", cmd_set_render_targets},
+    {"nvnCommandBufferClearDepthStencil", cmd_clear_depth_stencil},
+    {"nvnCommandBufferSetRecordingMode", cmd_set_recording_mode},
+    {"nvnCommandBufferBindProgram", cmd_bind_program},
+    {"nvnCommandBufferBindVertexAttribState", cmd_bind_vattrib},
+    {"nvnCommandBufferBindVertexStreamState", cmd_bind_vstream},
+    {"nvnCommandBufferBindVertexBuffer", cmd_bind_vbuf},
+    {"nvnCommandBufferBindVertexBuffers", cmd_bind_vbufs},
+    {"nvnCommandBufferBindUniformBuffer", cmd_bind_ubo},
+    {"nvnCommandBufferBindUniformBuffers", cmd_bind_ubos},
+    {"nvnCommandBufferBindTexture", cmd_bind_texture},
+    {"nvnCommandBufferBindTextures", cmd_bind_textures},
+    {"nvnCommandBufferBindBlendState", cmd_bind_blend},
+    {"nvnCommandBufferBindColorState", cmd_bind_color},
+    {"nvnCommandBufferBindChannelMaskState", cmd_bind_cmask},
+    {"nvnCommandBufferBindDepthStencilState", cmd_bind_depth},
+    {"nvnCommandBufferBindPolygonState", cmd_bind_poly},
+    {"nvnCommandBufferSetViewport", cmd_set_viewport},
+    {"nvnCommandBufferSetViewports", cmd_set_viewports},
+    {"nvnCommandBufferSetScissor", cmd_set_scissor},
+    {"nvnCommandBufferSetScissors", cmd_set_scissors},
+    {"nvnCommandBufferSetDepthRange", cmd_set_depth_range},
+    {"nvnCommandBufferSetTexturePool", cmd_set_texture_pool},
+    {"nvnCommandBufferSetSamplerPool", cmd_set_sampler_pool},
+    {"nvnCommandBufferDrawArrays", cmd_draw_arrays},
+    {"nvnCommandBufferDrawArraysInstanced", cmd_draw_arrays_instanced},
+    {"nvnCommandBufferDrawElements", cmd_draw_elements},
+    {"nvnCommandBufferDrawElementsBaseVertex", cmd_draw_elements_base_vertex},
+    {"nvnCommandBufferDrawElementsInstanced", cmd_draw_elements_instanced},
     {"nvnCommandBufferClearColor", cmd_clear_color},
     {"nvnCommandBufferCopyTextureToTexture", cmd_copy_texture},
     {"nvnCommandBufferCallCommands", cmd_call_commands},

@@ -20,7 +20,14 @@
     X(MapMemory) X(UnmapMemory)                                                                           \
     X(GetPhysicalDeviceDisplayPropertiesKHR) X(GetDisplayModePropertiesKHR)                               \
     X(CreateDisplayPlaneSurfaceKHR) X(GetPhysicalDeviceSurfaceCapabilitiesKHR) X(CreateSwapchainKHR)      \
-    X(GetSwapchainImagesKHR) X(AcquireNextImageKHR) X(QueuePresentKHR)
+    X(GetSwapchainImagesKHR) X(AcquireNextImageKHR) X(QueuePresentKHR)                                    \
+    X(GetPhysicalDeviceFeatures2) X(GetPhysicalDeviceProperties2) X(CreateImageView) X(CreateSampler)     \
+    X(CreateShaderModule) X(CreateDescriptorSetLayout) X(CreatePipelineLayout) X(CreateGraphicsPipelines)  \
+    X(CreateDescriptorPool) X(ResetDescriptorPool) X(AllocateDescriptorSets) X(UpdateDescriptorSets)      \
+    X(CmdBindPipeline) X(CmdBindDescriptorSets) X(CmdBindVertexBuffers) X(CmdBindIndexBuffer) X(CmdDraw)  \
+    X(CmdDrawIndexed) X(CmdSetViewport) X(CmdSetScissor) X(CmdBeginRendering) X(CmdEndRendering)           \
+    X(CmdSetBlendConstants) X(CmdSetStencilReference) X(CmdSetStencilCompareMask) X(CmdSetStencilWriteMask) \
+    X(CmdCopyBufferToImage2) X(CmdClearAttachments)
 
 #define X(n) extern PFN_vk##n vk##n;
 VK_FNS(X)
@@ -43,6 +50,10 @@ typedef struct {
     VkImage swap[8];
     uint32_t nswap;
     VkSemaphore acquired, rendered;
+    VkPhysicalDeviceFeatures features;  /* enabled */
+    VkPhysicalDeviceProperties props;
+    int depth_clip_control;             /* VK_EXT_depth_clip_control enabled */
+    int portability;                    /* VK_KHR_portability_subset (MoltenVK) */
 } Vk;
 extern Vk vk;
 

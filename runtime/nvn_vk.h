@@ -20,7 +20,44 @@ void nvnvk_set_tex_info(TexInfo (*f)(CpuState *c, uint64_t tex));
 
 void nvnvk_begin(void *rec);
 uint64_t nvnvk_end(void *rec);
-void nvnvk_targets(void *rec, uint32_t n, const uint64_t *colors);
+/* State objects as their words (layouts verified from the SDK's setters, sdk+0x5c69a0..0x5c70e0):
+ * blend (8 bytes): w0 bits 0-2 target, 24-26 colour equation, 28-30 alpha equation; w1 bytes =
+ *   src colour, dst colour, src alpha, dst alpha factors (7 bits each);
+ * colour (4): bits 8-15 blend enable per target, 16-23 logic op, 24-27 alpha test;
+ * channel mask (4): 4 bits per target (R, G, B, A from bit 0);
+ * depth/stencil (8): w0 bit 0 depth test, 1 depth write, 2 stencil test, 4-7 depth func; w1 front
+ *   (bits 0-15) and back (16-31) faces: func, fail op, depth-fail op, pass op (4 bits each);
+ * polygon (4): bits 0-1 cull, 2 front face (1 = CCW), 3-4 polygon mode;
+ * vertex attribute (4 per attribute): bits 0-4 stream, 6 set, 7-20 offset, 21-30 format;
+ * vertex stream (8 per stream): stride, divisor. Enum values: NVN 1's (UNVERIFIED on NVN2, but
+ * every default the SDK writes decodes to NVN 1's default). */
+enum { NVNVK_BLEND = 1, NVNVK_COLOR, NVNVK_CMASK, NVNVK_DEPTH, NVNVK_POLY };
+typedef struct {
+    uint32_t mode, index_type, indexed, first, count;
+    int32_t base_vertex;
+    uint32_t base_instance, instances;
+    uint64_t index_addr;
+} NvnvkDraw;
+
+void nvnvk_targets(void *rec, uint32_t n, const uint64_t *colors, uint64_t depth);
+void nvnvk_clear_ds(void *rec, float depth, uint32_t dmask, uint32_t stencil, uint32_t smask);
+void nvnvk_program(void *rec, uint64_t prog);
+void nvnvk_vattrib(void *rec, uint32_t n, const uint32_t *words);
+void nvnvk_vstream(void *rec, uint32_t n, const uint32_t *stride_divisor_pairs);
+void nvnvk_vbuf(void *rec, uint32_t index, uint64_t addr, uint64_t size);
+void nvnvk_ubo(void *rec, uint32_t stage, uint32_t index, uint64_t addr, uint64_t size);
+void nvnvk_tex(void *rec, uint32_t stage, uint32_t index, uint64_t handle);
+void nvnvk_state(void *rec, uint32_t kind, uint32_t w0, uint32_t w1);
+void nvnvk_viewport(void *rec, uint32_t index, const float *xywh);
+void nvnvk_scissor(void *rec, uint32_t index, const int32_t *xywh);
+void nvnvk_depth_range(void *rec, float n, float f);
+void nvnvk_pool(void *rec, uint32_t kind, uint64_t pool);   /* kind 0 texture pool, 1 sampler pool */
+void nvnvk_draw(void *rec, const NvnvkDraw *d);
+void nvnvk_register_texture(uint64_t pool, uint32_t id, uint64_t tex);
+/* words: sampler builder +8, +12, +16, +20, +44, +48 */
+void nvnvk_register_sampler(uint64_t pool, uint32_t id, uint64_t sampler, const uint32_t *words);
+void nvnvk_set_modes(int origin, int depth);  /* nvnDeviceSetWindowOriginMode / SetDepthMode; -1 keeps */
+void *nvn_gpu_cpu(uint64_t gpu, uint64_t size); /* nvn.c: GPU address -> CPU, NULL outside every pool */
 void nvnvk_clear(void *rec, uint32_t index, const float *rgba, uint32_t mask);
 void nvnvk_copy(void *rec, uint64_t src, const int32_t *sr, uint64_t dst, const int32_t *dr);
 void nvnvk_call(void *rec, uint64_t handle);
@@ -35,4 +72,10 @@ void nvnvk_texture_written(uint64_t tex);
  * memory in its GPU layout. Rows `row_stride` bytes apart, slices `image_stride` (0 = packed).
  * 0 on success, -1 if the texture's layout or memory is not known. */
 int nvnvk_write_texels(const TexInfo *t, const int32_t *region, const void *data, uint64_t row_stride, uint64_t image_stride);
+/* Ops recorded in the command buffer's current (or last ended) segment: the "memory used" the game
+ * reads back (it treats a command buffer that used no memory as empty and skips it). */
+#define NVNVK_REC_SIZE 16
+uint32_t nvnvk_rec_ops(void *rec);
+uint32_t nvnvk_last_ops(void);    /* diagnostics */
+uint64_t nvnvk_presents(void);
 #endif

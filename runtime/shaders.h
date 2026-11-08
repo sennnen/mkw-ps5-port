@@ -10,6 +10,7 @@ typedef struct {
     uint32_t count;                     /* stages given to nvnProgramSetShaders */
     uint64_t hash[SHADER_MAX_STAGES];   /* 0: no end found */
     int entry[SHADER_MAX_STAGES];       /* cache entry, -1 if not in the cache */
+    int stage[SHADER_MAX_STAGES];       /* NVSH_STAGE_* from the program header, -1 unknown */
 } ShaderProgram;
 
 void shaders_init(const char *exefs_dir);

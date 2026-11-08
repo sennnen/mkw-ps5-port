@@ -148,6 +148,7 @@ typedef struct GuestThread {
 void sched_sample_running(void);
 extern int rt_verbose;            /* per-call log lines (MKW_VERBOSE=1, or game/verbose.txt on the PS5) */
 #define rt_vlog(...) do { if (rt_verbose) rt_log(__VA_ARGS__); } while (0)
+extern int rt_draws;              /* execute NVN draws (MKW_DRAWS=1, or game/draws.txt); else counted only (D-035) */
 extern int rt_profile;            /* sampling profiler on (MKW_PROFILE=1, or game/profile.txt on the PS5) */
 void sched_profile_start(void);
 void sched_profile_report(void);  /* diagnostics: log where each thread holding a core is executing */

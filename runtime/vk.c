@@ -123,6 +123,7 @@ int vk_init(void) {
     if (!npd) { rt_log("vk: no GPU"); vk_unlock(); return 0; }
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(vk.phys, &props);
+    vk.props = props;
     VkQueueFamilyProperties qf[16];
     uint32_t nq = 16;
     vkGetPhysicalDeviceQueueFamilyProperties(vk.phys, &nq, qf);
@@ -133,17 +134,47 @@ int vk_init(void) {
     vkEnumerateDeviceExtensionProperties(vk.phys, NULL, &nde, NULL);
     VkExtensionProperties *de = calloc(nde + 1, sizeof *de);
     vkEnumerateDeviceExtensionProperties(vk.phys, NULL, &nde, de);
-    const char *dext[4];
+    const char *dext[8];
     uint32_t nd = 0;
     if (vk.display && has_ext(de, nde, "VK_KHR_swapchain")) dext[nd++] = "VK_KHR_swapchain";
     else vk.display = 0;
-    if (has_ext(de, nde, "VK_KHR_portability_subset")) dext[nd++] = "VK_KHR_portability_subset";
+    if (has_ext(de, nde, "VK_KHR_portability_subset")) { dext[nd++] = "VK_KHR_portability_subset"; vk.portability = 1; }
+    if (has_ext(de, nde, "VK_EXT_depth_clip_control")) { dext[nd++] = "VK_EXT_depth_clip_control"; vk.depth_clip_control = 1; }
     free(de);
+    /* Features the NVN replay uses (nvn_vk.c), each where the device has it; dynamic rendering is
+     * required (Vulkan 1.3). */
+    VkPhysicalDeviceDepthClipControlFeaturesEXT dcc = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT};
+    VkPhysicalDeviceVulkan13Features f13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+                                            .pNext = vk.depth_clip_control ? &dcc : NULL};
+    VkPhysicalDeviceFeatures2 f2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f13};
+    vkGetPhysicalDeviceFeatures2(vk.phys, &f2);
+    VkPhysicalDeviceFeatures have = f2.features, want = {0};
+    want.independentBlend = have.independentBlend;
+    want.dualSrcBlend = have.dualSrcBlend;
+    want.logicOp = have.logicOp;
+    want.fillModeNonSolid = have.fillModeNonSolid;
+    want.depthClamp = have.depthClamp;
+    want.depthBiasClamp = have.depthBiasClamp;
+    want.samplerAnisotropy = have.samplerAnisotropy;
+    want.imageCubeArray = have.imageCubeArray;
+    want.shaderClipDistance = have.shaderClipDistance;
+    want.multiDrawIndirect = have.multiDrawIndirect;
+    want.wideLines = have.wideLines;
+    want.largePoints = have.largePoints;
+    vk.features = want;
+    VkPhysicalDeviceDepthClipControlFeaturesEXT dcc_on = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT,
+                                                          .depthClipControl = dcc.depthClipControl};
+    if (!dcc.depthClipControl) vk.depth_clip_control = 0;
+    VkPhysicalDeviceVulkan13Features f13_on = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+                                               .pNext = vk.depth_clip_control ? &dcc_on : NULL,
+                                               .dynamicRendering = f13.dynamicRendering};
+    if (!f13.dynamicRendering) rt_log("vk: no dynamic rendering: draws will not execute");
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = vk.family,
                                    .queueCount = 1, .pQueuePriorities = &prio};
-    VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci,
-                              .enabledExtensionCount = nd, .ppEnabledExtensionNames = dext};
+    VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f13_on, .queueCreateInfoCount = 1,
+                              .pQueueCreateInfos = &qci, .enabledExtensionCount = nd, .ppEnabledExtensionNames = dext,
+                              .pEnabledFeatures = &want};
     r = vkCreateDevice(vk.phys, &dci, NULL, &vk.dev);
     if (r) { rt_log("vk: vkCreateDevice failed (%d)", r); vk_unlock(); return 0; }
     vkGetDeviceQueue(vk.dev, vk.family, 0, &vk.queue);

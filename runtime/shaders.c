@@ -88,7 +88,11 @@ void shader_program_set(uint64_t prog, uint32_t n, const uint64_t *code_cpu, con
     memset(&p, 0, sizeof p);
     for (uint32_t i = 0; i < n && i < SHADER_MAX_STAGES; i++) {
         p.entry[i] = -1;
+        p.stage[i] = -1;
         if (!code_cpu[i]) continue;
+        uint32_t w0;
+        memcpy(&w0, (const void *)(uintptr_t)code_cpu[i], 4);
+        if ((w0 >> 10 & 15) >= 1 && (w0 >> 10 & 15) <= 5) p.stage[i] = (int)(w0 >> 10 & 15) - 1;  /* header: 1 vertex .. 5 pixel */
         size_t size = nvsh_cache_program_size((const void *)(uintptr_t)code_cpu[i], (size_t)code_limit[i]);
         if (!size) continue;
         p.hash[i] = nvsh_cache_hash((const void *)(uintptr_t)code_cpu[i], size);

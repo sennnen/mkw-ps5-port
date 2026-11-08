@@ -146,6 +146,9 @@ int boot_main(const char *dir, unsigned seconds) {
         snprintf(flag, sizeof flag, "%s/../profile.txt", dir);
         char probe;
         rt_profile = (getenv("MKW_PROFILE") && *getenv("MKW_PROFILE") == '1') || host_read_at(flag, 0, &probe, 1) >= 0;
+        snprintf(flag, sizeof flag, "%s/../draws.txt", dir);
+        rt_draws = (getenv("MKW_DRAWS") && *getenv("MKW_DRAWS") == '1') || host_read_at(flag, 0, &probe, 1) >= 0;
+        if (rt_draws) rt_log("draws: executed (draw path v1, D-035)");
         snprintf(flag, sizeof flag, "%s/../verbose.txt", dir);
         rt_verbose = (getenv("MKW_VERBOSE") && *getenv("MKW_VERBOSE") == '1') || host_read_at(flag, 0, &probe, 1) >= 0;
         sched_profile_start();
