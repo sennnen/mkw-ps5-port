@@ -158,7 +158,8 @@ static void nvn_get_proc_address(CpuState *c) {  /* (NVNdevice*, const char* nam
     const char *name = (const char *)(uintptr_t)c->x[1];
     g.nvn_requested++;
     uint64_t f = nvn_resolve(c, name, c->x[1]);
-    rt_log("gfx: nvn %s -> %s", name, module_symbolize(f));
+    uint64_t real = guest_call(c, real_get_proc_address, 0, c->x[1], 0, 0);
+    rt_log("gfx: nvn %s -> %s (sdk %s)", name, module_symbolize(f), ft_describe(real));
     c->x[0] = f;
 }
 

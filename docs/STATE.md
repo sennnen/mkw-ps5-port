@@ -135,10 +135,23 @@ the game's own `nninitStartup` in `main`. Built on the way (all in `runtime/`):
 - Lifter: PLT0 (lazy-binding entry) is now a function; tail jumps sync x16/x17 (PLT stubs and
   rtld's lazy resolver pass values in them); unchanged output files are not rewritten.
 
+### Into nnMain (2026-11-08, latest)
+
+The boot runs `nninitStartup` (the game's allocator set-up through the SDK's VammManager, enabled
+by the NPDM's 64 MiB system resource size) and reaches `nnMain`'s graphics set-up. The graphics
+boundary is native (D-024, `runtime/gfx.c`, `runtime/native.c`): `nv::` and `nn::vi::` entry
+points are overridden, the game's 698 NVN function requests are answered (builder/state functions
+by the SDK's own code, the rest by native slots), and the first NVN call that needs native code is
+`nvnDeviceInitialize`. Right after it the game checks `nvnDeviceGetInteger` property 0 == 231
+(API major) and property 1 >= 16. The name -> SDK address map is written to
+`$MKW_WORK_DIR/base/nvn-map.txt` by grepping the boot log.
+
 ## Next three steps
 
-1. Continue the boot through `nninitStartup` and `nnMain`: `fsp-srv` (RomFS, then save data as a
-   host directory), then each service and SVC the game asks for.
-2. PS5 platform layer (`platform/ps5`): reservation, direct memory, threads, file reading from the
-   console's storage, logging to klog; a title that links the runtime with the lifted modules.
-3. Graphics: find where the game first touches NVN and plan the NVN-to-Vulkan layer (D-012).
+1. NVN device (null backend first): decode the SDK's `nvnDeviceGetInteger` table (sdk+0x5b57c0:
+   170 properties, constants or device fields set by the driver's init) into a native property
+   table, labelling hardware values as unverified; implement `nvnDeviceInitialize` and continue
+   through the NVN calls the boot makes, tracking objects without drawing.
+2. The services the game asks for after graphics (audio, hid, save data, ...), as before.
+3. PS5 platform layer and a title linking the runtime with the lifted modules; then the Vulkan
+   backend for the native NVN functions there.
