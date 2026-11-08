@@ -83,3 +83,23 @@ against the binary or hardware.
 - ps5-payload-dev/elfldr source: payload stdout/stderr are `dup2`ed to the sending socket.
 - ps5-payload-sdk `bin/prospero-clang`: PS5 target defaults to flush-to-zero float; the wrapper
   overrides with IEEE.
+
+## GPU shaders (gfx/shader, docs/SHADER_ISA.md)
+
+- **The game's own sead shader files** (`Lib/sead/primitive_renderer`, `Lib/sead/nvn2_font`):
+  machine code next to glslang-built SPIR-V. The primary source of every verified claim.
+- **SPIR-V 1.6 specification** (Khronos): opcode, decoration, built-in and GLSL.std.450 numbers
+  used by `gfx/shader/src/spirv.h` and the test evaluator (`gfx/shader/tools/spirv_eval.h`).
+- **NVIDIA open-gpu-doc, "Shader Program Header"** (prior knowledge, not re-fetched): field names
+  for SPH word 0 and the input/output map idea. The binaries disagree with it on where the vertex
+  output map starts (bit 400, not 416), so only what the binaries confirm is used.
+- **Z. Jia, M. Maggioni, B. Staiger, D. Scarpazza, "Dissecting the NVIDIA Volta GPU Architecture
+  via Microbenchmarking"** (arXiv:1804.06826, 2018; prior knowledge): 128-bit instruction words
+  with the control fields (stall, yield, barriers, wait mask, reuse) in the top bits. Confirmed
+  for the Switch 2 from the barrier pairing in the reference pair.
+- **Volta-family opcode numbering** (prior knowledge from public reverse-engineering write-ups;
+  no code read): only working labels for the survey, marked unverified.
+- **Switch Toolbox** (KillzXGaming, GPL-3.0; suggested by the user 2026-11-08): reads Switch 1
+  BFSHA/BNSH, BFRES, BNTX, and most of the game's other formats per the user's dataminer notes.
+  Not consulted yet; the planned reference for the BNSH container (reflection, variations), and
+  later models and textures. Formats may be learnt from it; code is not copied.

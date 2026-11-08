@@ -15,6 +15,7 @@ Nothing in this table is vendored into the repository; paths are configured in
 | mihawk-99/PS5_Mesa (RADV, PS5 winsys) | `7b59ef27c1b` (Mesa 26.2.0) | MIT | The Vulkan driver, linked into titles | Yes: titles |
 | Vulkan headers (from PS5_Mesa) | 1.4.354 | Apache-2.0 OR MIT | Headers for capdump; parsed by `capdump_decode.py` | Headers only |
 | Debian trixie packages (container image) | trixie | various (GPL/LGPL/MIT toolchain packages) | Build environment for titles only | No |
+| SPIRV-Tools `spirv-val` (Homebrew) | v2026.3 | Apache-2.0 | Validates translated shaders in the `shader-*` tests | No (command-line tool) |
 | Console runtime: elfldr, klogsrv, ftpsrv (ps5-payload-dev), ps5vkctl (PS5_Vulkan), etaHEN 2.5B + kstuff, ShadowMountPlus v1.6beta9 | as on the console | GPL-3.0 (elfldr, ftpsrv, klogsrv, ps5vkctl); etaHEN, ShadowMountPlus: not checked | Run on the console; we only send them | No |
 
 ## Licence flag (needs your decision)

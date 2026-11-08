@@ -323,3 +323,23 @@ resender wakes ready threads when a core they may use is free). Result: Mac ~68 
 PS5 start-up ~20 s and the main loop running. Also: a timed wait that is woken while taking its
 core back now reports success (it was reported as a timeout, leaving the thread owning a mutex
 it believed it lacked), and scheduler fast paths skip the lock when no thread outranks the caller.
+
+## D-031 (2026-11-08) Shader translation: machine code to SPIR-V, strict about what is verified
+
+The game's shaders are GPU machine code (docs/SHADER_ISA.md). They are translated to SPIR-V by
+our own decoder and translator (`gfx/shader/`, C++20, no dependencies). The translator is
+written from the binaries: the sead reference pairs (machine code next to SPIR-V) and
+statistics over all of the game's shader programs. No emulator's shader recompiler is used or
+copied.
+
+Rules: (1) each field and opcode in SHADER_ISA.md is labelled verified or unverified; (2) the
+translator fails loudly on anything it does not understand, including any set bit outside the
+known fields, and by default (strict) also on encodings that are only guessed. A `--lax` mode
+accepts the documented guesses, for measuring coverage and experiments. A wrong translation would
+show up as a wrong frame far from its cause; a refused one names the instruction. (3) Generated
+SPIR-V is plain Vulkan 1.1 / SPIR-V 1.3 (registers as Function variables, uniform blocks as
+`uvec4` arrays at binding = bank − 3); optimisation, if needed, comes from the driver or
+spirv-opt, not from the translator.
+
+Revisit when: game shaders are verified against frame captures (the reference pairs cover few
+opcodes); performance of the generated code matters on the PS5 (then emit SSA directly).

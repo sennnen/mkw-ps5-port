@@ -15,6 +15,7 @@ target_link_libraries(mkw-lift PRIVATE recomp)
 
 enable_testing()
 add_subdirectory(gfx/texture)
+add_subdirectory(gfx/shader)
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 # Differential test: native ARM64 execution against lifted C. Needs an arm64 host.
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")

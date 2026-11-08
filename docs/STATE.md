@@ -237,6 +237,34 @@ of RomFS streamed). Nothing is drawn yet: the null backend executes no draws. Wh
 - Diagnostics: profiler (`MKW_PROFILE=1` or `game/profile.txt`), verbose logs (`MKW_VERBOSE=1`
   or `game/verbose.txt`), per-10 s thread/core snapshots in the watchdog.
 
+### Shader translator, first version (2026-11-08)
+
+`gfx/shader/` (library `nvshader`, tool `nvsh`; layouts and evidence in docs/SHADER_ISA.md):
+decoder for the 128-bit instruction encoding (opcode, form, predicate, registers, immediates,
+constant-buffer operands, scheduling bits), program-header parser, and a translator to SPIR-V.
+- Covered: FMUL/FADD/FFMA (all forms), MOV, MUFU.RCP, ALD/AST (vertex attributes), IPA
+  (perspective), EXIT, NOP and the closing branch; uniform blocks (bank = binding + 3, verified);
+  straight-line vertex and fragment programs.
+- Tests: `shader-selftest` (hand-encoded programs, no game data) and `shader-reference`
+  (dump needed, else skipped): the sead primitive-renderer pair translates, passes `spirv-val`, has
+  the shipped SPIR-V's interface, and gives the same outputs as the shipped SPIR-V on 64 random
+  input sets per stage (small SPIR-V evaluator in `gfx/shader/tools/spirv_eval.h`; a planted
+  negate bug is caught). The three sead font pairs are further references (they stop at BSSY
+  and TEX).
+- Coverage on all 3,260 programs of the six `romfs/Shader/*.bfsha.zs` archives (`nvsh survey`,
+  2.36M instructions; 1,043 vertex, 2,217 fragment, nothing else): the translator accepts 37.8%
+  of instructions in strict mode (verified encodings only) and 74.6% in lax mode (documented
+  guesses allowed); 1 program translates end to end (lax, valid). FMUL+FFMA+FADD are 67% of all
+  instructions. First blockers per program: op 0xab9 (likely a uniform-register load from a
+  constant buffer) 1,325, IPA with bit 76 set (unknown, on almost every perspective IPA) 873,
+  BSSY (structured branches) 330, TEX 330, IMAD 149, MUFU other than RCP 128.
+- Next for shaders: (1) the 0xab9 uniform-register load and IPA bit 76; (2) texture sampling
+  (TEX with bindless handles from constant buffers: the font pair is the reference, and Vulkan
+  needs a handle -> descriptor scheme); (3) control flow (predicates, BRA/BSSY/BSYNC, multiple
+  EXITs) via structured SPIR-V; then FMNMX, LDC, LDG, integer ops, the other MUFU functions, and
+  parsing BNSH for reflection. Each needs a reference: game shaders have no SPIR-V twin, so the
+  check becomes run-time comparison against captures or careful hand verification.
+
 ## Next three steps
 
 1. PS5 speed: the title reaches the main loop and presents (confirmed 2026-11-08), but start-up
@@ -247,5 +275,6 @@ of RomFS streamed). Nothing is drawn yet: the null backend executes no draws. Wh
 2. Graphics backend groundwork: record NVN command buffers (draws, state, bindings) instead of
    ignoring them; present window textures to a real display (PS5 Vulkan via PS5_Vulkan; Mac
    window); CPU clears/copies for a first visible frame.
-3. Shader translator: decode the Switch 2 GPU instruction set (verify against the sead SPIR-V
-   twin), translate to SPIR-V for Vulkan. This is the long pole for real frames.
+3. Shader translator (first version done, `gfx/shader/`): uniform-register loads (op 0xab9),
+   IPA bit 76, texture sampling with bindless handles, then control flow; measure with
+   `nvsh survey` on the BFSHA archives (above). This is the long pole for real frames.
