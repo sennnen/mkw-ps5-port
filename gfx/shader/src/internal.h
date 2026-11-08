@@ -6,7 +6,7 @@
 namespace nvsh {
 
 struct Operand {
-    enum Kind { None, Reg, Imm, Cbuf } kind = None;
+    enum Kind { None, Reg, Imm, Cbuf, UReg } kind = None;
     unsigned reg = 0;
     uint32_t imm = 0;
     unsigned bank = 0, offset = 0;

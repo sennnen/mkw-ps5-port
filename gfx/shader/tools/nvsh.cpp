@@ -4,13 +4,15 @@
 //   nvsh translate <file> <offset> <out.spv> [--lax]
 //   nvsh sead <file> <outdir> [--lax]        sead NVN2 shader container: write the shipped SPIR-V
 //                                            twins and our translations side by side
-//   nvsh survey [--lax] [--spirv-val <path> --out <dir>] <files...>
+//   nvsh survey [--lax] [--category c] [--spirv-val <path> --out <dir>] <files or corpus dirs...>
 //                                            find every program (headers on 256-byte boundaries,
 //                                            zstd archives must be decompressed first) and report
 //                                            opcode and translator coverage
 //   nvsh reftest --spirv-val <path> [--dump <dir>] [--config <local.env>] [--out <dir>]
 //                                            translate the sead reference pairs from the dump,
 //                                            validate, compare interfaces; exit 77 = skipped
+//   nvsh extract <romfs> <outdir>            every program in the shader-bearing RomFS folders
+//                                            (zstd via the zstd tool), deduplicated, with index.tsv
 //   nvsh selftest --spirv-val <path> --out <dir>
 //                                            translate hand-encoded programs (no game data)
 //
@@ -552,30 +554,221 @@ static int cmd_selftest(int argc, char **argv) {
         std::printf("FAIL decoder fields\n");
         failures++;
     }
-    std::string why;
-    Enc tex_enc = Enc::make(0xb60);
-    Insn tex;
-    tex.lo = tex_enc.lo;
-    tex.hi = tex_enc.hi;
-    if (translatable(tex, Stage::Fragment, true, &why)) { // texture sampling is not translated yet
-        std::printf("FAIL TEX accepted\n");
-        failures++;
+    // Texture sampling is not translated yet: a TEX in place of the first IPA must be refused.
+    {
+        std::vector<uint8_t> bytes = self_fs();
+        Enc tex = Enc::make(0xb60);
+        std::memcpy(&bytes[0x80], &tex.lo, 8);
+        std::memcpy(&bytes[0x88], &tex.hi, 8);
+        Program p;
+        std::string err;
+        TranslateOptions lax;
+        lax.strict = false;
+        if (!parse_program(bytes.data(), bytes.size(), p, err) || translate(p, lax).ok) {
+            std::printf("FAIL TEX accepted\n");
+            failures++;
+        }
     }
     return failures ? 1 : 0;
+}
+
+
+// ---- corpus extraction (runtime-independent) ----
+
+static uint64_t fnv1a(const uint8_t *p, size_t n) {
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 1099511628211ull;
+    return h;
+}
+
+static bool read_maybe_zstd(const fs::path &p, std::vector<uint8_t> &out) {
+    if (p.extension() != ".zs") {
+        out = read_file(p.string());
+        return true;
+    }
+    std::string cmd = "zstd -dc -q '" + p.string() + "' 2>/dev/null";
+    FILE *f = popen(cmd.c_str(), "r");
+    if (!f) return false;
+    out.clear();
+    uint8_t buf[1 << 16];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) out.insert(out.end(), buf, buf + n);
+    return pclose(f) == 0;
+}
+
+static std::string category_of(const std::string &rel) {
+    if (rel.rfind("Layout/", 0) == 0 || rel.rfind("Lib/sead/", 0) == 0 || rel.rfind("Font/", 0) == 0) return "ui";
+    if (rel.rfind("Lib/agl/", 0) == 0) return "agl";
+    if (rel.rfind("Effect/", 0) == 0) return "effect";
+    if (rel.rfind("Shader/", 0) == 0) return "drive";
+    if (rel.rfind("Lib/Terrain/", 0) == 0) return "terrain";
+    return "other";
+}
+
+// nvsh extract <romfs> <outdir>: every program in the shader-bearing RomFS folders, deduplicated.
+static int cmd_extract(int argc, char **argv) {
+    if (argc < 4) return 2;
+    fs::path romfs = argv[2], out = argv[3];
+    fs::create_directories(out);
+    struct Entry { std::string stage, cat, src; size_t off = 0, insns = 0, count = 0; };
+    std::map<uint64_t, Entry> seen;
+    size_t files = 0, found = 0;
+    for (const char *dir : {"Shader", "Layout", "Lib", "Effect", "Env", "Font"}) {
+        if (!fs::exists(romfs / dir)) continue;
+        for (auto &e : fs::recursive_directory_iterator(romfs / dir)) {
+            if (!e.is_regular_file()) continue;
+            std::string name = e.path().filename().string();
+            bool sead = name.find("nvn2_") != std::string::npos && e.path().extension() == ".bin";
+            if (name.find("Nin_Ounce_NVN2") == std::string::npos && !sead) continue;
+            if (name.find(".changelist.json") != std::string::npos) continue;
+            std::vector<uint8_t> d;
+            if (!read_maybe_zstd(e.path(), d)) continue;
+            files++;
+            std::string rel = fs::relative(e.path(), romfs).string();
+            for (size_t off = 0; off + 0x90 <= d.size(); off += 16) {
+                Sph h;
+                std::memcpy(h.raw, d.data() + off, 0x80);
+                if (!h.plausible()) continue;
+                Program p;
+                std::string err;
+                size_t lim = std::min(d.size() - off, size_t(4) << 20);
+                if (!parse_program(d.data() + off, lim, p, err)) continue;
+                size_t bytes = 0x80 + p.code.size() * 16;
+                uint64_t hash = fnv1a(d.data() + off, bytes);
+                found++;
+                auto it = seen.find(hash);
+                if (it == seen.end()) {
+                    char nm[32];
+                    std::snprintf(nm, sizeof nm, "%016llx.prog", (unsigned long long)hash);
+                    write_bytes((out / nm).string(), d.data() + off, bytes);
+                    seen[hash] = {stage_name(p.sph.stage()), category_of(rel), rel, off, p.code.size(), 1};
+                } else {
+                    it->second.count++;
+                    // A program shared with the UI counts as UI (it draws the 2D screens too).
+                    if (category_of(rel) == "ui") it->second.cat = "ui";
+                }
+                off += bytes - 16;
+            }
+        }
+    }
+    std::ofstream idx(out / "index.tsv");
+    idx << "hash\tstage\tcategory\tinsns\tcopies\tfirst_source\toffset\n";
+    std::map<std::string, size_t> bycat;
+    for (auto &[h, e] : seen) {
+        char nm[24];
+        std::snprintf(nm, sizeof nm, "%016llx", (unsigned long long)h);
+        idx << nm << "\t" << e.stage << "\t" << e.cat << "\t" << e.insns << "\t" << e.count << "\t" << e.src << "\t" << e.off << "\n";
+        bycat[e.cat]++;
+    }
+    std::printf("%zu files, %zu programs found, %zu unique ->", files, found, seen.size());
+    for (auto &[c, n] : bycat) std::printf(" %s %zu", c.c_str(), n);
+    std::printf("\n");
+    return 0;
+}
+
+
+// nvsh opstats <corpus> <opform hex | op hex with form 'x'> [--category c] [--samples n] [--field first:count ...]
+// For field-layout work: which bits vary, value histograms of chosen fields, samples in context.
+static int cmd_opstats(int argc, char **argv) {
+    if (argc < 4) return 2;
+    std::string dir = argv[2];
+    std::string sel = argv[3];
+    bool any_form = sel.find('x') != std::string::npos;
+    unsigned want = unsigned(std::strtoul(sel.c_str(), nullptr, 16));
+    std::string category;
+    int samples = 6;
+    std::vector<std::pair<unsigned, unsigned>> fields;
+    for (int i = 4; i + 1 < argc; i += 2) {
+        if (!std::strcmp(argv[i], "--category")) category = argv[i + 1];
+        else if (!std::strcmp(argv[i], "--samples")) samples = std::atoi(argv[i + 1]);
+        else if (!std::strcmp(argv[i], "--field")) {
+            unsigned a = 0, b = 0;
+            std::sscanf(argv[i + 1], "%u:%u", &a, &b);
+            fields.push_back({a, b});
+        }
+    }
+    std::ifstream idx(fs::path(dir) / "index.tsv");
+    std::string line;
+    std::getline(idx, line);
+    uint64_t or_lo = 0, or_hi = 0, and_lo = ~0ull, and_hi = ~0ull, n = 0;
+    std::vector<std::map<uint64_t, uint64_t>> hist(fields.size());
+    int shown = 0;
+    while (std::getline(idx, line)) {
+        std::istringstream ls(line);
+        std::string hash, stage, cat;
+        ls >> hash >> stage >> cat;
+        if (!category.empty() && cat != category) continue;
+        auto d = read_file((fs::path(dir) / (hash + ".prog")).string());
+        Program p;
+        std::string err;
+        if (!parse_program(d.data(), d.size(), p, err)) continue;
+        for (size_t i = 0; i < p.code.size(); i++) {
+            const Insn &in = p.code[i];
+            if (any_form ? in.op() != (want & 0x1ff) : in.opform() != want) continue;
+            n++;
+            or_lo |= in.lo; or_hi |= in.hi; and_lo &= in.lo; and_hi &= in.hi;
+            for (size_t f = 0; f < fields.size(); f++) hist[f][in.bits(fields[f].first, fields[f].second)]++;
+            if (shown < samples && (n % 37 == 1)) {
+                shown++;
+                std::printf("--- %s (%s) insn %zu\n", hash.c_str(), stage.c_str(), i);
+                for (size_t k = i >= 3 ? i - 3 : 0; k < std::min(p.code.size(), i + 3); k++)
+                    std::printf("%s %4zu: %s\n", k == i ? ">>" : "  ", k, disassemble(p.code[k]).c_str());
+            }
+        }
+    }
+    std::printf("\n%llu instructions\nvarying bits (0..104):", (unsigned long long)n);
+    for (unsigned b = 0; b < 105; b++) {
+        uint64_t o = b < 64 ? (or_lo >> b) & 1 : (or_hi >> (b - 64)) & 1;
+        uint64_t a = b < 64 ? (and_lo >> b) & 1 : (and_hi >> (b - 64)) & 1;
+        if (o != a) std::printf(" %u", b);
+    }
+    std::printf("\nalways set (12..104):");
+    for (unsigned b = 12; b < 105; b++) {
+        uint64_t a = b < 64 ? (and_lo >> b) & 1 : (and_hi >> (b - 64)) & 1;
+        if (a) std::printf(" %u", b);
+    }
+    std::printf("\n");
+    for (size_t f = 0; f < fields.size(); f++) {
+        std::vector<std::pair<uint64_t, uint64_t>> v(hist[f].begin(), hist[f].end());
+        std::sort(v.begin(), v.end(), [](auto &a, auto &b) { return a.second > b.second; });
+        std::printf("field %u:%u:", fields[f].first, fields[f].second);
+        for (size_t k = 0; k < v.size() && k < 16; k++)
+            std::printf(" 0x%llx=%llu", (unsigned long long)v[k].first, (unsigned long long)v[k].second);
+        std::printf("%s\n", v.size() > 16 ? " ..." : "");
+    }
+    return 0;
 }
 
 // ---- survey ----
 
 static int cmd_survey(int argc, char **argv) {
     bool strict = true;
-    std::string val, out;
+    std::string val, out, category;
     std::vector<std::string> files;
     for (int i = 2; i < argc; i++) {
         if (!std::strcmp(argv[i], "--lax")) strict = false;
         else if (!std::strcmp(argv[i], "--spirv-val") && i + 1 < argc) val = argv[++i];
         else if (!std::strcmp(argv[i], "--out") && i + 1 < argc) out = argv[++i];
+        else if (!std::strcmp(argv[i], "--category") && i + 1 < argc) category = argv[++i];
         else files.push_back(argv[i]);
     }
+    // A corpus directory from `nvsh extract`: one program per file, filtered by category.
+    bool corpus = false;
+    std::vector<std::string> expanded;
+    for (auto &f : files) {
+        if (!fs::is_directory(f)) { expanded.push_back(f); continue; }
+        corpus = true;
+        std::ifstream idx(fs::path(f) / "index.tsv");
+        std::string line;
+        std::getline(idx, line);
+        while (std::getline(idx, line)) {
+            std::istringstream ls(line);
+            std::string hash, stage, cat;
+            ls >> hash >> stage >> cat;
+            if (category.empty() || category == cat) expanded.push_back((fs::path(f) / (hash + ".prog")).string());
+        }
+    }
+    files = expanded;
     if (!val.empty() && out.empty()) out = (fs::temp_directory_path() / "nvsh-survey").string();
     if (!val.empty()) fs::create_directories(out);
     uint64_t valid = 0, invalid = 0;
@@ -599,10 +792,13 @@ static int cmd_survey(int argc, char **argv) {
             here++;
             stages[p.sph.stage()]++;
             bool all = true;
+            TranslateOptions copt = opt;
+            copt.collect = true;
+            TranslateResult cr = translate(p, copt);
             for (size_t i = 0; i + 1 < p.code.size(); i++) {
                 const Insn &in = p.code[i];
-                std::string why;
-                bool ok = translatable(in, p.sph.stage(), strict, &why);
+                InsnStatus is = cr.status.empty() ? InsnStatus::Unsupported : cr.status[i];
+                bool ok = is == InsnStatus::Ok || is == InsnStatus::Unreached || (is == InsnStatus::Unverified && !strict);
                 auto &s = ops[in.op()];
                 s.n++;
                 s.ok += ok;
@@ -611,7 +807,7 @@ static int cmd_survey(int argc, char **argv) {
                 insn_ok += ok;
                 if (!ok) {
                     all = false;
-                    reasons[mnemonic(in) + ": " + why]++;
+                    reasons[mnemonic(in) + ": " + (cr.reason.empty() ? cr.error : cr.reason[i])]++;
                 }
             }
             progs_insn_ok += all;
@@ -636,7 +832,7 @@ static int cmd_survey(int argc, char **argv) {
             }
             off += (p.code.size() * 16 + 0x80 + 255) / 256 * 256 - 256; // skip the program body
         }
-        std::printf("%s: %llu programs\n", fs::path(f).filename().c_str(), (unsigned long long)here);
+        if (!corpus) std::printf("%s: %llu programs\n", fs::path(f).filename().c_str(), (unsigned long long)here);
     }
     std::printf("\nmode: %s\nprograms: %llu (", strict ? "strict (verified encodings only)" : "lax (unverified guesses accepted)",
                 (unsigned long long)programs);
@@ -686,6 +882,8 @@ int main(int argc, char **argv) {
     if (c == "survey") return cmd_survey(argc, argv);
     if (c == "reftest") return cmd_reftest(argc, argv);
     if (c == "selftest") return cmd_selftest(argc, argv);
+    if (c == "extract") return cmd_extract(argc, argv);
+    if (c == "opstats") return cmd_opstats(argc, argv);
     std::fprintf(stderr, "unknown command %s\n", c.c_str());
     return 2;
 }

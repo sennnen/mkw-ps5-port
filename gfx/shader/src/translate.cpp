@@ -1,13 +1,19 @@
 // Translator from decoded programs to SPIR-V.
 //
-// Model: every general register R0..R254 is a Function-storage uint variable (RZ reads as 0,
-// writes to it are dropped); values are bitcast to float where an instruction needs floats.
-// Constant buffer bank n (n >= 3) becomes a Uniform block { uvec4 c[N]; } at set 0, binding n-3.
-// Vertex inputs/outputs and fragment inputs follow the program header and the attribute
-// addresses; fragment colour outputs are read from registers at EXIT.
+// Model: general registers R0..R254, predicates P0..P6, uniform registers UR0..UR62 and uniform
+// predicates UP0..UP6 are Function-storage variables (RZ/URZ read as 0, PT/UPT as true; writes
+// to them are dropped). Values are uint and bitcast to float where needed.
+// Constant bank n >= 3 is a Uniform block { uvec4 c[N]; } at set 0, binding n - 3; driver banks
+// 0..2 sit at driver_cbuf_binding_base + n.
 //
-// This first version handles straight-line programs (one unconditional EXIT). Anything it does
-// not understand fails with a message naming the instruction; it never guesses silently.
+// Control flow: a program without branches is emitted straight. A program with branches becomes
+// a dispatcher loop: `loop { switch (pc) { case block: ...; pc = next; } }`, which is always
+// structured SPIR-V. Predicated instructions become if-blocks. BSSY/BSYNC (reconvergence) only
+// matter for cross-lane operations, which are not translated, so they are no-ops.
+//
+// Every instruction handler reads its fields through F(), which records the bits it consumed;
+// a set bit nobody consumed makes the instruction unsupported. Handlers mark readings that are
+// not verified (SHADER_ISA.md) with guess(); strict mode refuses them.
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -15,543 +21,1562 @@
 #include <map>
 
 #include "internal.h"
+#include "nvsh.h"
 #include "spirv.h"
 
 namespace nvsh {
 
 namespace {
 
-enum class Status { Ok, Unverified, Unsupported };
+using spv::Builder;
+constexpr unsigned URZ = 63;
 
-struct Checker {
-    const Insn &in;
-    uint64_t used_lo = 0, used_hi = 0;
-    Status st = Status::Ok;
-    std::string why;
-
-    explicit Checker(const Insn &i) : in(i) { use(0, 16); use(105, 21); }
-    void use(unsigned first, unsigned count) {
-        for (unsigned n = first; n < first + count; n++) {
-            if (n < 64) used_lo |= 1ull << n;
-            else used_hi |= 1ull << (n - 64);
-        }
-    }
-    void fail(const std::string &w) {
-        if (st != Status::Unsupported) why = w;
-        st = Status::Unsupported;
-    }
-    void unverified(const std::string &w) {
-        if (st == Status::Ok) {
-            st = Status::Unverified;
-            why = w;
-        }
-    }
-    void require(unsigned first, unsigned count, uint64_t value, const char *what) {
-        use(first, count);
-        if (in.bits(first, count) != value) fail(std::string("unexpected ") + what);
-    }
-    void finish() {
-        uint64_t lo = in.lo & ~used_lo, hi = in.hi & ~used_hi;
-        if (lo || hi) {
-            char b[96];
-            std::snprintf(b, sizeof b, "unknown bits set: %016llx%016llx",
-                          (unsigned long long)hi, (unsigned long long)lo);
-            fail(b);
-        }
-    }
-};
-
-void check_slot32(Checker &c, unsigned form, bool modifiers, bool &verified_mods) {
-    switch (form) {
-    case 1:
-        c.use(32, 8);
-        break;
-    case 2:
-    case 4:
-        c.use(32, 32);
-        break;
-    case 3:
-    case 5:
-        c.use(40, 19); // offset 40..53, bank 54..58
-        if (c.in.cbuf_bank() < 3) c.fail("constant buffer bank below 3 (driver banks)");
-        break;
-    }
-    if (modifiers && form != 2 && form != 4) {
-        c.use(62, 2);
-        if (c.in.bits(62, 2)) verified_mods = false;
-    }
-}
-
-Status check(const Insn &in, Stage stage, std::string &why) {
-    Checker c(in);
-    const unsigned op = in.op(), form = in.form();
-    if (in.pred() != PT || in.pred_neg()) c.fail("predicated instruction (control flow not yet)");
-    switch (op) {
-    case 0x002: { // MOV
-        if (form != 1 && form != 4 && form != 5) { c.fail("MOV form"); break; }
-        if (form != 5) c.unverified("MOV form other than constant buffer");
-        c.use(16, 8);
-        bool v = true;
-        check_slot32(c, form, false, v);
-        c.require(72, 4, 0xf, "MOV lane mask");
-        break;
-    }
-    case 0x020:
-    case 0x021:
-    case 0x023: { // FMUL FADD FFMA
-        const char *n = op == 0x020 ? "FMUL" : op == 0x021 ? "FADD" : "FFMA";
-        bool ok_form = op == 0x020 ? (form == 1 || form == 4 || form == 5)
-                     : op == 0x021 ? (form >= 1 && form <= 3)
-                                   : (form >= 1 && form <= 5);
-        if (!ok_form) { c.fail(std::string(n) + " form"); break; }
-        bool verified_form = op == 0x020 ? (form == 1 || form == 5)
-                           : op == 0x021 ? (form == 2 || form == 3)
-                                         : form == 5;
-        if (!verified_form) c.unverified(std::string(n) + " form not seen in a reference pair");
-        c.use(16, 16); // rd, ra
-        bool mods_ok = true;
-        check_slot32(c, form, true, mods_ok);
-        if (op == 0x023) {
-            c.use(64, 8);
-            c.use(74, 2);
-            if (in.bits(74, 2)) mods_ok = false;
-        }
-        c.use(72, 2);
-        if (in.bit(73) || (in.bit(72) && op != 0x021)) mods_ok = false;
-        if (!mods_ok) c.unverified("operand negate/abs bits (layout unverified)");
-        if (in.bit(77)) { c.use(77, 1); c.unverified("saturate (bit 77, unverified)"); }
-        c.use(78, 3); // rounding / denormal bits: no effect on the value checked (SHADER_ISA.md)
-        unsigned m = unsigned(in.bits(78, 2));
-        if (!(m == 0 || (op == 0x020 && m == 3)) || !in.bit(80))
-            c.unverified("bits 78..80 with values not seen in a reference pair");
-        if (op == 0x020) c.require(84, 3, 4, "FMUL bits 84..86 (scale?)");
-        break;
-    }
-    case 0x108: { // MUFU
-        if (form != 1) { c.fail("MUFU form"); break; }
-        c.use(16, 8);
-        c.require(24, 8, 0, "MUFU bits 24..31");
-        c.use(32, 8);
-        c.use(62, 2);
-        if (in.bits(62, 2)) c.unverified("MUFU operand negate/abs (unverified)");
-        c.use(74, 4);
-        if (in.bits(74, 4) != 4) c.fail("MUFU function other than RCP (codes unverified)");
-        break;
-    }
-    case 0x118: // NOP
-        break;
-    case 0x121: // ALD
-    case 0x122: // AST
-        if (stage != Stage::Vertex) { c.fail("attribute load/store outside vertex shaders"); break; }
-        if (op == 0x121) c.use(16, 8);
-        c.require(24, 8, RZ, "attribute base register");
-        if (op == 0x121) c.require(32, 8, RZ, "ALD vertex register");
-        else c.use(32, 8);
-        c.use(40, 10);
-        if (in.bits(40, 2)) c.fail("unaligned attribute address");
-        if (op == 0x122) c.require(64, 8, RZ, "AST vertex register");
-        c.use(74, 2);
-        break;
-    case 0x126: // IPA
-        if (stage != Stage::Fragment) { c.fail("IPA outside fragment shaders"); break; }
-        c.use(16, 8);
-        c.require(32, 8, RZ, "IPA multiplier register (only the plain form is known)");
-        c.use(64, 8);
-        c.require(81, 3, 7, "IPA bits 81..83");
-        break;
-    case 0x14d: // EXIT
-        if (form != 4) { c.fail("EXIT form"); break; }
-        c.require(87, 3, 7, "EXIT predicate");
-        break;
-    case 0x147:
-        c.fail("branch (control flow not yet)");
-        break;
-    default:
-        c.fail(mnemonic(in) + " not implemented");
-        break;
-    }
-    if (c.st != Status::Unsupported) c.finish();
-    why = c.why;
-    return c.st;
-}
-
-class Translator {
+class Tr {
 public:
-    Translator(const Program &p, const TranslateOptions &o) : prog(p), opt(o) {}
+    Tr(const Program &p, const TranslateOptions &o) : prog(p), opt(o) {}
     TranslateResult run();
 
 private:
     const Program &prog;
-    const TranslateOptions &opt;
-    spv::Builder b;
+    TranslateOptions opt;
     TranslateResult res;
     Stage stage = Stage::Unknown;
-    std::vector<uint32_t> locals;
-    std::map<unsigned, uint32_t> regs;
-    std::vector<uint32_t> interface_ids;
+    Builder b;
     uint32_t glsl = 0;
 
-    std::map<unsigned, uint32_t> inputs;  // generic location (or 1000 + builtin) -> variable
-    std::map<unsigned, uint32_t> outputs;
-    struct Bank { uint32_t var, struct_t; unsigned max_vec4 = 0; };
+    // Storage.
+    std::vector<uint32_t> locals;
+    std::map<unsigned, uint32_t> varR, varP, varUR, varUP;
+    uint32_t pc_var = 0;
+
+    // Interface.
+    std::vector<uint32_t> iface;
+    std::map<unsigned, uint32_t> in_generic, out_generic, out_target;
+    uint32_t v_pos = 0, v_psize = 0, v_fragcoord = 0, v_front = 0, v_pointcoord = 0;
+    uint32_t v_vid = 0, v_iid = 0, v_depth = 0;
+    unsigned depth_reg = 0;
+
+    struct Bank { uint32_t var = 0, st = 0; unsigned max_vec4 = 0; bool dyn = false; };
+    struct Tex { unsigned bank, offset, dim, flags; uint32_t var, type; };
+    std::vector<Tex> textures;
     std::map<unsigned, Bank> banks;
 
-    bool fail(int idx, const std::string &m) {
-        if (res.error.empty()) {
-            res.error = m;
-            res.error_index = idx;
+    // Current instruction.
+    const Insn *in = nullptr;
+    int idx = -1;
+    uint64_t ulo = 0, uhi = 0;
+    InsnStatus st = InsnStatus::Ok;
+    std::string why;
+    bool term = false; // the current SPIR-V block is terminated
+
+    // Control flow.
+    bool dispatch = false;
+    std::vector<int> block_of; // instruction -> block index (leaders only), -1 otherwise
+    std::vector<uint32_t> case_label;
+    uint32_t l_header = 0, l_cont = 0, l_merge = 0, l_swmerge = 0;
+    bool global_fail = false;
+
+    // ---- types and helpers ----
+    uint32_t tU() { return b.t_uint(); }
+    uint32_t tI() { return b.t_int(); }
+    uint32_t tF() { return b.t_float(); }
+    uint32_t tB() { return b.t_bool(); }
+    uint32_t tV4F() { return b.t_vec(tF(), 4); }
+    uint32_t cu(uint32_t v) { return b.c_uint(v); }
+    uint32_t cf(float v) { return b.c_float(v); }
+    uint32_t op(uint16_t o, uint32_t t, std::vector<uint32_t> a) { return b.op(o, t, std::move(a)); }
+    uint32_t ext(uint32_t t, uint32_t inst, std::vector<uint32_t> a) {
+        a.insert(a.begin(), {glsl, inst});
+        return b.op(spv::OpExtInst, t, a);
+    }
+    uint32_t asF(uint32_t u) { return op(spv::OpBitcast, tF(), {u}); }
+    uint32_t asU(uint32_t f) { return op(spv::OpBitcast, tU(), {f}); }
+    uint32_t asI(uint32_t u) { return op(spv::OpBitcast, tI(), {u}); }
+    uint32_t sel(uint32_t t, uint32_t c, uint32_t x, uint32_t y) { return op(spv::OpSelect, t, {c, x, y}); }
+    uint32_t bnot(uint32_t v) { return op(spv::OpLogicalNot, tB(), {v}); }
+
+    // ---- fields and status ----
+    uint64_t F(unsigned first, unsigned count) {
+        for (unsigned n = first; n < first + count; n++) {
+            if (n < 64) ulo |= 1ull << n;
+            else uhi |= 1ull << (n - 64);
         }
-        return false;
+        return in->bits(first, count);
     }
+    bool Bt(unsigned n) { return F(n, 1) != 0; }
+    void unsup(const std::string &w) {
+        if (st != InsnStatus::Unsupported) why = w;
+        st = InsnStatus::Unsupported;
+    }
+    void guess(const std::string &w) {
+        if (st == InsnStatus::Ok) {
+            st = InsnStatus::Unverified;
+            why = w + " (unverified)";
+        }
+    }
+    void require(unsigned first, unsigned count, uint64_t v, const char *what) {
+        if (F(first, count) != v) unsup(std::string("unexpected ") + what);
+    }
+    void note(uint32_t n) { res.notes |= n; }
 
-    uint32_t f32() { return b.t_float(); }
-    uint32_t u32() { return b.t_uint(); }
-    uint32_t vec4f() { return b.t_vec(f32(), 4); }
-
-    uint32_t reg_var(unsigned r) {
-        auto it = regs.find(r);
-        if (it != regs.end()) return it->second;
+    // ---- variables ----
+    uint32_t local(std::map<unsigned, uint32_t> &m, unsigned i, uint32_t type, uint32_t init, const char *pfx) {
+        auto it = m.find(i);
+        if (it != m.end()) return it->second;
         uint32_t v = b.id();
-        spv::Builder::emit(locals, spv::OpVariable,
-                           {b.t_ptr(spv::Function, u32()), v, spv::Function, b.c_uint(0)});
-        if (opt.debug_names) b.name(v, "R" + std::to_string(r));
-        regs[r] = v;
+        Builder::emit(locals, spv::OpVariable, {b.t_ptr(spv::Function, type), v, spv::Function, init});
+        if (opt.debug_names) b.name(v, pfx + std::to_string(i));
+        m[i] = v;
         return v;
     }
-    uint32_t load_u(unsigned r) {
-        if (r == RZ) return b.c_uint(0);
-        return b.op(spv::OpLoad, u32(), {reg_var(r)});
+    uint32_t R(unsigned r) {
+        if (r == RZ) return cu(0);
+        return op(spv::OpLoad, tU(), {local(varR, r, tU(), cu(0), "R")});
     }
-    uint32_t load_f(unsigned r) {
-        if (r == RZ) return b.c_float(0.0f);
-        return b.op(spv::OpBitcast, f32(), {load_u(r)});
+    uint32_t Rf(unsigned r) { return r == RZ ? cf(0) : asF(R(r)); }
+    void setR(unsigned r, uint32_t v) {
+        if (r != RZ) b.op_void(spv::OpStore, {local(varR, r, tU(), cu(0), "R"), v});
     }
-    void store_u(unsigned r, uint32_t v) {
-        if (r == RZ) return;
-        b.op_void(spv::OpStore, {reg_var(r), v});
+    void setRf(unsigned r, uint32_t f) {
+        if (r != RZ) setR(r, asU(f));
     }
-    void store_f(unsigned r, uint32_t v) {
-        if (r == RZ) return;
-        store_u(r, b.op(spv::OpBitcast, u32(), {v}));
+    uint32_t UR(unsigned r) {
+        if (r == URZ) return cu(0);
+        return op(spv::OpLoad, tU(), {local(varUR, r, tU(), cu(0), "UR")});
+    }
+    void setUR(unsigned r, uint32_t v) {
+        if (r != URZ) b.op_void(spv::OpStore, {local(varUR, r, tU(), cu(0), "UR"), v});
+    }
+    uint32_t P(unsigned p, bool neg = false, bool uni = false) {
+        if (p == PT) return b.c_bool(!neg);
+        uint32_t v = op(spv::OpLoad, tB(), {local(uni ? varUP : varP, p, tB(), b.c_bool(false), uni ? "UP" : "P")});
+        return neg ? bnot(v) : v;
+    }
+    void setP(unsigned p, uint32_t v, bool uni = false) {
+        if (p != PT) b.op_void(spv::OpStore, {local(uni ? varUP : varP, p, tB(), b.c_bool(false), uni ? "UP" : "P"), v});
     }
 
-    uint32_t global_var(uint32_t sc, uint32_t type, const std::string &name) {
-        uint32_t v = b.id();
-        spv::Builder::emit(b.vars, spv::OpVariable, {b.t_ptr(sc, type), v, sc});
-        if (opt.debug_names) b.name(v, name);
-        if (sc == spv::Input || sc == spv::Output || opt.spirv_version >= 0x00010400)
-            interface_ids.push_back(v);
-        return v;
-    }
-
-    uint32_t cbuf_load_u(unsigned bank, unsigned offset) {
-        auto it = banks.find(bank);
+    // ---- constant banks ----
+    Bank &bank(unsigned n) {
+        auto it = banks.find(n);
         if (it == banks.end()) {
             Bank bk;
-            bk.struct_t = b.id(); // defined in finish_banks once the size is known
+            bk.st = b.id();
             bk.var = b.id();
-            it = banks.emplace(bank, bk).first;
+            it = banks.emplace(n, bk).first;
+            if (n < 3) note(NVSH_NOTE_DRIVER_CBUF);
         }
-        it->second.max_vec4 = std::max(it->second.max_vec4, offset / 16);
-        uint32_t p = b.op(spv::OpAccessChain, b.t_ptr(spv::Uniform, u32()),
-                          {it->second.var, b.c_int(0), b.c_int(int(offset / 16)),
-                           b.c_int(int(offset % 16 / 4))});
-        return b.op(spv::OpLoad, u32(), {p});
+        return it->second;
     }
-    void finish_banks() {
-        for (auto &[bank, bk] : banks) {
-            uint32_t uvec4 = b.t_vec(u32(), 4);
-            uint32_t len = b.c_uint(bk.max_vec4 + 1);
-            uint32_t arr = b.id();
-            spv::Builder::emit(b.types, spv::OpTypeArray, {arr, uvec4, len});
-            b.decorate(arr, spv::ArrayStride, {16});
-            spv::Builder::emit(b.types, spv::OpTypeStruct, {bk.struct_t, arr});
-            b.decorate(bk.struct_t, spv::Block);
-            b.member_decorate(bk.struct_t, 0, spv::Offset, {0});
-            uint32_t ptr = b.id();
-            spv::Builder::emit(b.types, spv::OpTypePointer, {ptr, spv::Uniform, bk.struct_t});
-            spv::Builder::emit(b.vars, spv::OpVariable, {ptr, bk.var, spv::Uniform});
-            b.decorate(bk.var, spv::DescriptorSet, {0});
-            b.decorate(bk.var, spv::Binding, {bank - 3});
-            if (opt.debug_names) {
-                b.name(bk.struct_t, "Cbuf" + std::to_string(bank));
-                b.name(bk.var, "c" + std::to_string(bank));
-            }
-            if (opt.spirv_version >= 0x00010400) interface_ids.push_back(bk.var);
-        }
+    uint32_t cbuf(unsigned n, unsigned offset) {
+        Bank &bk = bank(n);
+        bk.max_vec4 = std::max(bk.max_vec4, offset / 16);
+        uint32_t p = op(spv::OpAccessChain, b.t_ptr(spv::Uniform, tU()),
+                        {bk.var, b.c_int(0), b.c_int(int(offset / 16)), b.c_int(int(offset % 16 / 4))});
+        return op(spv::OpLoad, tU(), {p});
     }
+    uint32_t cbuf_dyn(unsigned n, uint32_t byte_offset) {
+        Bank &bk = bank(n);
+        bk.dyn = true;
+        uint32_t v4 = op(spv::OpShiftRightLogical, tU(), {byte_offset, cu(4)});
+        uint32_t c = op(spv::OpBitwiseAnd, tU(), {op(spv::OpShiftRightLogical, tU(), {byte_offset, cu(2)}), cu(3)});
+        uint32_t p = op(spv::OpAccessChain, b.t_ptr(spv::Uniform, tU()), {bk.var, b.c_int(0), v4, c});
+        return op(spv::OpLoad, tU(), {p});
+    }
+    void finish_banks();
 
-    uint32_t operand_f(const Operand &o) {
-        uint32_t v = 0;
-        switch (o.kind) {
-        case Operand::Reg: v = load_f(o.reg); break;
-        case Operand::Imm: v = b.c_float_bits(o.imm); break;
-        case Operand::Cbuf: v = b.op(spv::OpBitcast, f32(), {cbuf_load_u(o.bank, o.offset)}); break;
-        default: return 0;
+    // ---- operands ----
+    // The 32-bit slot (bits 32..63) by form: 1 register, 2/4 immediate, 3/5 constant buffer,
+    // 6/7 uniform register.
+    uint32_t slot32(bool uniform_regs = false) {
+        switch (in->form()) {
+        case 1:
+            return uniform_regs ? UR(unsigned(F(32, 6))) : R(unsigned(F(32, 8)));
+        case 2:
+        case 4:
+            return cu(uint32_t(F(32, 32)));
+        case 3:
+        case 5: {
+            unsigned bk = unsigned(F(54, 5)), off = unsigned(F(40, 14)) * 4;
+            return cbuf(bk, off);
         }
-        if (o.abs) v = b.op(spv::OpExtInst, f32(), {glsl, spv::FAbs, v});
-        if (o.neg) v = b.op(spv::OpFNegate, f32(), {v});
+        case 6:
+        case 7:
+            if (uniform_regs) { unsup("uniform op with form 6/7"); return cu(0); }
+            F(91, 1);
+            return UR(unsigned(F(32, 6)));
+        }
+        unsup("form");
+        return cu(0);
+    }
+    bool slot32_has_mods() const { return in->form() != 2 && in->form() != 4; }
+    uint32_t fmod(uint32_t v, bool neg, bool abs) {
+        if (abs) v = ext(tF(), spv::FAbs, {v});
+        if (neg) v = op(spv::OpFNegate, tF(), {v});
         return v;
     }
-    uint32_t operand_u(const Operand &o) {
-        switch (o.kind) {
-        case Operand::Reg: return load_u(o.reg);
-        case Operand::Imm: return b.c_uint(o.imm);
-        case Operand::Cbuf: return cbuf_load_u(o.bank, o.offset);
-        default: return 0;
+    // Float operands of the FFMA family: A = Ra, and B / C from the 32-bit slot or bits 64..71.
+    uint32_t fA() {
+        uint32_t v = Rf(unsigned(F(24, 8)));
+        bool neg = Bt(72), abs = Bt(73);
+        if (abs) guess("abs on Ra (bit 73)");
+        return fmod(v, neg, abs);
+    }
+    uint32_t fS32() {
+        uint32_t v = asF(slot32());
+        if (slot32_has_mods()) {
+            bool neg = Bt(63), abs = Bt(62);
+            if (neg || abs) guess("negate/abs on the 32-bit-slot operand (bits 63/62)");
+            v = fmod(v, neg, abs);
+        }
+        return v;
+    }
+    uint32_t fS64() {
+        uint32_t v = Rf(unsigned(F(64, 8)));
+        bool neg = Bt(75), abs = Bt(74);
+        if (neg || abs) guess("negate/abs on the bits 64..71 operand (bits 75/74)");
+        return fmod(v, neg, abs);
+    }
+    bool c_in_slot32() const { unsigned f = in->form(); return f == 2 || f == 3 || f == 7; }
+    void fp_round_bits(bool allow_three) {
+        unsigned m = unsigned(F(78, 2));
+        bool ftz = Bt(80);
+        if (m && !(allow_three && m == 3)) { guess("rounding mode bits 78..79"); note(NVSH_NOTE_IGNORED_BITS); }
+        (void)ftz;
+    }
+
+    // Integer comparisons and boolean combination.
+    uint32_t icmp(unsigned code, bool sgn, uint32_t a, uint32_t bb) {
+        static const uint16_t u[] = {0, spv::OpULessThan, spv::OpIEqual, spv::OpULessThanEqual,
+                                     spv::OpUGreaterThan, spv::OpINotEqual, spv::OpUGreaterThanEqual, 0};
+        static const uint16_t s[] = {0, spv::OpSLessThan, spv::OpIEqual, spv::OpSLessThanEqual,
+                                     spv::OpSGreaterThan, spv::OpINotEqual, spv::OpSGreaterThanEqual, 0};
+        if (code == 0) return b.c_bool(false);
+        if (code == 7) return b.c_bool(true);
+        return op(sgn ? s[code] : u[code], tB(), {a, bb});
+    }
+    uint32_t fcmp(unsigned code, uint32_t a, uint32_t bb) {
+        static const uint16_t o[] = {0, spv::OpFOrdLessThan, spv::OpFOrdEqual, spv::OpFOrdLessThanEqual,
+                                     spv::OpFOrdGreaterThan, spv::OpFOrdNotEqual, spv::OpFOrdGreaterThanEqual, 0,
+                                     0, spv::OpFUnordLessThan, spv::OpFUnordEqual, spv::OpFUnordLessThanEqual,
+                                     spv::OpFUnordGreaterThan, spv::OpFUnordNotEqual, spv::OpFUnordGreaterThanEqual, 0};
+        switch (code) {
+        case 0: return b.c_bool(false);
+        case 15: return b.c_bool(true);
+        case 7: // NUM: neither is NaN
+            return bnot(op(spv::OpLogicalOr, tB(), {op(spv::OpIsNan, tB(), {a}), op(spv::OpIsNan, tB(), {bb})}));
+        case 8: // NAN: either is NaN
+            return op(spv::OpLogicalOr, tB(), {op(spv::OpIsNan, tB(), {a}), op(spv::OpIsNan, tB(), {bb})});
+        default: return op(o[code], tB(), {a, bb});
         }
     }
+    uint32_t bop(unsigned code, uint32_t x, uint32_t y) {
+        switch (code) {
+        case 0: return op(spv::OpLogicalAnd, tB(), {x, y});
+        case 1: return op(spv::OpLogicalOr, tB(), {x, y});
+        case 2: return op(spv::OpLogicalNotEqual, tB(), {x, y});
+        }
+        unsup("boolean operation 3");
+        return x;
+    }
+    // Predicate operand in bits 87..89 with negate at 90.
+    uint32_t Pp(bool uni = false) {
+        unsigned p = unsigned(F(87, 3));
+        bool n = Bt(90);
+        return P(p, n, uni);
+    }
+    uint32_t lut3(uint32_t lut, uint32_t a, uint32_t bb, uint32_t c);
 
+    // ---- interface ----
     bool declare_interface();
     uint32_t attr_ptr(uint32_t var, unsigned comp, uint32_t sc) {
-        return b.op(spv::OpAccessChain, b.t_ptr(sc, f32()), {var, b.c_int(int(comp))});
+        return op(spv::OpAccessChain, b.t_ptr(sc, tF()), {var, b.c_int(int(comp))});
     }
-    bool emit_insn(int idx, const Insn &in, bool &ended);
-    bool emit_fs_outputs(int idx);
+    uint32_t global(uint32_t sc, uint32_t type, const std::string &name) {
+        uint32_t v = b.id();
+        Builder::emit(b.vars, spv::OpVariable, {b.t_ptr(sc, type), v, sc});
+        if (opt.debug_names) b.name(v, name);
+        if (sc == spv::Input || sc == spv::Output || opt.spirv_version >= 0x00010400) iface.push_back(v);
+        return v;
+    }
+    uint32_t builtin(uint32_t sc, uint32_t type, uint32_t bi, const char *name) {
+        uint32_t v = global(sc, type, name);
+        b.decorate(v, spv::BuiltIn, {bi});
+        return v;
+    }
+
+    // ---- control flow and emission ----
+    void analyse_cfg();
+    void emit_code();
+    void emit_one(size_t i);
+    void begin_insn(size_t i);
+    void end_insn();
+    void handle();
+    void emit_fs_outputs();
+    void ret_or_kill(bool kill);
+    void jump_to(uint32_t target_index_value); // dispatcher: set pc and leave the block
+    uint32_t next_pc_value(size_t i);
+
+    // Handlers.
+    void h_mov(bool uni);
+    void h_fp3();
+    void h_mufu();
+    void h_fsetp(bool set_reg);
+    void h_isetp(bool uni);
+    void h_fsel();
+    void h_sel(bool uni);
+    void h_fmnmx();
+    void h_imnmx();
+    void h_lop3(bool uni);
+    void h_iadd3(bool uni);
+    void h_imad(bool uni);
+    void h_lea();
+    void h_shf(bool uni);
+    void h_iabs();
+    void h_popc();
+    void h_flo();
+    void h_prmt();
+    void h_sgxt();
+    void h_i2fp();
+    void h_i2f();
+    void h_f2i();
+    void h_frnd();
+    void h_cs2r();
+    void h_p2r();
+    void h_r2p();
+    void h_ldc(bool uni);
+    void h_r2ur();
+    void h_ald_ast(bool load);
+    void h_ipa();
+    void h_tex();
+    uint32_t texture_var(unsigned bank, unsigned offset, unsigned dim, unsigned flags, uint32_t &si_type);
 };
 
-bool Translator::declare_interface() {
+uint32_t Tr::lut3(uint32_t lut, uint32_t a, uint32_t bb, uint32_t c) {
+    // NVIDIA convention: lut = f(0xF0, 0xCC, 0xAA) for (a, b, c).
+    lut &= 0xff;
+    if (lut == 0) return cu(0);
+    if (lut == 0xff) return cu(0xffffffffu);
+    switch (lut) {
+    case 0xc0: return op(spv::OpBitwiseAnd, tU(), {a, bb});
+    case 0xa0: return op(spv::OpBitwiseAnd, tU(), {a, c});
+    case 0x88: return op(spv::OpBitwiseAnd, tU(), {bb, c});
+    case 0xfc: return op(spv::OpBitwiseOr, tU(), {a, bb});
+    case 0xfa: return op(spv::OpBitwiseOr, tU(), {a, c});
+    case 0xee: return op(spv::OpBitwiseOr, tU(), {bb, c});
+    case 0x3c: return op(spv::OpBitwiseXor, tU(), {a, bb});
+    case 0x5a: return op(spv::OpBitwiseXor, tU(), {a, c});
+    case 0x66: return op(spv::OpBitwiseXor, tU(), {bb, c});
+    case 0xf0: return a;
+    case 0xcc: return bb;
+    case 0xaa: return c;
+    case 0x0f: return op(spv::OpNot, tU(), {a});
+    case 0x33: return op(spv::OpNot, tU(), {bb});
+    case 0x55: return op(spv::OpNot, tU(), {c});
+    case 0xfe: return op(spv::OpBitwiseOr, tU(), {op(spv::OpBitwiseOr, tU(), {a, bb}), c});
+    case 0x80: return op(spv::OpBitwiseAnd, tU(), {op(spv::OpBitwiseAnd, tU(), {a, bb}), c});
+    case 0x96: return op(spv::OpBitwiseXor, tU(), {op(spv::OpBitwiseXor, tU(), {a, bb}), c});
+    }
+    uint32_t na = op(spv::OpNot, tU(), {a}), nb = op(spv::OpNot, tU(), {bb}), nc = op(spv::OpNot, tU(), {c});
+    uint32_t r = 0;
+    for (unsigned i = 0; i < 8; i++) {
+        if (!(lut >> i & 1)) continue;
+        uint32_t t = op(spv::OpBitwiseAnd, tU(), {(i & 4) ? a : na, (i & 2) ? bb : nb});
+        t = op(spv::OpBitwiseAnd, tU(), {t, (i & 1) ? c : nc});
+        r = r ? op(spv::OpBitwiseOr, tU(), {r, t}) : t;
+    }
+    return r;
+}
+
+void Tr::finish_banks() {
+    for (auto &[n, bk] : banks) {
+        uint32_t uvec4 = b.t_vec(tU(), 4);
+        unsigned count = bk.dyn ? 4096 : bk.max_vec4 + 1;
+        uint32_t len = cu(count);
+        uint32_t arr = b.id();
+        Builder::emit(b.types, spv::OpTypeArray, {arr, uvec4, len});
+        b.decorate(arr, spv::ArrayStride, {16});
+        Builder::emit(b.types, spv::OpTypeStruct, {bk.st, arr});
+        b.decorate(bk.st, spv::Block);
+        b.member_decorate(bk.st, 0, spv::Offset, {0});
+        uint32_t ptr = b.id();
+        Builder::emit(b.types, spv::OpTypePointer, {ptr, spv::Uniform, bk.st});
+        Builder::emit(b.vars, spv::OpVariable, {ptr, bk.var, spv::Uniform});
+        unsigned binding = n >= 3 ? n - 3 : opt.driver_cbuf_binding_base + n;
+        b.decorate(bk.var, spv::DescriptorSet, {0});
+        b.decorate(bk.var, spv::Binding, {binding});
+        if (opt.debug_names) {
+            b.name(bk.st, "Cbuf" + std::to_string(n));
+            b.name(bk.var, "c" + std::to_string(n));
+        }
+        if (opt.spirv_version >= 0x00010400) iface.push_back(bk.var);
+        CbufUse u;
+        u.bank = n;
+        u.binding = binding;
+        u.size = count * 16;
+        u.dynamic = bk.dyn;
+        res.cbufs.push_back(u);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Interface from the program header.
+
+bool Tr::declare_interface() {
     const Sph &h = prog.sph;
+    auto header_fail = [&](const std::string &m) {
+        res.error = m;
+        res.error_index = -1;
+        global_fail = true;
+        return false;
+    };
+    char m[96];
     if (stage == Stage::Vertex) {
         for (unsigned addr = 0; addr < 0x80; addr += 4) {
             if (h.vtg_input(addr)) {
-                char m[64];
                 std::snprintf(m, sizeof m, "vertex input system value at 0x%x", addr);
-                return fail(-1, m);
-            }
-            bool pos = addr >= 0x70;
-            if (h.vtg_output(addr) && !pos) {
-                char m[64];
-                std::snprintf(m, sizeof m, "vertex output system value at 0x%x", addr);
-                return fail(-1, m);
+                return header_fail(m);
             }
         }
         for (unsigned g = 0; g < 32; g++) {
-            unsigned base = 0x80 + 16 * g;
-            bool in = false, out = false;
+            unsigned base = 0x80 + 16 * g, imask = 0, omask = 0;
             for (unsigned k = 0; k < 4; k++) {
-                in |= h.vtg_input(base + 4 * k);
-                out |= h.vtg_output(base + 4 * k);
+                imask |= unsigned(h.vtg_input(base + 4 * k)) << k;
+                omask |= unsigned(h.vtg_output(base + 4 * k)) << k;
             }
-            if (in) {
-                uint32_t v = global_var(spv::Input, vec4f(), "in" + std::to_string(g));
+            if (imask) {
+                uint32_t v = global(spv::Input, tV4F(), "in" + std::to_string(g));
                 b.decorate(v, spv::Location, {g});
-                inputs[g] = v;
+                in_generic[g] = v;
+                res.inputs.push_back({g, imask, 0});
             }
-            if (out) {
-                uint32_t v = global_var(spv::Output, vec4f(), "out" + std::to_string(g));
+            if (omask) {
+                uint32_t v = global(spv::Output, tV4F(), "out" + std::to_string(g));
                 b.decorate(v, spv::Location, {g});
-                outputs[g] = v;
+                out_generic[g] = v;
+                res.outputs.push_back({g, omask, 0});
             }
         }
-        for (unsigned addr = 0x280; addr < 4 * 240; addr += 4)
-            if (h.vtg_input(addr) || h.vtg_output(addr)) return fail(-1, "vertex attributes beyond the generic vectors");
-        uint32_t pos = global_var(spv::Output, vec4f(), "position");
-        b.decorate(pos, spv::BuiltIn, {spv::Position});
-        outputs[1000] = pos;
+        for (unsigned addr = 0x280; addr < 4 * 240; addr += 4) {
+            if (addr == 0x2f8 || addr == 0x2fc) continue;
+            if (h.vtg_input(addr)) {
+                std::snprintf(m, sizeof m, "vertex input at 0x%x", addr);
+                return header_fail(m);
+            }
+            if (h.vtg_output(addr)) {
+                std::snprintf(m, sizeof m, "vertex output at 0x%x", addr);
+                return header_fail(m);
+            }
+        }
+        if (h.vtg_input(0x2fc)) {
+            v_vid = builtin(spv::Input, tI(), spv::VertexIndex, "vertex_index");
+            res.builtin_inputs |= NVSH_BUILTIN_VERTEX_ID;
+        }
+        if (h.vtg_input(0x2f8)) {
+            v_iid = builtin(spv::Input, tI(), spv::InstanceIndex, "instance_index");
+            res.builtin_inputs |= NVSH_BUILTIN_INSTANCE_ID;
+        }
+        v_pos = builtin(spv::Output, tV4F(), spv::Position, "position");
+        res.builtin_outputs |= NVSH_BUILTIN_POSITION;
+        if (h.vtg_output(0x6c)) {
+            v_psize = builtin(spv::Output, tF(), spv::PointSize, "point_size");
+            res.builtin_outputs |= NVSH_BUILTIN_POINT_SIZE;
+        }
+        for (unsigned addr = 0; addr < 0x70; addr += 4) {
+            if (!h.vtg_output(addr) || addr == 0x6c) continue;
+            if (addr == 0x5c && !opt.strict) continue; // dropped at the store (NOTE_DROPPED_OUTPUT)
+            std::snprintf(m, sizeof m, "vertex output system value at 0x%x", addr);
+            return header_fail(m);
+        }
         return true;
     }
     // Fragment.
-    for (unsigned addr = 0; addr < 0x80; addr += 4) {
-        if (h.ps_input_mode(addr) && addr != 0x7c) {
-            char m[64];
+    v_fragcoord = builtin(spv::Input, tV4F(), spv::FragCoord, "fragcoord");
+    res.builtin_inputs |= NVSH_BUILTIN_FRAG_COORD;
+    for (unsigned addr = 0; addr < 0x70; addr += 4) {
+        if (h.ps_input_mode(addr)) {
             std::snprintf(m, sizeof m, "fragment input system value at 0x%x", addr);
-            return fail(-1, m);
+            return header_fail(m);
         }
     }
-    uint32_t fc = global_var(spv::Input, vec4f(), "fragcoord");
-    b.decorate(fc, spv::BuiltIn, {spv::FragCoord});
-    inputs[1000] = fc;
     for (unsigned g = 0; g < 32; g++) {
-        unsigned modes = 0;
+        unsigned modes = 0, mask = 0;
         for (unsigned k = 0; k < 4; k++) {
-            unsigned m = h.ps_input_mode(0x80 + 16 * g + 4 * k);
-            if (m) modes |= 1u << m;
+            unsigned md = h.ps_input_mode(0x80 + 16 * g + 4 * k);
+            if (md) {
+                modes |= 1u << md;
+                mask |= 1u << k;
+            }
         }
         if (!modes) continue;
-        if (modes != (1u << 2) && (opt.strict || (modes & (modes - 1))))
-            return fail(-1, "fragment input " + std::to_string(g) +
-                                " with non-perspective or mixed interpolation (unverified)");
-        uint32_t v = global_var(spv::Input, vec4f(), "in" + std::to_string(g));
+        if (modes & (modes - 1)) return header_fail("fragment input " + std::to_string(g) + " with mixed interpolation");
+        if (modes != (1u << 2) && opt.strict)
+            return header_fail("fragment input " + std::to_string(g) + " flat or screen-linear (unverified)");
+        uint32_t v = global(spv::Input, tV4F(), "in" + std::to_string(g));
         b.decorate(v, spv::Location, {g});
-        if (modes == (1u << 1)) b.decorate(v, spv::Flat);
-        if (modes == (1u << 3)) b.decorate(v, spv::NoPerspective);
-        inputs[g] = v;
+        unsigned interp = NVSH_INTERP_PERSPECTIVE;
+        if (modes == (1u << 1)) { b.decorate(v, spv::Flat); interp = NVSH_INTERP_FLAT; }
+        if (modes == (1u << 3)) { b.decorate(v, spv::NoPerspective); interp = NVSH_INTERP_LINEAR; }
+        in_generic[g] = v;
+        res.inputs.push_back({g, mask, interp});
     }
+    // Colour, fixed-function texture coordinates (bytes 0x38..0x47): not used by the game.
     for (unsigned i = 0x38; i < 0x48; i++)
-        if (h.raw[i]) return fail(-1, "fragment inputs beyond the generic vectors (colour, texture coordinates)");
-    for (unsigned i = 0x4c; i < 0x80; i++)
-        if (h.raw[i]) return fail(-1, "fragment sample mask / depth output or unknown header bytes");
+        if (h.raw[i]) return header_fail("fragment colour / fixed-function texture inputs");
+    unsigned slots = 0;
     for (unsigned t = 0; t < 8; t++) {
-        unsigned m = h.ps_target_mask(t);
-        if (!m) continue;
-        if (opt.strict && !(t == 0 && m == 0xf)) return fail(-1, "render target other than RT0.rgba (register order unverified)");
-        uint32_t v = global_var(spv::Output, vec4f(), "target" + std::to_string(t));
+        unsigned mk = h.ps_target_mask(t);
+        if (!mk) continue;
+        uint32_t v = global(spv::Output, tV4F(), "target" + std::to_string(t));
         b.decorate(v, spv::Location, {t});
-        outputs[t] = v;
+        out_target[t] = v;
+        res.outputs.push_back({t, mk, 0});
+        slots++;
+    }
+    if (slots > 1 || (slots == 1 && !(out_target.count(0) && h.ps_target_mask(0) == 0xf))) {
+        if (opt.strict) return header_fail("render targets other than RT0.rgba (register slots verified only from corpus patterns)");
+    }
+    unsigned omisc = h.raw[0x4c];
+    if (omisc & ~2u) return header_fail("fragment sample-mask output or unknown header byte 0x4c");
+    for (unsigned i = 0x4d; i < 0x80; i++)
+        if (h.raw[i]) return header_fail("unknown fragment header bytes");
+    if (omisc & 2) {
+        if (opt.strict) return header_fail("depth output (register unverified)");
+        v_depth = builtin(spv::Output, tF(), spv::FragDepth, "frag_depth");
+        depth_reg = 4 * slots + 1;
+        res.builtin_outputs |= NVSH_BUILTIN_FRAG_DEPTH;
+        note(NVSH_NOTE_DEPTH_OUTPUT);
     }
     return true;
 }
 
-bool Translator::emit_fs_outputs(int idx) {
-    unsigned r = 0;
-    for (auto &[t, var] : outputs) {
-        unsigned m = prog.sph.ps_target_mask(t);
-        for (unsigned k = 0; k < 4; k++) {
-            if (!(m >> k & 1)) continue;
-            if (r >= RZ) return fail(idx, "too many output registers");
-            b.op_void(spv::OpStore, {attr_ptr(var, k, spv::Output), load_f(r++)});
-        }
+void Tr::emit_fs_outputs() {
+    unsigned slot = 0;
+    for (auto &[t, var] : out_target) {
+        unsigned mk = prog.sph.ps_target_mask(t);
+        for (unsigned k = 0; k < 4; k++)
+            if (mk >> k & 1) b.op_void(spv::OpStore, {attr_ptr(var, k, spv::Output), Rf(4 * slot + k)});
+        slot++;
     }
-    return true;
+    if (v_depth) b.op_void(spv::OpStore, {v_depth, Rf(depth_reg)});
 }
 
-bool Translator::emit_insn(int idx, const Insn &in, bool &ended) {
-    char m[128];
-    switch (in.op()) {
-    case 0x118: return true;
-    case 0x002: {
-        FpOperands f;
-        fp_operands(in, f);
-        store_u(in.rd(), operand_u(f.b));
-        return true;
-    }
-    case 0x020:
-    case 0x021:
-    case 0x023: {
-        FpOperands f;
-        fp_operands(in, f);
-        uint32_t a = operand_f(f.a), bb = operand_f(f.b), r;
-        if (in.op() == 0x020) r = b.op(spv::OpFMul, f32(), {a, bb});
-        else if (in.op() == 0x021) r = b.op(spv::OpFAdd, f32(), {a, bb});
-        else r = b.op(spv::OpExtInst, f32(), {glsl, spv::Fma, a, bb, operand_f(f.c)});
-        if (in.bit(77)) r = b.op(spv::OpExtInst, f32(), {glsl, spv::FClamp, r, b.c_float(0), b.c_float(1)});
-        store_f(in.rd(), r);
-        return true;
-    }
-    case 0x108: { // MUFU.RCP
-        Operand o{Operand::Reg, in.rb(), 0, 0, 0, in.bit(63), in.bit(62)};
-        store_f(in.rd(), b.op(spv::OpFDiv, f32(), {b.c_float(1.0f), operand_f(o)}));
-        return true;
-    }
-    case 0x121:
-    case 0x122: {
-        unsigned n = unsigned(in.bits(74, 2)) + 1, base = unsigned(in.bits(40, 10));
-        for (unsigned k = 0; k < n; k++) {
-            unsigned addr = base + 4 * k;
-            uint32_t var;
-            unsigned comp = addr % 16 / 4;
-            bool load = in.op() == 0x121;
-            if (load) {
-                auto it = addr >= 0x80 ? inputs.find((addr - 0x80) / 16) : inputs.end();
-                if (it == inputs.end() || !prog.sph.vtg_input(addr)) {
-                    std::snprintf(m, sizeof m, "ALD from attribute 0x%x not in the header", addr);
-                    return fail(idx, m);
-                }
-                var = it->second;
-                unsigned r = in.rd() + k;
-                if (r >= RZ) return fail(idx, "ALD past R254");
-                store_f(r, b.op(spv::OpLoad, f32(), {attr_ptr(var, comp, spv::Input)}));
-            } else {
-                auto it = addr >= 0x80 ? outputs.find((addr - 0x80) / 16)
-                        : addr >= 0x70 ? outputs.find(1000) : outputs.end();
-                if (it == outputs.end() || !prog.sph.vtg_output(addr)) {
-                    std::snprintf(m, sizeof m, "AST to attribute 0x%x not in the header", addr);
-                    return fail(idx, m);
-                }
-                var = it->second;
-                unsigned r = in.rb() + k;
-                if (in.rb() == RZ) r = RZ;
-                b.op_void(spv::OpStore, {attr_ptr(var, comp, spv::Output), load_f(r)});
-            }
-        }
-        return true;
-    }
-    case 0x126: {
-        unsigned addr = unsigned(in.bits(64, 8)) * 4;
-        uint32_t fcw = b.op(spv::OpLoad, f32(), {attr_ptr(inputs[1000], 3, spv::Input)});
-        if (addr == 0x7c) {
-            store_f(in.rd(), fcw);
-            return true;
-        }
-        auto it = addr >= 0x80 ? inputs.find((addr - 0x80) / 16) : inputs.end();
-        unsigned mode = prog.sph.ps_input_mode(addr);
-        if (it == inputs.end() || !mode) {
-            std::snprintf(m, sizeof m, "IPA from attribute 0x%x not in the header", addr);
-            return fail(idx, m);
-        }
-        uint32_t v = b.op(spv::OpLoad, f32(), {attr_ptr(it->second, addr % 16 / 4, spv::Input)});
-        // Plain IPA of a perspective attribute yields attribute * (1/w), i.e. value * FragCoord.w
-        // (verified with the reference pair: the shader multiplies by RCP(IPA a[0x7c])).
-        if (mode == 2) v = b.op(spv::OpFMul, f32(), {v, fcw});
-        store_f(in.rd(), v);
-        return true;
-    }
-    case 0x14d:
-        if (stage == Stage::Fragment && !emit_fs_outputs(idx)) return false;
+void Tr::ret_or_kill(bool kill) {
+    if (kill) {
+        b.op_void(spv::OpKill, {});
+    } else {
+        if (stage == Stage::Fragment) emit_fs_outputs();
         b.op_void(spv::OpReturn, {});
-        ended = true;
-        return true;
     }
-    return fail(idx, "internal: unhandled " + mnemonic(in));
+    term = true;
 }
 
-TranslateResult Translator::run() {
-    stage = prog.sph.stage();
-    if (stage != Stage::Vertex && stage != Stage::Fragment) {
-        fail(-1, std::string(stage_name(stage)) + " shaders not supported yet");
-        return res;
+// ---------------------------------------------------------------------------------------------
+// Handlers. Each reads its fields through F() and emits SPIR-V for one instruction.
+
+void Tr::h_mov(bool uni) {
+    unsigned form = in->form();
+    if (uni) {
+        if (form != 4) { unsup("UMOV form"); return; }
+        guess("UMOV");
+        setUR(unsigned(F(16, 6)), slot32(true));
+        return;
     }
-    // Check every instruction up front.
-    size_t n = prog.code.size();
-    for (size_t i = 0; i < n; i++) {
-        const Insn &in = prog.code[i];
-        if (i + 1 == n && is_branch_to_self(in)) break;
-        std::string why;
-        Status s = check(in, stage, why);
-        if (s == Status::Unsupported || (s == Status::Unverified && opt.strict)) {
-            fail(int(i), mnemonic(in) + ": " + why + (s == Status::Unverified ? " [unverified]" : ""));
-            return res;
+    if (form == 2 || form == 3 || form == 7) { unsup("MOV form"); return; }
+    if (form != 5) guess("MOV form other than constant buffer");
+    unsigned rd = unsigned(F(16, 8));
+    uint32_t v = slot32();
+    if (F(72, 4) != 0xf) unsup("MOV lane mask other than 0xf");
+    setR(rd, v);
+}
+
+void Tr::h_fp3() {
+    unsigned o = in->op(), form = in->form();
+    const char *n = o == 0x020 ? "FMUL" : o == 0x021 ? "FADD" : "FFMA";
+    bool ok_form = o == 0x020 ? (form == 1 || form == 4 || form == 5 || form == 6)
+                 : o == 0x021 ? (form == 1 || form == 2 || form == 3 || form == 7)
+                              : true;
+    if (!ok_form) { unsup(std::string(n) + " form"); return; }
+    bool verified_form = o == 0x020 ? (form == 1 || form == 5) : o == 0x021 ? (form == 2 || form == 3) : form == 5;
+    if (!verified_form) guess(std::string(n) + " form not in a reference pair");
+    unsigned rd = unsigned(F(16, 8));
+    uint32_t a = fA(), r;
+    if (o == 0x020 || o == 0x021) {
+        if (o == 0x020 && Bt(72)) guess("FMUL negate Ra");
+        uint32_t s = fS32();
+        r = op(o == 0x020 ? spv::OpFMul : spv::OpFAdd, tF(), {a, s});
+    } else {
+        uint32_t bb, c;
+        if (c_in_slot32()) { bb = fS64(); c = fS32(); }
+        else { bb = fS32(); c = fS64(); }
+        if (Bt(72)) guess("FFMA negate Ra");
+        r = ext(tF(), spv::Fma, {a, bb, c});
+    }
+    if (Bt(77)) {
+        guess("saturate (bit 77)");
+        r = ext(tF(), spv::FClamp, {r, cf(0), cf(1)});
+    }
+    fp_round_bits(o == 0x020);
+    if (!in->bit(80)) guess("bit 80 clear on an FP op");
+    if (o == 0x020 && F(84, 3) != 4) unsup("FMUL bits 84..86 (scale?) other than 4");
+    setRf(rd, r);
+}
+
+void Tr::h_mufu() {
+    unsigned form = in->form();
+    if (form != 1 && form != 5 && form != 6) { unsup("MUFU form"); return; }
+    if (form != 1) guess("MUFU with a constant / uniform operand");
+    unsigned rd = unsigned(F(16, 8));
+    require(24, 8, 0, "MUFU bits 24..31");
+    uint32_t x = asF(slot32());
+    bool neg = Bt(63), abs = Bt(62);
+    if (neg || abs) guess("MUFU operand negate/abs");
+    x = fmod(x, neg, abs);
+    unsigned fn = unsigned(F(74, 4));
+    if (F(72, 2)) unsup("MUFU bits 72..73");
+    uint32_t r = 0;
+    const float two_pi = 6.28318530717958647692f;
+    switch (fn) {
+    case 0: guess("MUFU.COS"); r = ext(tF(), spv::Cos, {op(spv::OpFMul, tF(), {x, cf(two_pi)})}); break;
+    case 1: guess("MUFU.SIN"); r = ext(tF(), spv::Sin, {op(spv::OpFMul, tF(), {x, cf(two_pi)})}); break;
+    case 2: guess("MUFU.EX2"); r = ext(tF(), spv::Exp2, {x}); break;
+    case 3: guess("MUFU.LG2"); r = ext(tF(), spv::Log2, {x}); break;
+    case 4: r = op(spv::OpFDiv, tF(), {cf(1.0f), x}); break;
+    case 5: guess("MUFU.RSQ"); r = ext(tF(), spv::InverseSqrt, {x}); break;
+    case 8: guess("MUFU.SQRT"); r = ext(tF(), spv::Sqrt, {x}); break;
+    default: unsup("MUFU function " + std::to_string(fn)); return;
+    }
+    setRf(rd, r);
+}
+
+void Tr::h_fsetp(bool set_reg) {
+    unsigned form = in->form();
+    if (form != 1 && form != 4 && form != 5 && form != 6) { unsup("FSETP/FSET form"); return; }
+    guess(set_reg ? "FSET" : "FSETP");
+    unsigned rd = set_reg ? unsigned(F(16, 8)) : 0;
+    uint32_t a = Rf(unsigned(F(24, 8)));
+    a = fmod(a, Bt(72), Bt(73));
+    uint32_t bb = asF(slot32());
+    if (slot32_has_mods()) bb = fmod(bb, Bt(63), Bt(62));
+    unsigned bo = unsigned(F(74, 2)), code = unsigned(F(76, 4));
+    F(80, 1); // flush-to-zero: ignored
+    uint32_t c = fcmp(code, a, bb);
+    uint32_t pp = Pp();
+    uint32_t r = bop(bo, c, pp);
+    if (set_reg) {
+        // Result is 1.0f / 0.0f (assumed .BF; see SHADER_ISA.md).
+        setRf(rd, sel(tF(), r, cf(1.0f), cf(0.0f)));
+        return;
+    }
+    unsigned pd = unsigned(F(81, 3)), pq = unsigned(F(84, 3));
+    setP(pd, r);
+    if (pq != PT) setP(pq, bop(bo, bnot(c), pp));
+}
+
+void Tr::h_isetp(bool uni) {
+    unsigned form = in->form();
+    if (uni ? (form != 1 && form != 4) : (form != 1 && form != 4 && form != 5 && form != 6)) { unsup("ISETP form"); return; }
+    guess(uni ? "UISETP" : "ISETP");
+    uint32_t a = uni ? UR(unsigned(F(24, 6))) : R(unsigned(F(24, 8)));
+    uint32_t bb = slot32(uni);
+    if (Bt(72)) { unsup("ISETP.EX (64-bit compare)"); return; }
+    bool sgn = Bt(73);
+    unsigned bo = unsigned(F(74, 2)), code = unsigned(F(76, 3));
+    if (F(68, 4) != 7) { unsup("ISETP second predicate input (bits 68..71) other than PT"); return; }
+    uint32_t c = icmp(code, sgn, a, bb);
+    uint32_t pp = Pp(uni);
+    uint32_t r = bop(bo, c, pp);
+    unsigned pd = unsigned(F(81, 3)), pq = unsigned(F(84, 3));
+    setP(pd, r, uni);
+    if (pq != PT) setP(pq, bop(bo, bnot(c), pp), uni);
+}
+
+void Tr::h_fsel() {
+    unsigned form = in->form();
+    if (form != 1 && form != 4 && form != 5 && form != 6) { unsup("FSEL form"); return; }
+    guess("FSEL");
+    unsigned rd = unsigned(F(16, 8));
+    uint32_t a = fmod(Rf(unsigned(F(24, 8))), Bt(72), Bt(73));
+    uint32_t bb = asF(slot32());
+    if (slot32_has_mods()) bb = fmod(bb, Bt(63), Bt(62));
+    setRf(rd, sel(tF(), Pp(), a, bb));
+}
+
+void Tr::h_sel(bool uni) {
+    unsigned form = in->form();
+    if (uni ? (form != 1 && form != 4) : (form != 1 && form != 4 && form != 5 && form != 6)) { unsup("SEL form"); return; }
+    guess(uni ? "USEL" : "SEL");
+    if (uni) {
+        unsigned rd = unsigned(F(16, 6));
+        uint32_t a = UR(unsigned(F(24, 6)));
+        uint32_t bb = slot32(true);
+        setUR(rd, sel(tU(), Pp(true), a, bb));
+        return;
+    }
+    unsigned rd = unsigned(F(16, 8));
+    uint32_t a = R(unsigned(F(24, 8)));
+    uint32_t bb = slot32();
+    setR(rd, sel(tU(), Pp(), a, bb));
+}
+
+void Tr::h_fmnmx() {
+    unsigned form = in->form();
+    if (form != 1 && form != 4 && form != 5 && form != 6) { unsup("FMNMX form"); return; }
+    guess("FMNMX");
+    unsigned rd = unsigned(F(16, 8));
+    uint32_t a = fmod(Rf(unsigned(F(24, 8))), Bt(72), Bt(73));
+    uint32_t bb = asF(slot32());
+    if (slot32_has_mods()) bb = fmod(bb, Bt(63), Bt(62));
+    F(80, 1);
+    uint32_t mn = ext(tF(), spv::NMin, {a, bb}), mx = ext(tF(), spv::NMax, {a, bb});
+    setRf(rd, sel(tF(), Pp(), mn, mx));
+}
+
+void Tr::h_imnmx() {
+    unsigned form = in->form();
+    if (form != 1 && form != 4 && form != 5 && form != 6) { unsup("IMNMX form"); return; }
+    guess("IMNMX");
+    unsigned rd = unsigned(F(16, 8));
+    uint32_t a = R(unsigned(F(24, 8)));
+    uint32_t bb = slot32();
+    bool sgn = Bt(73);
+    uint32_t mn = ext(tU(), sgn ? spv::SMin : spv::UMin, {a, bb});
+    uint32_t mx = ext(tU(), sgn ? spv::SMax : spv::UMax, {a, bb});
+    setR(rd, sel(tU(), Pp(), mn, mx));
+}
+
+void Tr::h_lop3(bool uni) {
+    unsigned form = in->form();
+    if (uni ? (form != 1 && form != 4) : (form != 1 && form != 4 && form != 5 && form != 6)) { unsup("LOP3 form"); return; }
+    guess(uni ? "ULOP3" : "LOP3");
+    unsigned rd = uni ? unsigned(F(16, 6)) : unsigned(F(16, 8));
+    uint32_t a = uni ? UR(unsigned(F(24, 6))) : R(unsigned(F(24, 8)));
+    uint32_t bb = slot32(uni);
+    uint32_t c = uni ? UR(unsigned(F(64, 6))) : R(unsigned(F(64, 8)));
+    uint32_t lut = uint32_t(F(72, 8));
+    if (Bt(80)) { unsup("LOP3 bit 80"); return; }
+    unsigned pd = unsigned(F(81, 3));
+    require(87, 4, 0xf, "LOP3 predicate operand");
+    uint32_t r = lut3(lut, a, bb, c);
+    if (uni) setUR(rd, r); else setR(rd, r);
+    if (pd != PT) setP(pd, op(spv::OpINotEqual, tB(), {r, cu(0)}), uni);
+}
+
+void Tr::h_iadd3(bool uni) {
+    unsigned form = in->form();
+    if (uni ? (form != 1 && form != 4) : (form != 1 && form != 4 && form != 5 && form != 6)) { unsup("IADD3 form"); return; }
+    guess(uni ? "UIADD3" : "IADD3");
+    unsigned rd = uni ? unsigned(F(16, 6)) : unsigned(F(16, 8));
+    uint32_t a = uni ? UR(unsigned(F(24, 6))) : R(unsigned(F(24, 8)));
+    uint32_t bb = slot32(uni);
+    uint32_t c = uni ? UR(unsigned(F(64, 6))) : R(unsigned(F(64, 8)));
+    if (Bt(72)) a = op(spv::OpSNegate, tU(), {a});
+    if (form != 4 && form != 2 && Bt(63)) bb = op(spv::OpSNegate, tU(), {bb});
+    if (Bt(75)) c = op(spv::OpSNegate, tU(), {c});
+    if (Bt(74)) { unsup("IADD3.X (carry in)"); return; }
+    require(77, 4, 0xf, "IADD3 second carry-in");
+    require(81, 3, 7, "IADD3 carry-out predicate");
+    require(84, 3, 7, "IADD3 second carry-out predicate");
+    require(87, 4, 0xf, "IADD3 carry-in");
+    uint32_t r = op(spv::OpIAdd, tU(), {op(spv::OpIAdd, tU(), {a, bb}), c});
+    if (uni) setUR(rd, r); else setR(rd, r);
+}
+
+void Tr::h_imad(bool uni) {
+    unsigned form = in->form();
+    if (uni && form != 1 && form != 4) { unsup("UIMAD form"); return; }
+    guess(uni ? "UIMAD" : "IMAD");
+    unsigned rd = uni ? unsigned(F(16, 6)) : unsigned(F(16, 8));
+    uint32_t a = uni ? UR(unsigned(F(24, 6))) : R(unsigned(F(24, 8)));
+    uint32_t s = slot32(uni);
+    uint32_t r64 = uni ? UR(unsigned(F(64, 6))) : R(unsigned(F(64, 8)));
+    uint32_t bb = c_in_slot32() ? r64 : s, c = c_in_slot32() ? s : r64;
+    F(73, 1); // signedness: no effect on the low 32 bits
+    if (Bt(74)) { unsup("IMAD.X"); return; }
+    if (Bt(75)) c = op(spv::OpSNegate, tU(), {c});
+    if (form != 2 && form != 4 && Bt(63)) bb = op(spv::OpSNegate, tU(), {bb});
+    require(81, 3, 7, "IMAD carry-out");
+    require(87, 4, 0xf, "IMAD carry-in");
+    uint32_t r = op(spv::OpIAdd, tU(), {op(spv::OpIMul, tU(), {a, bb}), c});
+    if (uni) setUR(rd, r); else setR(rd, r);
+}
+
+void Tr::h_lea() {
+    unsigned form = in->form();
+    if (form != 1 && form != 4 && form != 5 && form != 6) { unsup("LEA form"); return; }
+    guess("LEA");
+    unsigned rd = unsigned(F(16, 8));
+    uint32_t a = R(unsigned(F(24, 8)));
+    uint32_t bb = slot32();
+    if (form == 1 && Bt(63)) bb = op(spv::OpSNegate, tU(), {bb});
+    if (Bt(72)) a = op(spv::OpSNegate, tU(), {a});
+    if (F(73, 2)) { unsup("LEA bits 73..74 (.X?)"); return; }
+    unsigned sh = unsigned(F(75, 5));
+    bool hi = Bt(80);
+    require(81, 3, 7, "LEA carry-out");
+    require(87, 4, 0xf, "LEA carry-in");
+    uint32_t r;
+    if (!hi) {
+        if (F(64, 8) != RZ) { unsup("LEA with a high register but no .HI"); return; }
+        r = op(spv::OpShiftLeftLogical, tU(), {a, cu(sh)});
+    } else {
+        uint32_t c = R(unsigned(F(64, 8)));
+        uint32_t t64 = b.t_uint64();
+        uint32_t v = op(spv::OpBitwiseOr, t64, {op(spv::OpShiftLeftLogical, t64, {op(spv::OpUConvert, t64, {c}), b.constant64(32)}),
+                                                op(spv::OpUConvert, t64, {a})});
+        v = op(spv::OpShiftRightLogical, t64, {v, b.constant64(32 - sh)});
+        r = op(spv::OpUConvert, tU(), {v});
+    }
+    setR(rd, op(spv::OpIAdd, tU(), {r, bb}));
+}
+
+void Tr::h_shf(bool uni) {
+    unsigned form = in->form();
+    if (uni ? (form != 1 && form != 4) : (form != 1 && form != 4 && form != 5 && form != 6)) { unsup("SHF form"); return; }
+    guess(uni ? "USHF" : "SHF");
+    unsigned rd = uni ? unsigned(F(16, 6)) : unsigned(F(16, 8));
+    uint32_t lo = uni ? UR(unsigned(F(24, 6))) : R(unsigned(F(24, 8)));
+    uint32_t s = slot32(uni);
+    uint32_t hiv = uni ? UR(unsigned(F(64, 6))) : R(unsigned(F(64, 8)));
+    unsigned type = unsigned(F(73, 2)); // 2 = S32, 3 = U32 (0/1 = 64-bit types)
+    bool wrap = Bt(75), right = Bt(76), hi = Bt(80);
+    if (Bt(72)) { unsup("SHF bit 72"); return; }
+    if (type < 2) { unsup("SHF with a 64-bit type"); return; }
+    uint32_t t64 = b.t_uint64();
+    uint32_t sh = wrap ? op(spv::OpBitwiseAnd, tU(), {s, cu(31)}) : ext(tU(), spv::UMin, {s, cu(32)});
+    uint32_t sh64 = op(spv::OpUConvert, t64, {sh});
+    uint32_t v = op(spv::OpBitwiseOr, t64, {op(spv::OpShiftLeftLogical, t64, {op(spv::OpUConvert, t64, {hiv}), b.constant64(32)}),
+                                            op(spv::OpUConvert, t64, {lo})});
+    uint32_t r;
+    if (!right) {
+        r = op(spv::OpShiftLeftLogical, t64, {v, sh64});
+    } else if (type == 2) {
+        uint32_t ti64 = b.type({64, 1}, spv::OpTypeInt);
+        uint32_t sv = op(spv::OpBitcast, ti64, {v});
+        r = op(spv::OpBitcast, t64, {op(spv::OpShiftRightArithmetic, ti64, {sv, sh64})});
+    } else {
+        r = op(spv::OpShiftRightLogical, t64, {v, sh64});
+    }
+    if (hi) r = op(spv::OpShiftRightLogical, t64, {r, b.constant64(32)});
+    r = op(spv::OpUConvert, tU(), {r});
+    if (uni) setUR(rd, r); else setR(rd, r);
+}
+
+void Tr::h_iabs() {
+    if (in->form() != 1) { unsup("IABS form"); return; }
+    guess("IABS");
+    unsigned rd = unsigned(F(16, 8));
+    uint32_t v = slot32();
+    setR(rd, ext(tU(), spv::SAbs, {v}));
+}
+
+void Tr::h_popc() {
+    if (in->form() != 1) { unsup("POPC form"); return; }
+    guess("POPC");
+    unsigned rd = unsigned(F(16, 8));
+    uint32_t v = slot32();
+    if (Bt(63)) v = op(spv::OpNot, tU(), {v});
+    setR(rd, op(spv::OpBitCount, tU(), {v}));
+}
+
+void Tr::h_flo() {
+    if (in->form() != 1) { unsup("FLO form"); return; }
+    guess("FLO");
+    unsigned rd = unsigned(F(16, 8));
+    uint32_t v = slot32();
+    bool sgn = Bt(73);
+    require(81, 3, 7, "FLO predicate output");
+    setR(rd, ext(tU(), sgn ? spv::FindSMsb : spv::FindUMsb, {v}));
+}
+
+void Tr::h_prmt() {
+    unsigned form = in->form();
+    if (form != 1 && form != 4 && form != 5) { unsup("PRMT form"); return; }
+    guess("PRMT");
+    unsigned rd = unsigned(F(16, 8));
+    uint32_t a = R(unsigned(F(24, 8)));
+    uint32_t s = slot32();
+    uint32_t c = R(unsigned(F(64, 8)));
+    if (F(72, 3)) { unsup("PRMT mode"); return; }
+    uint32_t t64 = b.t_uint64();
+    uint32_t v = op(spv::OpBitwiseOr, t64, {op(spv::OpShiftLeftLogical, t64, {op(spv::OpUConvert, t64, {c}), b.constant64(32)}),
+                                            op(spv::OpUConvert, t64, {a})});
+    uint32_t r = cu(0);
+    for (unsigned k = 0; k < 4; k++) {
+        uint32_t nib = op(spv::OpBitwiseAnd, tU(), {op(spv::OpShiftRightLogical, tU(), {s, cu(4 * k)}), cu(0xf)});
+        uint32_t idxb = op(spv::OpBitwiseAnd, tU(), {nib, cu(7)});
+        uint32_t byte = op(spv::OpUConvert, tU(), {op(spv::OpShiftRightLogical, t64, {v, op(spv::OpUConvert, t64, {op(spv::OpIMul, tU(), {idxb, cu(8)})})})});
+        byte = op(spv::OpBitwiseAnd, tU(), {byte, cu(0xff)});
+        uint32_t sx = op(spv::OpINotEqual, tB(), {op(spv::OpBitwiseAnd, tU(), {nib, cu(8)}), cu(0)});
+        uint32_t neg = op(spv::OpINotEqual, tB(), {op(spv::OpBitwiseAnd, tU(), {byte, cu(0x80)}), cu(0)});
+        byte = sel(tU(), sx, sel(tU(), neg, cu(0xff), cu(0)), byte);
+        r = op(spv::OpBitwiseOr, tU(), {r, op(spv::OpShiftLeftLogical, tU(), {byte, cu(8 * k)})});
+    }
+    setR(rd, r);
+}
+
+void Tr::h_sgxt() {
+    unsigned form = in->form();
+    if (form != 1 && form != 4) { unsup("SGXT form"); return; }
+    guess("SGXT");
+    unsigned rd = unsigned(F(16, 8));
+    uint32_t a = R(unsigned(F(24, 8)));
+    uint32_t w = ext(tU(), spv::UMin, {slot32(), cu(32)});
+    bool u = Bt(73);
+    setR(rd, op(u ? spv::OpBitFieldUExtract : spv::OpBitFieldSExtract, tU(), {a, cu(0), w}));
+}
+
+void Tr::h_i2fp() {
+    unsigned form = in->form();
+    if (form != 1 && form != 5 && form != 6) { unsup("I2FP form"); return; }
+    guess("I2FP");
+    unsigned rd = unsigned(F(16, 8));
+    uint32_t v = slot32();
+    bool sgn = Bt(74);
+    require(76, 1, 1, "I2FP bit 76");
+    if (F(78, 2)) note(NVSH_NOTE_IGNORED_BITS);
+    require(85, 1, 1, "I2FP bit 85");
+    setRf(rd, sgn ? op(spv::OpConvertSToF, tF(), {asI(v)}) : op(spv::OpConvertUToF, tF(), {v}));
+}
+
+void Tr::h_i2f() {
+    if (in->form() != 1) { unsup("I2F form"); return; }
+    guess("I2F");
+    unsigned rd = unsigned(F(16, 8));
+    uint32_t v = slot32();
+    if (in->bits(60, 2)) { unsup("I2F byte select"); return; }
+    require(76, 1, 1, "I2F bit 76");
+    bool sgn = Bt(84);
+    setRf(rd, sgn ? op(spv::OpConvertSToF, tF(), {asI(v)}) : op(spv::OpConvertUToF, tF(), {v}));
+}
+
+void Tr::h_f2i() {
+    unsigned form = in->form();
+    if (form != 1 && form != 5 && form != 6) { unsup("F2I form"); return; }
+    guess("F2I");
+    unsigned rd = unsigned(F(16, 8));
+    uint32_t x = asF(slot32());
+    if (slot32_has_mods()) x = fmod(x, Bt(63), Bt(62));
+    bool sgn = Bt(72);
+    if (F(73, 3) != 0 || F(76, 2) != 3) { unsup("F2I destination type"); return; }
+    unsigned rnd = unsigned(F(78, 2));
+    F(80, 1);
+    require(85, 1, 1, "F2I bit 85");
+    static const uint32_t rfn[] = {spv::RoundEven, spv::Floor, spv::Ceil, spv::Trunc};
+    x = ext(tF(), rfn[rnd], {x});
+    // Saturating conversion, NaN -> 0.
+    uint32_t nan = op(spv::OpIsNan, tB(), {x});
+    uint32_t r;
+    if (sgn) {
+        uint32_t c = ext(tF(), spv::FClamp, {x, cf(-2147483648.0f), cf(2147483520.0f)});
+        uint32_t big = op(spv::OpFOrdGreaterThanEqual, tB(), {x, cf(2147483648.0f)});
+        r = op(spv::OpBitcast, tU(), {op(spv::OpConvertFToS, tI(), {c})});
+        r = sel(tU(), big, cu(0x7fffffff), r);
+    } else {
+        uint32_t c = ext(tF(), spv::FClamp, {x, cf(0.0f), cf(4294967040.0f)});
+        uint32_t big = op(spv::OpFOrdGreaterThanEqual, tB(), {x, cf(4294967296.0f)});
+        r = op(spv::OpConvertFToU, tU(), {c});
+        r = sel(tU(), big, cu(0xffffffffu), r);
+    }
+    setR(rd, sel(tU(), nan, cu(0), r));
+}
+
+void Tr::h_frnd() {
+    unsigned form = in->form();
+    if (form != 1 && form != 5 && form != 6) { unsup("FRND form"); return; }
+    guess("FRND");
+    unsigned rd = unsigned(F(16, 8));
+    uint32_t x = asF(slot32());
+    if (slot32_has_mods()) x = fmod(x, Bt(63), Bt(62));
+    require(76, 1, 1, "FRND bit 76");
+    unsigned rnd = unsigned(F(78, 2));
+    F(80, 1);
+    require(85, 1, 1, "FRND bit 85");
+    static const uint32_t rfn[] = {spv::RoundEven, spv::Floor, spv::Ceil, spv::Trunc};
+    setRf(rd, ext(tF(), rfn[rnd], {x}));
+}
+
+void Tr::h_cs2r() {
+    if (in->form() != 4) { unsup("CS2R form"); return; }
+    guess("CS2R");
+    unsigned rd = unsigned(F(16, 8));
+    if (F(72, 8) != 0xff) { unsup("CS2R from a system register other than SRZ"); return; }
+    bool w64 = Bt(80);
+    setR(rd, cu(0));
+    if (w64) setR(rd + 1, cu(0));
+}
+
+void Tr::h_p2r() {
+    if (in->form() != 4) { unsup("P2R form"); return; }
+    guess("P2R");
+    unsigned rd = unsigned(F(16, 8));
+    uint32_t a = R(unsigned(F(24, 8)));
+    uint32_t mask = uint32_t(F(32, 32));
+    uint32_t packed = cu(0);
+    for (unsigned p = 0; p < 7; p++)
+        if (mask >> p & 1) packed = op(spv::OpBitwiseOr, tU(), {packed, sel(tU(), P(p), cu(1u << p), cu(0))});
+    setR(rd, op(spv::OpBitwiseOr, tU(), {op(spv::OpBitwiseAnd, tU(), {a, cu(~mask)}), packed}));
+}
+
+void Tr::h_r2p() {
+    if (in->form() != 4) { unsup("R2P form"); return; }
+    guess("R2P");
+    uint32_t a = R(unsigned(F(24, 8)));
+    uint32_t mask = uint32_t(F(32, 32));
+    unsigned byte = unsigned(F(76, 2));
+    for (unsigned p = 0; p < 7; p++) {
+        if (!(mask >> p & 1)) continue;
+        uint32_t bit = op(spv::OpBitwiseAnd, tU(), {a, cu(1u << (8 * byte + p))});
+        setP(p, op(spv::OpINotEqual, tB(), {bit, cu(0)}));
+    }
+}
+
+void Tr::h_ldc(bool uni) {
+    if (in->form() != 5) { unsup("LDC form"); return; }
+    guess(uni ? "ULDC" : "LDC");
+    unsigned rd = uni ? unsigned(F(16, 6)) : unsigned(F(16, 8));
+    unsigned ra = uni ? URZ : unsigned(F(24, 8));
+    unsigned bk = unsigned(F(54, 5));
+    unsigned off = unsigned(F(38, 16));
+    unsigned size = unsigned(F(73, 3));
+    if (size != 4 && size != 5) { unsup("LDC size other than 32/64 bits"); return; }
+    if (off & 3) { unsup("unaligned LDC offset"); return; }
+    unsigned n = size == 5 ? 2 : 1;
+    for (unsigned k = 0; k < n; k++) {
+        uint32_t v;
+        if (ra == RZ || uni) {
+            v = cbuf(bk, off + 4 * k);
+        } else {
+            uint32_t byte = op(spv::OpIAdd, tU(), {R(ra), cu(off + 4 * k)});
+            v = cbuf_dyn(bk, byte);
         }
+        if (uni) setUR(rd + k, v); else setR(rd + k, v);
     }
+}
 
-    b.emit(b.caps, spv::OpCapability, {1}); // Shader
-    glsl = b.id();
-    b.emit(b.imports, spv::OpExtInstImport, b.cat({glsl}, spv::Builder::str("GLSL.std.450")));
-    b.emit(b.imports, spv::OpMemoryModel, {0, 1}); // Logical, GLSL450
-    if (!declare_interface()) return res;
+void Tr::h_r2ur() {
+    if (in->form() != 1) { unsup("R2UR form"); return; }
+    guess("R2UR");
+    unsigned rd = unsigned(F(16, 6));
+    uint32_t v = R(unsigned(F(24, 8)));
+    require(81, 3, 7, "R2UR predicate output");
+    setUR(rd, v);
+}
 
-    bool ended = false;
-    for (size_t i = 0; i + 1 < n; i++) {
-        const Insn &in = prog.code[i];
-        if (ended) {
-            if (!is_nop(in)) {
-                fail(int(i), "code after EXIT (control flow not yet)");
-                return res;
+void Tr::h_ald_ast(bool load) {
+    if (in->form() != 1) { unsup("ALD/AST form"); return; }
+    if (stage != Stage::Vertex) { unsup("attribute load/store outside vertex shaders"); return; }
+    unsigned rd = load ? unsigned(F(16, 8)) : 0;
+    if (F(24, 8) != RZ) { unsup("indexed attribute access"); return; }
+    unsigned src = 0;
+    if (load) { if (F(32, 8) != RZ) { unsup("ALD vertex register"); return; } }
+    else src = unsigned(F(32, 8));
+    unsigned base = unsigned(F(40, 10));
+    if (base & 3) { unsup("unaligned attribute address"); return; }
+    if (!load && F(64, 8) != RZ) { unsup("AST vertex register"); return; }
+    unsigned n = unsigned(F(74, 2)) + 1;
+    char m[96];
+    for (unsigned k = 0; k < n; k++) {
+        unsigned addr = base + 4 * k, comp = addr % 16 / 4;
+        if (load) {
+            unsigned r = rd + k;
+            if (r >= RZ) { unsup("ALD past R254"); return; }
+            if (addr == 0x2fc || addr == 0x2f8) {
+                uint32_t var = addr == 0x2fc ? v_vid : v_iid;
+                if (!var) { unsup("ALD of vertex/instance index not in the header"); return; }
+                guess("vertex/instance index (0x2fc/0x2f8)");
+                setR(r, op(spv::OpBitcast, tU(), {op(spv::OpLoad, tI(), {var})}));
+                continue;
             }
-            continue;
+            auto it = addr >= 0x80 && addr < 0x280 ? in_generic.find((addr - 0x80) / 16) : in_generic.end();
+            if (it == in_generic.end() || !prog.sph.vtg_input(addr)) {
+                std::snprintf(m, sizeof m, "ALD from attribute 0x%x not in the header", addr);
+                unsup(m);
+                return;
+            }
+            setRf(r, op(spv::OpLoad, tF(), {attr_ptr(it->second, comp, spv::Input)}));
+        } else {
+            unsigned r = src == RZ ? RZ : src + k;
+            if (addr == 0x5c && !opt.strict) {
+                guess("store to 0x5c dropped");
+                note(NVSH_NOTE_DROPPED_OUTPUT);
+                continue;
+            }
+            if (addr == 0x6c && v_psize) {
+                guess("point size (0x6c)");
+                b.op_void(spv::OpStore, {v_psize, Rf(r)});
+                continue;
+            }
+            uint32_t var = 0;
+            if (addr >= 0x70 && addr < 0x80) var = v_pos;
+            else if (addr >= 0x80 && addr < 0x280) {
+                auto it = out_generic.find((addr - 0x80) / 16);
+                if (it != out_generic.end()) var = it->second;
+            }
+            if (!var || !prog.sph.vtg_output(addr)) {
+                std::snprintf(m, sizeof m, "AST to attribute 0x%x not in the header", addr);
+                unsup(m);
+                return;
+            }
+            b.op_void(spv::OpStore, {attr_ptr(var, comp, spv::Output), Rf(r)});
         }
-        if (!emit_insn(int(i), in, ended)) return res;
     }
-    if (!ended) {
-        fail(int(n - 1), "program does not end with EXIT");
+}
+
+void Tr::h_ipa() {
+    if (in->form() != 1) { unsup("IPA form"); return; }
+    if (stage != Stage::Fragment) { unsup("IPA outside fragment shaders"); return; }
+    unsigned rd = unsigned(F(16, 8));
+    if (F(24, 8) != 0) { unsup("indexed IPA"); return; }
+    unsigned mul = unsigned(F(32, 8));
+    unsigned addr = unsigned(F(64, 8)) * 4;
+    if (Bt(76)) { guess("IPA bit 76"); note(NVSH_NOTE_IGNORED_BITS); }
+    if (Bt(78)) { guess("IPA bit 78 (centroid/sample?)"); note(NVSH_NOTE_IGNORED_BITS); }
+    require(81, 3, 7, "IPA bits 81..83");
+    uint32_t fcw = op(spv::OpLoad, tF(), {attr_ptr(v_fragcoord, 3, spv::Input)});
+    uint32_t v;
+    if (addr >= 0x70 && addr < 0x80) {
+        if (addr != 0x7c) guess("fragment position x/y/z (0x70..0x78)");
+        v = addr == 0x7c ? fcw : op(spv::OpLoad, tF(), {attr_ptr(v_fragcoord, (addr - 0x70) / 4, spv::Input)});
+    } else if (addr == 0x3fc) {
+        guess("front facing (0x3fc)");
+        if (!v_front) {
+            v_front = builtin(spv::Input, tB(), spv::FrontFacing, "front_facing");
+            res.builtin_inputs |= NVSH_BUILTIN_FRONT_FACING;
+        }
+        setR(rd, sel(tU(), op(spv::OpLoad, tB(), {v_front}), cu(0xffffffffu), cu(0)));
+        return;
+    } else if (addr == 0x2e0 || addr == 0x2e4) {
+        guess("point coordinate (0x2e0/0x2e4)");
+        if (!v_pointcoord) {
+            v_pointcoord = builtin(spv::Input, b.t_vec(tF(), 2), spv::PointCoord, "point_coord");
+            res.builtin_inputs |= NVSH_BUILTIN_POINT_COORD;
+        }
+        v = op(spv::OpLoad, tF(), {attr_ptr(v_pointcoord, (addr - 0x2e0) / 4, spv::Input)});
+    } else {
+        auto it = addr >= 0x80 && addr < 0x280 ? in_generic.find((addr - 0x80) / 16) : in_generic.end();
+        unsigned mode = prog.sph.ps_input_mode(addr);
+        if (it == in_generic.end() || !mode) {
+            char m[80];
+            std::snprintf(m, sizeof m, "IPA from attribute 0x%x not in the header", addr);
+            unsup(m);
+            return;
+        }
+        v = op(spv::OpLoad, tF(), {attr_ptr(it->second, addr % 16 / 4, spv::Input)});
+        // Plain IPA of a perspective attribute yields attribute * (1/w) (verified, R1).
+        if (mode == 2) v = op(spv::OpFMul, tF(), {v, fcw});
+    }
+    if (mul != RZ) {
+        guess("IPA with a multiplier register");
+        v = op(spv::OpFMul, tF(), {v, Rf(mul)});
+    }
+    setRf(rd, v);
+}
+
+
+// Texture sources: one combined image sampler per (handle location, dimension, flags).
+uint32_t Tr::texture_var(unsigned bank, unsigned offset, unsigned dim, unsigned flags, uint32_t &si_type) {
+    for (auto &t : textures)
+        if (t.bank == bank && t.offset == offset && t.dim == dim && t.flags == flags) {
+            si_type = t.type;
+            return t.var;
+        }
+    static const uint32_t spv_dim[] = {0, 0, 1, 2, 3}; // NVSH_TEX_1D.. -> SPIR-V Dim 1D, 2D, 3D, Cube
+    bool arr = flags & NVSH_TEXF_ARRAY, shadow = flags & NVSH_TEXF_SHADOW;
+    if (dim == NVSH_TEX_1D) b.capability(43);                 // Sampled1D
+    if (dim == NVSH_TEX_CUBE && arr) b.capability(45);        // SampledCubeArray
+    uint32_t img = b.type({tF(), spv_dim[dim], shadow ? 1u : 0u, arr ? 1u : 0u, 0, 1, 0}, spv::OpTypeImage);
+    si_type = b.type({img}, spv::OpTypeSampledImage);
+    unsigned binding = opt.texture_binding_base + unsigned(textures.size());
+    uint32_t v = global(spv::UniformConstant, si_type, "tex" + std::to_string(textures.size()));
+    b.decorate(v, spv::DescriptorSet, {0});
+    b.decorate(v, spv::Binding, {binding});
+    textures.push_back({bank, offset, dim, flags, v, si_type});
+    TextureUse u;
+    u.binding = binding;
+    u.handle_bank = bank;
+    u.handle_offset = offset;
+    u.dim = dim;
+    u.flags = flags;
+    res.textures.push_back(u);
+    return v;
+}
+
+// TEX: Rd/Rc destination pairs, Ra/Rb coordinate pairs, bindless handle from a constant bank
+// (SHADER_ISA.md, "Texture sampling").
+void Tr::h_tex() {
+    if (in->form() != 5) { unsup("TEX form"); return; }
+    guess("TEX field layout");
+    unsigned rd = unsigned(F(16, 8)), ra = unsigned(F(24, 8)), rb = unsigned(F(32, 8));
+    unsigned hbank = unsigned(F(54, 5)), hoff = unsigned(F(40, 14)) * 4;
+    bool std_pack = Bt(60);
+    unsigned dimf = unsigned(F(61, 2));
+    bool arr = Bt(63);
+    unsigned rc = unsigned(F(64, 8));
+    unsigned mask = unsigned(F(72, 4));
+    if (F(76, 2)) { unsup("TEX bits 76..77 (offsets?)"); return; }
+    bool dc = Bt(78);
+    if (Bt(79)) { unsup("TEX bit 79"); return; }
+    require(81, 3, 7, "TEX predicate output");
+    require(84, 1, 1, "TEX bit 84");
+    unsigned lod = unsigned(F(87, 3));
+    F(90, 1); // derivative / dependency hint: no effect on the result (unverified)
+    if (!std_pack) { unsup("TEX with five coordinate components (bit 60 clear)"); return; }
+    if (lod > 3) { unsup("TEX LOD mode " + std::to_string(lod)); return; }
+    if ((lod == 0 || lod == 2) && stage != Stage::Fragment) { unsup("implicit-LOD TEX outside fragment shaders"); return; }
+    static const unsigned dims[] = {NVSH_TEX_1D, NVSH_TEX_2D, NVSH_TEX_3D, NVSH_TEX_CUBE};
+    unsigned dim = dims[dimf];
+    unsigned ncoord = dim == NVSH_TEX_1D ? 1 : dim == NVSH_TEX_2D ? 2 : 3;
+    // Component list packed into Ra, Ra+1, Rb, Rb+1.
+    unsigned regs[4] = {ra, ra == RZ ? RZ : ra + 1, rb, rb == RZ ? RZ : rb + 1};
+    unsigned slot = 0, total = (arr ? 1 : 0) + ncoord + (lod >= 2 ? 1 : 0) + (dc ? 1 : 0);
+    if (total > 4) { unsup("TEX needs more than four coordinate registers"); return; }
+    auto next = [&]() { return regs[slot++]; };
+    uint32_t layer = 0;
+    if (arr) layer = op(spv::OpConvertSToF, tF(), {asI(R(next()))});
+    std::vector<uint32_t> cs;
+    for (unsigned k = 0; k < ncoord; k++) cs.push_back(Rf(next()));
+    if (arr) cs.push_back(layer);
+    uint32_t lodv = lod >= 2 ? Rf(next()) : 0;
+    uint32_t dref = dc ? Rf(next()) : 0;
+    uint32_t coord = cs.size() == 1 ? cs[0] : op(spv::OpCompositeConstruct, b.t_vec(tF(), unsigned(cs.size())), cs);
+    unsigned flags = (arr ? NVSH_TEXF_ARRAY : 0) | (dc ? NVSH_TEXF_SHADOW : 0);
+    uint32_t si_type = 0;
+    uint32_t var = texture_var(hbank, hoff, dim, flags, si_type);
+    uint32_t si = op(spv::OpLoad, si_type, {var});
+    uint32_t result;
+    uint32_t rtype = dc ? tF() : tV4F();
+    if (dc) {
+        if (lod == 0) result = op(spv::OpImageSampleDrefImplicitLod, rtype, {si, coord, dref});
+        else if (lod == 2) result = op(spv::OpImageSampleDrefImplicitLod, rtype, {si, coord, dref, 1, lodv});
+        else result = op(spv::OpImageSampleDrefExplicitLod, rtype, {si, coord, dref, 2, lod == 1 ? cf(0) : lodv});
+    } else {
+        if (lod == 0) result = op(spv::OpImageSampleImplicitLod, rtype, {si, coord});
+        else if (lod == 2) result = op(spv::OpImageSampleImplicitLod, rtype, {si, coord, 1, lodv});
+        else result = op(spv::OpImageSampleExplicitLod, rtype, {si, coord, 2, lod == 1 ? cf(0) : lodv});
+    }
+    // Enabled components go to Rd, Rd+1, Rc, Rc+1 in order.
+    unsigned dst[4] = {rd, rd == RZ ? RZ : rd + 1, rc, rc == RZ ? RZ : rc + 1};
+    unsigned out = 0;
+    for (unsigned k = 0; k < 4; k++) {
+        if (!(mask >> k & 1)) continue;
+        uint32_t v = dc ? (k == 0 ? result : cf(0)) : op(spv::OpCompositeExtract, tF(), {result, k});
+        setRf(dst[out++], v);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Dispatch and control flow.
+
+void Tr::handle() {
+    unsigned o = in->op();
+    switch (o) {
+    case 0x002: h_mov(false); break;
+    case 0x082: h_mov(true); break;
+    case 0x020: case 0x021: case 0x023: h_fp3(); break;
+    case 0x108: h_mufu(); break;
+    case 0x00b: h_fsetp(false); break;
+    case 0x00a: h_fsetp(true); break;
+    case 0x00c: h_isetp(false); break;
+    case 0x08c: h_isetp(true); break;
+    case 0x008: h_fsel(); break;
+    case 0x007: h_sel(false); break;
+    case 0x087: h_sel(true); break;
+    case 0x009: h_fmnmx(); break;
+    case 0x017: h_imnmx(); break;
+    case 0x012: h_lop3(false); break;
+    case 0x092: h_lop3(true); break;
+    case 0x010: h_iadd3(false); break;
+    case 0x090: h_iadd3(true); break;
+    case 0x024: h_imad(false); break;
+    case 0x0a4: h_imad(true); break;
+    case 0x011: h_lea(); break;
+    case 0x019: h_shf(false); break;
+    case 0x099: h_shf(true); break;
+    case 0x013: h_iabs(); break;
+    case 0x109: h_popc(); break;
+    case 0x100: h_flo(); break;
+    case 0x016: h_prmt(); break;
+    case 0x01a: h_sgxt(); break;
+    case 0x045: h_i2fp(); break;
+    case 0x106: h_i2f(); break;
+    case 0x105: h_f2i(); break;
+    case 0x107: h_frnd(); break;
+    case 0x005: h_cs2r(); break;
+    case 0x003: h_p2r(); break;
+    case 0x004: h_r2p(); break;
+    case 0x182: h_ldc(false); break;
+    case 0x0b9: h_ldc(true); break;
+    case 0x1c2: h_r2ur(); break;
+    case 0x121: h_ald_ast(true); break;
+    case 0x122: h_ald_ast(false); break;
+    case 0x126: h_ipa(); break;
+    case 0x160: h_tex(); break;
+    case 0x118: break; // NOP
+    case 0x145: // BSSY Bn, target: reconvergence bookkeeping only
+        guess("BSSY as a no-op");
+        F(16, 2); F(32, 50); F(87, 3);
+        break;
+    case 0x141: // BSYNC Bn
+        guess("BSYNC as a no-op");
+        F(16, 2); F(87, 3);
+        break;
+    case 0x11a: // DEPBAR: scoreboard wait, scheduling only
+        guess("DEPBAR as a no-op");
+        F(32, 32);
+        break;
+    default:
+        unsup(mnemonic(*in) + " not implemented");
+        break;
+    }
+}
+
+void Tr::begin_insn(size_t i) {
+    in = &prog.code[i];
+    idx = int(i);
+    ulo = 0xffff; // opcode, form, guard
+    uhi = 0;
+    for (unsigned n = 105; n < 126; n++) uhi |= 1ull << (n - 64); // scheduling control
+    st = InsnStatus::Ok;
+    why.clear();
+}
+
+void Tr::end_insn() {
+    if (st != InsnStatus::Unsupported) {
+        uint64_t lo = in->lo & ~ulo, hi = in->hi & ~uhi;
+        if (lo || hi) {
+            char m[96];
+            std::snprintf(m, sizeof m, "unknown bits set: %016llx%016llx", (unsigned long long)hi, (unsigned long long)lo);
+            unsup(m);
+        }
+    }
+    if (opt.collect) {
+        res.status[size_t(idx)] = st;
+        res.reason[size_t(idx)] = why;
+    }
+    if (st == InsnStatus::Unsupported || (st == InsnStatus::Unverified && opt.strict)) {
+        if (!global_fail) {
+            res.error = mnemonic(*in) + ": " + why;
+            res.error_index = idx;
+        }
+        global_fail = true;
+    } else if (st == InsnStatus::Unverified && !res.unverified) {
+        res.unverified = true;
+        if (!global_fail && res.error.empty()) {
+            res.error = mnemonic(*in) + ": " + why;
+            res.error_index = idx;
+        }
+    }
+}
+
+uint32_t Tr::next_pc_value(size_t i) {
+    // The block index of the next leader after i (fallthrough).
+    for (size_t k = i + 1; k < prog.code.size(); k++)
+        if (block_of[k] >= 0) return uint32_t(block_of[k]);
+    return 0xffffffffu;
+}
+
+void Tr::jump_to(uint32_t value) {
+    b.op_void(spv::OpStore, {pc_var, cu(value)});
+    b.op_void(spv::OpBranch, {l_swmerge});
+    term = true;
+}
+
+// Emits instruction i (with its guard) into the current block.
+void Tr::emit_one(size_t i) {
+    begin_insn(i);
+    unsigned o = in->op();
+    unsigned gp = in->pred();
+    bool gn = in->pred_neg();
+    if (gp == PT && gn) { // never executes
+        if (opt.collect) res.status[i] = InsnStatus::Ok;
+        return;
+    }
+    bool guarded = gp != PT;
+    if (o == 0x147) { // BRA
+        if (in->form() != 4) { unsup("BRA form"); end_insn(); return; }
+        int64_t off = int64_t(F(32, 48) << 16) >> 16;
+        unsigned pp = unsigned(F(87, 3));
+        bool ppn = Bt(90);
+        if (pp != PT || ppn) { unsup("BRA with a predicate operand"); end_insn(); return; }
+        if (Bt(32)) guess("BRA bit 32 (.U?)");
+        int64_t target = int64_t(i) + 1 + off / 16;
+        if (off % 16 || target < 0 || target >= int64_t(prog.code.size()) || block_of[size_t(target)] < 0) {
+            unsup("branch target outside the program");
+            end_insn();
+            return;
+        }
+        guess("BRA");
+        if (dispatch && !term) {
+            uint32_t tv = uint32_t(block_of[size_t(target)]);
+            if (guarded) {
+                uint32_t nv = next_pc_value(i);
+                b.op_void(spv::OpStore, {pc_var, sel(tU(), P(gp, gn), cu(tv), cu(nv))});
+                b.op_void(spv::OpBranch, {l_swmerge});
+                term = true;
+            } else {
+                jump_to(tv);
+            }
+        }
+        end_insn();
+        return;
+    }
+    if (term) { // unreachable code after a terminator within a block
+        if (opt.collect) res.status[i] = InsnStatus::Unreached;
+        return;
+    }
+    uint32_t l_then = 0, l_after = 0;
+    if (guarded) {
+        uint32_t c = P(gp, gn);
+        l_then = b.id();
+        l_after = b.id();
+        b.op_void(spv::OpSelectionMerge, {l_after, 0});
+        b.op_void(spv::OpBranchConditional, {c, l_then, l_after});
+        b.label(l_then);
+    }
+    if (o == 0x14d) { // EXIT
+        if (in->form() != 4) unsup("EXIT form");
+        require(87, 3, 7, "EXIT predicate");
+        if (guarded) guess("predicated EXIT");
+        ret_or_kill(false);
+    } else if (o == 0x15b) { // KILL (discard): verified by the header correlation (SHADER_ISA.md)
+        if (stage != Stage::Fragment) unsup("KILL outside fragment shaders");
+        if (in->form() != 4) unsup("KILL form");
+        require(87, 3, 7, "KILL predicate");
+        note(NVSH_NOTE_DISCARD);
+        ret_or_kill(true);
+    } else {
+        handle();
+    }
+    if (guarded) {
+        if (!term) b.op_void(spv::OpBranch, {l_after});
+        b.label(l_after);
+        term = false;
+    }
+    end_insn();
+}
+
+void Tr::analyse_cfg() {
+    size_t n = prog.code.size();
+    std::vector<bool> leader(n, false);
+    leader[0] = true;
+    for (size_t i = 0; i + 1 < n; i++) {
+        const Insn &x = prog.code[i];
+        if (x.op() == 0x147) {
+            dispatch = true;
+            int64_t off = int64_t(x.bits(32, 48) << 16) >> 16;
+            int64_t t = int64_t(i) + 1 + off / 16;
+            if (off % 16 == 0 && t >= 0 && t < int64_t(n)) leader[size_t(t)] = true;
+            leader[i + 1] = true;
+        }
+        unsigned o = x.op();
+        if (o == 0x149 || o == 0x144 || o == 0x150 || o == 0x14a) dispatch = true; // BRX/CALL/RET/JMP
+    }
+    block_of.assign(n, -1);
+    int nb = 0;
+    for (size_t i = 0; i < n; i++)
+        if (leader[i]) block_of[i] = nb++;
+}
+
+void Tr::emit_code() {
+    size_t n = prog.code.size();
+    if (!dispatch) {
+        term = false;
+        for (size_t i = 0; i + 1 < n; i++) {
+            if (term) {
+                if (opt.collect && !is_nop(prog.code[i])) res.status[i] = InsnStatus::Unreached;
+                continue;
+            }
+            emit_one(i);
+        }
+        if (!term) {
+            if (stage == Stage::Fragment) emit_fs_outputs();
+            b.op_void(spv::OpReturn, {});
+        }
+        return;
+    }
+    note(NVSH_NOTE_DISPATCH_LOOP);
+    pc_var = b.id();
+    Builder::emit(locals, spv::OpVariable, {b.t_ptr(spv::Function, tU()), pc_var, spv::Function, cu(0)});
+    if (opt.debug_names) b.name(pc_var, "pc");
+    l_header = b.id();
+    l_cont = b.id();
+    l_merge = b.id();
+    l_swmerge = b.id();
+    uint32_t l_dispatch = b.id(), l_default = b.id();
+    b.op_void(spv::OpBranch, {l_header});
+    b.label(l_header);
+    b.op_void(spv::OpLoopMerge, {l_merge, l_cont, 0});
+    b.op_void(spv::OpBranch, {l_dispatch});
+    b.label(l_dispatch);
+    uint32_t pcv = op(spv::OpLoad, tU(), {pc_var});
+    // Case labels.
+    std::vector<std::pair<uint32_t, size_t>> blocks; // (label, first instruction)
+    for (size_t i = 0; i + 1 < n; i++)
+        if (block_of[i] >= 0) blocks.push_back({b.id(), i});
+    std::vector<uint32_t> sw = {pcv, l_default};
+    for (size_t k = 0; k < blocks.size(); k++) {
+        sw.push_back(uint32_t(k));
+        sw.push_back(blocks[k].first);
+    }
+    b.op_void(spv::OpSelectionMerge, {l_swmerge, 0});
+    b.op_void(spv::OpSwitch, sw);
+    for (size_t k = 0; k < blocks.size(); k++) {
+        b.label(blocks[k].first);
+        term = false;
+        size_t end = k + 1 < blocks.size() ? blocks[k + 1].second : n - 1;
+        for (size_t i = blocks[k].second; i < end; i++) emit_one(i);
+        if (!term) jump_to(k + 1 < blocks.size() ? uint32_t(k + 1) : 0xffffffffu);
+    }
+    // Default: a pc that names no block (falls off the end): leave the loop.
+    b.label(l_default);
+    b.op_void(spv::OpBranch, {l_merge});
+    b.label(l_swmerge);
+    b.op_void(spv::OpBranch, {l_cont});
+    b.label(l_cont);
+    b.op_void(spv::OpBranch, {l_header});
+    b.label(l_merge);
+    if (stage == Stage::Fragment) emit_fs_outputs();
+    b.op_void(spv::OpReturn, {});
+}
+
+TranslateResult Tr::run() {
+    stage = prog.sph.stage();
+    size_t n = prog.code.size();
+    if (opt.collect) {
+        res.status.assign(n, InsnStatus::Ok);
+        res.reason.assign(n, "");
+    }
+    if (stage != Stage::Vertex && stage != Stage::Fragment) {
+        res.error = std::string(stage_name(stage)) + " shaders not supported yet";
+        if (opt.collect) res.status.assign(n, InsnStatus::Unsupported);
         return res;
     }
+    b.capability(spv::CapShader);
+    glsl = b.id();
+    b.emit(b.imports, spv::OpExtInstImport, b.cat({glsl}, Builder::str("GLSL.std.450")));
+    b.emit(b.imports, spv::OpMemoryModel, {0, 1}); // Logical, GLSL450
+    if (!declare_interface() && !opt.collect) return res;
+    analyse_cfg();
+    emit_code();
+    if (global_fail) return res;
     finish_banks();
 
     uint32_t fn = b.id(), label = b.id();
     std::vector<uint32_t> func;
-    spv::Builder::emit(func, spv::OpFunction, {b.t_void(), fn, 0, b.t_fn(b.t_void())});
-    spv::Builder::emit(func, spv::OpLabel, {label});
+    Builder::emit(func, spv::OpFunction, {b.t_void(), fn, 0, b.t_fn(b.t_void())});
+    Builder::emit(func, spv::OpLabel, {label});
     func.insert(func.end(), locals.begin(), locals.end());
     func.insert(func.end(), b.body.begin(), b.body.end());
-    spv::Builder::emit(func, spv::OpFunctionEnd, {});
+    Builder::emit(func, spv::OpFunctionEnd, {});
     b.body = std::move(func);
 
     uint32_t model = stage == Stage::Vertex ? spv::Vertex : spv::Fragment;
-    b.emit(b.entry, spv::OpEntryPoint,
-           b.cat(b.cat({model, fn}, spv::Builder::str("main")), interface_ids));
-    if (stage == Stage::Fragment) b.emit(b.exec, spv::OpExecutionMode, {fn, 7}); // OriginUpperLeft
+    b.emit(b.entry, spv::OpEntryPoint, b.cat(b.cat({model, fn}, Builder::str("main")), iface));
+    if (stage == Stage::Fragment) {
+        b.emit(b.exec, spv::OpExecutionMode, {fn, 7}); // OriginUpperLeft
+        if (v_depth) b.emit(b.exec, spv::OpExecutionMode, {fn, 12}); // DepthReplacing
+    }
     if (opt.debug_names) b.name(fn, "main");
     res.words = b.finish(opt.spirv_version);
     res.ok = true;
@@ -560,38 +1585,80 @@ TranslateResult Translator::run() {
 
 } // namespace
 
-bool translatable(const Insn &in, Stage stage, bool strict, std::string *why) {
-    std::string w;
-    Status s = check(in, stage, w);
-    if (why) *why = w;
-    return s == Status::Ok || (s == Status::Unverified && !strict);
+TranslateResult translate(const Program &prog, const TranslateOptions &opt) {
+    Tr t(prog, opt);
+    return t.run();
 }
 
-TranslateResult translate(const Program &prog, const TranslateOptions &opt) {
-    Translator t(prog, opt);
-    return t.run();
+uint64_t program_hash(const Program &prog, const uint8_t *bytes) {
+    size_t n = 0x80 + prog.code.size() * 16;
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; i++) h = (h ^ bytes[i]) * 1099511628211ull;
+    return h;
 }
 
 } // namespace nvsh
 
-extern "C" int nvsh_translate(const void *prog, size_t size, uint32_t **words, size_t *nwords,
-                              char *err, size_t err_size) {
+// ---------------------------------------------------------------------------------------------
+// C interface (nvsh.h).
+
+extern "C" uint32_t nvsh_translate(const NvshInput *in, NvshOutput *out) {
+    std::memset(out, 0, sizeof *out);
+    out->error_index = -1;
+    auto msg = [&](const std::string &m) { std::snprintf(out->message, sizeof out->message, "%s", m.c_str()); };
     nvsh::Program p;
-    std::string e;
-    if (!nvsh::parse_program(static_cast<const uint8_t *>(prog), size, p, e)) {
-        if (err && err_size) std::snprintf(err, err_size, "%s", e.c_str());
-        return -1;
+    std::string err;
+    if (!in || !in->code || !nvsh::parse_program(static_cast<const uint8_t *>(in->code), in->code_size, p, err)) {
+        msg(in && in->code ? err : "no code");
+        return out->status = NVSH_BAD_INPUT;
     }
-    nvsh::TranslateResult r = nvsh::translate(p);
-    if (!r.ok) {
-        if (err && err_size) std::snprintf(err, err_size, "insn %d: %s", r.error_index, r.error.c_str());
-        return -1;
+    static const nvsh::Stage stages[] = {nvsh::Stage::Vertex, nvsh::Stage::TessControl, nvsh::Stage::TessEval,
+                                         nvsh::Stage::Geometry, nvsh::Stage::Fragment};
+    nvsh::Stage s = p.sph.stage();
+    out->stage = s == nvsh::Stage::Vertex ? NVSH_STAGE_VERTEX : s == nvsh::Stage::TessControl ? NVSH_STAGE_TESS_CONTROL
+               : s == nvsh::Stage::TessEval ? NVSH_STAGE_TESS_EVAL : s == nvsh::Stage::Geometry ? NVSH_STAGE_GEOMETRY
+               : NVSH_STAGE_FRAGMENT;
+    out->code_bytes = 0x80 + p.code.size() * 16;
+    out->code_hash = nvsh::program_hash(p, static_cast<const uint8_t *>(in->code));
+    if (in->stage != NVSH_STAGE_ANY && (in->stage > NVSH_STAGE_FRAGMENT || stages[in->stage] != s)) {
+        msg("stage mismatch with the program header");
+        return out->status = NVSH_BAD_INPUT;
     }
-    *words = static_cast<uint32_t *>(std::malloc(r.words.size() * 4));
-    if (!*words) return -1;
-    std::memcpy(*words, r.words.data(), r.words.size() * 4);
-    *nwords = r.words.size();
-    return 0;
+    nvsh::TranslateOptions opt;
+    opt.strict = (in->flags & NVSH_FLAG_STRICT) != 0;
+    opt.debug_names = (in->flags & NVSH_FLAG_NO_DEBUG_NAMES) == 0;
+    if (in->spirv_version) opt.spirv_version = in->spirv_version;
+    if (in->texture_binding_base) opt.texture_binding_base = in->texture_binding_base;
+    if (in->driver_cbuf_binding_base) opt.driver_cbuf_binding_base = in->driver_cbuf_binding_base;
+    nvsh::TranslateResult r = nvsh::translate(p, opt);
+    out->notes = r.notes;
+    out->error_index = r.error_index;
+    msg(r.error);
+    if (!r.ok) return out->status = NVSH_UNSUPPORTED;
+    out->words = static_cast<uint32_t *>(std::malloc(r.words.size() * 4));
+    if (!out->words) {
+        msg("out of memory");
+        return out->status = NVSH_UNSUPPORTED;
+    }
+    std::memcpy(out->words, r.words.data(), r.words.size() * 4);
+    out->word_count = r.words.size();
+    for (auto &v : r.inputs)
+        if (out->input_count < NVSH_MAX_VARYINGS) out->inputs[out->input_count++] = {v.location, v.mask, v.interp};
+    for (auto &v : r.outputs)
+        if (out->output_count < NVSH_MAX_VARYINGS) out->outputs[out->output_count++] = {v.location, v.mask, v.interp};
+    out->builtin_inputs = r.builtin_inputs;
+    out->builtin_outputs = r.builtin_outputs;
+    for (auto &c : r.cbufs)
+        if (out->cbuf_count < NVSH_MAX_CBUFS) out->cbufs[out->cbuf_count++] = {c.bank, c.binding, c.size, c.dynamic ? 1u : 0u};
+    for (auto &t : r.textures)
+        if (out->texture_count < NVSH_MAX_TEXTURES)
+            out->textures[out->texture_count++] = {t.binding, t.handle_bank, t.handle_offset, t.dim, t.flags};
+    return out->status = r.unverified ? NVSH_OK_UNVERIFIED : NVSH_OK;
 }
 
-extern "C" void nvsh_free(void *p) { std::free(p); }
+extern "C" void nvsh_output_free(NvshOutput *out) {
+    if (!out) return;
+    std::free(out->words);
+    out->words = nullptr;
+    out->word_count = 0;
+}

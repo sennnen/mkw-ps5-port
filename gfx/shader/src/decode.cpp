@@ -93,6 +93,7 @@ static const std::vector<OpInfo> kOps = {
     {0x147, 0x10, "BRA", true},
     {0x14d, 0x10, "EXIT", true},
     {0x160, 0x20, "TEX", true}, // sampling verified from the font pair; fields not decoded
+    {0x15b, 0x10, "KILL", true}, // verified by correlation with the header's kills-pixels bit
     // Unverified labels:
     {0x007, 0, "SEL", false},
     {0x008, 0, "FSEL", false},
@@ -117,7 +118,29 @@ static const std::vector<OpInfo> kOps = {
     {0x181, 0, "LDG", false},
     {0x182, 0, "LDC", false},
     {0x186, 0, "STG", false},
-    {0x1b9, 0, "ULDC", false},
+    {0x0b9, 0, "ULDC", false},
+    {0x082, 0, "UMOV", false},
+    {0x08c, 0, "UISETP", false},
+    {0x090, 0, "UIADD3", false},
+    {0x092, 0, "ULOP3", false},
+    {0x099, 0, "USHF", false},
+    {0x0a4, 0, "UIMAD", false},
+    {0x087, 0, "USEL", false},
+    {0x1c2, 0, "R2UR", false},
+    {0x003, 0, "P2R", false},
+    {0x004, 0, "R2P", false},
+    {0x005, 0, "CS2R", false},
+    {0x013, 0, "IABS", false},
+    {0x016, 0, "PRMT", false},
+    {0x017, 0, "IMNMX", false},
+    {0x01a, 0, "SGXT", false},
+    {0x01c, 0, "PLOP3", false},
+    {0x045, 0, "I2FP", false},
+    {0x100, 0, "FLO", false},
+    {0x11a, 0, "DEPBAR", false},
+    {0x144, 0, "CALL", false},
+    {0x149, 0, "BRX", false},
+    {0x150, 0, "RET", false},
 };
 
 const std::vector<OpInfo> &op_table() { return kOps; }
@@ -171,6 +194,7 @@ std::string fmt_operand(const Operand &o) {
         break;
     }
     case Operand::Cbuf: s = "c[" + hex(o.bank) + "][" + hex(o.offset) + "]"; break;
+    case Operand::UReg: s = o.reg == 63 ? "URZ" : "UR" + std::to_string(o.reg); break;
     default: return "?";
     }
     if (o.abs) s = "|" + s + "|";
@@ -240,6 +264,15 @@ std::string disassemble(const Insn &in, bool with_control) {
         break;
     }
     default:
+        if (in.op() < 0x100 && in.form() >= 1) { // generic: Rd, Ra, slot, Rc
+            FpOperands f;
+            Insn t = in;
+            t.lo = (t.lo & ~0x1ffull) | 0x023; // read the operands as FFMA lays them out
+            if (fp_operands(t, f)) {
+                f.a.neg = f.a.abs = f.b.neg = f.b.abs = f.c.neg = f.c.abs = false;
+                ops = {reg(in.rd()), fmt_operand(f.a), fmt_operand(f.b), fmt_operand(f.c)};
+            }
+        }
         break;
     }
     for (size_t i = 0; i < ops.size(); i++) s += (i ? ", " : " ") + ops[i];
@@ -264,26 +297,28 @@ bool fp_operands(const Insn &in, FpOperands &f) {
     case 5:
         slot32 = {Operand::Cbuf, 0, 0, in.cbuf_bank(), in.cbuf_offset(), in.bit(63), in.bit(62)};
         break;
+    case 6:
+    case 7: slot32 = {Operand::UReg, unsigned(in.bits(32, 6)), 0, 0, 0, in.bit(63), in.bit(62)}; break;
     default: return false;
     }
     slot64 = {Operand::Reg, in.rc(), 0, 0, 0, in.bit(75), in.bit(74)};
     f.a = {Operand::Reg, in.ra(), 0, 0, 0, in.bit(72), in.bit(73)};
     switch (in.op()) {
-    case 0x002: // MOV: forms 1, 4, 5; no modifiers
-        if (form != 1 && form != 4 && form != 5) return false;
+    case 0x002: // MOV: forms 1, 4, 5, 6; no modifiers
+        if (form == 2 || form == 3 || form == 7) return false;
         f.b = slot32;
         f.b.neg = f.b.abs = false;
         return true;
-    case 0x020: // FMUL: second source in the 32-bit slot (forms 1, 4, 5)
-        if (form != 1 && form != 4 && form != 5) return false;
+    case 0x020: // FMUL: second source in the 32-bit slot (forms 1, 4, 5, 6)
+        if (form == 2 || form == 3 || form == 7) return false;
         f.b = slot32;
         return true;
-    case 0x021: // FADD: second source in the 32-bit slot (forms 1, 2, 3)
-        if (form != 1 && form != 2 && form != 3) return false;
+    case 0x021: // FADD: second source in the 32-bit slot (forms 1, 2, 3, 7)
+        if (form == 4 || form == 5 || form == 6) return false;
         f.b = slot32;
         return true;
-    case 0x023: // FFMA: forms 1/4/5 put B in the 32-bit slot, 2/3 put C there
-        if (form == 1 || form == 4 || form == 5) {
+    case 0x023: // FFMA: forms 1/4/5/6 put B in the 32-bit slot, 2/3/7 put C there
+        if (form == 1 || form == 4 || form == 5 || form == 6) {
             f.b = slot32;
             f.c = slot64;
         } else {

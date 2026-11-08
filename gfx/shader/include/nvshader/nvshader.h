@@ -5,7 +5,7 @@
 // with a branch to itself after the last EXIT and NOP padding. Field layouts and what is verified
 // are in docs/SHADER_ISA.md.
 //
-// C++ API in namespace nvsh; a small C API at the bottom for the runtime.
+// C++ API in namespace nvsh. The plain C interface for the runtime is nvsh.h.
 #pragma once
 
 #include <cstddef>
@@ -105,35 +105,47 @@ struct TranslateOptions {
     uint32_t spirv_version = 0x00010300; // SPIR-V 1.3 (Vulkan 1.1)
     bool debug_names = true;
     // Strict: accept only encodings whose meaning is verified (SHADER_ISA.md). Non-strict also
-    // accepts the documented unverified guesses (operand negate/abs, other render targets...).
+    // accepts the documented unverified readings and reports them (TranslateResult::unverified).
     bool strict = true;
+    // Collect: do not stop at the first problem; record a status for every instruction
+    // (for surveys). The module is not usable when anything failed.
+    bool collect = false;
+    uint32_t texture_binding_base = 64;
+    uint32_t driver_cbuf_binding_base = 32;
+};
+
+enum class InsnStatus : uint8_t { Ok, Unverified, Unsupported, Unreached };
+
+struct CbufUse {
+    unsigned bank = 0, binding = 0, size = 0;
+    bool dynamic = false;
+};
+struct TextureUse {
+    unsigned binding = 0, handle_bank = 0, handle_offset = 0, dim = 0, flags = 0;
+};
+struct Varying {
+    unsigned location = 0, mask = 0, interp = 0;
 };
 
 struct TranslateResult {
     bool ok = false;
-    std::string error;               // first unsupported thing, with the instruction index
-    int error_index = -1;            // instruction index of the error, -1 if none / header
+    bool unverified = false;         // relies on encodings marked unverified
+    std::string error;               // first unsupported thing (or first unverified one if ok)
+    int error_index = -1;            // instruction index of `error`, -1 = header / none
     std::vector<uint32_t> words;     // the SPIR-V module
+    uint32_t notes = 0;              // NVSH_NOTE_* (nvsh.h)
+    std::vector<Varying> inputs, outputs;
+    uint32_t builtin_inputs = 0, builtin_outputs = 0; // NVSH_BUILTIN_*
+    std::vector<CbufUse> cbufs;
+    std::vector<TextureUse> textures;
+    // With TranslateOptions::collect: per instruction, and the reason when not Ok.
+    std::vector<InsnStatus> status;
+    std::vector<std::string> reason;
 };
-
-// Is this instruction one the translator accepts (opcode, form and every set bit understood)?
-// Checks the instruction on its own (not the program header). On false, `why` says what is not
-// understood.
-bool translatable(const Insn &in, Stage stage, bool strict, std::string *why = nullptr);
 
 TranslateResult translate(const Program &prog, const TranslateOptions &opt = {});
 
-} // namespace nvsh
-#endif
+uint64_t program_hash(const Program &prog, const uint8_t *bytes);
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-// Translates the program at `prog` (header + code, `size` bytes upper bound). On success returns
-// 0 and sets *words / *nwords (free with nvsh_free); on failure returns -1 and writes a message.
-int nvsh_translate(const void *prog, size_t size, uint32_t **words, size_t *nwords, char *err,
-                   size_t err_size);
-void nvsh_free(void *p);
-#ifdef __cplusplus
-}
+} // namespace nvsh
 #endif
