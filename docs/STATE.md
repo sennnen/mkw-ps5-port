@@ -156,14 +156,20 @@ renderer service with a null update in the SDK's expected layout, hwopus sizes, 
 a jump-table resolver fix, the memory-map lock, and diagnostics (lifter `--trace`, watchpoints,
 native call counts, deterministic reservation when the host allows it).
 
-**Where it stops:** a crash on the loader thread (0x40009): code at main+0xa1ab0c reads the game
-singleton (global main+0x33d2548, created by main+0x77adc0, 0xd908 bytes) field +0x830, which is
-still null, and dereferences it (main+0xcc2bc4 reads +0x28). The singleton's initialiser
-(main+0x782954) zeroes +0x830; a write watch (`MKW_WATCH=+0x1347af1b8,8`, relative to the
-reservation) shows nothing writes it before the crash. A similar class at main+0xb95e14 sets its
-own +0x830 to a sub-object; for the singleton, whatever should do this has not run - some earlier
-answer from the runtime probably differs from the console. Next: find the code that sets it (the
-96 `str x, [x, #2096]` sites in main; trace the ones reached).
+**Where it stops:** a crash on the loader thread (0x40009), the same with all threads on one
+core (`MKW_ONE_CORE=1`), so not a race. Chain established with the store watch (every lifted store
+path covered):
+- main+0xcc2bc4 reads object A (global main+0x33ee128, created by the main thread in nnMain via
+  main+0xc2d9ac) field +88, which is only ever zeroed at allocation (sdk+0x696960).
+- A+88 is installed by A's vtable entry 4 (main+0x79ddc8, store at main+0x79e3c0), which has not
+  run.
+- The main thread is meanwhile in a wait loop (main+0xe56e20, `this` = A+0x258) pumping
+  main+0x24a900 and waiting for field +288 of object A+0x258+56 (at reservation +0x4842d898),
+  which is only ever zeroed (main+0xcaedc4).
+So both threads wait on a completion that never arrives: some earlier asynchronous step (a job, an
+event, a service answer) does not complete as on the console. Next: find what sets that +288 flag
+(the stores into objects of that class) and what it waits for; the pump main+0x24a900 is called
+with x1 = 0x4c4b4 and returns 0 each time.
 
 ## Next three steps
 

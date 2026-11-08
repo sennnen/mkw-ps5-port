@@ -69,8 +69,9 @@ void rt_trace_enter(CpuState *c, uint64_t addr) {
     const char *peek = getenv("MKW_TRACE_PEEK");  /* main offset of a global pointer: log it and its +88 field */
     if (peek) {
         uint64_t g = mkw_base_main + strtoull(peek, 0, 0), v = *(uint64_t *)(uintptr_t)g;
-        rt_log("  peek main+%s = 0x%llx (reservation +0x%llx), [+88] = 0x%llx", peek, (unsigned long long)v,
-               (unsigned long long)(v - rt_layout.code), (unsigned long long)(v ? *(uint64_t *)(uintptr_t)(v + 88) : 0));
+        rt_log("  peek main+%s = 0x%llx (reservation +0x%llx), [+88] = 0x%llx, [+0] = %s", peek, (unsigned long long)v,
+               (unsigned long long)(v - rt_layout.code), (unsigned long long)(v ? *(uint64_t *)(uintptr_t)(v + 88) : 0),
+               v ? module_symbolize(*(uint64_t *)(uintptr_t)v) : "-");
     }
     rt_log("trace [0x%x]: %s x0 %llx x1 %llx x2 %llx x3 %llx (lr %s)", t ? t->handle : 0, module_symbolize(addr), (unsigned long long)c->x[0],
            (unsigned long long)c->x[1], (unsigned long long)c->x[2], (unsigned long long)c->x[3], ft_describe(c->x[30]));
