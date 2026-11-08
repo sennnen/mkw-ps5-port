@@ -1,0 +1,154 @@
+/* applet services (am): appletOE -> IApplicationProxy and the interfaces it hands out. Command
+ * numbers follow Switch 1 (switchbrew's am list) until a request shows otherwise; each one that a
+ * Switch 2 boot has actually used is noted in BINARY_MAP.md. Unknown commands are fatal. */
+#include <stdio.h>
+#include <string.h>
+
+#include "rt.h"
+
+#define OBJ(name, fn) static void fn(CpuState *c, IpcCtx *x)
+
+/* Applet state shared by the interfaces: their events, created on first use. */
+static struct {
+    KEvent *suspended_tick_changed, *gpu_error_detected;
+    KEvent *message;           /* signalled while the message queue is non-empty */
+    uint32_t queue[16];
+    int nqueue;
+    int started;
+} am;
+
+/* Applet messages (Switch 1 values): 15 FocusStateChanged. At start the application is in focus
+ * and has been told so once (assumption: the Switch 1 launch sequence). */
+static void am_start(void) {
+    if (am.started) return;
+    am.started = 1;
+    am.message = kevent_new("am:Message");
+    am.queue[am.nqueue++] = 15;
+    kevent_signal(am.message);
+}
+
+static uint32_t event_handle(KEvent **e, const char *name) {
+    if (!*e) *e = kevent_new(name);
+    return kevent_readable_handle(*e);
+}
+
+/* An interface whose identity is not known yet: the first request on it is fatal and names it. */
+static void unknown_object(CpuState *c, IpcCtx *x) { ipc_unimplemented(c, x); }
+
+OBJ("ICommonStateGetter", common_state_getter) {
+    am_start();
+    switch (x->req.cmd) {
+    case 0:  /* GetEventHandle -> copy handle: the message-queue event */
+        x->copy[x->ncopy++] = kevent_readable_handle(am.message);
+        return;
+    case 1:  /* ReceiveMessage -> u32, or 0x680 (no message) */
+        if (!am.nqueue) { x->result = 0x680; return; }
+        ipc_out_u32(x, am.queue[0]);
+        rt_log("am: message %u delivered", am.queue[0]);
+        memmove(am.queue, am.queue + 1, sizeof am.queue[0] * (size_t)--am.nqueue);
+        if (!am.nqueue) kevent_clear(am.message);
+        return;
+    case 5: ipc_out_u32(x, 1); return;   /* GetOperationMode -> u8: 1 console (docked) */
+    case 6: ipc_out_u32(x, 1); return;   /* GetPerformanceMode -> u32: 1 boost (docked) */
+    case 9: ipc_out_u32(x, 1); return;   /* GetCurrentFocusState -> u8: 1 in focus */
+    case 900: return;  /* SetRequestExitToLibraryAppletAtExecuteNextProgramEnabled: no in, no out */
+    default: ipc_unimplemented(c, x);
+    }
+}
+
+OBJ("ISelfController", self_controller) {
+    switch (x->req.cmd) {
+    /* Settings with no effect here (one process, no other applets, no sleep): accepted. */
+    case 10:  /* SetScreenShotPermission(u32) */
+    case 11:  /* SetOperationModeChangedNotification(u8) */
+    case 12:  /* SetPerformanceModeChangedNotification(u8) */
+    case 13:  /* SetFocusHandlingMode(u8, u8, u8) (nn::oe::SetFocusHandlingMode in the backtrace) */
+    case 14:  /* SetRestartMessageEnabled(u8) */
+    case 16:  /* SetOutOfFocusSuspendingEnabled(u8) */
+    case 50:  /* SetHandlesRequestToDisplay(u8) */
+    case 68:  /* SetAutoSleepDisabled(u8) */
+        rt_log("am: ISelfController %u(0x%x) accepted", x->req.cmd, x->req.nargs ? x->req.args[0] : 0);
+        return;
+    case 91:  /* GetAccumulatedSuspendedTickChangedEvent -> copy handle. Never signalled: no suspends. */
+        x->copy[x->ncopy++] = event_handle(&am.suspended_tick_changed, "am:SuspendedTickChanged");
+        return;
+    default: ipc_unimplemented(c, x);
+    }
+}
+
+OBJ("IWindowController", window_controller) {
+    switch (x->req.cmd) {
+    case 1: ipc_out_u64(x, APPLET_RESOURCE_USER_ID); return;  /* GetAppletResourceUserId -> u64 */
+    case 10: return;                                          /* AcquireForegroundRights */
+    default: ipc_unimplemented(c, x);
+    }
+}
+
+OBJ("IAudioController", audio_controller) {
+    switch (x->req.cmd) {
+    default: ipc_unimplemented(c, x);
+    }
+}
+
+OBJ("IDisplayController", display_controller) {
+    switch (x->req.cmd) {
+    default: ipc_unimplemented(c, x);
+    }
+}
+
+OBJ("ILibraryAppletCreator", library_applet_creator) {
+    switch (x->req.cmd) {
+    default: ipc_unimplemented(c, x);
+    }
+}
+
+OBJ("IApplicationFunctions", application_functions) {
+    switch (x->req.cmd) {
+    case 130:  /* GetGpuErrorDetectedSystemEvent -> copy handle. Never signalled. */
+        x->copy[x->ncopy++] = event_handle(&am.gpu_error_detected, "am:GpuErrorDetected");
+        return;
+    default: ipc_unimplemented(c, x);
+    }
+}
+
+OBJ("IDebugFunctions", debug_functions) {
+    switch (x->req.cmd) {
+    default: ipc_unimplemented(c, x);
+    }
+}
+
+OBJ("IApplicationProxy", application_proxy) {
+    switch (x->req.cmd) {
+    case 0: ipc_return_object(x, "am:ICommonStateGetter", common_state_getter, 0); return;
+    case 1: ipc_return_object(x, "am:ISelfController", self_controller, 0); return;
+    case 2: ipc_return_object(x, "am:IWindowController", window_controller, 0); return;
+    case 3: ipc_return_object(x, "am:IAudioController", audio_controller, 0); return;
+    case 4: ipc_return_object(x, "am:IDisplayController", display_controller, 0); return;
+    case 11: ipc_return_object(x, "am:ILibraryAppletCreator", library_applet_creator, 0); return;
+    case 20: ipc_return_object(x, "am:IApplicationFunctions", application_functions, 0); return;
+    case 1000: ipc_return_object(x, "am:IDebugFunctions", debug_functions, 0); return;
+    default: {
+        /* Switch 2 adds getters beyond the Switch 1 list (seen: 40, 60, each with no input and one
+         * object out, sent by sdk's generic get-object helper). Hand out a named placeholder; its
+         * first request says what it is. */
+        if (x->req.nargs > 4 || x->req.num_x || x->req.num_a) ipc_unimplemented(c, x);
+        char name[32];
+        snprintf(name, sizeof name, "am:IApplicationProxy#%u", x->req.cmd);
+        rt_log("am: IApplicationProxy getter %u -> placeholder object", x->req.cmd);
+        ipc_return_object(x, name, unknown_object, 0);
+        return;
+    }
+    }
+}
+
+/* appletOE: 0 OpenApplicationProxy(pid, copy handle to own process) -> IApplicationProxy.
+ * The Switch 2 SDK sends command 10 with the same pid and process handle (not in the Switch 1
+ * list); taken here as the same request, unverified until the proxy's own commands confirm it. */
+void applet_oe_service(CpuState *c, IpcCtx *x) {
+    switch (x->req.cmd) {
+    case 0: case 10:
+        ipc_dump("appletOE", x->req.msg, 24);
+        ipc_return_object(x, "am:IApplicationProxy", application_proxy, 0); return;
+    default: ipc_unimplemented(c, x);
+    }
+}

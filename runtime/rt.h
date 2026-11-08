@@ -21,6 +21,10 @@ void *host_reserve(size_t size);                 /* address range, no access */
 int host_commit(void *addr, size_t size);        /* make [addr, addr+size) readable and writable */
 uint64_t host_ticks_ns(void);                    /* monotonic nanoseconds */
 void *host_read_file(const char *path, size_t *size);
+void host_sync_lock(void);
+void host_sync_unlock(void);
+void host_sync_wake_all(void);
+int host_sync_wait(uint64_t deadline_ns);        /* with the sync lock held; ~0 = no deadline; 1 on timeout */
 
 /* ---- guest memory map (Horizon MemoryState / MemoryPermission values; Switch 1 numbering,
  * which rtld's checks confirm for Code = 3: BINARY_MAP.md) ---- */
@@ -50,6 +54,8 @@ typedef struct Module {
 uint64_t nso_image_size(const void *file, size_t len);
 int nso_load(const void *file, size_t len, uint64_t base, const char *name, Module *out);
 uint64_t module_export(const Module *m, const char *symbol);   /* 0 if not exported */
+const char *module_symbolize(uint64_t addr);  /* "module+off (symbol+delta)"; two rotating buffers */
+void rt_backtrace(CpuState *c);
 
 /* ---- function tables ---- */
 typedef void (*GuestFn)(CpuState *);
@@ -61,21 +67,105 @@ const char *ft_describe(uint64_t addr);  /* "module+offset" for messages */
 
 /* ---- threads ---- */
 void rt_thread_enter(CpuState *c);       /* applies the guest FPCR to the host (D-017) */
+/* ---- kernel objects: events (kobj.c) ---- */
+typedef struct KEvent KEvent;
+KEvent *kevent_new(const char *name);              /* not signalled; no handles yet */
+uint32_t kevent_readable_handle(KEvent *e);        /* a new handle to its readable side */
+void kevent_signal(KEvent *e);
+void kevent_clear(KEvent *e);
+int kobj_close(uint32_t handle);                   /* 0 if it was a kernel-object handle */
+int kobj_svc(CpuState *c, uint32_t n);             /* event and wait SVCs; 0 if not one of them */
+struct GuestThread;
+uint32_t kobj_thread_handle(struct GuestThread *t); /* a handle that names the thread (waitable: exit) */
+struct GuestThread *kobj_thread(uint32_t handle);
+int thread_count(void);
+int thread_running_count(void);             /* started and not exited */
+
 typedef struct GuestThread {
     uint32_t handle;
     uint64_t id;
     int priority, core;
     uint64_t core_mask;
     CpuState *c;
+    uint64_t entry, arg, stack_top, tlr;
+    int started, exited;
+    KEvent *exit_event;
+    /* Arbitration wait state (sync.c), under the host sync lock. */
+    int wait_kind;          /* 0 none, 1 mutex (lock word wait_addr), 2 condition variable (key wait_key), 3 address */
+    uint64_t wait_addr, wait_key;
+    uint32_t wait_tag;
+    uint64_t wait_seq;      /* arrival order, for FIFO among equal priorities */
+    int woken;              /* set by the waker: lock granted / address signalled */
 } GuestThread;
-GuestThread *thread_register(uint32_t handle, int priority, int core, CpuState *c);
+GuestThread *thread_new(int priority, int core, CpuState *c);  /* registers it and gives it a handle */
 void thread_set_current(GuestThread *t);
 GuestThread *thread_current(void);
 GuestThread *thread_by_handle(uint32_t handle);
+GuestThread *thread_at(int i);
+uint64_t thread_tlr_alloc(void);         /* a zeroed 0x200-byte thread-local region */           /* i < thread_count(), or 0 */
+int thread_svc(CpuState *c, uint32_t n); /* create/start/exit; 0 if not one of them */
+int sync_svc(CpuState *c, uint32_t n);   /* mutex, condition variable and address arbitration */
 void host_sleep_ns(uint64_t ns);
 
+/* ---- IPC (D-023) ---- */
+typedef struct IpcBuffer { uint64_t addr, size; } IpcBuffer;
+typedef struct IpcRequest {
+    uint32_t *msg;
+    uint32_t type, cmd;
+    int tipc;
+    int num_x, num_a, num_b, num_w, num_data_words;
+    int send_pid, num_copy, num_move;
+    uint64_t pid;
+    uint32_t copy[16], move[16];
+    IpcBuffer x[16], a[16], b[16], w[16];
+    uint32_t domain_cmd, object_id;
+    uint32_t *data, *args;   /* args: the command's raw input after the SFCI header */
+    int nargs;
+} IpcRequest;
+typedef struct IpcCtx IpcCtx;
+typedef void (*ServiceHandler)(CpuState *c, IpcCtx *x);
+typedef struct IpcObject { char name[32]; ServiceHandler handler; void *state; } IpcObject;
+struct IpcCtx {
+    struct Session *session;
+    IpcRequest req;
+    char obj_name[32];
+    void *state;             /* the target object's state */
+    uint32_t result;         /* Horizon result code, 0 = success */
+    uint32_t out[64];        /* output words */
+    int nout;
+    IpcObject obj[8];        /* objects returned (sessions or domain ids, decided by the framework) */
+    int nobj;
+    uint32_t copy[8], move[8];
+    int ncopy, nmove;
+};
+#define MAX_DOMAIN_OBJECTS 64
+typedef struct Session {
+    uint32_t handle;
+    IpcObject obj;            /* the session's object (domain object 1 after conversion) */
+    int is_domain;
+    IpcObject domain[MAX_DOMAIN_OBJECTS];
+} Session;
+Session *session_new(const char *name, ServiceHandler handler, void *state);
+Session *session_by_handle(uint32_t h);
+void session_close(uint32_t h);
+void ipc_dump(const char *what, const uint32_t *msg, int words);
+int ipc_parse(uint32_t *msg, IpcRequest *r, int domain);
+void ipc_reply(const IpcRequest *r, uint32_t result, const uint32_t *out, int nout, const uint32_t *move, int nmove,
+               const uint32_t *copy, int ncopy, int domain, const uint32_t *ids, int nids);
+void ipc_dispatch(CpuState *c, Session *se, uint32_t *msg);
+void ipc_return_object(IpcCtx *x, const char *name, ServiceHandler h, void *state);
+static inline void ipc_out_u32(IpcCtx *x, uint32_t v) { x->out[x->nout++] = v; }
+static inline void ipc_out_u64(IpcCtx *x, uint64_t v) { x->out[x->nout++] = (uint32_t)v; x->out[x->nout++] = (uint32_t)(v >> 32); }
+static inline uint64_t ipc_arg_u64(const IpcCtx *x, int word) { return x->req.args[word] | (uint64_t)x->req.args[word + 1] << 32; }
+#define APPLET_RESOURCE_USER_ID 0x100ull  /* any nonzero id: one process, one applet (assumption) */
+Session *service_sm_session(void);
+void applet_oe_service(CpuState *c, IpcCtx *x);
+_Noreturn void ipc_unimplemented(CpuState *c, IpcCtx *x);
+
 /* ---- program metadata (main.npdm) ---- */
-typedef struct Npdm { int main_priority, main_core; uint32_t main_stack_size; uint8_t flags; } Npdm;
+typedef struct Npdm { int main_priority, main_core; uint32_t main_stack_size; uint8_t flags;
+                      uint64_t core_mask, priority_mask; } Npdm;
+extern Npdm rt_npdm;
 int npdm_parse(const void *file, size_t len, Npdm *out);
 
 #endif

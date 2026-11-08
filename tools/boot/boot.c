@@ -65,17 +65,19 @@ int main(int argc, char **argv) {
     void *nf = read_or_die(dir, "main.npdm", &nlen);
     Npdm npdm;
     if (npdm_parse(nf, nlen, &npdm)) rt_fatal("main.npdm: not a META header");
+    rt_npdm = npdm;
     free(nf);
     rt_log("main thread: priority %d, core %d, stack 0x%x", npdm.main_priority, npdm.main_core, npdm.main_stack_size);
     const uint64_t stack_size = npdm.main_stack_size;
     uint64_t stack = mem_alloc(stack_size, 0x4000, MS_STACK, MP_R | MP_W);
-    uint64_t tlr = mem_alloc(0x4000, 0x4000, MS_THREADLOCAL, MP_R | MP_W);
     static CpuState c;
+    GuestThread *t = thread_new(npdm.main_priority, npdm.main_core, &c);
+    t->started = 1;
     c.x[0] = 0;
-    c.x[1] = 0x10001;  /* main thread handle */
+    c.x[1] = t->handle;  /* the main thread's own handle */
     c.sp = stack + stack_size;
-    c.tpidrro_el0 = tlr;
-    thread_set_current(thread_register(0x10001, npdm.main_priority, npdm.main_core, &c));
+    c.tpidrro_el0 = t->tlr = thread_tlr_alloc();
+    thread_set_current(t);
     rt_thread_enter(&c);
     GuestFn entry = ft_lookup(mods[0].base);
     rt_log("calling rtld entry");

@@ -31,10 +31,13 @@ static void svc_query_memory(CpuState *c) {
 /* svcGetInfo. Type numbers are the Switch 1 ones (type 33 is confirmed by rtld's use of it as the
  * page size; the rest are assumed until the game's use confirms them). */
 #define PROGRAM_ID 0x0400c3f00006e000ull   /* from main.npdm (BINARY_MAP.md) */
+Npdm rt_npdm;
 static void svc_get_info(CpuState *c) {
     uint32_t type = (uint32_t)c->x[1];
     uint64_t sub = c->x[3], v;
     switch (type) {
+    case 0: v = rt_npdm.core_mask; break;          /* CoreMask (from the NPDM's ThreadInfo capability) */
+    case 1: v = rt_npdm.priority_mask; break;      /* PriorityMask (same) */
     case 2: v = rt_layout.alias; break;            /* AliasRegionAddress */
     case 3: v = rt_layout.alias_size; break;       /* AliasRegionSize */
     case 4: v = rt_layout.heap; break;             /* HeapRegionAddress */
@@ -53,6 +56,8 @@ static void svc_get_info(CpuState *c) {
     case 13: v = rt_layout.code_size + rt_layout.heap_size + rt_layout.alias_size + rt_layout.stack_size + rt_layout.other_size; break;
     case 14: v = rt_layout.stack; break;           /* StackRegionAddress */
     case 15: v = rt_layout.stack_size; break;      /* StackRegionSize */
+    case 16: v = 0; break;                         /* SystemResourceSizeTotal: main.npdm META+0x8 is 0 */
+    case 17: v = 0; break;                         /* SystemResourceSizeUsed: none without a system resource */
     case 18: v = PROGRAM_ID; break;                /* ProgramId */
     /* 28: asked right after the alias region's address and size; in late Switch 1 firmware it is
      * AliasRegionExtraSize. We give no extra alias space (inference from context). */
@@ -74,6 +79,7 @@ static void svc_get_info(CpuState *c) {
 }
 
 void rt_svc(CpuState *c, uint32_t imm) {
+    if (kobj_svc(c, imm) || thread_svc(c, imm) || sync_svc(c, imm)) return;
     switch (imm) {
     case 0x01:  /* SetHeapSize(size) -> w0 result, x1 heap address */
         rt_log("svcSetHeapSize(0x%llx)", (unsigned long long)c->x[1]);
@@ -90,6 +96,25 @@ void rt_svc(CpuState *c, uint32_t imm) {
     case 0x06:
         svc_query_memory(c);
         return;
+    case 0x04: case 0x05: {  /* MapMemory / UnmapMemory(dst x0, src x1, size x2): stack mirrors.
+        * Horizon maps the same pages at dst and makes src inaccessible until the unmap, so nothing
+        * can see both addresses at once: copying in at map time and back at unmap time is exact. */
+        uint64_t dst = c->x[0], src = c->x[1], size = c->x[2];
+        MemRegion r;
+        mem_query(src, &r);
+        if (imm == 0x04) {
+            if (host_commit((void *)(uintptr_t)dst, size)) rt_fatal("svcMapMemory: host commit failed");
+            memcpy((void *)(uintptr_t)dst, (const void *)(uintptr_t)src, size);
+            mem_set(dst, size, MS_STACK, MP_R | MP_W);
+            mem_set(src, size, r.state, MP_NONE);
+        } else {
+            memcpy((void *)(uintptr_t)src, (const void *)(uintptr_t)dst, size);
+            mem_set(dst, size, MS_FREE, MP_NONE);
+            mem_set(src, size, r.state, MP_R | MP_W);
+        }
+        c->x[0] = R_SUCCESS;
+        return;
+    }
     case 0x0b: {  /* SleepThread(ns): 0, -1, -2 are yields */
         int64_t ns = (int64_t)c->x[0];
         if (ns > 0) host_sleep_ns((uint64_t)ns);
@@ -141,7 +166,24 @@ void rt_svc(CpuState *c, uint32_t imm) {
     case 0x1f: {  /* ConnectToNamedPort(name x1) -> w0, w1 session handle */
         char name[16] = {0};
         memcpy(name, (const void *)(uintptr_t)c->x[1], 12);
-        rt_fatal("svcConnectToNamedPort(\"%s\") from %s: IPC not implemented yet", name, ft_describe(c->x[30]));
+        if (strcmp(name, "sm:") != 0) rt_fatal("svcConnectToNamedPort(\"%s\"): no such port", name);
+        Session *se = service_sm_session();
+        rt_log("svcConnectToNamedPort(\"%s\") = 0x%x", name, se->handle);
+        c->x[0] = R_SUCCESS;
+        c->x[1] = se->handle;
+        return;
+    }
+    case 0x16:  /* CloseHandle(handle w0) */
+        if (kobj_close((uint32_t)c->x[0])) session_close((uint32_t)c->x[0]);
+        c->x[0] = R_SUCCESS;
+        return;
+    case 0x21: {  /* SendSyncRequest(handle w0): the request is in the thread's message buffer */
+        Session *se = session_by_handle((uint32_t)c->x[0]);
+        if (!se) rt_fatal("svcSendSyncRequest: unknown handle 0x%llx", (unsigned long long)c->x[0]);
+        uint32_t *msg = (uint32_t *)(uintptr_t)c->tpidrro_el0;
+        ipc_dispatch(c, se, msg);
+        c->x[0] = R_SUCCESS;
+        return;
     }
     case 0x26:  /* Break(reason, info, size) */
         rt_fatal("svcBreak(reason 0x%llx, info 0x%llx, size 0x%llx) from %s", (unsigned long long)c->x[0],
@@ -160,6 +202,7 @@ void rt_svc(CpuState *c, uint32_t imm) {
         svc_get_info(c);
         return;
     default:
+        for (int i = 0; i < 8; i++) rt_log("  x%d = 0x%llx (%s)", i, (unsigned long long)c->x[i], module_symbolize(c->x[i]));
         rt_fatal("svc 0x%02x not implemented (x0 0x%llx x1 0x%llx x2 0x%llx); caller %s", imm,
                  (unsigned long long)c->x[0], (unsigned long long)c->x[1], (unsigned long long)c->x[2],
                  ft_describe(c->x[30]));

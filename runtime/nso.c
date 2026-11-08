@@ -3,6 +3,7 @@
  * exported symbols. Layout as established in BINARY_MAP.md (Switch 1 NSO0, verified by hashes in
  * tools/loader/nso.py; this C version is checked against it by tools/boottest). No relocation is
  * done here: rtld does that itself, as on the console. */
+#include <stdio.h>
 #include <string.h>
 
 #include "rt.h"
@@ -52,6 +53,9 @@ uint64_t nso_image_size(const void *file, size_t len) {
     return ((uint64_t)s[2].mem_off + s[2].size + bss + 0xfff) & ~0xfffull;
 }
 
+static const Module *loaded[8];
+static int nloaded;
+
 int nso_load(const void *file, size_t len, uint64_t base, const char *name, Module *m) {
     const uint8_t *f = file;
     Seg s[3]; uint32_t flags, bss;
@@ -82,10 +86,76 @@ int nso_load(const void *file, size_t len, uint64_t base, const char *name, Modu
     mem_set(base, m->text_size, MS_CODE, MP_R | MP_X);
     mem_set(base + m->ro_off, m->ro_size, MS_CODE, MP_R);
     mem_set(base + m->data_off, m->data_size, MS_CODEDATA, MP_R | MP_W);
+    if (nloaded < 8) loaded[nloaded++] = m;
     return 0;
 }
 
-/* Exported symbols, from the module's own dynamic section (MOD0 -> dynamic -> DT_SYMTAB/STRTAB/HASH). */
+/* The module's dynamic symbol table (MOD0 -> dynamic -> DT_SYMTAB/STRTAB/HASH), as offsets. */
+static int dynsyms(const Module *m, uint64_t *symtab, uint64_t *strtab, uint32_t *nsym) {
+    const uint8_t *img = (const uint8_t *)(uintptr_t)m->base;
+    uint32_t mod0 = u32le(img + 4);
+    if (memcmp(img + mod0, "MOD0", 4)) return -1;
+    const uint8_t *dyn = img + mod0 + (int32_t)u32le(img + mod0 + 4);
+    uint64_t hash = 0;
+    *symtab = *strtab = 0;
+    for (const uint64_t *d = (const uint64_t *)dyn; d[0]; d += 2) {
+        if (d[0] == 6) *symtab = d[1];
+        else if (d[0] == 5) *strtab = d[1];
+        else if (d[0] == 4) hash = d[1];
+    }
+    if (!*symtab || !*strtab || !hash) return -1;
+    /* Before rtld runs these are offsets; afterwards rtld may have rebased them: accept both. */
+    if (*symtab >= m->base) { *symtab -= m->base; *strtab -= m->base; hash -= m->base; }
+    *nsym = u32le(img + hash + 4);
+    return 0;
+}
+
+/* "module+off (symbol+delta)" for diagnostics, using the nearest exported symbol at or below. */
+const char *module_symbolize(uint64_t addr) {
+    static char buf[2][320];
+    static int which;
+    char *out = buf[which ^= 1];
+    for (int i = 0; i < nloaded; i++) {
+        const Module *m = loaded[i];
+        if (addr < m->base || addr - m->base >= m->size) continue;
+        uint64_t off = addr - m->base, symtab, strtab, best = 0;
+        uint32_t nsym;
+        const char *name = 0;
+        const uint8_t *img = (const uint8_t *)(uintptr_t)m->base;
+        if (!dynsyms(m, &symtab, &strtab, &nsym))
+            for (uint32_t k = 0; k < nsym; k++) {
+                const uint8_t *e = img + symtab + 24 * k;
+                uint64_t value;
+                memcpy(&value, e + 8, 8);
+                if ((e[4] & 15) != 2 || !(e[6] | e[7] << 8) || value > off || value < best) continue;  /* FUNC, defined */
+                best = value;
+                name = (const char *)img + strtab + u32le(e);
+            }
+        if (name) snprintf(out, sizeof buf[0], "%s+0x%llx (%s+0x%llx)", m->name, (unsigned long long)off, name, (unsigned long long)(off - best));
+        else snprintf(out, sizeof buf[0], "%s+0x%llx", m->name, (unsigned long long)off);
+        return out;
+    }
+    snprintf(out, sizeof buf[0], "0x%llx", (unsigned long long)addr);
+    return out;
+}
+
+/* Guest call stack from the frame-pointer chain (frames are {previous fp, lr} in guest memory). */
+void rt_backtrace(CpuState *c) {
+    rt_log("  lr  %s", module_symbolize(c->x[30]));
+    uint64_t fp = c->x[29];
+    for (int i = 0; i < 32 && fp && !(fp & 15); i++) {
+        MemRegion r;
+        mem_query(fp, &r);
+        if (!(r.perm & MP_W)) break;
+        const uint64_t *f = (const uint64_t *)(uintptr_t)fp;
+        if (!f[1]) break;
+        rt_log("  #%-2d %s", i, module_symbolize(f[1]));
+        if (f[0] <= fp) break;
+        fp = f[0];
+    }
+}
+
+/* Exported symbols. */
 uint64_t module_export(const Module *m, const char *symbol) {
     const uint8_t *img = (const uint8_t *)(uintptr_t)m->base;
     uint32_t mod0 = u32le(img + 4);
@@ -121,5 +191,22 @@ int npdm_parse(const void *file, size_t len, Npdm *out) {
     out->main_priority = f[0xe];
     out->main_core = f[0xf];
     out->main_stack_size = u32le(f + 0x1c);
+    /* ACI0 kernel capabilities: ThreadInfo (low bits 0111) gives the priority and core ranges. */
+    uint32_t aci = u32le(f + 0x70), aci_size = u32le(f + 0x74);
+    out->core_mask = 1ull << out->main_core;
+    out->priority_mask = 0;
+    if (aci + 0x38 <= len && memcmp(f + aci, "ACI0", 4) == 0) {
+        uint32_t kc = u32le(f + aci + 0x30), kc_size = u32le(f + aci + 0x34);
+        for (uint32_t k = 0; k + 4 <= kc_size && aci + kc + k + 4 <= len; k += 4) {
+            uint32_t v = u32le(f + aci + kc + k);
+            if ((v & 0xf) == 0x7) {
+                unsigned lo_prio = (v >> 4) & 63, hi_prio = (v >> 10) & 63, min_core = (v >> 16) & 255, max_core = (v >> 24) & 255;
+                out->core_mask = 0;
+                for (unsigned cc = min_core; cc <= max_core && cc < 64; cc++) out->core_mask |= 1ull << cc;
+                for (unsigned pp = hi_prio; pp <= lo_prio && pp < 64; pp++) out->priority_mask |= 1ull << pp;
+            }
+        }
+    }
+    (void)aci_size;
     return 0;
 }
