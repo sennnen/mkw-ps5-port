@@ -1,0 +1,205 @@
+/* The runtime's host layer on the PS5 (a homebrew title process). Same interface as
+ * platform/host_posix.c (runtime/rt.h, "host platform").
+ *
+ * Guest memory (D-020, HARDWARE.md "Title process"): one 16 GiB range from
+ * sceKernelReserveVirtualRange at a fixed hint (hints below 1 TiB are honoured), so guest
+ * addresses equal host addresses and repeat from run to run. Committing maps direct memory at
+ * fixed addresses inside that range, in 64 KiB units tracked by a bitmap (a unit is mapped once;
+ * later commits of the same unit are no-ops). Mappings are CPU read/write and GPU read/write, so the
+ * graphics layer can use guest memory directly.
+ *
+ * Logging goes to the kernel log (klog), which tools/ps5/klog.sh captures on the Mac. */
+#include <dirent.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <ps5platform/kernel.h>
+
+#include "rt.h"
+
+int sceKernelDebugOutText(int channel, const char *text);
+
+void host_log(const char *line) {
+    char buf[1100];
+    snprintf(buf, sizeof buf, "[mkw] %s\n", line);
+    sceKernelDebugOutText(0, buf);
+}
+
+_Noreturn void host_exit(int code) {
+    host_log(code ? "exit (failure)" : "exit");
+    _exit(code);
+}
+
+/* ---- guest memory ---- */
+#define UNIT 0x10000ull
+static uint64_t res_base, res_size;
+static uint8_t *committed;           /* one bit per 64 KiB unit of the reservation */
+static pthread_mutex_t commit_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void *host_reserve(size_t size) {
+    static const uint64_t hints[] = {0x1000000000ull, 0x2000000000ull, 0x4000000000ull, 0x8000000000ull};
+    for (size_t i = 0; i < sizeof hints / sizeof hints[0]; i++) {
+        void *p = (void *)(uintptr_t)hints[i];
+        if (sceKernelReserveVirtualRange(&p, size, 0, UNIT) == 0) {
+            res_base = (uint64_t)(uintptr_t)p;
+            res_size = size;
+            committed = calloc(size / UNIT / 8 + 1, 1);
+            return p;
+        }
+    }
+    return NULL;
+}
+
+static int unit_done(uint64_t u) { return committed[u >> 3] >> (u & 7) & 1; }
+static void unit_mark(uint64_t u) { committed[u >> 3] |= (uint8_t)(1u << (u & 7)); }
+
+int host_commit(void *addr, size_t size) {
+    uint64_t a = (uint64_t)(uintptr_t)addr;
+    if (a < res_base || a + size > res_base + res_size) return -1;
+    uint64_t first = (a - res_base) / UNIT, last = (a + size - res_base + UNIT - 1) / UNIT;
+    pthread_mutex_lock(&commit_lock);
+    int r = 0;
+    for (uint64_t u = first; u < last && r == 0;) {
+        if (unit_done(u)) { u++; continue; }
+        uint64_t v = u;
+        while (v < last && !unit_done(v)) v++;
+        size_t len = (size_t)((v - u) * UNIT);
+        int64_t phys = 0;
+        static int64_t dmem_end;
+        if (!dmem_end) dmem_end = (int64_t)sceKernelGetDirectMemorySize();
+        if (sceKernelAllocateDirectMemory(0, dmem_end, len, UNIT, PS5_KERNEL_DIRECT_TYPE_CPU, &phys)) { r = -1; break; }
+        void *at = (void *)(uintptr_t)(res_base + u * UNIT);
+        if (sceKernelMapDirectMemory(&at, len, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE | PS5_KERNEL_PROT_GPU_READ |
+                                     PS5_KERNEL_PROT_GPU_WRITE, PS5_KERNEL_MAP_FIXED, phys, UNIT)) { r = -1; break; }
+        memset(at, 0, len);
+        for (uint64_t k = u; k < v; k++) unit_mark(k);
+        u = v;
+    }
+    pthread_mutex_unlock(&commit_lock);
+    return r;
+}
+
+uint64_t host_ticks_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+
+/* ---- files ---- */
+void *host_read_file(const char *path, size_t *size) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st)) { close(fd); return NULL; }
+    void *p = malloc((size_t)st.st_size ? (size_t)st.st_size : 1);
+    size_t got = 0;
+    while (p && got < (size_t)st.st_size) {
+        ssize_t r = read(fd, (char *)p + got, (size_t)st.st_size - got);
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
+    close(fd);
+    if (got != (size_t)st.st_size) { free(p); return NULL; }
+    *size = got;
+    return p;
+}
+
+int host_list_dir(const char *path, void (*cb)(void *ctx, const char *name, int is_dir, uint64_t size), void *ctx) {
+    DIR *d = opendir(path);
+    if (!d) return -1;
+    struct dirent *e;
+    char full[4096];
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.' && (!e->d_name[1] || (e->d_name[1] == '.' && !e->d_name[2]))) continue;
+        snprintf(full, sizeof full, "%s/%s", path, e->d_name);
+        struct stat st;
+        if (stat(full, &st)) continue;
+        cb(ctx, e->d_name, S_ISDIR(st.st_mode), (uint64_t)st.st_size);
+    }
+    closedir(d);
+    return 0;
+}
+
+static struct { char path[1024]; int fd; uint64_t used; } fd_cache[64];
+static uint64_t fd_clock;
+static pthread_mutex_t fd_lock = PTHREAD_MUTEX_INITIALIZER;
+long host_read_at(const char *path, uint64_t off, void *buf, size_t n) {
+    pthread_mutex_lock(&fd_lock);
+    int slot = -1, victim = 0;
+    for (int i = 0; i < 64; i++) {
+        if (fd_cache[i].path[0] && strcmp(fd_cache[i].path, path) == 0) { slot = i; break; }
+        if (fd_cache[i].used < fd_cache[victim].used) victim = i;
+    }
+    if (slot < 0) {
+        int fd = open(path, O_RDONLY);
+        if (fd < 0) { pthread_mutex_unlock(&fd_lock); return -1; }
+        if (fd_cache[victim].path[0]) close(fd_cache[victim].fd);
+        snprintf(fd_cache[victim].path, sizeof fd_cache[victim].path, "%s", path);
+        fd_cache[victim].fd = fd;
+        slot = victim;
+    }
+    fd_cache[slot].used = ++fd_clock;
+    int fd = fd_cache[slot].fd;
+    pthread_mutex_unlock(&fd_lock);
+    return (long)pread(fd, buf, n, (off_t)off);
+}
+
+/* ---- synchronisation ---- */
+static pthread_mutex_t sync_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t sync_cond = PTHREAD_COND_INITIALIZER;
+void host_sync_lock(void) { pthread_mutex_lock(&sync_lock); }
+void host_sync_unlock(void) { pthread_mutex_unlock(&sync_lock); }
+void host_sync_wake_all(void) { pthread_cond_broadcast(&sync_cond); }
+int host_sync_wait(uint64_t deadline_ns) {
+    if (deadline_ns == ~0ull) { pthread_cond_wait(&sync_cond, &sync_lock); return 0; }
+    uint64_t now = host_ticks_ns();
+    if (now >= deadline_ns) return 1;
+    uint64_t rel = deadline_ns - now;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += (time_t)(rel / 1000000000ull);
+    ts.tv_nsec += (long)(rel % 1000000000ull);
+    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+    pthread_cond_timedwait(&sync_cond, &sync_lock, &ts);
+    return host_ticks_ns() >= deadline_ns;
+}
+
+static pthread_mutex_t map_lock_m;
+static pthread_once_t map_once = PTHREAD_ONCE_INIT;
+static void map_lock_init(void) {
+    pthread_mutexattr_t a;
+    pthread_mutexattr_init(&a);
+    pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&map_lock_m, &a);
+}
+void host_map_lock(void) { pthread_once(&map_once, map_lock_init); pthread_mutex_lock(&map_lock_m); }
+void host_map_unlock(void) { pthread_mutex_unlock(&map_lock_m); }
+
+/* ---- input, crashes, diagnostics ---- */
+void host_input(HostInput *out) { memset(out, 0, sizeof *out); }  /* the DualSense comes later (scePad) */
+
+static void on_crash(int sig, siginfo_t *si, void *uc) {
+    (void)uc;
+    rt_crash(sig, (uint64_t)(uintptr_t)si->si_addr);
+    _exit(128 + sig);
+}
+void host_install_crash_handler(void) {
+    static __thread char alt[64 * 1024];
+    stack_t ss = {.ss_sp = alt, .ss_size = sizeof alt};
+    sigaltstack(&ss, 0);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_crash;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigaction(SIGSEGV, &sa, 0);
+    sigaction(SIGBUS, &sa, 0);
+    sigaction(SIGILL, &sa, 0);
+}
+void host_watch_arm(void) {}  /* page-protection watchpoints: Mac only */

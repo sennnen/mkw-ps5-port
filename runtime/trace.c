@@ -126,10 +126,11 @@ void rt_trace_exit(CpuState *c, uint64_t addr) {
     rt_log("trace [0x%x]: %s returns x0 %llx", t ? t->handle : 0, module_symbolize(addr), (unsigned long long)c->x[0]);
 }
 
+#ifdef RT_STORE_WATCH
+#include <dlfcn.h>
 /* Store watch (lifted code built with -DRT_STORE_WATCH): MKW_STORE_WATCH=+offset,len (relative to
  * the reservation) or addr,len. The writer is named by its host symbol (lifted functions are named
  * after their guest address). */
-#include <dlfcn.h>
 uint64_t rt_watch_lo = ~0ull, rt_watch_len;
 void store_watch_init(void) {
     const char *e = getenv("MKW_STORE_WATCH");
@@ -147,3 +148,6 @@ __attribute__((noinline)) void rt_watch_store(uint64_t a, unsigned n, uint64_t v
     GuestThread *t = thread_current();
     rt_log("store watch: %u bytes at 0x%llx = 0x%llx by %s (thread 0x%x)", n, (unsigned long long)a, (unsigned long long)v, fn, t ? t->handle : 0);
 }
+#else
+void store_watch_init(void) {}
+#endif

@@ -19,6 +19,10 @@ $(OUT)/hello.elf: hello/main.c
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) -o $@ $< -lkernel_sys
 
+$(OUT)/df.elf: df/main.c
+	@mkdir -p $(OUT)
+	$(CC) $(CFLAGS) -o $@ $< -lkernel_sys
+
 # liftcheck: the lifted test code and golden results from the Mac run, re-run on the console.
 $(OUT)/liftcheck.elf: liftcheck/main.c $(LIFT_TESTS)/lifted.c $(LIFT_TESTS)/cases.h $(LIFT_TESTS)/golden.bin
 	@mkdir -p $(OUT)

@@ -2,6 +2,7 @@
  * file, finds it through the image's own hash tables (as a RomFS reader does: walk each path
  * component from the root) and compares the bytes read through the image with the file itself.
  *   romfstest <romfs dir> [step]
+ *   romfstest --image <romfs dir>     writes the whole image to stdout (to stream it elsewhere)
  * Prints counts only. */
 #include <stdarg.h>
 #include <stdio.h>
@@ -12,6 +13,8 @@
 
 void rt_log(const char *fmt, ...) { va_list ap; va_start(ap, fmt); vfprintf(stderr, fmt, ap); va_end(ap); fputc('\n', stderr); }
 _Noreturn void rt_fatal(const char *fmt, ...) { va_list ap; va_start(ap, fmt); vfprintf(stderr, fmt, ap); va_end(ap); fputc('\n', stderr); exit(1); }
+Layout rt_layout;
+void rt_watch_hit(uint64_t a, const char *fn) { (void)a; (void)fn; }
 void rt_crash(int sig, uint64_t a) { fprintf(stderr, "crash %d at %llx\n", sig, (unsigned long long)a); }
 
 static uint8_t *img_meta;
@@ -59,7 +62,21 @@ static void walk(const char *root, const char *rel, List *l) {
     host_list_dir(p, cb, &c);
 }
 
+static int write_image(const char *dir) {
+    if (romfs_open(dir)) return 1;
+    static uint8_t buf[8 << 20];
+    uint64_t total = romfs_size();
+    for (uint64_t off = 0; off < total;) {
+        uint64_t n = total - off < sizeof buf ? total - off : sizeof buf;
+        if (romfs_read(off, buf, n) || fwrite(buf, 1, n, stdout) != n) { fprintf(stderr, "write failed at 0x%llx\n", (unsigned long long)off); return 1; }
+        off += n;
+    }
+    fprintf(stderr, "romfstest: wrote 0x%llx bytes\n", (unsigned long long)total);
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 3 && strcmp(argv[1], "--image") == 0) return write_image(argv[2]);
     if (argc < 2) { fprintf(stderr, "usage: romfstest <romfs dir> [step]\n"); return 2; }
     int step = argc > 2 ? atoi(argv[2]) : 97;
     if (romfs_open(argv[1])) return 1;

@@ -14,10 +14,10 @@
 
 /* Time limit (MKW_SECONDS, default 60): report what every thread is doing, then exit. A game that
  * runs or waits forever would otherwise never return. */
+static unsigned watchdog_seconds = 60;
 static void *watchdog(void *p) {
     (void)p;
-    const char *e = getenv("MKW_SECONDS");
-    unsigned s = e && *e ? (unsigned)atoi(e) : 60;
+    unsigned s = watchdog_seconds;
     for (unsigned t = 10; t < s; t += 10) {
         host_sleep_ns(10ull * 1000000000ull);
         GuestThread *m = thread_at(0);
@@ -57,9 +57,10 @@ static void *read_or_die(const char *dir, const char *name, size_t *len) {
     return f;
 }
 
-int main(int argc, char **argv) {
-    if (argc != 2) { fprintf(stderr, "usage: boot <exefs dir>\n"); return 2; }
-    const char *dir = argv[1];
+/* Boot the game from an exefs directory (rtld, main, subsdk0, sdk, main.npdm; the RomFS is the
+ * sibling "romfs" directory). Stops after `seconds` with a report of every thread (0: no limit). */
+int boot_main(const char *dir, unsigned seconds) {
+    watchdog_seconds = seconds;
     const uint64_t span = 16ull << 30;
     uint8_t *res = host_reserve(span);
     if (!res) rt_fatal("cannot reserve 16 GiB");
@@ -102,7 +103,13 @@ int main(int argc, char **argv) {
     Npdm npdm;
     if (npdm_parse(nf, nlen, &npdm)) rt_fatal("main.npdm: not a META header");
     rt_npdm = npdm;
-    snprintf(rt_romfs_dir, sizeof rt_romfs_dir, "%s/../romfs", dir);
+    /* RomFS: an image next to the exefs (romfs.img, as streamed to the console) or the extracted
+     * directory. */
+    {
+        uint8_t probe;
+        snprintf(rt_romfs_dir, sizeof rt_romfs_dir, "%s/../romfs.img", dir);
+        if (host_read_at(rt_romfs_dir, 0, &probe, 1) != 1) snprintf(rt_romfs_dir, sizeof rt_romfs_dir, "%s/../romfs", dir);
+    }
     free(nf);
     rt_log("main thread: priority %d, core %d, stack 0x%x", npdm.main_priority, npdm.main_core, npdm.main_stack_size);
     const uint64_t stack_size = npdm.main_stack_size;
@@ -120,8 +127,16 @@ int main(int argc, char **argv) {
     rt_thread_enter(&c);
     GuestFn entry = ft_lookup(mods[0].base);
     pthread_t wd;
-    pthread_create(&wd, 0, watchdog, 0);
+    if (watchdog_seconds) pthread_create(&wd, 0, watchdog, 0);
     rt_log("calling rtld entry");
     entry(&c);
     rt_fatal("rtld returned");
 }
+
+#ifndef MKW_BOOT_NO_MAIN
+int main(int argc, char **argv) {
+    if (argc != 2) { fprintf(stderr, "usage: boot <exefs dir>\n"); return 2; }
+    const char *e = getenv("MKW_SECONDS");
+    return boot_main(argv[1], e && *e ? (unsigned)atoi(e) : 60);
+}
+#endif

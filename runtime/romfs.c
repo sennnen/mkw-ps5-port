@@ -130,7 +130,28 @@ static void put32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
 static void put64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
 static uint32_t name_bytes(const char *n) { return ((uint32_t)strlen(n) + 3) & ~3u; }
 
+/* A ready-made image (a path ending in ".img", e.g. one streamed to the console by
+ * `romfstest --image`): reads go straight to the file. */
+static char image_path[1024];
+static uint64_t image_size;
+
 int romfs_open(const char *dir) {
+    size_t n = strlen(dir);
+    if (n > 4 && strcmp(dir + n - 4, ".img") == 0) {
+        uint8_t hdr[0x50];
+        if (host_read_at(dir, 0, hdr, sizeof hdr) != (long)sizeof hdr) return -1;
+        snprintf(image_path, sizeof image_path, "%s", dir);
+        uint64_t data_off;
+        memcpy(&data_off, hdr + 0x48, 8);
+        /* The size is the end of the last file's data; take it from the file itself. */
+        uint64_t step = 1ull << 40, sz = 0;
+        uint8_t b;
+        for (; step; step >>= 1)
+            if (host_read_at(dir, sz + step - 1, &b, 1) == 1) sz += step;
+        image_size = sz;
+        rt_log("romfs: image %s, 0x%llx bytes, data at 0x%llx", dir, (unsigned long long)image_size, (unsigned long long)data_off);
+        return 0;
+    }
     snprintf(root_path, sizeof root_path, "%s", dir);
     uint64_t t0 = host_ticks_ns();
     add_dir("", 0);
@@ -204,7 +225,7 @@ int romfs_open(const char *dir) {
     return 0;
 }
 
-uint64_t romfs_size(void) { return total_size; }
+uint64_t romfs_size(void) { return image_path[0] ? image_size : total_size; }
 
 static void file_path(int i, char *buf, size_t cap) {
     char d[4096];
@@ -217,6 +238,15 @@ uint64_t rt_stat_romfs_bytes, rt_stat_romfs_reads;
 int romfs_read(uint64_t off, void *buf, uint64_t n) {
     __atomic_add_fetch(&rt_stat_romfs_bytes, n, __ATOMIC_RELAXED);
     __atomic_add_fetch(&rt_stat_romfs_reads, 1, __ATOMIC_RELAXED);
+    if (image_path[0]) {
+        if (off + n > image_size) return -1;
+        for (uint64_t done = 0; done < n;) {
+            long r = host_read_at(image_path, off + done, (uint8_t *)buf + done, (size_t)(n - done));
+            if (r <= 0) return -1;
+            done += (uint64_t)r;
+        }
+        return 0;
+    }
     uint8_t *out = buf;
     if (off + n > total_size || off + n < off) return -1;
     if (off < data_offset) {
