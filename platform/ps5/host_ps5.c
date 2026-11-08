@@ -34,9 +34,13 @@ void host_log(const char *line) {
     sceKernelDebugOutText(0, buf);
 }
 
+/* A title process that calls exit()/_exit() is killed with SIGSYS, which the console records as
+ * an app crash (crash report, notification). So the title stops here and logs "done"; the
+ * launcher (tools/ps5/run-title.py) then ends it through the control service, which is clean. */
 _Noreturn void host_exit(int code) {
     host_log(code ? "exit (failure)" : "exit");
-    _exit(code);
+    host_log("done");
+    for (;;) sleep(3600);
 }
 
 /* ---- guest memory ---- */

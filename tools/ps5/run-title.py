@@ -125,6 +125,9 @@ def main():
     time.sleep(1)
     if a.pull:
         pull(remote, a.pull, os.path.join(ROOT, "logs", title))
+    # Titles do not exit by themselves (exit() is killed with SIGSYS and reported as a crash);
+    # ending them through the control service is clean.
+    print(ctl(f"kill {title}"))
     print(ctl("status"))
     return 0 if ended else 1
 
