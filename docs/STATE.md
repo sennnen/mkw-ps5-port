@@ -229,7 +229,11 @@ of RomFS streamed). Nothing is drawn yet: the null backend executes no draws. Wh
 
 ## Next three steps
 
-1. Run the rebuilt title on the PS5 and confirm the main loop and presents there.
+1. PS5 speed: the title reaches the main loop and presents (confirmed 2026-11-08), but start-up
+   takes ~90 s (Mac ~15 s) and it presents about once every few seconds (Mac ~8 per second).
+   Find where the time goes (scheduler lock contention, the 1 ms preemption resender, RomFS
+   image reads, lifted-code quality on x86). The run limit is read from
+   `/app0/game/seconds.txt` (upload with curl to the title folder; default 120).
 2. Graphics backend groundwork: record NVN command buffers (draws, state, bindings) instead of
    ignoring them; present window textures to a real display (PS5 Vulkan via PS5_Vulkan; Mac
    window); CPU clears/copies for a first visible frame.

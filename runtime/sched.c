@@ -97,6 +97,7 @@ void sched_acquire_locked(GuestThread *t) {
 }
 
 void sched_release_locked(GuestThread *t) {
+    t->preempt = 0;
     if (t->run_core < 0) return;
     running[t->run_core] = 0;
     t->run_core = -1;
@@ -136,11 +137,15 @@ static void *preempt_resender(void *arg) {
     for (;;) {
         host_sleep_ns(1000000);
         host_sync_lock();
+        /* Every ready thread still without a core asks again: the threads holding the cores it may
+         * use can have changed since it became ready. */
+        for (int i = 0; i < thread_count(); i++) {
+            GuestThread *t = thread_at(i);
+            if (t->sched_ready && !t->exited && pick_core(t) < 0) request_preempt(t);
+        }
         for (int k = 0; k < NCORES; k++) {
             GuestThread *r = running[k];
-            if (!r || !r->preempt) continue;
-            if (!outranked(r)) r->preempt = 0;
-            else if (!r->in_runtime) host_preempt_signal(r->host);
+            if (r && r->preempt && !outranked(r)) r->preempt = 0;
         }
         host_sync_unlock();
     }
@@ -190,8 +195,11 @@ void sched_sample_running(void) {
     host_sleep_ns(20000000);
     for (int k = 0; k < NCORES; k++) {
         if (!th[k]) continue;
-        Dl_info info;
+        Dl_info info = {0};
         uint64_t pc = th[k]->sample_pc;
+        rt_log("core %d: thread 0x%x host pc 0x%llx%s%s", k, th[k]->handle, (unsigned long long)pc,
+               th[k]->sample ? " (no sample)" : ft_host_pc_is_lifted(pc) ? " (lifted code)" : " (runtime code)",
+               th[k]->in_runtime ? ", in runtime" : "");
         const char *fn = th[k]->sample ? "(no sample)" : dladdr((void *)(uintptr_t)pc, &info) && info.dli_sname ? info.dli_sname : "?";
         rt_log("core %d: thread 0x%x at host %s+0x%llx (guest x19 %llx x20 %llx = +0x%llx, x21 %llx)", k, th[k]->handle, fn,
                (unsigned long long)(th[k]->sample || !info.dli_saddr ? 0 : pc - (uint64_t)(uintptr_t)info.dli_saddr),
