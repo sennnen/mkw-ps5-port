@@ -44,8 +44,10 @@ typedef struct {
     uint32_t view_sw[8], view_lv[8];
     uint64_t drawn, skipped[8];     /* diagnostics: draws into it as colour target 0, by skip reason */
     uint32_t skip;                  /* top mip levels left out (CPU-decoded textures over 4096 texels) */
+    uint64_t bytes;                 /* device memory held */
 } TexImage;
 static TexImage *texs;
+static uint64_t image_bytes, image_count;  /* live device memory in images (diagnostics) */
 static int ntex, captex;
 static pthread_mutex_t tex_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -347,13 +349,17 @@ static TexImage *tex_image(CpuState *c, uint64_t tex, int source) {
     VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size,
                                 .memoryTypeIndex = vk_memory_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
     if (mai.memoryTypeIndex == ~0u || vkAllocateMemory(vk.dev, &mai, NULL, &t.mem)) {
-        rt_log("nvn-vk: texture 0x%llx: no memory for %llu bytes (%s %ux%ux%u, %u levels, %u layers, target %u, VkFormat %u, conv %d)",
-               (unsigned long long)tex, (unsigned long long)mr.size, fi ? fi->name : "?", t.w, t.h, t.depth, t.levels, t.layers, ti.target, vkfmt, t.conv);
+        rt_log("nvn-vk: texture 0x%llx: no memory for %llu bytes (%s %ux%ux%u, %u levels, %u layers, target %u, VkFormat %u, conv %d); %llu images hold %llu MB",
+               (unsigned long long)tex, (unsigned long long)mr.size, fi ? fi->name : "?", t.w, t.h, t.depth, t.levels, t.layers, ti.target, vkfmt, t.conv,
+               (unsigned long long)image_count, (unsigned long long)(image_bytes >> 20));
         vkDestroyImage(vk.dev, t.img, NULL);
         failed[nfailed++ % 256] = tex;
         return 0;
     }
     vkBindImageMemory(vk.dev, t.img, t.mem, 0);
+    t.bytes = mr.size;
+    __atomic_add_fetch(&image_bytes, mr.size, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&image_count, 1, __ATOMIC_RELAXED);
     /* To GENERAL, cleared (colour to opaque black, depth to 1), then the guest contents for sources. */
     vk_lock();
     VkCommandBuffer cb = vk_begin();
@@ -421,6 +427,7 @@ void nvnvk_texture_finalized(uint64_t tex) {
         for (int k = 0; k < 3; k++) if (t->sviews[k]) vkDestroyImageView(vk.dev, t->sviews[k], NULL);
         if (t->img) vkDestroyImage(vk.dev, t->img, NULL);
         if (t->mem) vkFreeMemory(vk.dev, t->mem, NULL);
+        if (t->mem) { __atomic_sub_fetch(&image_bytes, t->bytes, __ATOMIC_RELAXED); __atomic_sub_fetch(&image_count, 1, __ATOMIC_RELAXED); }
         memset(t, 0, sizeof *t);
     }
     for (unsigned i = 0; i < nfailed && i < 256; i++) if (failed[i] == tex) failed[i] = 0;
@@ -2698,6 +2705,7 @@ void nvnvk_present(CpuState *c, uint64_t tex) {
                (unsigned long long)draws_done, (unsigned long long)skip_no_shader, (unsigned long long)skip_untranslated,
                (unsigned long long)skip_mode, (unsigned long long)skip_target, (unsigned long long)skip_data,
                (unsigned long long)skip_indirect, (unsigned long long)dispatches, (unsigned long long)standins, (unsigned long long)indirect_done);
+    if (presents % 600 == 1) rt_log("nvn-vk: %llu images hold %llu MB of device memory", (unsigned long long)image_count, (unsigned long long)(image_bytes >> 20));
     if (presents % 120 == 1)
         rt_log("nvn-vk: dispatches: %llu recorded, %llu executed; skipped: %llu no shader, %llu untranslated, %llu pipeline, %llu data",
                (unsigned long long)dispatches, (unsigned long long)dispatches_done, (unsigned long long)cs_no_shader,
