@@ -31,6 +31,8 @@ namespace {
 using spv::Builder;
 constexpr unsigned URZ = 63;
 
+struct Base { int slot = -2; int64_t off = 0; };  // storage-buffer base: slot -2 no information yet, -1 not a base
+
 class Tr {
 public:
     Tr(const Program &p, const TranslateOptions &o) : prog(p), opt(o) {}
@@ -59,10 +61,24 @@ private:
     struct Bank { uint32_t var = 0, st = 0; unsigned max_vec4 = 0; bool dyn = false; };
     // Storage buffers (D-038): uniform registers holding a storage-buffer address (loaded only by
     // ULDC.64 from driver bank 0 at 0x510 + 16 i) -> slot i; one StorageBuffer variable per slot.
-    int ur_ssbo[64];
-    uint32_t ssbo_var[16] = {0};
+    std::vector<std::vector<Base>> base_in;  // per block: uniform register -> base
+    std::vector<size_t> block_start;
+    void base_step(const Insn &x, Base *st) const;
+    uint32_t ssbo_var[32] = {0}, ssbo_struct[32] = {0};
+    uint32_t ssbo_written = 0;
     void scan_ssbo_bases();
     uint32_t ssbo(unsigned slot);
+    int table_slot(unsigned bank, unsigned off, unsigned size) const;
+    int ssbo_slot_of(unsigned ub, int64_t &add);
+    uint32_t ssbo_word_ptr(unsigned slot, uint32_t word);
+    // Compute (D-040): workgroup size and shared memory size are specialization constants 0..2
+    // and 3 (in 32-bit words), set by the runtime from the program's NVN control section.
+    uint32_t v_lid = 0, v_wgid = 0, v_lane = 0, v_ltmask = 0;
+    uint32_t shared_var = 0;
+    uint32_t shared_ptr(uint32_t word);
+    struct Img { unsigned bank, offset, dim; uint32_t var, type; };
+    std::vector<Img> images;
+    uint32_t image_var(unsigned bank, unsigned offset, unsigned dim, uint32_t &type);
     struct Tex { unsigned bank, offset, dim, flags; uint32_t var, type; };
     std::vector<Tex> textures;
     std::map<unsigned, Bank> banks;
@@ -356,6 +372,14 @@ private:
     void h_ald_ast(bool load);
     void h_ipa();
     void h_tex();
+    void h_s2r();
+    void h_plop3();
+    void h_lds_sts(bool load);
+    void h_stg();
+    void h_suld_sust(bool load);
+    void h_bar();
+    void h_membar();
+    void h_atom_global(bool ret);
     uint32_t texture_var(unsigned bank, unsigned offset, unsigned dim, unsigned flags, uint32_t &si_type);
 };
 
@@ -791,12 +815,36 @@ void Tr::h_iadd3(bool uni) {
     if (Bt(72)) a = op(spv::OpSNegate, tU(), {a});
     if (form != 4 && form != 2 && Bt(63)) bb = op(spv::OpSNegate, tU(), {bb});
     if (Bt(75)) c = op(spv::OpSNegate, tU(), {c});
-    if (Bt(74)) { unsup("IADD3.X (carry in)"); return; }
-    require(77, 4, 0xf, "IADD3 second carry-in");
-    require(81, 3, 7, "IADD3 carry-out predicate");
+    // .X (bit 74): add the carry-in predicates at 87..90 and 77..80 (seen: the high half of 64-bit
+    // address arithmetic, carry from the low half's carry-out at 81..83).
+    bool x = Bt(74);
+    uint32_t cin = 0;
+    if (x) {
+        guess("IADD3.X carry in");
+        uint32_t p1 = Pp(uni);
+        unsigned p2 = unsigned(F(77, 3));
+        bool n2 = Bt(80);
+        cin = sel(tU(), p1, cu(1), cu(0));
+        if (p2 != PT || n2) cin = op(spv::OpIAdd, tU(), {cin, sel(tU(), P(p2, n2, uni), cu(1), cu(0))});
+    } else {
+        require(77, 4, 0xf, "IADD3 second carry-in");
+        require(87, 4, 0xf, "IADD3 carry-in");
+    }
+    unsigned co = unsigned(F(81, 3));
     require(84, 3, 7, "IADD3 second carry-out predicate");
-    require(87, 4, 0xf, "IADD3 carry-in");
-    uint32_t r = op(spv::OpIAdd, tU(), {op(spv::OpIAdd, tU(), {a, bb}), c});
+    uint32_t s1 = op(spv::OpIAdd, tU(), {a, bb});
+    uint32_t s2 = op(spv::OpIAdd, tU(), {s1, c});
+    uint32_t r = cin ? op(spv::OpIAdd, tU(), {s2, cin}) : s2;
+    if (co != PT) {
+        // Carry out of the unsigned 32-bit sum (negated operands are not combined with it here).
+        guess("IADD3 carry-out predicate");
+        if (Bt(72) || Bt(75) || (form != 4 && form != 2 && in->bit(63))) { unsup("IADD3 carry-out with negated operands"); return; }
+        uint32_t c1 = op(spv::OpULessThan, tB(), {s1, a});
+        uint32_t c2 = op(spv::OpULessThan, tB(), {s2, s1});
+        uint32_t carry = op(spv::OpLogicalOr, tB(), {c1, c2});
+        if (cin) carry = op(spv::OpLogicalOr, tB(), {carry, op(spv::OpULessThan, tB(), {r, s2})});
+        setP(co, carry, uni);
+    }
     if (uni) setUR(rd, r); else setR(rd, r);
 }
 
@@ -1307,31 +1355,87 @@ void Tr::h_tex() {
 // ---------------------------------------------------------------------------------------------
 // Dispatch and control flow.
 
-// Uniform registers that only ever hold a storage-buffer address: written only by ULDC.64 from
-// driver bank 0 at 0x510 + 16 i (the storage-buffer table, D-038). Any other write to the register
-// (or its pair) disqualifies it.
-void Tr::scan_ssbo_bases() {
-    for (int &x : ur_ssbo) x = -1;
-    int bad[64] = {0};
-    static const unsigned writers[] = {0x082, 0x083, 0x087, 0x090, 0x092, 0x099, 0x0a4, 0x1c2};
-    for (const Insn &x : prog.code) {
-        unsigned o = x.op(), rd = unsigned(x.bits(16, 6));
-        if (o == 0x0b9) {
-            unsigned bk = unsigned(x.bits(54, 5)), off = unsigned(x.bits(38, 16)), size = unsigned(x.bits(73, 3));
-            bool table = bk == 0 && size == 5 && off >= 0x510 && off < 0x510 + 16 * 16 && (off - 0x510) % 16 == 0;
-            if (rd >= 63) continue;
-            if (!table) { bad[rd] = 1; if (size == 5 && rd + 1 < 64) bad[rd + 1] = 1; continue; }
-            int slot = int((off - 0x510) / 16);
-            if (ur_ssbo[rd] >= 0 && ur_ssbo[rd] != slot) bad[rd] = 1;
-            ur_ssbo[rd] = slot;
-            if (rd + 1 < 64) bad[rd + 1] = 1;  // the high half: not a base of its own
-            continue;
-        }
-        for (unsigned w : writers)
-            if (o == w && rd < 64) bad[rd] = 1;
+// Storage-buffer bases (D-038, D-040): which uniform registers hold the address of storage-buffer
+// slot i plus a constant, at each block's start. A forward dataflow over the blocks: ULDC.64 from
+// the bank-0 table makes a base, UIADD3 URd, URa, imm (the low half of a 64-bit add of a constant)
+// moves it, any other write to the register (or a disagreement where paths meet) ends it.
+static bool writes_ur(const Insn &x, unsigned &rd) {
+    unsigned o = x.op();
+    rd = unsigned(x.bits(16, 6));
+    if (o == 0x147 || o == 0x149 || o == 0x144 || o == 0x150) return false;
+    return (o >= 0x080 && o < 0x0c0) || o == 0x1c2 || o == 0x1c3;  // uniform datapath, R2UR, S2UR
+}
+void Tr::base_step(const Insn &x, Base *st) const {
+    unsigned rd;
+    if (!writes_ur(x, rd) || rd >= 63) return;
+    unsigned o = x.op();
+    if (o == 0x0b9) {
+        int slot = table_slot(unsigned(x.bits(54, 5)), unsigned(x.bits(38, 16)), unsigned(x.bits(73, 3)));
+        st[rd] = slot >= 0 ? Base{slot, 0} : Base{-1, 0};
+        if (x.bits(73, 3) == 5 && rd + 1 < 63) st[rd + 1] = Base{-1, 0};
+        return;
     }
-    for (int r = 0; r < 64; r++)
-        if (bad[r]) ur_ssbo[r] = -1;
+    if (o == 0x090 && x.form() == 4 && x.bits(64, 6) == URZ && !x.bit(72) && !x.bit(74) && !x.bit(75)) {
+        Base src = st[unsigned(x.bits(24, 6)) < 63 ? unsigned(x.bits(24, 6)) : 0];
+        if (unsigned(x.bits(24, 6)) >= 63 || src.slot < 0) st[rd] = Base{-1, 0};
+        else st[rd] = Base{src.slot, src.off + int64_t(int32_t(uint32_t(x.bits(32, 32))))};
+        return;
+    }
+    st[rd] = Base{-1, 0};
+    if (o == 0x0b9 && x.bits(73, 3) == 5 && rd + 1 < 63) st[rd + 1] = Base{-1, 0};
+}
+
+void Tr::scan_ssbo_bases() {
+    size_t n = prog.code.size();
+    std::vector<size_t> starts;
+    for (size_t i = 0; i < n; i++)
+        if (block_of.empty() ? i == 0 : block_of[i] >= 0) starts.push_back(i);
+    size_t nb = starts.size();
+    base_in.assign(nb, std::vector<Base>(63));
+    auto block_index = [&](size_t insn) { return size_t(block_of.empty() ? 0 : block_of[insn]); };
+    for (auto &x : base_in[0]) x = Base{-1, 0};  // program start: no register holds a base
+    std::vector<bool> queued(nb, true);
+    std::vector<size_t> work;
+    for (size_t k = nb; k-- > 0;) work.push_back(k);
+    while (!work.empty()) {
+        size_t k = work.back();
+        work.pop_back();
+        queued[k] = false;
+        std::vector<Base> st = base_in[k];
+        size_t end = k + 1 < nb ? starts[k + 1] : n;
+        std::vector<size_t> succ;
+        bool falls = true;
+        for (size_t i = starts[k]; i < end; i++) {
+            const Insn &x = prog.code[i];
+            base_step(x, st.data());
+            unsigned o = x.op();
+            bool always = x.pred() == PT && !x.pred_neg();
+            if (o == 0x147 || o == 0x144) {
+                int64_t off = int64_t(x.bits(32, 50) << 14) >> 14;
+                int64_t t = int64_t(i) + 1 + off / 16;
+                if (t >= 0 && t < int64_t(n) && (block_of.empty() || block_of[size_t(t)] >= 0)) succ.push_back(block_index(size_t(t)));
+                if (always && o == 0x147) falls = false;
+            } else if (o == 0x149 || o == 0x150) {  // dynamic target: any block
+                for (size_t j = 0; j < nb; j++) succ.push_back(j);
+                if (always) falls = false;
+            } else if ((o == 0x14d || o == 0x15b) && always) {
+                falls = false;
+            }
+        }
+        if (falls && k + 1 < nb) succ.push_back(k + 1);
+        for (size_t j : succ) {
+            bool changed = false;
+            for (unsigned r = 0; r < 63; r++) {
+                Base &d = base_in[j][r];
+                const Base &v = st[r];
+                if (v.slot == -2 || d.slot == -1) continue;
+                if (d.slot == -2) { d = v; changed = true; }
+                else if (d.slot != v.slot || d.off != v.off) { d = Base{-1, 0}; changed = true; }
+            }
+            if (changed && !queued[j]) { queued[j] = true; work.push_back(j); }
+        }
+    }
+    block_start = starts;
 }
 
 uint32_t Tr::ssbo(unsigned slot) {
@@ -1342,7 +1446,7 @@ uint32_t Tr::ssbo(unsigned slot) {
     Builder::emit(b.types, spv::OpTypeStruct, {st, rt});
     b.decorate(st, spv::Block);
     b.member_decorate(st, 0, spv::Offset, {0});
-    b.member_decorate(st, 0, spv::NonWritable);
+    ssbo_struct[slot] = st;  // NonWritable added at the end unless the program stores to it
     Builder::emit(b.types, spv::OpTypePointer, {ptr, spv::StorageBuffer, st});
     Builder::emit(b.vars, spv::OpVariable, {ptr, var, spv::StorageBuffer});
     b.decorate(var, spv::DescriptorSet, {0});
@@ -1351,6 +1455,38 @@ uint32_t Tr::ssbo(unsigned slot) {
     if (opt.spirv_version >= 0x00010400) iface.push_back(var);
     res.ssbo_mask |= 1u << slot;
     return ssbo_var[slot] = var;
+}
+
+// The buffer tables in driver bank 0 (64-bit address + size per entry, 16 bytes apart).
+// Graphics stages: storage-buffer slot i at 0x510 + 16 i (D-038) -> slot i; uniform buffer i at
+// 0x100 + 16 i (read with LDG beyond what the constant bank shows) -> slot 16 + i (D-040).
+// Compute: entry i at 0x10 + 16 i, the uniform buffers first and the storage buffers after them;
+// the runtime maps entries to bindings from the counts in the NVN control section (D-040).
+// The storage buffer for slot s is at binding 96 + s.
+int Tr::table_slot(unsigned bk, unsigned off, unsigned size) const {
+    if (bk != 0 || size != 5) return -1;
+    if (stage == Stage::Compute) return off >= 0x10 && off < 0x10 + 16 * 32 && (off - 0x10) % 16 == 0 ? int((off - 0x10) / 16) : -1;
+    if (off >= 0x510 && off < 0x510 + 16 * 16 && (off - 0x510) % 16 == 0) return int((off - 0x510) / 16);
+    if (off >= 0x100 && off < 0x100 + 16 * 16 && (off - 0x100) % 16 == 0) return 16 + int((off - 0x100) / 16);
+    return -1;
+}
+
+// The storage-buffer slot whose address (plus a constant `add`) uniform register `ub` holds at
+// the current instruction; -1 if none.
+int Tr::ssbo_slot_of(unsigned ub, int64_t &add) {
+    add = 0;
+    if (ub >= 63 || base_in.empty()) return -1;
+    size_t at = size_t(in - prog.code.data());
+    size_t k = size_t(std::upper_bound(block_start.begin(), block_start.end(), at) - block_start.begin()) - 1;
+    std::vector<Base> st = base_in[k];
+    for (size_t i = block_start[k]; i < at; i++) base_step(prog.code[i], st.data());
+    if (st[ub].slot < 0) return -1;
+    add = st[ub].off;
+    return st[ub].slot;
+}
+
+uint32_t Tr::ssbo_word_ptr(unsigned slot, uint32_t word) {
+    return op(spv::OpAccessChain, b.t_ptr(spv::StorageBuffer, tU()), {ssbo(slot), b.c_int(0), word});
 }
 
 // LDG Rd, [Ra + URb + imm]: a load from storage buffer `slot` when URb holds its address (D-038).
@@ -1365,26 +1501,11 @@ void Tr::h_ldg() {
     F(72, 1);
     F(76, 12);  // caching / scope hints: no effect on a read here
     F(91, 1);   // set when the base is a uniform register (as on uniform ALU ops)
+    if (Bt(90) && ra != RZ) { unsup("LDG bit 90 with an offset register (64-bit Ra?)"); return; }  // set with Ra = RZ
     require(81, 3, 7, "LDG predicate output");
-    // The base's most recent write in this block decides; without one, the whole-program rule.
-    int slot = -2;
-    if (ub < 63) {
-        size_t idx = size_t(in - prog.code.data());
-        for (size_t k = idx; k-- > 0;) {
-            const Insn &x = prog.code[k];
-            unsigned o = x.op(), rd = unsigned(x.bits(16, 6));
-            bool writes = (o == 0x0b9 && (rd == ub || (x.bits(73, 3) == 5 && rd + 1 == ub))) ||
-                          ((o == 0x082 || o == 0x083 || o == 0x087 || o == 0x090 || o == 0x092 || o == 0x099 || o == 0x0a4 || o == 0x1c2) && rd == ub);
-            if (writes) {
-                unsigned bk = unsigned(x.bits(54, 5)), off = unsigned(x.bits(38, 16));
-                slot = o == 0x0b9 && rd == ub && bk == 0 && x.bits(73, 3) == 5 && off >= 0x510 && off < 0x610 && (off - 0x510) % 16 == 0
-                           ? int((off - 0x510) / 16) : -1;
-                break;
-            }
-            if (!block_of.empty() && block_of[k] >= 0) break;  // start of this block
-        }
-        if (slot == -2) slot = ur_ssbo[ub];
-    }
+    int64_t add = 0;
+    int slot = ssbo_slot_of(ub, add);
+    imm += int32_t(add);
     if (ub >= 63 || slot < 0) { unsup("LDG base not a storage-buffer address"); return; }
     if (size < 3 || size > 6) { unsup("LDG size"); return; }
     uint32_t var = ssbo(unsigned(slot));
@@ -1407,6 +1528,233 @@ void Tr::h_ldg() {
         uint32_t wk = k ? op(spv::OpIAdd, tU(), {word, cu(k)}) : word;
         if (rd != RZ) setR(rd + k, load(wk));
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Compute (D-040). Encodings read from the game's compute programs (SHADER_ISA.md, "Compute").
+
+// S2R Rd, SR (bits 72..79): 0x21..0x23 thread id x, y, z; 0x25..0x27 workgroup id x, y, z
+// (consistent with how the game's code combines them into grid positions); 0x00 lane id;
+// 0x39 the mask of lower lanes.
+void Tr::h_s2r() {
+    if (in->form() != 4) { unsup("S2R form"); return; }
+    guess("S2R system registers");
+    unsigned rd = unsigned(F(16, 8)), sr = unsigned(F(72, 8));
+    uint32_t uv3 = b.t_vec(tU(), 3);
+    if (stage == Stage::Compute && sr >= 0x21 && sr <= 0x23) {
+        if (!v_lid) v_lid = builtin(spv::Input, uv3, spv::LocalInvocationId, "local_id");
+        setR(rd, op(spv::OpCompositeExtract, tU(), {op(spv::OpLoad, uv3, {v_lid}), sr - 0x21}));
+    } else if (stage == Stage::Compute && sr >= 0x25 && sr <= 0x27) {
+        if (!v_wgid) v_wgid = builtin(spv::Input, uv3, spv::WorkgroupId, "workgroup_id");
+        setR(rd, op(spv::OpCompositeExtract, tU(), {op(spv::OpLoad, uv3, {v_wgid}), sr - 0x25}));
+    } else if (sr == 0x00) {
+        b.capability(spv::CapGroupNonUniform);
+        if (!v_lane) {
+            v_lane = builtin(spv::Input, tU(), spv::SubgroupLocalInvocationId, "lane_id");
+            if (stage == Stage::Fragment) b.decorate(v_lane, spv::Flat);
+        }
+        setR(rd, op(spv::OpLoad, tU(), {v_lane}));
+    } else if (sr == 0x39) {
+        b.capability(spv::CapGroupNonUniformBallot);
+        uint32_t uv4 = b.t_vec(tU(), 4);
+        if (!v_ltmask) {
+            v_ltmask = builtin(spv::Input, uv4, spv::SubgroupLtMask, "lt_mask");
+            if (stage == Stage::Fragment) b.decorate(v_ltmask, spv::Flat);
+        }
+        setR(rd, op(spv::OpCompositeExtract, tU(), {op(spv::OpLoad, uv4, {v_ltmask}), 0}));
+    } else {
+        char m[48];
+        std::snprintf(m, sizeof m, "S2R system register 0x%02x", sr);
+        unsup(m);
+    }
+}
+
+// Shared memory: one array of uints whose length is specialization constant 3.
+uint32_t Tr::shared_ptr(uint32_t word) {
+    if (!shared_var) {
+        uint32_t len = b.id(), arr = b.id(), ptr = b.id();
+        Builder::emit(b.types, spv::OpSpecConstant, {tU(), len, 1});
+        b.decorate(len, spv::SpecId, {3});
+        Builder::emit(b.types, spv::OpTypeArray, {arr, tU(), len});
+        Builder::emit(b.types, spv::OpTypePointer, {ptr, spv::Workgroup, arr});
+        shared_var = b.id();
+        Builder::emit(b.vars, spv::OpVariable, {ptr, shared_var, spv::Workgroup});
+        if (opt.debug_names) b.name(shared_var, "shared");
+        if (opt.spirv_version >= 0x00010400) iface.push_back(shared_var);
+    }
+    return op(spv::OpAccessChain, b.t_ptr(spv::Workgroup, tU()), {shared_var, word});
+}
+
+// LDS Rd, [Ra.scale + URb + imm] / STS [Ra.scale + imm], Rb. Fields: Rd 16..23, Ra 24..31, LDS URb
+// 32..37 (bit 91 set when used), STS data Rb 32..39, signed byte offset 40..63, size 73..75 (4 32,
+// 5 64, 6 128 bits), Ra scale 78..79 (1 x4, 2 x8, 3 x16: the shifts the game's code otherwise
+// does by hand, e.g. thread id x16 for 128-bit elements).
+void Tr::h_lds_sts(bool load) {
+    if (stage != Stage::Compute) { unsup("shared memory outside compute shaders"); return; }
+    if (in->form() != (load ? 4u : 1u)) { unsup(load ? "LDS form" : "STS form"); return; }
+    guess(load ? "LDS fields" : "STS fields");
+    unsigned ra = unsigned(F(24, 8)), size = unsigned(F(73, 3)), scale = unsigned(F(78, 2));
+    int32_t imm = int32_t(uint32_t(F(40, 24)) << 8) >> 8;
+    if (size < 4 || size > 6) { unsup("shared memory access size " + std::to_string(size)); return; }
+    uint32_t byte = cu(uint32_t(imm));
+    if (ra != RZ) {
+        static const unsigned sh[] = {0, 2, 3, 4};
+        uint32_t a = R(ra);
+        if (scale) a = op(spv::OpShiftLeftLogical, tU(), {a, cu(sh[scale])});
+        byte = op(spv::OpIAdd, tU(), {a, byte});
+    }
+    unsigned rd = 0, rb = 0;
+    if (load) {
+        rd = unsigned(F(16, 8));
+        unsigned ub = unsigned(F(32, 6));
+        F(91, 1);
+        if (ub != URZ) byte = op(spv::OpIAdd, tU(), {byte, UR(ub)});
+    } else {
+        rb = unsigned(F(32, 8));
+    }
+    uint32_t word = op(spv::OpShiftRightLogical, tU(), {byte, cu(2)});
+    unsigned n = size == 4 ? 1 : size == 5 ? 2 : 4;
+    std::vector<uint32_t> vals;
+    for (unsigned k = 0; k < n; k++) {
+        uint32_t p = shared_ptr(k ? op(spv::OpIAdd, tU(), {word, cu(k)}) : word);
+        if (load) vals.push_back(op(spv::OpLoad, tU(), {p}));
+        else b.op_void(spv::OpStore, {p, rb == RZ ? cu(0) : R(rb + k)});
+    }
+    for (unsigned k = 0; k < vals.size(); k++)
+        if (rd != RZ) setR(rd + k, vals[k]);
+}
+
+// STG [Ra + URb + imm], Rb: a store into storage buffer `slot` when URb holds its address (like
+// LDG, D-038). Fields (from the game's code): Ra 24..31, data Rb 32..39, URb 64..69, signed byte
+// offset 40..63, size 73..75, bit 72 .E, 76..79 cache hints, bit 84 always set, bit 90 a hint.
+void Tr::h_stg() {
+    if (in->form() != 4) { unsup("STG form (64-bit register address)"); return; }
+    guess("STG as a storage-buffer store");
+    unsigned ra = unsigned(F(24, 8)), rb = unsigned(F(32, 8)), ub = unsigned(F(64, 6));
+    int32_t imm = int32_t(uint32_t(F(40, 24)) << 8) >> 8;
+    unsigned size = unsigned(F(73, 3));
+    F(72, 1);
+    F(76, 4);
+    require(84, 1, 1, "STG bit 84");
+    if (Bt(90) && ra != RZ) { unsup("STG bit 90 with an offset register (64-bit Ra?)"); return; }
+    F(91, 1);
+    int64_t add = 0;
+    int slot = ssbo_slot_of(ub, add);
+    imm += int32_t(add);
+    if (slot < 0) { unsup("STG base not a storage-buffer address"); return; }
+    if (size < 4 || size > 6) { unsup("STG size " + std::to_string(size)); return; }
+    ssbo_written |= 1u << slot;
+    uint32_t byte = cu(uint32_t(imm));
+    if (ra != RZ) byte = op(spv::OpIAdd, tU(), {R(ra), byte});
+    uint32_t word = op(spv::OpShiftRightLogical, tU(), {byte, cu(2)});
+    unsigned n = size == 4 ? 1 : size == 5 ? 2 : 4;
+    for (unsigned k = 0; k < n; k++) {
+        uint32_t wk = k ? op(spv::OpIAdd, tU(), {word, cu(k)}) : word;
+        b.op_void(spv::OpStore, {ssbo_word_ptr(unsigned(slot), wk), rb == RZ ? cu(0) : R(rb + k)});
+    }
+}
+
+// Storage images: one per (handle location, dimension), format left to the bound image.
+uint32_t Tr::image_var(unsigned bank, unsigned offset, unsigned dim, uint32_t &type) {
+    for (auto &m : images)
+        if (m.bank == bank && m.offset == offset && m.dim == dim) { type = m.type; return m.var; }
+    // dim: 0 1D, 2 1D array, 3 2D, 4 2D array, 5 3D (bits 61..63 of SULD / SUST)
+    static const uint32_t sdim[] = {0, 0, 0, 1, 1, 2};
+    bool arr = dim == 2 || dim == 4;
+    if (dim == 0 || dim == 2) b.capability(44);  // Image1D
+    type = b.type({tF(), sdim[dim], 0, arr ? 1u : 0u, 0, 2, 0}, spv::OpTypeImage);
+    unsigned binding = 160 + unsigned(images.size());
+    uint32_t v = global(spv::UniformConstant, type, "img" + std::to_string(images.size()));
+    b.decorate(v, spv::DescriptorSet, {0});
+    b.decorate(v, spv::Binding, {binding});
+    images.push_back({bank, offset, dim, v, type});
+    TextureUse u;
+    u.binding = binding;
+    u.handle_bank = bank;
+    u.handle_offset = offset;
+    u.dim = dim == 5 ? NVSH_TEX_3D : dim >= 3 ? NVSH_TEX_2D : NVSH_TEX_1D;
+    u.flags = arr ? NVSH_TEXF_ARRAY : 0;
+    res.images.push_back(u);
+    return v;
+}
+
+// SULD Rd, [Ra..], handle / SUST [Ra..], Rb, handle (formatted, per component). Fields (from the
+// game's code): Rd 16..23, coordinates Ra.. 24..31 (x, y, then layer or z), data Rb 32..39, handle
+// bank 54..58 offset 40..53 (x4, like TEX), dimension 61..63, component mask 72..75, SULD
+// predicate output 81..83 (PT), bit 84 set.
+void Tr::h_suld_sust(bool load) {
+    if (in->form() != 5) { unsup(load ? "SULD form" : "SUST form"); return; }
+    guess(load ? "SULD fields" : "SUST fields");
+    unsigned rd = load ? unsigned(F(16, 8)) : RZ, ra = unsigned(F(24, 8)), rb = load ? RZ : unsigned(F(32, 8));
+    unsigned hoff = unsigned(F(40, 14)) * 4, hbank = unsigned(F(54, 5)), dim = unsigned(F(61, 3));
+    unsigned mask = unsigned(F(72, 4));
+    require(81, 3, load ? 7 : 0, load ? "SULD predicate output" : "SUST bits 81..83");
+    require(84, 1, 1, "surface bit 84");
+    if (dim == 1 || dim > 5) { unsup("surface dimension " + std::to_string(dim)); return; }
+    if (!mask) { unsup("surface mask 0"); return; }
+    unsigned nc = dim == 0 ? 1 : dim == 2 || dim == 3 ? 2 : 3;
+    b.capability(load ? spv::CapStorageImageReadWithoutFormat : spv::CapStorageImageWriteWithoutFormat);
+    uint32_t type = 0;
+    uint32_t var = image_var(hbank, hoff, dim, type);
+    std::vector<uint32_t> cs;
+    for (unsigned k = 0; k < nc; k++) cs.push_back(asI(R(ra == RZ ? RZ : ra + k)));
+    uint32_t coord = nc == 1 ? cs[0] : op(spv::OpCompositeConstruct, b.t_vec(tI(), nc), cs);
+    uint32_t img = op(spv::OpLoad, type, {var});
+    if (load) {
+        uint32_t v = op(spv::OpImageRead, tV4F(), {img, coord});
+        unsigned out = 0;
+        for (unsigned k = 0; k < 4; k++)
+            if (mask >> k & 1) setRf(rd == RZ ? RZ : rd + out++, op(spv::OpCompositeExtract, tF(), {v, k}));
+    } else {
+        std::vector<uint32_t> c4;
+        unsigned src = 0;
+        for (unsigned k = 0; k < 4; k++) c4.push_back(mask >> k & 1 ? Rf(rb == RZ ? RZ : rb + src++) : cf(0));
+        b.op_void(spv::OpImageWrite, {img, coord, op(spv::OpCompositeConstruct, tV4F(), c4)});
+    }
+}
+
+// BAR.SYNC 0 (all fields zero in the game): a workgroup execution and memory barrier.
+void Tr::h_bar() {
+    if (stage != Stage::Compute) { unsup("BAR outside compute shaders"); return; }
+    if (in->form() != 5) { unsup("BAR form"); return; }
+    guess("BAR as a workgroup barrier");
+    b.op_void(spv::OpControlBarrier, {cu(spv::ScopeWorkgroup), cu(spv::ScopeWorkgroup),
+                                      cu(spv::SemAcquireRelease | spv::SemWorkgroupMemory | spv::SemUniformMemory | spv::SemImageMemory)});
+}
+
+// MEMBAR (bits 76..79: scope variants, all treated as device scope).
+void Tr::h_membar() {
+    if (in->form() != 4) { unsup("MEMBAR form"); return; }
+    guess("MEMBAR as a device memory barrier");
+    F(76, 4);
+    uint32_t sem = spv::SemAcquireRelease | spv::SemUniformMemory | spv::SemImageMemory;
+    if (stage == Stage::Compute) sem |= spv::SemWorkgroupMemory;
+    b.op_void(spv::OpMemoryBarrier, {cu(spv::ScopeDevice), cu(sem)});
+}
+
+// PLOP3 Pu, Pv, Pa, Pb, Pc, lut: Pu = lut(Pa, Pb, Pc) with the usual 3-input table convention
+// (a = 0xf0, b = 0xcc, c = 0xaa). Fields (from the game's code): Pu 81..83, Pv 84..86 (PT in all
+// 1,096 sampled), Pa 87..89 (negate 90), Pb 77..79 (80), Pc 68..70 (71), table bits 64..66 then
+// 72..76 (decodes to the "clear" table 0x08 with PT inputs and the "copy" table 0x80, the idioms
+// expected); bits 16..23 and 67 are taken as Pv's table.
+void Tr::h_plop3() {
+    if (in->form() != 4) { unsup("PLOP3 form"); return; }
+    guess("PLOP3 fields");
+    unsigned pu = unsigned(F(81, 3)), pv = unsigned(F(84, 3));
+    uint32_t a = P(unsigned(F(87, 3)), Bt(90));
+    uint32_t bb = P(unsigned(F(77, 3)), Bt(80));
+    uint32_t c = P(unsigned(F(68, 3)), Bt(71));
+    unsigned lut = unsigned(F(64, 3)) | unsigned(F(72, 5)) << 3;
+    F(16, 8);
+    F(67, 1);
+    if (pv != PT) { unsup("PLOP3 second destination"); return; }
+    uint32_t idx = op(spv::OpIAdd, tU(), {op(spv::OpIAdd, tU(), {sel(tU(), a, cu(4), cu(0)), sel(tU(), bb, cu(2), cu(0))}), sel(tU(), c, cu(1), cu(0))});
+    uint32_t bit = op(spv::OpBitwiseAnd, tU(), {op(spv::OpShiftRightLogical, tU(), {cu(lut), idx}), cu(1)});
+    setP(pu, op(spv::OpINotEqual, tB(), {bit, cu(0)}));
+}
+
+void Tr::h_atom_global(bool ret) {
+    unsup(ret ? "ATOMG not decoded yet" : "RED not decoded yet");
 }
 
 void Tr::handle() {
@@ -1455,6 +1803,20 @@ void Tr::handle() {
     case 0x122: h_ald_ast(false); break;
     case 0x126: h_ipa(); break;
     case 0x160: h_tex(); break;
+    case 0x119: h_s2r(); break;
+    case 0x01c: h_plop3(); break;
+    case 0x184: h_lds_sts(true); break;
+    case 0x188: h_lds_sts(false); break;
+    case 0x186: h_stg(); break;
+    case 0x197: h_suld_sust(true); break;
+    case 0x19b: h_suld_sust(false); break;
+    case 0x11d: h_bar(); break;
+    case 0x192: h_membar(); break;
+    case 0x18e: h_atom_global(false); break;
+    case 0x1a8: h_atom_global(true); break;
+    case 0x1ab: // ERRBAR: waits for earlier errors to be reported; nothing to do
+        guess("ERRBAR as a no-op");
+        break;
     case 0x118: break; // NOP
     case 0x145: // BSSY Bn, target: reconvergence bookkeeping only
         guess("BSSY as a no-op");
@@ -1730,7 +2092,8 @@ TranslateResult Tr::run() {
         res.status.assign(n, InsnStatus::Ok);
         res.reason.assign(n, "");
     }
-    if (stage != Stage::Vertex && stage != Stage::Fragment) {
+    if (prog.compute) stage = Stage::Compute;
+    if (stage != Stage::Vertex && stage != Stage::Fragment && stage != Stage::Compute) {
         res.error = std::string(stage_name(stage)) + " shaders not supported yet";
         if (opt.collect) res.status.assign(n, InsnStatus::Unsupported);
         return res;
@@ -1739,12 +2102,15 @@ TranslateResult Tr::run() {
     glsl = b.id();
     b.emit(b.imports, spv::OpExtInstImport, b.cat({glsl}, Builder::str("GLSL.std.450")));
     b.emit(b.imports, spv::OpMemoryModel, {0, 1}); // Logical, GLSL450
-    if (!declare_interface() && !opt.collect) return res;
+    if (stage != Stage::Compute && !declare_interface() && !opt.collect) return res;
     analyse_cfg();
     scan_ssbo_bases();
     emit_code();
     if (global_fail) return res;
     finish_banks();
+    for (unsigned k = 0; k < 32; k++)
+        if (ssbo_struct[k] && !(ssbo_written >> k & 1)) b.member_decorate(ssbo_struct[k], 0, spv::NonWritable);
+    res.ssbo_written = ssbo_written;
 
     uint32_t fn = b.id(), label = b.id();
     std::vector<uint32_t> func;
@@ -1755,8 +2121,21 @@ TranslateResult Tr::run() {
     Builder::emit(func, spv::OpFunctionEnd, {});
     b.body = std::move(func);
 
-    uint32_t model = stage == Stage::Vertex ? spv::Vertex : spv::Fragment;
+    uint32_t model = stage == Stage::Vertex ? spv::Vertex : stage == Stage::Compute ? spv::GLCompute : spv::Fragment;
     b.emit(b.entry, spv::OpEntryPoint, b.cat(b.cat({model, fn}, Builder::str("main")), iface));
+    if (stage == Stage::Compute) {
+        // Workgroup size: specialization constants 0, 1, 2 (default 1), the WorkgroupSize built-in.
+        b.emit(b.exec, spv::OpExecutionMode, {fn, 17, 1, 1, 1}); // LocalSize (overridden below)
+        uint32_t sz[3];
+        for (unsigned k = 0; k < 3; k++) {
+            sz[k] = b.id();
+            Builder::emit(b.types, spv::OpSpecConstant, {tU(), sz[k], 1});
+            b.decorate(sz[k], spv::SpecId, {k});
+        }
+        uint32_t wg = b.id();
+        Builder::emit(b.types, spv::OpSpecConstantComposite, {b.t_vec(tU(), 3), wg, sz[0], sz[1], sz[2]});
+        b.decorate(wg, spv::BuiltIn, {spv::WorkgroupSize});
+    }
     if (stage == Stage::Fragment) {
         b.emit(b.exec, spv::OpExecutionMode, {fn, 7}); // OriginUpperLeft
         if (v_depth) b.emit(b.exec, spv::OpExecutionMode, {fn, 12}); // DepthReplacing
@@ -1775,7 +2154,7 @@ TranslateResult translate(const Program &prog, const TranslateOptions &opt) {
 }
 
 uint64_t program_hash(const Program &prog, const uint8_t *bytes) {
-    size_t n = 0x80 + prog.code.size() * 16;
+    size_t n = prog.code_offset() + prog.code.size() * 16;
     uint64_t h = 1469598103934665603ull;
     for (size_t i = 0; i < n; i++) h = (h ^ bytes[i]) * 1099511628211ull;
     return h;
@@ -1792,19 +2171,23 @@ extern "C" uint32_t nvsh_translate(const NvshInput *in, NvshOutput *out) {
     auto msg = [&](const std::string &m) { std::snprintf(out->message, sizeof out->message, "%s", m.c_str()); };
     nvsh::Program p;
     std::string err;
-    if (!in || !in->code || !nvsh::parse_program(static_cast<const uint8_t *>(in->code), in->code_size, p, err)) {
+    bool compute = in && in->stage == NVSH_STAGE_COMPUTE;
+    bool parsed = in && in->code &&
+                  (compute ? nvsh::parse_compute_program(static_cast<const uint8_t *>(in->code), in->code_size, p, err)
+                           : nvsh::parse_program(static_cast<const uint8_t *>(in->code), in->code_size, p, err));
+    if (!parsed) {
         msg(in && in->code ? err : "no code");
         return out->status = NVSH_BAD_INPUT;
     }
     static const nvsh::Stage stages[] = {nvsh::Stage::Vertex, nvsh::Stage::TessControl, nvsh::Stage::TessEval,
-                                         nvsh::Stage::Geometry, nvsh::Stage::Fragment};
-    nvsh::Stage s = p.sph.stage();
+                                         nvsh::Stage::Geometry, nvsh::Stage::Fragment, nvsh::Stage::Compute};
+    nvsh::Stage s = compute ? nvsh::Stage::Compute : p.sph.stage();
     out->stage = s == nvsh::Stage::Vertex ? NVSH_STAGE_VERTEX : s == nvsh::Stage::TessControl ? NVSH_STAGE_TESS_CONTROL
                : s == nvsh::Stage::TessEval ? NVSH_STAGE_TESS_EVAL : s == nvsh::Stage::Geometry ? NVSH_STAGE_GEOMETRY
-               : NVSH_STAGE_FRAGMENT;
-    out->code_bytes = 0x80 + p.code.size() * 16;
+               : s == nvsh::Stage::Compute ? NVSH_STAGE_COMPUTE : NVSH_STAGE_FRAGMENT;
+    out->code_bytes = p.code_offset() + p.code.size() * 16;
     out->code_hash = nvsh::program_hash(p, static_cast<const uint8_t *>(in->code));
-    if (in->stage != NVSH_STAGE_ANY && (in->stage > NVSH_STAGE_FRAGMENT || stages[in->stage] != s)) {
+    if (in->stage != NVSH_STAGE_ANY && (in->stage > NVSH_STAGE_COMPUTE || stages[in->stage] != s)) {
         msg("stage mismatch with the program header");
         return out->status = NVSH_BAD_INPUT;
     }
@@ -1838,6 +2221,10 @@ extern "C" uint32_t nvsh_translate(const NvshInput *in, NvshOutput *out) {
         if (out->texture_count < NVSH_MAX_TEXTURES)
             out->textures[out->texture_count++] = {t.binding, t.handle_bank, t.handle_offset, t.dim, t.flags};
     out->ssbo_mask = r.ssbo_mask;
+    out->ssbo_written = r.ssbo_written;
+    for (auto &t : r.images)
+        if (out->image_count < NVSH_MAX_IMAGES)
+            out->images[out->image_count++] = {t.binding, t.handle_bank, t.handle_offset, t.dim, t.flags};
     return out->status = r.unverified ? NVSH_OK_UNVERIFIED : NVSH_OK;
 }
 

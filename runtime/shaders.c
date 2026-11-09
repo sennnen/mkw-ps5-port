@@ -118,7 +118,13 @@ static uint64_t st_sets, st_stages, st_found, st_translated, st_unknown;
 
 static uint32_t slot_of(uint64_t a) { return (uint32_t)(((a >> 3) * 0x9e3779b97f4a7c15ull) >> 48); }
 
-void shader_program_set(uint64_t prog, uint32_t n, const uint64_t *code_cpu, const uint64_t *code_limit) {
+/* A program header's first word: the values every header in the game has (SHADER_ISA.md). */
+static int header_plausible(uint32_t w0) {
+    uint32_t t = w0 & 0x1f, st = w0 >> 10 & 15;
+    return (t == 1 || t == 2) && (w0 >> 5 & 0x1f) == 4 && st >= 1 && st <= 5 && (w0 >> 17 & 15) == 6;
+}
+
+void shader_program_set(uint64_t prog, uint32_t n, const uint64_t *code_cpu, const uint64_t *code_limit, const uint64_t *ctrl_cpu) {
     ShaderProgram p;
     memset(&p, 0, sizeof p);
     for (uint32_t i = 0; i < n && i < SHADER_MAX_STAGES; i++) {
@@ -127,7 +133,25 @@ void shader_program_set(uint64_t prog, uint32_t n, const uint64_t *code_cpu, con
         if (!code_cpu[i]) continue;
         uint32_t w0;
         memcpy(&w0, (const void *)(uintptr_t)code_cpu[i], 4);
-        if ((w0 >> 10 & 15) >= 1 && (w0 >> 10 & 15) <= 5) p.stage[i] = (int)(w0 >> 10 & 15) - 1;  /* header: 1 vertex .. 5 pixel */
+        if (header_plausible(w0)) p.stage[i] = (int)(w0 >> 10 & 15) - 1;  /* header: 1 vertex .. 5 pixel */
+        else if (ctrl_cpu && ctrl_cpu[i]) {
+            /* Compute: the control section (magic 0x98761234) holds what a header would (D-040):
+             * +0x58 workgroup size x, y, z; +0x64 shared memory bytes; bytes +0xb1 uniform buffers,
+             * +0xb2 storage buffers, +0xb3 textures, +0xb6 images; +0xba bank-0 table size. */
+            const uint8_t *ctl = (const uint8_t *)(uintptr_t)ctrl_cpu[i];
+            uint32_t cw[64];
+            memcpy(cw, ctl, sizeof cw);
+            if (cw[0] == 0x98761234u) {
+                p.stage[i] = NVSH_STAGE_COMPUTE;
+                for (int k = 0; k < 3; k++) p.local[i][k] = cw[0x58 / 4 + k] ? cw[0x58 / 4 + k] : 1;
+                p.shared[i] = cw[0x64 / 4];
+                p.nubo[i] = ctl[0xb1];
+                p.nssbo[i] = ctl[0xb2];
+                p.ntex[i] = ctl[0xb3];
+                p.nimg[i] = ctl[0xb6];
+                p.bank0_size[i] = cw[0xb8 / 4] >> 16;
+            }
+        }
         size_t size = nvsh_cache_program_size((const void *)(uintptr_t)code_cpu[i], (size_t)code_limit[i]);
         if (!size) continue;
         p.hash[i] = nvsh_cache_hash((const void *)(uintptr_t)code_cpu[i], size);
@@ -146,7 +170,7 @@ void shader_program_set(uint64_t prog, uint32_t n, const uint64_t *code_cpu, con
             __atomic_add_fetch(&st_found, 1, __ATOMIC_RELAXED);
             if (ents[p.entry[i]].spirv_words) __atomic_add_fetch(&st_translated, 1, __ATOMIC_RELAXED);
         } else {
-            capture((const void *)(uintptr_t)code_cpu[i], size, p.hash[i], p.stage[i]);
+            capture((const void *)(uintptr_t)code_cpu[i], size, p.hash[i], p.stage[i] == NVSH_STAGE_COMPUTE ? -1 : p.stage[i]);
         }
         if (p.entry[i] >= 0) {
         } else if (__atomic_add_fetch(&st_unknown, 1, __ATOMIC_RELAXED) <= 8) {

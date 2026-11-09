@@ -18,12 +18,12 @@ enum Op : uint16_t {
     OpTypeBool = 20, OpTypeInt = 21, OpTypeFloat = 22, OpTypeVector = 23, OpTypeImage = 25,
     OpTypeSampler = 26, OpTypeSampledImage = 27, OpTypeArray = 28, OpTypeRuntimeArray = 29, OpTypeStruct = 30,
     OpTypePointer = 32, OpTypeFunction = 33, OpConstantTrue = 41, OpConstantFalse = 42,
-    OpConstant = 43, OpFunction = 54, OpFunctionEnd = 56, OpVariable = 59, OpLoad = 61,
+    OpConstant = 43, OpSpecConstant = 50, OpSpecConstantComposite = 51, OpFunction = 54, OpFunctionEnd = 56, OpVariable = 59, OpLoad = 61,
     OpStore = 62, OpAccessChain = 65, OpDecorate = 71, OpMemberDecorate = 72,
     OpVectorExtractDynamic = 77, OpCompositeConstruct = 80, OpCompositeExtract = 81,
     OpSampledImage = 86, OpImageSampleImplicitLod = 87, OpImageSampleExplicitLod = 88,
     OpImageSampleDrefImplicitLod = 89, OpImageSampleDrefExplicitLod = 90, OpImageFetch = 95,
-    OpImageGather = 96, OpImageDrefGather = 97, OpImage = 100, OpImageQuerySizeLod = 103,
+    OpImageGather = 96, OpImageDrefGather = 97, OpImageRead = 98, OpImageWrite = 99, OpImage = 100, OpImageQuerySizeLod = 103,
     OpImageQueryLevels = 106,
     OpConvertFToU = 109, OpConvertFToS = 110, OpConvertSToF = 111, OpConvertUToF = 112,
     OpUConvert = 113, OpSConvert = 114, OpBitcast = 124, OpSNegate = 126, OpFNegate = 127,
@@ -41,18 +41,34 @@ enum Op : uint16_t {
     OpBitFieldSExtract = 202, OpBitFieldUExtract = 203, OpBitReverse = 204, OpBitCount = 205,
     OpLoopMerge = 246, OpSelectionMerge = 247, OpLabel = 248, OpBranch = 249,
     OpBranchConditional = 250, OpSwitch = 251, OpKill = 252, OpReturn = 253, OpUnreachable = 255,
+    OpControlBarrier = 224, OpMemoryBarrier = 225, OpAtomicExchange = 229, OpAtomicCompareExchange = 230,
+    OpAtomicIAdd = 234, OpAtomicSMin = 236, OpAtomicUMin = 237, OpAtomicSMax = 238, OpAtomicUMax = 239,
+    OpAtomicAnd = 240, OpAtomicOr = 241, OpAtomicXor = 242,
+    OpGroupNonUniformAll = 334, OpGroupNonUniformAny = 335, OpGroupNonUniformBallot = 339,
+    OpGroupNonUniformShuffle = 345, OpGroupNonUniformShuffleXor = 346, OpGroupNonUniformShuffleUp = 347,
+    OpGroupNonUniformShuffleDown = 348,
 };
-enum StorageClass : uint32_t { UniformConstant = 0, Input = 1, Uniform = 2, Output = 3, Function = 7, StorageBuffer = 12 };
+enum StorageClass : uint32_t { UniformConstant = 0, Input = 1, Uniform = 2, Output = 3, Workgroup = 4, Function = 7, StorageBuffer = 12 };
 enum Decoration : uint32_t {
-    Block = 2, ArrayStride = 6, BuiltIn = 11, NoPerspective = 13, Flat = 14, Location = 30,
+    SpecId = 1, Block = 2, ArrayStride = 6, BuiltIn = 11, NoPerspective = 13, Flat = 14, Location = 30,
     NonWritable = 24, Binding = 33, DescriptorSet = 34, Offset = 35,
 };
 enum BuiltInKind : uint32_t {
     Position = 0, PointSize = 1, FragCoord = 15, PointCoord = 16, FrontFacing = 17,
-    FragDepth = 22, VertexIndex = 42, InstanceIndex = 43,
+    FragDepth = 22, NumWorkgroups = 24, WorkgroupSize = 25, WorkgroupId = 26, LocalInvocationId = 27,
+    SubgroupSize = 36, SubgroupLocalInvocationId = 41, VertexIndex = 42, InstanceIndex = 43,
+    SubgroupEqMask = 4416, SubgroupGeMask = 4417, SubgroupGtMask = 4418, SubgroupLeMask = 4419, SubgroupLtMask = 4420,
 };
-enum ExecModel : uint32_t { Vertex = 0, Fragment = 4 };
-enum Capability : uint32_t { CapShader = 1, CapInt64 = 11, CapImageQuery = 50 };
+enum ExecModel : uint32_t { Vertex = 0, Fragment = 4, GLCompute = 5 };
+enum Capability : uint32_t {
+    CapShader = 1, CapInt64 = 11, CapImageQuery = 50, CapStorageImageReadWithoutFormat = 55,
+    CapStorageImageWriteWithoutFormat = 56, CapGroupNonUniform = 61, CapGroupNonUniformVote = 62,
+    CapGroupNonUniformBallot = 64, CapGroupNonUniformShuffle = 65,
+};
+enum Scope : uint32_t { ScopeDevice = 1, ScopeWorkgroup = 2, ScopeSubgroup = 3 };
+enum MemorySemantics : uint32_t {
+    SemAcquireRelease = 0x8, SemUniformMemory = 0x40, SemWorkgroupMemory = 0x100, SemImageMemory = 0x800,
+};
 enum GlslStd450 : uint32_t {
     RoundEven = 2, Trunc = 3, FAbs = 4, SAbs = 5, Floor = 8, Ceil = 9, Sin = 13, Cos = 14,
     Exp2 = 29, Log2 = 30, Sqrt = 31, InverseSqrt = 32, UMin = 38, SMin = 39, UMax = 41,

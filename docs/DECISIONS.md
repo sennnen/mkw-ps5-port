@@ -470,3 +470,36 @@ map directly (drawIndirectCount is enabled). None execute yet: the scene after t
 fills its indirect arguments with compute shaders, which are next. `MKW_COMPUTE_PROBE=1` dumps
 compute programs' NVN control sections (magic 0x98761234, code size at +0x40, workgroup size at
 +0x58).
+
+## D-040 (2026-11-09) Compute shaders: headerless programs, a per-program bank-0 table, spec constants
+
+The scene after the loading screen is GPU-driven: ~80k compute dispatches a minute fill the buffers
+that indirect draws read. Compute is now translated and executed:
+- **Programs**: compute code has no 0x80-byte header; `parse_compute_program` reads from byte 0
+  (`NVSH_STAGE_COMPUTE`). The runtime recognises a header by its first word's fixed fields and
+  otherwise reads the NVN control section (magic 0x98761234): +0x58/+0x5c/+0x60 workgroup size,
+  +0x64 shared memory bytes, bytes +0xb1 uniform-buffer count, +0xb2 storage-buffer count, +0xb3
+  texture count, +0xb6 image count, +0xba bank-0 table size (192 of 193 programs fit exactly).
+- **Bank 0 in compute** is a per-program table: 16-byte header (group counts at +4/+8/+0xc,
+  UNVERIFIED), 16-byte (address, size) entries for the uniform buffers then the storage buffers,
+  8-byte texture handles, 8-byte image handles. The translator maps ULDC.64 of entry i to the
+  storage buffer at binding 96 + i; the runtime maps entries to bound buffers by the counts and fills
+  the table (indirect dispatch: group counts copied on the GPU from the arguments).
+- **Graphics** shaders also read uniform-buffer addresses from bank 0 at 0x100 + 16 i (verified on the
+  three most-blocked vertex shaders: c[0][0x160] with bank 9 = buffer 6): slot 16 + i, binding 112 + i.
+- **Base tracking** is a forward dataflow over blocks (ULDC base, UIADD3 + constant), replacing the
+  per-block/whole-program rule; IADD3 carry-out/.X now translate (64-bit address arithmetic).
+- **New instructions** (all UNVERIFIED readings of the game's code, documented in the translator):
+  S2R (thread / workgroup / lane ids, lower-lane mask), LDS/STS (Ra scale x4/x8/x16 at 78..79),
+  STG, SULD/SUST (storage images, dimension at 61..63), BAR, MEMBAR, ERRBAR, PLOP3 (table bits
+  64..66 + 72..76).
+- **Runtime**: compute pipelines keyed by (program, workgroup size, shared size) with
+  specialization constants 0..3; full memory barriers around each dispatch; images registered with
+  nvnTexturePoolRegisterImage (they share the texture pool); texture/sampler pools persist across
+  submits (a compute command buffer used a pool set by an earlier one); images get STORAGE usage
+  where the format allows.
+Result (Mac, 75 s): 115 of 194 compute programs translate; ~47k dispatches and ~16k indirect draws
+execute per run; the 2048x1152 scene buffer shows the sky and terrain. Not yet: atomics (ATOMG,
+RED), SHFL/VOTE (needs subgroup size 32), barriers inside the dispatcher loop are only safe in
+uniform control flow, storage images assume float formats, mesh shaders (DrawMeshTasks, ~63k a
+minute) are not executed.

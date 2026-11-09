@@ -14,6 +14,7 @@ const char *stage_name(Stage s) {
     case Stage::TessEval: return "tess-eval";
     case Stage::Geometry: return "geometry";
     case Stage::Fragment: return "fragment";
+    case Stage::Compute: return "compute";
     default: return "unknown";
     }
 }
@@ -141,6 +142,18 @@ static const std::vector<OpInfo> kOps = {
     {0x144, 0, "CALL", false},
     {0x149, 0, "BRX", false},
     {0x150, 0, "RET", false},
+    {0x184, 0, "LDS", false},
+    {0x188, 0, "STS", false},
+    {0x189, 0, "SHFL", false},
+    {0x18e, 0, "RED", false},
+    {0x192, 0, "MEMBAR", false},
+    {0x197, 0, "SULD", false},
+    {0x19b, 0, "SUST", false},
+    {0x1a8, 0, "ATOMG", false},
+    {0x1ab, 0, "ERRBAR", false},
+    {0x11d, 0, "BAR", false},
+    {0x086, 0, "VOTEU", false},
+    {0x006, 0, "VOTE", false},
 };
 
 const std::vector<OpInfo> &op_table() { return kOps; }
@@ -330,21 +343,9 @@ bool fp_operands(const Insn &in, FpOperands &f) {
     }
 }
 
-bool parse_program(const uint8_t *p, size_t size, Program &out, std::string &err) {
-    if (size < 0x80 + 16) {
-        err = "too small for a program header";
-        return false;
-    }
-    std::memcpy(out.sph.raw, p, 0x80);
-    if (!out.sph.plausible()) {
-        char b[64];
-        std::snprintf(b, sizeof b, "unrecognised program header word 0x%08x", out.sph.word(0));
-        err = b;
-        return false;
-    }
+static bool parse_code(const uint8_t *p, size_t size, size_t off, Program &out, std::string &err) {
     out.code.clear();
     out.padding = 0;
-    size_t off = 0x80;
     for (; off + 16 <= size; off += 16) {
         Insn in = decode(p + off);
         out.code.push_back(in);
@@ -356,6 +357,28 @@ bool parse_program(const uint8_t *p, size_t size, Program &out, std::string &err
     }
     for (off += 16; off + 16 <= size && is_nop(decode(p + off)); off += 16) out.padding++;
     return true;
+}
+
+bool parse_program(const uint8_t *p, size_t size, Program &out, std::string &err) {
+    if (size < 0x80 + 16) {
+        err = "too small for a program header";
+        return false;
+    }
+    std::memcpy(out.sph.raw, p, 0x80);
+    out.compute = false;
+    if (!out.sph.plausible()) {
+        char b[64];
+        std::snprintf(b, sizeof b, "unrecognised program header word 0x%08x", out.sph.word(0));
+        err = b;
+        return false;
+    }
+    return parse_code(p, size, 0x80, out, err);
+}
+
+bool parse_compute_program(const uint8_t *p, size_t size, Program &out, std::string &err) {
+    out.sph = Sph{};
+    out.compute = true;
+    return parse_code(p, size, 0, out, err);
 }
 
 } // namespace nvsh

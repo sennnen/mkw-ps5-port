@@ -17,7 +17,7 @@
 
 namespace nvsh {
 
-enum class Stage { Unknown, Vertex, TessControl, TessEval, Geometry, Fragment };
+enum class Stage { Unknown, Vertex, TessControl, TessEval, Geometry, Fragment, Compute };
 const char *stage_name(Stage s);
 
 // Shader program header (0x80 bytes, little-endian bit numbering: bit n is bit n%8 of byte n/8).
@@ -91,13 +91,18 @@ std::string mnemonic(const Insn &in);
 std::string disassemble(const Insn &in, bool with_control = true);
 
 struct Program {
-    Sph sph;
+    Sph sph;                // all zero for compute programs (they have no header)
+    bool compute = false;   // no header: instructions start at byte 0
+    size_t code_offset() const { return compute ? 0 : 0x80; }
     std::vector<Insn> code; // up to and including the branch-to-self that ends the program
     size_t padding = 0;     // NOPs after it (not in `code`)
 };
 
 // Parses a program starting at its header. `size` bounds the search for the end.
 bool parse_program(const uint8_t *p, size_t size, Program &out, std::string &err);
+// Parses a compute program: no header, instructions from byte 0 (NVN keeps the workgroup size and
+// shared memory size in the control section instead).
+bool parse_compute_program(const uint8_t *p, size_t size, Program &out, std::string &err);
 bool is_branch_to_self(const Insn &in);
 bool is_nop(const Insn &in);
 
@@ -138,6 +143,8 @@ struct TranslateResult {
     uint32_t builtin_inputs = 0, builtin_outputs = 0; // NVSH_BUILTIN_*
     std::vector<CbufUse> cbufs;
     std::vector<TextureUse> textures;
+    std::vector<TextureUse> images;  // storage images (binding 160 + i)
+    uint32_t ssbo_written = 0;       // storage-buffer slots the program stores to
     uint32_t ssbo_mask = 0;          // storage-buffer slots read (LDG through driver bank 0, D-038)
     // With TranslateOptions::collect: per instruction, and the reason when not Ok.
     std::vector<InsnStatus> status;

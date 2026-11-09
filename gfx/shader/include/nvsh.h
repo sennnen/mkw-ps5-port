@@ -12,7 +12,11 @@
  *     textures[i] (where the shader reads the bindless handle);
  *   - storage-buffer slot i (bound with nvnCommandBufferBindStorageBuffer; the shader reads its
  *     address from driver bank 0 at 0x510 + 16 i and loads with LDG): a storage buffer of uints at
- *     binding 96 + i (ssbo_mask).
+ *     binding 96 + i (ssbo_mask). Compute programs: entry i of the bank-0 buffer table at
+ *     0x10 + 16 i (uniform buffers, then storage buffers; D-040);
+ *   - storage images (SULD / SUST): binding 160 + i, described in images[i];
+ *   - compute: workgroup size = specialization constants 0, 1, 2; shared memory length in 32-bit
+ *     words = specialization constant 3.
  * Vertex inputs: vec4 float at location = generic attribute index. Fragment outputs: vec4 at
  * location = render target. Vertex outputs / fragment inputs: vec4 at location = generic index.
  */
@@ -32,6 +36,7 @@ enum {
     NVSH_STAGE_TESS_EVAL = 2,
     NVSH_STAGE_GEOMETRY = 3,
     NVSH_STAGE_FRAGMENT = 4,
+    NVSH_STAGE_COMPUTE = 5, /* no program header: code from byte 0 (D-040) */
     NVSH_STAGE_ANY = 0xff
 };
 
@@ -82,10 +87,11 @@ enum {
 #define NVSH_MAX_CBUFS 32
 #define NVSH_MAX_TEXTURES 64
 #define NVSH_MAX_VARYINGS 32
+#define NVSH_MAX_IMAGES 16
 
 typedef struct NvshInput {
     uint32_t stage;                    /* expected stage, or NVSH_STAGE_ANY */
-    const void *code;                  /* program header (0x80 bytes) then the instructions */
+    const void *code;                  /* program header (0x80 bytes) then the instructions; compute: instructions */
     size_t code_size;                  /* bytes readable at code (an upper bound is fine) */
     const void *control;               /* NVN control section (optional; not used yet) */
     size_t control_size;
@@ -136,6 +142,9 @@ typedef struct NvshOutput {
     uint32_t texture_count;
     NvshTexture textures[NVSH_MAX_TEXTURES];
     uint32_t ssbo_mask; /* storage-buffer slot i read: storage buffer at binding storage_binding_base + i */
+    uint32_t ssbo_written; /* slots the program stores to */
+    uint32_t image_count;  /* storage images: handle location, dimension, binding 160 + i */
+    NvshTexture images[NVSH_MAX_IMAGES];
 
     int32_t error_index; /* instruction index the message refers to; -1 = header / none */
     char message[256];   /* why UNSUPPORTED, or the first unverified encoding used */

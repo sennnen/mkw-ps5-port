@@ -84,12 +84,17 @@ static int cmd_dis(int argc, char **argv) {
     Program p;
     std::string err;
     if (!parse_program(d.data() + off, d.size() - off, p, err)) {
-        std::fprintf(stderr, "%s\n", err.c_str());
-        return 1;
+        std::string err2;
+        if (!parse_compute_program(d.data() + off, d.size() - off, p, err2)) {
+            std::fprintf(stderr, "%s\n", err.c_str());
+            return 1;
+        }
+        std::printf("no program header: compute\n");
+    } else {
+        print_header(p.sph);
     }
-    print_header(p.sph);
     for (size_t i = 0; i < p.code.size(); i++)
-        std::printf("%04zx: %s\n", 0x80 + 16 * i, disassemble(p.code[i]).c_str());
+        std::printf("%04zx: %s\n", p.code_offset() + 16 * i, disassemble(p.code[i]).c_str());
     std::printf("(+%zu NOPs of padding)\n", p.padding);
     return 0;
 }
@@ -104,8 +109,11 @@ static int cmd_translate(int argc, char **argv) {
     Program p;
     std::string err;
     if (off >= d.size() || !parse_program(d.data() + off, d.size() - off, p, err)) {
-        std::fprintf(stderr, "%s\n", err.c_str());
-        return 1;
+        std::string err2;
+        if (off >= d.size() || !parse_compute_program(d.data() + off, d.size() - off, p, err2)) {
+            std::fprintf(stderr, "%s\n", err.c_str());
+            return 1;
+        }
     }
     TranslateResult r = translate(p, opt);
     if (!r.ok) {
@@ -792,10 +800,12 @@ static int cmd_survey(int argc, char **argv) {
             std::string err;
             Sph h;
             std::memcpy(h.raw, d.data() + off, 0x80);
-            if (!h.plausible() || !parse_program(d.data() + off, d.size() - off, p, err)) continue;
+            bool compute = corpus && off == 0 && !h.plausible();  // corpus files hold one program each
+            if (compute ? !parse_compute_program(d.data(), d.size(), p, err)
+                        : (!h.plausible() || !parse_program(d.data() + off, d.size() - off, p, err))) continue;
             programs++;
             here++;
-            stages[p.sph.stage()]++;
+            stages[compute ? Stage::Compute : p.sph.stage()]++;
             bool all = true;
             TranslateOptions copt = opt;
             copt.collect = true;
@@ -835,6 +845,7 @@ static int cmd_survey(int argc, char **argv) {
                 if (r.error_index >= 0) e = e.substr(0, e.find(':'));
                 prog_fail[e]++;
             }
+            if (compute) break;
             off += (p.code.size() * 16 + 0x80 + 255) / 256 * 256 - 256; // skip the program body
         }
         if (!corpus) std::printf("%s: %llu programs\n", fs::path(f).filename().c_str(), (unsigned long long)here);
@@ -895,11 +906,14 @@ static int cmd_cache(int argc, char **argv) {
     uint64_t ok = 0, unverified = 0, failed = 0;
     while (std::getline(idx, line)) {
         std::istringstream ls(line);
-        std::string hash;
-        ls >> hash;
+        std::string hash, stage;
+        ls >> hash >> stage;
         auto d = read_file((dir / (hash + ".prog")).string());
         NvshInput in{};
-        in.stage = NVSH_STAGE_ANY;
+        // Programs without a header (captured at run time with stage "unknown") are compute.
+        Sph hh;
+        if (d.size() >= 0x80) std::memcpy(hh.raw, d.data(), 0x80);
+        in.stage = stage == "unknown" && !hh.plausible() ? NVSH_STAGE_COMPUTE : NVSH_STAGE_ANY;
         in.code = d.data();
         in.code_size = d.size();
         in.flags = (strict ? NVSH_FLAG_STRICT : 0) | NVSH_FLAG_NO_DEBUG_NAMES;
@@ -908,7 +922,10 @@ static int cmd_cache(int argc, char **argv) {
         Item it{};
         size_t n = nvsh_cache_program_size(d.data(), d.size());
         it.hash = nvsh_cache_hash(d.data(), n);
-        if (it.hash != std::strtoull(hash.c_str(), nullptr, 16) || (out.words && out.code_hash != it.hash)) {
+        // Compute programs: the key is the runtime's scan (which starts after a would-be header, so it
+        // can run past a program shorter than 8 instructions); the translator stops at the real end.
+        bool key_only = in.stage == NVSH_STAGE_COMPUTE;
+        if (it.hash != std::strtoull(hash.c_str(), nullptr, 16) || (out.words && !key_only && out.code_hash != it.hash)) {
             std::fprintf(stderr, "%s: hash mismatch (C scan %016llx, translator %016llx)\n", hash.c_str(),
                          (unsigned long long)it.hash, (unsigned long long)out.code_hash);
             return 1;
@@ -922,6 +939,8 @@ static int cmd_cache(int argc, char **argv) {
         r.texture_count = out.texture_count; std::memcpy(r.textures, out.textures, sizeof r.textures);
         r.error_index = out.error_index; r.code_bytes = uint32_t(n);
         r.ssbo_mask = out.ssbo_mask;
+        r.ssbo_written = out.ssbo_written;
+        r.image_count = out.image_count; std::memcpy(r.images, out.images, sizeof r.images);
         std::memcpy(r.message, out.message, sizeof r.message);
         if (out.status == NVSH_OK || out.status == NVSH_OK_UNVERIFIED) {
             it.words.assign(out.words, out.words + out.word_count);

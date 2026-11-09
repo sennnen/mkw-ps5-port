@@ -71,6 +71,11 @@ void nvnvk_submit(CpuState *c, uint32_t n, const uint64_t *handles);
 void nvnvk_present(CpuState *c, uint64_t tex);
 void nvnvk_count_draw(void);
 void nvnvk_count_dispatch(void);
+/* nvnCommandBufferDispatchCompute (groups x, y, z) or DispatchComputeIndirect (indirect = the GPU
+ * address of the three group counts, x/y/z ignored). */
+void nvnvk_dispatch(void *rec, uint32_t x, uint32_t y, uint32_t z, uint64_t indirect);
+/* nvnCommandBufferBindImage: image handle for (stage, slot). */
+void nvnvk_image(void *rec, uint32_t stage, uint32_t index, uint64_t handle);
 /* The CPU changed a texture's memory (nvnTextureWriteTexels): its image is uploaded again at
  * its next use as a source. */
 void nvnvk_texture_written(uint64_t tex);

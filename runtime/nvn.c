@@ -1,3 +1,4 @@
+#include <pthread.h>
 #include <stdlib.h>
 /* NVN (D-024). The game asks for every NVN function by name. Struct-only functions (builders and
  * state objects) are the SDK's own lifted code; everything that creates GPU objects, touches GPU
@@ -224,6 +225,43 @@ static void cmd_set_recording_mode(CpuState *c) {
     static int n;
     if (n++ < 6) rt_log("nvn: SetRecordingMode(0x%llx, 0x%llx, 0x%llx)", (unsigned long long)c->x[1], (unsigned long long)c->x[2], (unsigned long long)c->x[3]);
 }
+/* MKW_COMPUTE_PROBE (diagnostics): per command buffer, the compute program and the compute-stage
+ * (stage 5) bindings, logged once per distinct combination at each dispatch. */
+typedef struct { uint64_t cmd, prog; uint32_t ssbo, tex, img; } CProbe;
+static CProbe cprobes[512];
+static pthread_mutex_t cprobe_lock = PTHREAD_MUTEX_INITIALIZER;
+static int cprobe_on(void) { static int on = -1; if (on < 0) on = getenv("MKW_COMPUTE_PROBE") ? 1 : 0; return on; }
+static void cprobe_note(uint64_t cmdp, int kind, uint64_t v, uint32_t slot) {
+    if (!cprobe_on()) return;
+    pthread_mutex_lock(&cprobe_lock);
+    CProbe *e = &cprobes[(cmdp >> 4) % 512];
+    if (e->cmd != cmdp) { memset(e, 0, sizeof *e); e->cmd = cmdp; }
+    if (kind == 0) e->prog = v;
+    else if (slot < 32) {
+        uint32_t *m = kind == 1 ? &e->ssbo : kind == 2 ? &e->tex : &e->img;
+        if (v) *m |= 1u << slot; else *m &= ~(1u << slot);
+    }
+    pthread_mutex_unlock(&cprobe_lock);
+}
+static void cprobe_dispatch(uint64_t cmdp, const char *what) {
+    if (!cprobe_on()) return;
+    static uint64_t seen[4096];
+    pthread_mutex_lock(&cprobe_lock);
+    CProbe e = cprobes[(cmdp >> 4) % 512];
+    pthread_mutex_unlock(&cprobe_lock);
+    if (e.cmd != cmdp) return;
+    ShaderProgram sp;
+    uint64_t hash = 0;
+    if (e.prog && shader_program_get(e.prog, &sp)) for (uint32_t i = 0; i < sp.count; i++) if (sp.hash[i]) hash = sp.hash[i];
+    uint64_t key = nvsh_cache_hash(&e.prog, 8) ^ hash ^ ((uint64_t)e.ssbo << 1) ^ ((uint64_t)e.tex << 20) ^ ((uint64_t)e.img << 40);
+    uint32_t h = (uint32_t)(key % 4096);
+    for (uint32_t k = 0; k < 4096; k++, h = (h + 1) % 4096) {
+        if (seen[h] == key) return;
+        if (!seen[h]) { seen[h] = key; break; }
+    }
+    rt_log("compute probe: %s program %016llx ssbo %08x tex %08x img %08x", what, (unsigned long long)hash, e.ssbo, e.tex, e.img);
+}
+
 static void cmd_bind_program(CpuState *c) {  /* (cmd, program, stage bits) */
     static uint64_t hist[64], n;
     hist[c->x[2] & 63]++;
@@ -232,6 +270,7 @@ static void cmd_bind_program(CpuState *c) {  /* (cmd, program, stage bits) */
         for (int i = 0, o = 0; i < 64; i++) if (hist[i]) o += snprintf(b + o, sizeof b - (size_t)o, " 0x%x:%llu", i, (unsigned long long)hist[i]);
         rt_log("nvn: BindProgram stage masks:%s", b);
     }
+    if (c->x[2] & 0x20) cprobe_note(c->x[0], 0, c->x[1], 0);
     nvnvk_program(rec(cmd(c)), c->x[1], (uint32_t)c->x[2]);
 }
 static void cmd_bind_vattrib(CpuState *c) {  /* (cmd, int n, const NVNvertexAttribState*: 4 bytes each) */
@@ -267,10 +306,24 @@ static void cmd_bind_ubos(CpuState *c) {  /* (cmd, stage, first, count, const NV
     const uint64_t *r = gptr(c->x[4]);
     for (uint64_t i = 0; r && i < c->x[3] && i < 18; i++) nvnvk_ubo(rec(cmd(c)), (uint32_t)c->x[1], (uint32_t)(c->x[2] + i), r[2 * i], r[2 * i + 1]);
 }
-static void cmd_bind_texture(CpuState *c) { stage_count(0, c->x[1]); nvnvk_tex(rec(cmd(c)), (uint32_t)c->x[1], (uint32_t)c->x[2], c->x[3]); }  /* (cmd, stage, index, handle) */
+static void cmd_bind_texture(CpuState *c) { stage_count(0, c->x[1]); if (c->x[1] == 5) cprobe_note(c->x[0], 2, c->x[3], (uint32_t)c->x[2]); nvnvk_tex(rec(cmd(c)), (uint32_t)c->x[1], (uint32_t)c->x[2], c->x[3]); }  /* (cmd, stage, index, handle) */
 static void cmd_bind_textures(CpuState *c) {  /* (cmd, stage, first, count, const NVNtextureHandle*) */
     const uint64_t *h = gptr(c->x[4]);
-    for (uint64_t i = 0; h && i < c->x[3] && i < 32; i++) nvnvk_tex(rec(cmd(c)), (uint32_t)c->x[1], (uint32_t)(c->x[2] + i), h[i]);
+    for (uint64_t i = 0; h && i < c->x[3] && i < 32; i++) {
+        if (c->x[1] == 5) cprobe_note(c->x[0], 2, h[i], (uint32_t)(c->x[2] + i));
+        nvnvk_tex(rec(cmd(c)), (uint32_t)c->x[1], (uint32_t)(c->x[2] + i), h[i]);
+    }
+}
+static void cmd_bind_image(CpuState *c) {  /* (cmd, stage, index, image handle) */
+    if (c->x[1] == 5) cprobe_note(c->x[0], 3, c->x[3], (uint32_t)c->x[2]);
+    nvnvk_image(rec(cmd(c)), (uint32_t)c->x[1], (uint32_t)c->x[2], c->x[3]);
+}
+static void cmd_bind_images(CpuState *c) {  /* (cmd, stage, first, count, const NVNimageHandle*) */
+    const uint64_t *h = gptr(c->x[4]);
+    for (uint64_t i = 0; h && i < c->x[3] && i < 32; i++) {
+        if (c->x[1] == 5) cprobe_note(c->x[0], 3, h[i], (uint32_t)(c->x[2] + i));
+        nvnvk_image(rec(cmd(c)), (uint32_t)c->x[1], (uint32_t)(c->x[2] + i), h[i]);
+    }
 }
 static uint32_t w32(uint64_t a, int i) { uint32_t v = 0; if (a) memcpy(&v, (const uint8_t *)gptr(a) + 4 * i, 4); return v; }
 static void cmd_bind_blend(CpuState *c) { nvnvk_state(rec(cmd(c)), NVNVK_BLEND, w32(c->x[1], 0), w32(c->x[1], 1)); }
@@ -308,11 +361,15 @@ static void cmd_bind_ssbo(CpuState *c) {
             if (*b) rt_log("nvn: BindStorageBuffer stage %d:%s", st, b);
         }
     }
+    if (c->x[1] == 5) cprobe_note(c->x[0], 1, c->x[3], (uint32_t)c->x[2]);
     nvnvk_ssbo(rec(cmd(c)), (uint32_t)c->x[1], (uint32_t)c->x[2], c->x[3], c->x[4]);
 }
 static void cmd_bind_ssbos(CpuState *c) {  /* (cmd, stage, first, count, const NVNbufferRange*) */
     const uint64_t *r = gptr(c->x[4]);
-    for (uint64_t i = 0; r && i < c->x[3] && i < 32; i++) nvnvk_ssbo(rec(cmd(c)), (uint32_t)c->x[1], (uint32_t)(c->x[2] + i), r[2 * i], r[2 * i + 1]);
+    for (uint64_t i = 0; r && i < c->x[3] && i < 32; i++) {
+        if (c->x[1] == 5) cprobe_note(c->x[0], 1, r[2 * i], (uint32_t)(c->x[2] + i));
+        nvnvk_ssbo(rec(cmd(c)), (uint32_t)c->x[1], (uint32_t)(c->x[2] + i), r[2 * i], r[2 * i + 1]);
+    }
 }
 static void cmd_set_texture_pool(CpuState *c) { nvnvk_pool(rec(cmd(c)), 0, c->x[1]); }
 static void cmd_set_sampler_pool(CpuState *c) { nvnvk_pool(rec(cmd(c)), 1, c->x[1]); }
@@ -369,7 +426,16 @@ static void cmd_draw_elements_instanced(CpuState *c) {  /* (cmd, mode, type, cou
 }
 static void device_set_origin(CpuState *c) { nvnvk_set_modes((int)c->x[1], -1); }
 static void device_set_depth_mode(CpuState *c) { nvnvk_set_modes(-1, (int)c->x[1]); }
-static void cmd_dispatch(CpuState *c) { (void)c; nvnvk_count_dispatch(); }
+static void cmd_dispatch(CpuState *c) {  /* (cmd, x, y, z) */
+    cprobe_dispatch(c->x[0], "DispatchCompute");
+    nvnvk_count_dispatch();
+    nvnvk_dispatch(rec(cmd(c)), (uint32_t)c->x[1], (uint32_t)c->x[2], (uint32_t)c->x[3], 0);
+}
+static void cmd_dispatch_indirect(CpuState *c) {  /* (cmd, GPU address of x, y, z) */
+    cprobe_dispatch(c->x[0], "DispatchComputeIndirect");
+    nvnvk_count_dispatch();
+    nvnvk_dispatch(rec(cmd(c)), 0, 0, 0, c->x[1]);
+}
 static void cmd_command_size(CpuState *c) { ret(c, cmd(c)->cmd_size); }
 static void cmd_control_size(CpuState *c) { ret(c, cmd(c)->ctrl_size); }
 /* Memory "used" by what is recorded: the game skips command buffers that used none (D-035), and
@@ -522,6 +588,17 @@ static void program_set_shaders_n(CpuState *c, unsigned sw) {
         cprobe--;
         const uint64_t *e = sd + i * sw;
         const uint32_t *ctl = gptr(e[1]);
+        const char *dir = getenv("MKW_COMPUTE_PROBE_DIR");
+        size_t psize = nvsh_cache_program_size(gptr(cpu[i]), (size_t)lim[i]);
+        if (dir && ctl && psize) {
+            char path[512];
+            snprintf(path, sizeof path, "%s/%016llx.ctrl", dir, (unsigned long long)nvsh_cache_hash(gptr(cpu[i]), psize));
+            MemRegion m;
+            mem_query(e[1], &m);
+            uint64_t cl = m.base + m.size > e[1] ? m.base + m.size - e[1] : 0;
+            FILE *f = fopen(path, "wb");
+            if (f) { fwrite(ctl, 1, cl > 0x2000 ? 0x2000 : cl, f); fclose(f); }
+        }
         rt_log("compute probe: program 0x%llx stage %u: code 0x%llx control 0x%llx%s", (unsigned long long)c->x[0], i, (unsigned long long)e[0],
                (unsigned long long)e[1], sw == 3 ? "" : " (no third word)");
         if (sw == 3) rt_log("  third word 0x%llx", (unsigned long long)e[2]);
@@ -529,7 +606,9 @@ static void program_set_shaders_n(CpuState *c, unsigned sw) {
             rt_log("  ctl +%03x: %08x %08x %08x %08x %08x %08x %08x %08x", k * 4, ctl[k], ctl[k + 1], ctl[k + 2], ctl[k + 3], ctl[k + 4], ctl[k + 5],
                    ctl[k + 6], ctl[k + 7]);
     }
-    shader_program_set(c->x[0], n, cpu, lim);
+    uint64_t ctl[SHADER_MAX_STAGES] = {0};
+    for (uint32_t i = 0; i < n; i++) ctl[i] = sd[i * sw + 1] ? (uint64_t)(uintptr_t)gptr(sd[i * sw + 1]) : 0;
+    shader_program_set(c->x[0], n, cpu, lim, ctl);
     ret(c, 1);
 }
 
@@ -789,7 +868,7 @@ static const NvnNative natives[] = {
     {"nvnSamplerPoolRegisterSampler", sampler_pool_register},
     {"nvnSamplerPoolRegisterSamplerBuilder", ignored},
     {"nvnTexturePoolRegisterTexture", texture_pool_register},
-    {"nvnTexturePoolRegisterImage", ignored},
+    {"nvnTexturePoolRegisterImage", texture_pool_register},  /* same pool entries as textures (images share the descriptor table) */
     {"nvnSamplerPoolSetDebugLabel", ignored}, {"nvnTexturePoolSetDebugLabel", ignored},
     {"nvnSamplerPoolFinalize", ignored}, {"nvnTexturePoolFinalize", ignored},
     {"nvnTextureInitialize", obj_from_builder},
@@ -844,6 +923,10 @@ static const NvnNative natives[] = {
     {"nvnCommandBufferBindUniformBuffers", cmd_bind_ubos},
     {"nvnCommandBufferBindTexture", cmd_bind_texture},
     {"nvnCommandBufferBindTextures", cmd_bind_textures},
+    {"nvnCommandBufferBindImage", cmd_bind_image},
+    {"nvnCommandBufferBindImages", cmd_bind_images},
+    {"nvnCommandBufferDispatchCompute", cmd_dispatch},
+    {"nvnCommandBufferDispatchComputeIndirect", cmd_dispatch_indirect},
     {"nvnCommandBufferBindBlendState", cmd_bind_blend},
     {"nvnCommandBufferBindColorState", cmd_bind_color},
     {"nvnCommandBufferBindChannelMaskState", cmd_bind_cmask},

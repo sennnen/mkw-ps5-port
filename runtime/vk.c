@@ -178,6 +178,10 @@ int vk_init(void) {
     want.textureCompressionBC = have.textureCompressionBC;          /* BC1-7 textures (the game's DXT/RGTC/BPTC) */
     want.textureCompressionASTC_LDR = have.textureCompressionASTC_LDR;
     want.textureCompressionETC2 = have.textureCompressionETC2;
+    want.shaderStorageImageReadWithoutFormat = have.shaderStorageImageReadWithoutFormat;    /* compute images (D-040) */
+    want.shaderStorageImageWriteWithoutFormat = have.shaderStorageImageWriteWithoutFormat;
+    want.fragmentStoresAndAtomics = have.fragmentStoresAndAtomics;
+    want.vertexPipelineStoresAndAtomics = have.vertexPipelineStoresAndAtomics;
     vk.features = want;
     port.pNext = NULL;  /* enable every portability feature the device reports */
     if (vk.portability) rt_log("vk: portability features: view swizzle %u, triangle fans %u, 2D views of 3D %u", port.f[3], port.f[13], port.f[4]);
