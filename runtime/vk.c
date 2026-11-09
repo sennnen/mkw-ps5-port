@@ -206,6 +206,9 @@ int vk_init(void) {
     if (r) { rt_log("vk: vkCreateDevice failed (%d)", r); vk_unlock(); return 0; }
     vkGetDeviceQueue(vk.dev, vk.family, 0, &vk.queue);
     vkGetPhysicalDeviceMemoryProperties(vk.phys, &vk.mem);
+    for (uint32_t h = 0; h < vk.mem.memoryHeapCount; h++)
+        rt_log("vk: memory heap %u: %llu MB%s", h, (unsigned long long)(vk.mem.memoryHeaps[h].size >> 20),
+               vk.mem.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT ? " (device local)" : "");
     VkCommandPoolCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
                                    .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = vk.family};
     vkCreateCommandPool(vk.dev, &pci, NULL, &vk.pool);

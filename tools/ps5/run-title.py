@@ -96,6 +96,10 @@ def main():
     a = ap.parse_args()
     title = os.path.basename(a.folder.rstrip("/"))
     remote = f"/data/homebrew/{title}"
+    # The control service dies with the console's rest mode or a restart; without it nothing can be
+    # launched, so stop here instead of waiting for output that will never come.
+    if subprocess.run(["nc", "-z", "-G", "3", HOST, str(CTL_PORT)], capture_output=True).returncode:
+        sys.exit(f"control service not listening on {HOST}:{CTL_PORT}: run tools/ps5/up.sh first")
     print(ctl(f"kill {title}"))
     if not a.no_upload:
         upload(a.folder, remote)
@@ -114,6 +118,8 @@ def main():
             print(l[:300])
         seen = len(lines)
         if seen == 0 and time.time() - launched > 20 and attempts < 3:
+            if a.tag != "mkw" and title == "PPSA99203":
+                print(f"note: the port logs with the tag 'mkw', not '{a.tag}'")
             print("no output from the title yet; launching again")
             print(ctl(f"launch {title}"))
             launched, attempts = time.time(), attempts + 1

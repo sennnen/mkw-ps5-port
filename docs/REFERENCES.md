@@ -98,12 +98,20 @@ against the binary or hardware.
   with the control fields (stall, yield, barriers, wait mask, reuse) in the top bits. Confirmed
   for the Switch 2 from the barrier pairing in the reference pair.
 - **Volta-family opcode numbering** (prior knowledge from public reverse-engineering write-ups;
-  no code read): only working labels for the survey, marked unverified. For the 2026-11-09 batch
-  (SHADER_ISA.md) prior knowledge of the Turing/Ampere mnemonics (LEA.HI.X.SX32 in 64-bit index
-  arithmetic, IMAD.HI for division by constants, F2FP.PACK_AB, HADD2.F32 -RZ as a half-to-float
-  conversion, BREAK, WARPSYNC, S2UR, ULEA/UPLOP3 as uniform forms, SPH word 1 as the local memory
-  size and the system-values-C map with point sprite S/T) suggested where to look; every reading
-  was then checked against how the game's own code uses the results.
+  no code read): only working labels for the survey, marked unverified.
+- **NVIDIA PTX ISA manual** (prior knowledge, not re-fetched): the semantics of `shfl.sync`
+  (clamp / segment mask packing of c, minLane / maxLane, the out-of-range predicate and own-lane
+  fallback), `bfind.shiftamt`, `vote.sync` ballot and `match.all.sync`. Used to give SHFL,
+  UFLO.SH, VOTE and MATCH their meaning once the game's code had shown which fields are which
+  (D-041); the SASS field positions themselves come only from the game's binaries.
+- **Common NVIDIA SASS idioms** (prior knowledge from reading disassembly in general):
+  `HADD2.F32 Rd, -RZ, Rb.H0_H0` as a half-to-float conversion, `IMAD.HI.U32` with 0xaaaaaaab
+  for division by 3, warp-aggregated atomics (ballot, leader, popc, shuffle of the result). Each
+  was checked against the surrounding code in the game before being used (D-041).
+- **Turing/Ampere mnemonics** (prior knowledge, for the second 2026-11-09 batch, D-042): LEA.HI.X.SX32
+  in 64-bit index arithmetic, F2FP.PACK_AB, BREAK, ULEA / UPLOP3 as uniform forms, SPH word 1 as the
+  local memory size and the system-values-C map with point sprite S/T. They suggested where to
+  look; every reading was then checked against how the game's own code uses the results.
 - **Switch Toolbox** (KillzXGaming, GPL-3.0; suggested by the user 2026-11-08): reads Switch 1
   BFSHA/BNSH, BFRES, BNTX, and most of the game's other formats per the user's dataminer notes.
   Not consulted yet; the planned reference for the BNSH container (reflection, variations), and

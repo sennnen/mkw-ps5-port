@@ -504,23 +504,65 @@ RED), SHFL/VOTE (needs subgroup size 32), barriers inside the dispatcher loop ar
 uniform control flow, storage images assume float formats, mesh shaders (DrawMeshTasks, ~63k a
 minute) are not executed.
 
-## D-041 (2026-11-09) Register-pair addresses by dataflow; uniform guards; I2F is sub-word only
+## D-041 (2026-11-09) Atomics, subgroup operations and register-pair addresses in the translator
 
-- **64-bit addresses in register pairs** (`LEA Rlo, P, Ridx, c[0][E], sh` + `IADD3.X/IMAD.X Rhi`,
-  then `LDG/STG [Rlo.64]`): the translator does not model 64-bit pointers. A forward dataflow over
-  the blocks (`rfact_step`, kind RF_BASE) tracks which general registers hold "bank-0 table entry
-  E plus something" (made by an add of c[0][E], kept through further adds and moves, ended by any
-  other write); an access through such a register reads storage-buffer slot table_slot(E) at byte
-  `Rlo - c[0][E] + imm`. The difference is right whatever address the table holds (the runtime's
-  value, or zeros where it binds none), as long as buffers are below 4 GiB. The same dataflow, kind
-  RF_CONST, gives constant registers (texture offsets, which SPIR-V sampling needs as constants).
-  Pointers loaded from memory are refused.
-- **Uniform-datapath instructions are guarded by uniform predicates**, and PLOP3 bit 67 makes its
-  third input a uniform predicate (SHADER_ISA.md, the 2026-11-09 table). Both changed how already
-  translated programs read their predicates; both are corpus readings, UNVERIFIED.
-- **I2F (0x106) converts an 8- or 16-bit part** of its source (size 84..85, select 60..61); the
-  first version read bit 84 as "signed" and converted all 32 bits. 32-bit conversions are I2FP.
-- **Local memory** (LDL/STL) is a Function array sized from SPH word 1; out-of-range indices are
+The compute programs that fill the GPU-driven scene's buffers count and compact with atomics and
+warp-level code; some fragment shaders reduce depth ranges with atomics. Established from the
+game's code (field surveys over the corpus, then the code around each sample; all UNVERIFIED,
+encodings in SHADER_ISA.md "Atomics, subgroup operations and 64-bit addresses"):
+- **ATOMG / RED** on storage buffers: operation 87..89 (0 ADD, 1 MIN, 2 MAX: the only ones used),
+  32-bit only, uniform base (bit 91) or a 64-bit register pair. SPIR-V `OpAtomicIAdd / UMin / UMax`
+  (Device scope, relaxed); the slot is marked written. MIN / MAX are unsigned (values seen are
+  non-negative).
+- **64-bit register-pair addresses** (LDG / STG form 1, ATOMG form 1, RED without a uniform base):
+  every pair the game builds is a bank-0 buffer-table entry plus an offset (IADD3 / LEA with carry,
+  then IADD3.X / IMAD.X of the high word), sometimes under a guard the access repeats. The base
+  dataflow (D-040) now also tracks general registers (low word / high word of slot i, with an
+  optional guard) and uniform registers with a register offset; the access offset is
+  `Rlo - c[0][entry]`, exact whatever the carries. Pairs that do not trace (path-dependent bases)
+  are refused.
+- **Subgroup operations**: SHFL (IDX / UP / BFLY with clamp and segment mask, PTX semantics) as
+  `OpGroupNonUniformShuffle` with a computed lane, VOTE / VOTEU ballots, MATCH.ALL (64-bit) as
+  `OpGroupNonUniformAllEqual`, REDUX sum / max, UBREV / UFLO.SH for leader election. All assume
+  32-lane subgroups: the reflection note `NVSH_NOTE_SUBGROUP` (1 << 6) is set by these and by lane
+  id / lane masks, so the runtime can require a subgroup size of 32 (VK_EXT_subgroup_size_control;
+  RDNA2 runs wave32, UNVERIFIED for the PS5 driver; Apple GPUs are 32 wide). Fragment shaders that
+  shuffle need subgroup operations in the fragment stage; fragment atomics need
+  `fragmentStoresAndAtomics`.
+- Also decoded: IMAD.X, LEA carry-out, LEA.HI.SX32 (bit 73: the rounding step of signed division by
+  2^k; first blocker of 283 programs), IMAD.HI, UIMAD.WIDE, ULEA, S2UR (workgroup id), UMOV from a
+  uniform register, ULDC with a uniform index register (op 0x0bb), HADD2.F32 -RZ, B.Hx (half to
+  float), F2FP.F16.F32.PACK_AB (float to packed halves), FLO / POPC of a uniform register,
+  WARPSYNC 0xffffffff.
+- Refused, not seen in the game: other atomic operations and sizes, SHFL mode 2, a VOTE predicate
+  result (only in programs with unsupported half-precision code; ALL vs ANY not established),
+  REDUX other than sum / max, MATCH with a mask result.
+
+Limitation kept: subgroup operations inside the dispatcher loop (programs with branches) see the
+lanes that reach the same block in the same loop iteration; the game emits them where lanes have
+reconverged (after BSYNC), which the loop does not guarantee for divergent paths.
+
+Result (lax, all modules spirv-val valid, frozen corpus snapshot of 10,765 programs): 9,738 -> 10,238
+programs; compute 124 -> 185 of 226 (123 -> 184 of the 195 known at the start).
+
+## D-042 (2026-11-09) Uniform guards, PLOP3 bit 67, sub-word I2F, local memory, texture offsets
+
+A second batch of translator work for the title screen's lighting passes, merged with D-041 (one
+register-pair address dataflow: D-041's; where both sessions decoded the same instruction, D-041's
+handler was kept). Corpus readings, all UNVERIFIED (SHADER_ISA.md, "batch of 2026-11-09"):
+- **Uniform-datapath instructions (ops 0x080..0x0bf) are guarded by uniform predicates**, and
+  PLOP3 bit 67 makes its third input a uniform predicate. Both change how already translated
+  programs read predicates (the guard of a ULDC was last written by UISETP 7,012 times, by FSETP 92;
+  PLOP3 bit 67 copies UPn into Pk right after ULOP3 / UISETP set UPn).
+- **I2F (0x106) converts an 8- or 16-bit part** of its source (size 84..85, part 60..61, unsigned);
+  the first version read bit 84 as "signed" and converted all 32 bits. 32-bit conversions are I2FP.
+- **Constant registers**: a separate forward dataflow (`rconst_step`) finds registers holding a
+  known constant (MOV / IMAD.MOV / IADD3 of immediates); TEX texel offsets (bit 76), which SPIR-V
+  sampling takes only as constants (`ConstOffset`), come from it.
+- **Local memory** (LDL / STL): a Function array sized from SPH word 1; out-of-range indices are
   clamped.
-- Op 0x1a1 before atomics is translated as false (the per-lane path), not decoded.
-Result: 10,448 of 10,765 programs translate in lax mode (9,738 before), all valid SPIR-V.
+- Also: UPLOP3, sub-word LDC (U8/U16) and LDS (U16), STG.U16 (atomic AND/OR on the word), IABS
+  with constant / uniform operands, SHF form 2 (immediate high word), BREAK, point-sprite header
+  bits (byte 0x3b).
+Result with D-041 (lax, frozen corpus of 10,765 programs): 10,238 (D-041 alone) / 10,448 (this
+batch alone) -> 10,621 merged, all modules spirv-val valid, no program lost.

@@ -44,9 +44,10 @@ enum Op : uint16_t {
     OpControlBarrier = 224, OpMemoryBarrier = 225, OpAtomicExchange = 229, OpAtomicCompareExchange = 230,
     OpAtomicIAdd = 234, OpAtomicSMin = 236, OpAtomicUMin = 237, OpAtomicSMax = 238, OpAtomicUMax = 239,
     OpAtomicAnd = 240, OpAtomicOr = 241, OpAtomicXor = 242,
-    OpGroupNonUniformAll = 334, OpGroupNonUniformAny = 335, OpGroupNonUniformBallot = 339,
+    OpGroupNonUniformAll = 334, OpGroupNonUniformAny = 335, OpGroupNonUniformAllEqual = 336,
+    OpGroupNonUniformBallot = 339,
     OpGroupNonUniformShuffle = 345, OpGroupNonUniformShuffleXor = 346, OpGroupNonUniformShuffleUp = 347,
-    OpGroupNonUniformShuffleDown = 348,
+    OpGroupNonUniformShuffleDown = 348, OpGroupNonUniformIAdd = 349, OpGroupNonUniformUMax = 357,
 };
 enum StorageClass : uint32_t { UniformConstant = 0, Input = 1, Uniform = 2, Output = 3, Workgroup = 4, Function = 7, StorageBuffer = 12 };
 enum Decoration : uint32_t {
@@ -63,7 +64,7 @@ enum ExecModel : uint32_t { Vertex = 0, Fragment = 4, GLCompute = 5 };
 enum Capability : uint32_t {
     CapShader = 1, CapInt64 = 11, CapImageQuery = 50, CapStorageImageReadWithoutFormat = 55,
     CapStorageImageWriteWithoutFormat = 56, CapGroupNonUniform = 61, CapGroupNonUniformVote = 62,
-    CapGroupNonUniformBallot = 64, CapGroupNonUniformShuffle = 65,
+    CapGroupNonUniformArithmetic = 63, CapGroupNonUniformBallot = 64, CapGroupNonUniformShuffle = 65,
 };
 enum Scope : uint32_t { ScopeDevice = 1, ScopeWorkgroup = 2, ScopeSubgroup = 3 };
 enum MemorySemantics : uint32_t {
@@ -72,7 +73,8 @@ enum MemorySemantics : uint32_t {
 enum GlslStd450 : uint32_t {
     RoundEven = 2, Trunc = 3, FAbs = 4, SAbs = 5, Floor = 8, Ceil = 9, Sin = 13, Cos = 14,
     Exp2 = 29, Log2 = 30, Sqrt = 31, InverseSqrt = 32, UMin = 38, SMin = 39, UMax = 41,
-    SMax = 42, FClamp = 43, Fma = 50, FindSMsb = 74, FindUMsb = 75, NMin = 79, NMax = 80,
+    SMax = 42, FClamp = 43, Fma = 50, PackHalf2x16 = 58, UnpackHalf2x16 = 62, FindSMsb = 74, FindUMsb = 75, NMin = 79,
+    NMax = 80,
 };
 
 class Builder {

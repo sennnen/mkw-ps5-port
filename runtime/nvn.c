@@ -139,6 +139,92 @@ static void pool_map(CpuState *c) { const Pool *p = pool(c); ret(c, p->flags & 1
 static void pool_buffer_address(CpuState *c) { ret(c, pool(c)->gpu); }
 static void pool_size(CpuState *c) { ret(c, pool(c)->size); }
 static void pool_flags(CpuState *c) { ret(c, pool(c)->flags); }
+/* ---- virtual pools (nvnMemoryPoolMapVirtual) ----
+ * A virtual pool has GPU addresses but no storage of its own: pages of physical pools are mapped
+ * into it. Kept as a page table, 64 KiB pages (NVN's pool granularity), virtual page -> physical GPU
+ * address; resolved for CPU reads (gpu_cpu) and buffer bindings (nvn_vk.c). Request layout (40
+ * bytes): physical pool, physical offset, virtual offset, size, storage class (NVN 1's
+ * NVNmappingRequest; UNVERIFIED on NVN 2, checked against the pool tags on the first requests). */
+#define VPAGE 0x10000ull
+#define VMAP_CAP (1u << 20)
+typedef struct { uint64_t vpage, pgpu; } VMap;  /* vpage 0 = empty, ~0 = deleted */
+static VMap *vmap;
+static uint32_t vmap_n;
+static pthread_mutex_t vmap_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t vmap_slot(uint64_t vpage) { return (uint32_t)((vpage * 0x9e3779b97f4a7c15ull) >> 44) & (VMAP_CAP - 1); }
+static void vmap_set(uint64_t vpage, uint64_t pgpu) {  /* pgpu 0 = unmap; vmap_lock held */
+    if (!vmap) vmap = calloc(VMAP_CAP, sizeof *vmap);
+    uint32_t h = vmap_slot(vpage), del = ~0u;
+    for (uint32_t n = 0; n < VMAP_CAP; n++, h = (h + 1) & (VMAP_CAP - 1)) {
+        if (vmap[h].vpage == vpage) { if (pgpu) vmap[h].pgpu = pgpu; else { vmap[h].vpage = ~0ull; vmap_n--; } return; }
+        if (vmap[h].vpage == ~0ull && del == ~0u) del = h;
+        if (!vmap[h].vpage) break;
+    }
+    if (!pgpu) return;
+    if (vmap_n >= VMAP_CAP / 2) { static int full; if (!full++) rt_log("nvn: virtual page table full"); return; }
+    if (del != ~0u) h = del;
+    vmap[h] = (VMap){vpage, pgpu};
+    vmap_n++;
+}
+static uint64_t vmap_get(uint64_t vpage) {  /* vmap_lock held */
+    if (!vmap) return 0;
+    uint32_t h = vmap_slot(vpage);
+    for (uint32_t n = 0; n < VMAP_CAP; n++, h = (h + 1) & (VMAP_CAP - 1)) {
+        if (vmap[h].vpage == vpage) return vmap[h].pgpu;
+        if (!vmap[h].vpage) return 0;
+    }
+    return 0;
+}
+static int in_pool(uint64_t gpu, uint64_t size);
+/* The address to use for [gpu, gpu + size): for a virtual pool's mapped pages (contiguous in one
+ * physical range) the physical address; for an address in no pool whose 4 GiB-lower address is
+ * in one, that address (index buffers of GPU-driven draws arrive with bit 32 added: why is
+ * UNVERIFIED); 0 when nothing applies. */
+uint64_t nvn_gpu_resolve(uint64_t gpu, uint64_t size) {
+    static int no4g = -1;
+    if (no4g < 0) no4g = getenv("MKW_NO_4G") != 0;
+    if (!no4g && gpu >= 0x100000000ull && !in_pool(gpu, size) && in_pool(gpu - 0x100000000ull, size)) {
+        static uint64_t n;
+        if (__atomic_add_fetch(&n, 1, __ATOMIC_RELAXED) <= 3) rt_log("nvn: GPU address 0x%llx in no pool: used 4 GiB lower", (unsigned long long)gpu);
+        return gpu - 0x100000000ull;
+    }
+    if (!vmap_n) return 0;
+    pthread_mutex_lock(&vmap_lock);
+    uint64_t first = vmap_get(gpu / VPAGE), r = first ? first + gpu % VPAGE : 0;
+    for (uint64_t pg = gpu / VPAGE + 1; r && size && pg <= (gpu + size - 1) / VPAGE; pg++)
+        if (vmap_get(pg) != first + (pg - gpu / VPAGE) * VPAGE) r = 0;
+    pthread_mutex_unlock(&vmap_lock);
+    return r;
+}
+static void pool_map_virtual(CpuState *c) {  /* (virtual pool, int count, const NVNmappingRequest*) -> bool */
+    const Pool *v = gptr(c->x[0]);
+    const uint8_t *rq = gptr(c->x[2]);
+    int n = (int)c->x[1];
+    static int logged;
+    if (v->tag != POOL_TAG || !rq) { ret(c, 0); return; }
+    pthread_mutex_lock(&vmap_lock);
+    for (int i = 0; i < n; i++) {
+        uint64_t pp, size;
+        int64_t poff, voff;
+        memcpy(&pp, rq + 40 * i, 8);
+        memcpy(&poff, rq + 40 * i + 8, 8);
+        memcpy(&voff, rq + 40 * i + 16, 8);
+        memcpy(&size, rq + 40 * i + 24, 8);
+        const Pool *ph = pp ? gptr(pp) : 0;
+        if (logged < 6) {
+            logged++;
+            rt_log("nvn: MapVirtual pool gpu 0x%llx: physical %s 0x%llx +0x%llx -> virtual +0x%llx, 0x%llx bytes", (unsigned long long)v->gpu,
+                   !ph ? "(unmap)" : ph->tag == POOL_TAG ? "pool" : "NOT A POOL", ph ? (unsigned long long)ph->gpu : 0ull,
+                   (unsigned long long)poff, (unsigned long long)voff, (unsigned long long)size);
+        }
+        if (ph && ph->tag != POOL_TAG) continue;
+        for (uint64_t k = 0; k < (size + VPAGE - 1) / VPAGE; k++)
+            vmap_set((v->gpu + (uint64_t)voff) / VPAGE + k, ph ? ph->gpu + (uint64_t)poff + k * VPAGE : 0);
+    }
+    pthread_mutex_unlock(&vmap_lock);
+    ret(c, 1);
+}
+
 static void pool_finalize(CpuState *c) {
     Pool *p = gptr(c->x[0]);
     if (p->tag == POOL_TAG) nvnvk_pool_destroyed(p->gpu);
@@ -705,7 +791,7 @@ static void window_get_active(CpuState *c) { Win *w = gptr(c->x[0]); ret(c, w->a
 static void window_set_active(CpuState *c) { ((Win *)gptr(c->x[0]))->active = (uint32_t)c->x[1]; }
 
 /* GPU address -> CPU pointer through the pool table (0 if not CPU-visible). */
-static void *gpu_cpu(uint64_t gpu, uint64_t size) {
+static void *gpu_cpu_direct(uint64_t gpu, uint64_t size) {
     host_sync_lock();
     for (int i = 0; i < npools; i++)
         if (gpu >= pools[i].gpu && gpu + size <= pools[i].gpu + pools[i].size && pools[i].storage) {
@@ -716,7 +802,30 @@ static void *gpu_cpu(uint64_t gpu, uint64_t size) {
     host_sync_unlock();
     return 0;
 }
+static void *gpu_cpu(uint64_t gpu, uint64_t size) {
+    void *p = gpu_cpu_direct(gpu, size);
+    if (p) return p;
+    uint64_t phys = nvn_gpu_resolve(gpu, size);  /* virtual pool pages; the 4 GiB rule */
+    return phys ? gpu_cpu_direct(phys, size) : 0;
+}
 void *nvn_gpu_cpu(uint64_t gpu, uint64_t size) { return gpu_cpu(gpu, size); }
+static int in_pool(uint64_t gpu, uint64_t size) {
+    int r = 0;
+    host_sync_lock();
+    for (int i = 0; i < npools && !r; i++) r = gpu >= pools[i].gpu && gpu + size <= pools[i].gpu + pools[i].size;
+    host_sync_unlock();
+    return r;
+}
+/* Diagnostics: which pool a GPU address is in, and whether its virtual page is mapped. */
+void nvn_gpu_describe(uint64_t gpu, char *out, size_t n) {
+    snprintf(out, n, "in no pool");
+    host_sync_lock();
+    for (int i = 0; i < npools; i++)
+        if (gpu >= pools[i].gpu && gpu < pools[i].gpu + pools[i].size)
+            snprintf(out, n, "pool %d gpu 0x%llx size 0x%llx storage 0x%llx, page %s", i, (unsigned long long)pools[i].gpu,
+                     (unsigned long long)pools[i].size, (unsigned long long)pools[i].storage, nvn_gpu_resolve(gpu, 1) ? "mapped" : "not mapped");
+    host_sync_unlock();
+}
 static void *gpu_cpu_or_die(CpuState *c, uint64_t gpu, uint64_t size) {
     void *p = gpu_cpu(gpu, size);
     if (!p) rt_fatal("nvn: %s: GPU address 0x%llx (+0x%llx) is not in a CPU-visible pool", native_name(c->pc),
@@ -819,7 +928,7 @@ static const NvnNative natives[] = {
     {"nvnMemoryPoolFlushMappedRange", ignored},
     {"nvnMemoryPoolInvalidateMappedRange", ignored},
     {"nvnMemoryPoolGetBufferAddress", pool_buffer_address},
-    {"nvnMemoryPoolMapVirtual", ret_true},
+    {"nvnMemoryPoolMapVirtual", pool_map_virtual},
     {"nvnMemoryPoolGetSize", pool_size},
     {"nvnMemoryPoolGetFlags", pool_flags},
     {"nvnQueueInitialize", ret_true},
