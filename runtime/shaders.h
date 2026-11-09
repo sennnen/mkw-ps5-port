@@ -11,6 +11,8 @@ typedef struct {
     uint64_t hash[SHADER_MAX_STAGES];   /* 0: no end found */
     int entry[SHADER_MAX_STAGES];       /* cache entry, -1 if not in the cache */
     int stage[SHADER_MAX_STAGES];       /* NVSH_STAGE_* from the program header, -1 unknown */
+    uint64_t bank1[SHADER_MAX_STAGES];  /* CPU address of the stage's constant bank 1: the data after its code */
+    uint32_t bank1_size[SHADER_MAX_STAGES];
 } ShaderProgram;
 
 void shaders_init(const char *exefs_dir);

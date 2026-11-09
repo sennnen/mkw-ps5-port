@@ -96,7 +96,14 @@ forms. Not checked against data (no game texture uses them).
 Rules (`gfx/texture/src/nvtex_layout.c`):
 
 1. A GOB is 64 bytes x 8 rows = 512 bytes. Inside it, byte (x, y) is at
-   `(x/32)*256 + (y/2)*64 + ((x/16)&1)*32 + (y&1)*16 + x%16` (aligned 16-byte runs stay contiguous).
+   `(x/32)*256 + ((y/4)&1)*128 + ((x/16)&1)*64 + ((y/2)&1)*32 + (y&1)*16 + x%16` (aligned 16-byte
+   runs stay contiguous). **This is not the Tegra X1 (Maxwell) GOB**, which has `((y/2)&1)*64 +
+   ((x/16)&1)*32`: the Switch 2 swaps those two bits. Verified 2026-11-08: trying all 120 orders of
+   the five bits that place a 16-byte unit, on two uncompressed 512x512 R16 shadow maps from the
+   RomFS, this order gives by far the smoothest image (mean neighbour difference 462 and 160; the
+   Maxwell order 1,180 and 349; the next best 602 and 208), and ASTC icons decode cleanly with it
+   and scrambled with the Maxwell order (checked by eye). The level-size and offset checks below
+   could not tell the two apart.
 2. GOBs form blocks of 2^bw x 2^bh x 2^bd GOBs. Inside a block GOBs go down first, then across,
    then back; blocks go across a row, then down, then back. The level's width is padded to whole
    blocks horizontally, its rows to the block height, its slices to the block depth.
@@ -121,8 +128,7 @@ Evidence:
   Results in "Survey" below. The GOB swizzle (rule 1) is verified indirectly: the ASTC textures
   decode on the Apple GPU from our unswizzled data to the same texels as our decoder (that would
   hold for any permutation of blocks), so it rests on the size checks and on the self-test's
-  bijection checks; **a visual check of an unswizzled game texture is still to do** (outside the
-  repository, with `textool scan --out`).
+  bijection checks; the visual check (rule 1 above) found and fixed the in-GOB order.
 - **Inferred**: block width (rule 2's "across" order inside a block and its per-level reduction).
   Textures with block width > 1 GOB exist (packaged layouts 0x403 and 0x304: 16x8 and 8x16 GOBs,
   64 KiB, i.e. sparse-tile shaped; BC4 density maps), but their row widths make the alternatives

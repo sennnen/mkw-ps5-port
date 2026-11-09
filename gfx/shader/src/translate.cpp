@@ -342,7 +342,7 @@ private:
     void h_f2i();
     void h_frnd();
     void h_cs2r();
-    void h_p2r();
+    void h_p2r(bool uni);
     void h_r2p();
     void h_ldc(bool uni);
     void h_r2ur();
@@ -684,6 +684,7 @@ void Tr::h_isetp(bool uni) {
     unsigned form = in->form();
     if (uni ? (form != 1 && form != 4) : (form != 1 && form != 4 && form != 5 && form != 6)) { unsup("ISETP form"); return; }
     guess(uni ? "UISETP" : "ISETP");
+    if (uni) require(91, 1, 1, "UISETP without bit 91");  // set on every uniform ALU op in the game
     uint32_t a = uni ? UR(unsigned(F(24, 6))) : R(unsigned(F(24, 8)));
     uint32_t bb = slot32(uni);
     if (Bt(72)) { unsup("ISETP.EX (64-bit compare)"); return; }
@@ -713,6 +714,7 @@ void Tr::h_sel(bool uni) {
     unsigned form = in->form();
     if (uni ? (form != 1 && form != 4) : (form != 1 && form != 4 && form != 5 && form != 6)) { unsup("SEL form"); return; }
     guess(uni ? "USEL" : "SEL");
+    if (uni) require(91, 1, 1, "USEL without bit 91");  // set on every uniform ALU op in the game
     if (uni) {
         unsigned rd = unsigned(F(16, 6));
         uint32_t a = UR(unsigned(F(24, 6)));
@@ -756,6 +758,7 @@ void Tr::h_lop3(bool uni) {
     unsigned form = in->form();
     if (uni ? (form != 1 && form != 4) : (form != 1 && form != 4 && form != 5 && form != 6)) { unsup("LOP3 form"); return; }
     guess(uni ? "ULOP3" : "LOP3");
+    if (uni) require(91, 1, 1, "ULOP3 without bit 91");  // set on every ULOP3/UIADD3/USHF in the game (SHADER_ISA.md)
     unsigned rd = uni ? unsigned(F(16, 6)) : unsigned(F(16, 8));
     uint32_t a = uni ? UR(unsigned(F(24, 6))) : R(unsigned(F(24, 8)));
     uint32_t bb = slot32(uni);
@@ -773,6 +776,7 @@ void Tr::h_iadd3(bool uni) {
     unsigned form = in->form();
     if (uni ? (form != 1 && form != 4) : (form != 1 && form != 4 && form != 5 && form != 6)) { unsup("IADD3 form"); return; }
     guess(uni ? "UIADD3" : "IADD3");
+    if (uni) require(91, 1, 1, "UIADD3 without bit 91");
     unsigned rd = uni ? unsigned(F(16, 6)) : unsigned(F(16, 8));
     uint32_t a = uni ? UR(unsigned(F(24, 6))) : R(unsigned(F(24, 8)));
     uint32_t bb = slot32(uni);
@@ -793,6 +797,7 @@ void Tr::h_imad(bool uni) {
     unsigned form = in->form();
     if (uni && form != 1 && form != 4) { unsup("UIMAD form"); return; }
     guess(uni ? "UIMAD" : "IMAD");
+    if (uni) require(91, 1, 1, "UIMAD without bit 91");  // set on every uniform ALU op in the game
     unsigned rd = uni ? unsigned(F(16, 6)) : unsigned(F(16, 8));
     uint32_t a = uni ? UR(unsigned(F(24, 6))) : R(unsigned(F(24, 8)));
     uint32_t s = slot32(uni);
@@ -841,6 +846,7 @@ void Tr::h_shf(bool uni) {
     unsigned form = in->form();
     if (uni ? (form != 1 && form != 4) : (form != 1 && form != 4 && form != 5 && form != 6)) { unsup("SHF form"); return; }
     guess(uni ? "USHF" : "SHF");
+    if (uni) require(91, 1, 1, "USHF without bit 91");
     unsigned rd = uni ? unsigned(F(16, 6)) : unsigned(F(16, 8));
     uint32_t lo = uni ? UR(unsigned(F(24, 6))) : R(unsigned(F(24, 8)));
     uint32_t s = slot32(uni);
@@ -965,7 +971,9 @@ void Tr::h_f2i() {
     uint32_t x = asF(slot32());
     if (slot32_has_mods()) x = fmod(x, Bt(63), Bt(62));
     bool sgn = Bt(72);
-    if (F(73, 3) != 0 || F(76, 2) != 3) { unsup("F2I destination type"); return; }
+    unsigned t73 = unsigned(F(73, 3)), t76 = unsigned(F(76, 2));
+    if (!(t73 == 0 && t76 == 3) && !(t73 == 4 && t76 == 2)) { unsup("F2I destination type"); return; }
+    if (t73 == 4) guess("F2I bits 75/77 form read as a 32-bit destination");  // 4,256 in the game; the next register is not written (SHADER_ISA.md)
     unsigned rnd = unsigned(F(78, 2));
     F(80, 1);
     require(85, 1, 1, "F2I bit 85");
@@ -1013,16 +1021,20 @@ void Tr::h_cs2r() {
     if (w64) setR(rd + 1, cu(0));
 }
 
-void Tr::h_p2r() {
+// P2R (and UP2UR, op 0x083: the uniform form, base op | 0x80 like UMOV/UIADD3; uniform predicates
+// into a uniform register, bit 91 set on all 37 in the game).
+void Tr::h_p2r(bool uni) {
     if (in->form() != 4) { unsup("P2R form"); return; }
-    guess("P2R");
-    unsigned rd = unsigned(F(16, 8));
-    uint32_t a = R(unsigned(F(24, 8)));
+    guess(uni ? "UP2UR (op 0x083)" : "P2R");
+    if (uni) require(91, 1, 1, "UP2UR without bit 91");
+    unsigned rd = uni ? unsigned(F(16, 6)) : unsigned(F(16, 8));
+    uint32_t a = uni ? UR(unsigned(F(24, 6))) : R(unsigned(F(24, 8)));
     uint32_t mask = uint32_t(F(32, 32));
     uint32_t packed = cu(0);
     for (unsigned p = 0; p < 7; p++)
-        if (mask >> p & 1) packed = op(spv::OpBitwiseOr, tU(), {packed, sel(tU(), P(p), cu(1u << p), cu(0))});
-    setR(rd, op(spv::OpBitwiseOr, tU(), {op(spv::OpBitwiseAnd, tU(), {a, cu(~mask)}), packed}));
+        if (mask >> p & 1) packed = op(spv::OpBitwiseOr, tU(), {packed, sel(tU(), P(p, false, uni), cu(1u << p), cu(0))});
+    uint32_t r = op(spv::OpBitwiseOr, tU(), {op(spv::OpBitwiseAnd, tU(), {a, cu(~mask)}), packed});
+    if (uni) setUR(rd, r); else setR(rd, r);
 }
 
 void Tr::h_r2p() {
@@ -1228,16 +1240,29 @@ void Tr::h_tex() {
     require(84, 1, 1, "TEX bit 84");
     unsigned lod = unsigned(F(87, 3));
     F(90, 1); // derivative / dependency hint: no effect on the result (unverified)
-    if (!std_pack) { unsup("TEX with five coordinate components (bit 60 clear)"); return; }
+    // Bit 60 clear: the coordinates fill Ra..Ra+3 (layer first) and LOD / depth reference follow in
+    // Rb, Rb+1 (seen on cube-array TEX: layer from F2I in Ra, direction in Ra+1..3, LOD in Rb).
+    if (!std_pack) guess("TEX wide packing (bit 60 clear)");
     if (lod > 3) { unsup("TEX LOD mode " + std::to_string(lod)); return; }
     if ((lod == 0 || lod == 2) && stage != Stage::Fragment) { unsup("implicit-LOD TEX outside fragment shaders"); return; }
     static const unsigned dims[] = {NVSH_TEX_1D, NVSH_TEX_2D, NVSH_TEX_3D, NVSH_TEX_CUBE};
     unsigned dim = dims[dimf];
     unsigned ncoord = dim == NVSH_TEX_1D ? 1 : dim == NVSH_TEX_2D ? 2 : 3;
-    // Component list packed into Ra, Ra+1, Rb, Rb+1.
-    unsigned regs[4] = {ra, ra == RZ ? RZ : ra + 1, rb, rb == RZ ? RZ : rb + 1};
-    unsigned slot = 0, total = (arr ? 1 : 0) + ncoord + (lod >= 2 ? 1 : 0) + (dc ? 1 : 0);
-    if (total > 4) { unsup("TEX needs more than four coordinate registers"); return; }
+    // The value list (layer, coordinates, LOD/bias, depth reference) is split between two register
+    // ranges. Bit 60 set: the first ceil(n/2) values in Ra, Ra+1 and the rest in Rb, Rb+1 (from the
+    // game's code: 2D x in Ra and y in Rb, 23,797 such TEX with Rb != Ra+1; 2D array layer in Ra, x
+    // in Ra+1, y in Rb; 3D x, y in Ra, Ra+1 and z in Rb). Bit 60 clear: the coordinates fill
+    // Ra..Ra+3 and the extras follow in Rb, Rb+1 (cube-array samples).
+    unsigned ncoordregs = (arr ? 1 : 0) + ncoord;
+    unsigned slot = 0, total = ncoordregs + (lod >= 2 ? 1 : 0) + (dc ? 1 : 0);
+    unsigned regs[6];
+    unsigned nregs = 0;
+    unsigned nra = std_pack ? (total + 1) / 2 : 4;
+    if (!std_pack && ncoordregs != 4) { unsup("TEX coordinate packing"); return; }
+    if (nra > total) nra = total;
+    for (unsigned k = 0; k < nra; k++) regs[nregs++] = ra == RZ ? RZ : ra + k;
+    for (unsigned k = 0; nregs < total && k < 2; k++) regs[nregs++] = rb == RZ ? RZ : rb + k;
+    if (total > nregs || total > 6) { unsup("TEX coordinate packing"); return; }
     auto next = [&]() { return regs[slot++]; };
     uint32_t layer = 0;
     if (arr) layer = op(spv::OpConvertSToF, tF(), {asI(R(next()))});
@@ -1310,7 +1335,8 @@ void Tr::handle() {
     case 0x105: h_f2i(); break;
     case 0x107: h_frnd(); break;
     case 0x005: h_cs2r(); break;
-    case 0x003: h_p2r(); break;
+    case 0x003: h_p2r(false); break;
+    case 0x083: h_p2r(true); break;
     case 0x004: h_r2p(); break;
     case 0x182: h_ldc(false); break;
     case 0x0b9: h_ldc(true); break;
@@ -1518,6 +1544,15 @@ void Tr::analyse_cfg() {
 
 void Tr::emit_code() {
     size_t n = prog.code.size();
+    // Vertex-stage outputs start as (0, 0, 0, 1), as on NVIDIA hardware: shaders often write only
+    // some components (a full-screen pass writes position x and y only and relies on w = 1).
+    // UNVERIFIED as a rule; observed in the game's full-screen vertex shader (SHADER_ISA.md).
+    if (stage != Stage::Fragment) {
+        uint32_t init = op(spv::OpCompositeConstruct, tV4F(), {cf(0), cf(0), cf(0), cf(1)});
+        if (v_pos) b.op_void(spv::OpStore, {v_pos, init});
+        for (unsigned g = 0; g < 32; g++)
+            if (out_generic[g]) b.op_void(spv::OpStore, {out_generic[g], init});
+    }
     if (!dispatch) {
         term = false;
         for (size_t i = 0; i + 1 < n; i++) {

@@ -119,8 +119,14 @@ uint64_t nvtex_linear_size(const nvtex_desc *d, uint32_t level) {
 
 /* Offset of byte (x, y) inside a GOB (x < 64, y < 8): 16-byte runs, two rows of them per 64 bytes,
  * four such pairs per 32-byte half, two halves. */
+/* Inside a GOB, 16-byte units are placed by the bits (from the lowest): y bit 0, y bit 1, x/16 bit 0,
+ * y bit 2, x/32. This differs from the Tegra X1 (Maxwell) GOB, where x/16 and y bit 1 are the other
+ * way round. Established from the game's textures (2026-11-08): of the 120 orders of these five
+ * bits, this one gives by far the smoothest images on uncompressed BNTX textures (R16 shadow maps:
+ * mean neighbour difference 462 and 160, against 1,180 and 349 for the Maxwell order), and ASTC
+ * icons decode cleanly with it and are visibly scrambled with the Maxwell order (TEXTURES.md). */
 static uint32_t gob_offset(uint32_t x, uint32_t y) {
-    return ((x >> 5) << 8) | ((y >> 1) << 6) | (((x >> 4) & 1) << 5) | ((y & 1) << 4) | (x & 15);
+    return ((x >> 5) << 8) | (((y >> 2) & 1) << 7) | (((x >> 4) & 1) << 6) | (((y >> 1) & 1) << 5) | ((y & 1) << 4) | (x & 15);
 }
 
 /* Offset of byte column xb (bytes from the row start), row y, slice z. */

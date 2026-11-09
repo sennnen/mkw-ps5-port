@@ -14,6 +14,7 @@ typedef struct {
     uint32_t packaged, layout;   /* packaged: the builder has a packaged layout (layout = its value) */
     uint64_t storage;            /* CPU address of the texture's memory (0 if the pool has none) */
     uint64_t storage_size;       /* nvnTextureBuilderGetStorageSize */
+    uint32_t swizzle[4];         /* builder +64..+76: source of R, G, B, A (NVN 1 values: 0 zero, 1 one, 2 R .. 5 A) */
 } TexInfo;
 
 void nvnvk_set_tex_info(TexInfo (*f)(CpuState *c, uint64_t tex));
@@ -41,7 +42,7 @@ typedef struct {
 
 void nvnvk_targets(void *rec, uint32_t n, const uint64_t *colors, uint64_t depth);
 void nvnvk_clear_ds(void *rec, float depth, uint32_t dmask, uint32_t stencil, uint32_t smask);
-void nvnvk_program(void *rec, uint64_t prog);
+void nvnvk_program(void *rec, uint64_t prog, uint32_t stage_bits);
 void nvnvk_vattrib(void *rec, uint32_t n, const uint32_t *words);
 void nvnvk_vstream(void *rec, uint32_t n, const uint32_t *stride_divisor_pairs);
 void nvnvk_vbuf(void *rec, uint32_t index, uint64_t addr, uint64_t size);
@@ -53,7 +54,8 @@ void nvnvk_scissor(void *rec, uint32_t index, const int32_t *xywh);
 void nvnvk_depth_range(void *rec, float n, float f);
 void nvnvk_pool(void *rec, uint32_t kind, uint64_t pool);   /* kind 0 texture pool, 1 sampler pool */
 void nvnvk_draw(void *rec, const NvnvkDraw *d);
-void nvnvk_register_texture(uint64_t pool, uint32_t id, uint64_t tex);
+void nvnvk_ubo_update(void *rec, uint64_t addr, const void *data, uint32_t size);
+void nvnvk_register_texture(uint64_t pool, uint32_t id, uint64_t tex, const void *view);
 /* words: sampler builder +8, +12, +16, +20, +44, +48 */
 void nvnvk_register_sampler(uint64_t pool, uint32_t id, uint64_t sampler, const uint32_t *words);
 void nvnvk_set_modes(int origin, int depth);  /* nvnDeviceSetWindowOriginMode / SetDepthMode; -1 keeps */

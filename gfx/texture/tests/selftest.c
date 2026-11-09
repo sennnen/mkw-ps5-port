@@ -131,7 +131,7 @@ static void test_layout(void) {
     int perm = 1;
     for (int i = 0; i < 512; i++) perm &= hit[i] == 1;
     EXPECT(perm, "gob swizzle is not a permutation");
-    EXPECT(gob_offset(16, 0) == 32 && gob_offset(0, 1) == 16 && gob_offset(32, 0) == 256 && gob_offset(0, 2) == 64, "gob");
+    EXPECT(gob_offset(16, 0) == 64 && gob_offset(0, 1) == 16 && gob_offset(32, 0) == 256 && gob_offset(0, 2) == 32 && gob_offset(0, 4) == 128, "gob");
 
     /* A 2D level-0 regression: 812x517 ASTC 8x8, 10 levels, block height 1 GOB (offsets as in
      * the game's texture files for that shape). */

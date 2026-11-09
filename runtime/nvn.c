@@ -219,7 +219,16 @@ static void cmd_set_recording_mode(CpuState *c) {
     static int n;
     if (n++ < 6) rt_log("nvn: SetRecordingMode(0x%llx, 0x%llx, 0x%llx)", (unsigned long long)c->x[1], (unsigned long long)c->x[2], (unsigned long long)c->x[3]);
 }
-static void cmd_bind_program(CpuState *c) { nvnvk_program(rec(cmd(c)), c->x[1]); }  /* (cmd, program, stage bits) */
+static void cmd_bind_program(CpuState *c) {  /* (cmd, program, stage bits) */
+    static uint64_t hist[64], n;
+    hist[c->x[2] & 63]++;
+    if (++n == 200000) {
+        char b[512] = "";
+        for (int i = 0, o = 0; i < 64; i++) if (hist[i]) o += snprintf(b + o, sizeof b - (size_t)o, " 0x%x:%llu", i, (unsigned long long)hist[i]);
+        rt_log("nvn: BindProgram stage masks:%s", b);
+    }
+    nvnvk_program(rec(cmd(c)), c->x[1], (uint32_t)c->x[2]);
+}
 static void cmd_bind_vattrib(CpuState *c) {  /* (cmd, int n, const NVNvertexAttribState*: 4 bytes each) */
     uint32_t n = (uint32_t)c->x[1] > 16 ? 16 : (uint32_t)c->x[1];
     uint32_t w[16] = {0};
@@ -237,12 +246,23 @@ static void cmd_bind_vbufs(CpuState *c) {  /* (cmd, first, count, const NVNbuffe
     const uint64_t *r = gptr(c->x[3]);
     for (uint64_t i = 0; r && i < c->x[2] && i < 16; i++) nvnvk_vbuf(rec(cmd(c)), (uint32_t)(c->x[1] + i), r[2 * i], r[2 * i + 1]);
 }
-static void cmd_bind_ubo(CpuState *c) { nvnvk_ubo(rec(cmd(c)), (uint32_t)c->x[1], (uint32_t)c->x[2], c->x[3], c->x[4]); }  /* (cmd, stage, index, address, size) */
+static uint64_t stage_hist[2][8];
+static void stage_count(int kind, uint64_t stage) {
+    __atomic_add_fetch(&stage_hist[kind][stage < 7 ? stage : 7], 1, __ATOMIC_RELAXED);
+    static uint64_t n;
+    if (__atomic_add_fetch(&n, 1, __ATOMIC_RELAXED) == 2000000)
+        rt_log("nvn: stage values: BindTexture %llu %llu %llu %llu %llu %llu %llu %llu; BindUniformBuffer %llu %llu %llu %llu %llu %llu %llu %llu",
+               (unsigned long long)stage_hist[0][0], (unsigned long long)stage_hist[0][1], (unsigned long long)stage_hist[0][2], (unsigned long long)stage_hist[0][3],
+               (unsigned long long)stage_hist[0][4], (unsigned long long)stage_hist[0][5], (unsigned long long)stage_hist[0][6], (unsigned long long)stage_hist[0][7],
+               (unsigned long long)stage_hist[1][0], (unsigned long long)stage_hist[1][1], (unsigned long long)stage_hist[1][2], (unsigned long long)stage_hist[1][3],
+               (unsigned long long)stage_hist[1][4], (unsigned long long)stage_hist[1][5], (unsigned long long)stage_hist[1][6], (unsigned long long)stage_hist[1][7]);
+}
+static void cmd_bind_ubo(CpuState *c) { stage_count(1, c->x[1]); nvnvk_ubo(rec(cmd(c)), (uint32_t)c->x[1], (uint32_t)c->x[2], c->x[3], c->x[4]); }  /* (cmd, stage, index, address, size) */
 static void cmd_bind_ubos(CpuState *c) {  /* (cmd, stage, first, count, const NVNbufferRange*) */
     const uint64_t *r = gptr(c->x[4]);
     for (uint64_t i = 0; r && i < c->x[3] && i < 18; i++) nvnvk_ubo(rec(cmd(c)), (uint32_t)c->x[1], (uint32_t)(c->x[2] + i), r[2 * i], r[2 * i + 1]);
 }
-static void cmd_bind_texture(CpuState *c) { nvnvk_tex(rec(cmd(c)), (uint32_t)c->x[1], (uint32_t)c->x[2], c->x[3]); }  /* (cmd, stage, index, handle) */
+static void cmd_bind_texture(CpuState *c) { stage_count(0, c->x[1]); nvnvk_tex(rec(cmd(c)), (uint32_t)c->x[1], (uint32_t)c->x[2], c->x[3]); }  /* (cmd, stage, index, handle) */
 static void cmd_bind_textures(CpuState *c) {  /* (cmd, stage, first, count, const NVNtextureHandle*) */
     const uint64_t *h = gptr(c->x[4]);
     for (uint64_t i = 0; h && i < c->x[3] && i < 32; i++) nvnvk_tex(rec(cmd(c)), (uint32_t)c->x[1], (uint32_t)(c->x[2] + i), h[i]);
@@ -270,6 +290,8 @@ static void cmd_set_scissors(CpuState *c) {  /* (cmd, first, count, const int* x
     for (uint64_t i = 0; v && i < c->x[2] && i < 16; i++) nvnvk_scissor(rec(cmd(c)), (uint32_t)(c->x[1] + i), v + 4 * i);
 }
 static void cmd_set_depth_range(CpuState *c) { nvnvk_depth_range(rec(cmd(c)), fv(c, 0), fv(c, 1)); }  /* (cmd, float near, float far) */
+/* (cmd, buffer address, buffer size, update offset, update size, const void* data) */
+static void cmd_update_ubo(CpuState *c) { nvnvk_ubo_update(rec(cmd(c)), c->x[1] + c->x[3], gptr(c->x[5]), (uint32_t)c->x[4]); }
 static void cmd_set_texture_pool(CpuState *c) { nvnvk_pool(rec(cmd(c)), 0, c->x[1]); }
 static void cmd_set_sampler_pool(CpuState *c) { nvnvk_pool(rec(cmd(c)), 1, c->x[1]); }
 static void draw_check(const NvnvkDraw *d, const char *what) {
@@ -360,7 +382,7 @@ static void obj_get_from_builder(CpuState *c) {  /* nvnXGetY -> nvnXBuilderGetY 
     ret(c, builder_get(c, b));
 }
 static void obj_finalize(CpuState *c) { ((Obj *)gptr(c->x[0]))->tag = 0; }
-static void texture_pool_register(CpuState *c) { nvnvk_register_texture(c->x[0], (uint32_t)c->x[1], c->x[2]); }  /* (pool, id, texture, view) */
+static void texture_pool_register(CpuState *c) { nvnvk_register_texture(c->x[0], (uint32_t)c->x[1], c->x[2], c->x[3] ? gptr(c->x[3]) : 0); }  /* (pool, id, texture, view) */
 static void sampler_pool_register(CpuState *c) {  /* (pool, id, sampler): the sampler's builder copy (nvn_vk.c) */
     Obj *o = gptr(c->x[2]);
     if (!o || o->tag != OBJ_TAG) return;
@@ -401,7 +423,13 @@ static void desc_pool_size(CpuState *c) { ret(c, ((DescPool *)gptr(c->x[0]))->co
 /* Programs: shaders are recorded for the shader translator (Phase 3); nothing runs. */
 static uint64_t shader_sets;
 static void *gpu_cpu(uint64_t gpu, uint64_t size);
-static void program_set_shaders(CpuState *c) {  /* (program, count, const NVNshaderData*) -> bool */
+/* (program, count, const NVNshaderData*) -> bool. NVNshaderData is {code GPU address, control}; the
+ * Ext form's entries are 24 bytes {code, control, one more word} (stride read from the SDK's
+ * nvnProgramSetShadersExt, sdk+0x5c03f0, which splits them into 16-byte entries plus the third word). */
+static void program_set_shaders_n(CpuState *c, unsigned stride_words);
+static void program_set_shaders(CpuState *c) { program_set_shaders_n(c, 2); }
+static void program_set_shaders_ext(CpuState *c) { program_set_shaders_n(c, 3); }
+static void program_set_shaders_n(CpuState *c, unsigned sw) {
     if (++shader_sets % 100 == 1) rt_log("nvn: nvnProgramSetShaders #%llu (%llu stages)", (unsigned long long)shader_sets, (unsigned long long)c->x[1]);
     /* MKW_SHADER_PROBE=n: describe the first n programs' shader data (code address, control section
      * head, and whether a SPIR-V module is inside the control section's first 256 KiB). */
@@ -410,7 +438,7 @@ static void program_set_shaders(CpuState *c) {  /* (program, count, const NVNsha
     if ((long)shader_sets <= probe) {
         const uint64_t *sd = gptr(c->x[2]);
         for (uint64_t i = 0; i < c->x[1] && i < 6; i++) {
-            uint64_t code = sd[i * 2], ctrl = sd[i * 2 + 1];
+            uint64_t code = sd[i * sw], ctrl = sd[i * sw + 1];
             const uint32_t *w = gptr(ctrl);
             long spirv = -1;
             MemRegion m;
@@ -436,7 +464,7 @@ static void program_set_shaders(CpuState *c) {  /* (program, count, const NVNsha
     const uint64_t *sd = gptr(c->x[2]);
     uint32_t n = (uint32_t)(c->x[1] < SHADER_MAX_STAGES ? c->x[1] : SHADER_MAX_STAGES);
     for (uint32_t i = 0; i < n; i++) {
-        void *p = gpu_cpu(sd[i * 2], 0x90);
+        void *p = gpu_cpu(sd[i * sw], 0x90);
         if (!p) continue;
         MemRegion m;
         cpu[i] = (uint64_t)(uintptr_t)p;
@@ -502,6 +530,7 @@ static TexInfo texture_info(CpuState *c, uint64_t tex) {
     memcpy(&pl, gptr(b + 84), 2);
     t.packaged = (pl & 0xf) != 0;
     t.layout = pl >> 4;
+    memcpy(t.swizzle, gptr(b + 64), 16);  /* nvnTextureBuilderGetSwizzle reads +64, +68, +72, +76 */
     t.storage = pool_cpu(SDK(c, "nvnTextureBuilderGetMemoryPool", b), SDK(c, "nvnTextureBuilderGetMemoryOffset", b));
     t.storage_size = SDK(c, "nvnTextureBuilderGetStorageSize", b);
     return t;
@@ -732,7 +761,7 @@ static const NvnNative natives[] = {
     {"nvnProgramFinalize", ignored},
     {"nvnProgramSetDebugLabel", ignored},
     {"nvnProgramSetShaders", program_set_shaders},
-    {"nvnProgramSetShadersExt", program_set_shaders},
+    {"nvnProgramSetShadersExt", program_set_shaders_ext},
     {"nvnProgramSetSampleShading", ignored},
     {"nvnWindowInitialize", window_initialize},
     {"nvnWindowFinalize", obj_finalize},
@@ -769,6 +798,7 @@ static const NvnNative natives[] = {
     {"nvnCommandBufferSetScissors", cmd_set_scissors},
     {"nvnCommandBufferSetDepthRange", cmd_set_depth_range},
     {"nvnCommandBufferSetTexturePool", cmd_set_texture_pool},
+    {"nvnCommandBufferUpdateUniformBuffer", cmd_update_ubo},
     {"nvnCommandBufferSetSamplerPool", cmd_set_sampler_pool},
     {"nvnCommandBufferDrawArrays", cmd_draw_arrays},
     {"nvnCommandBufferDrawArraysInstanced", cmd_draw_arrays_instanced},

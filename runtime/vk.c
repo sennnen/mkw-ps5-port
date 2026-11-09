@@ -143,9 +143,13 @@ int vk_init(void) {
     free(de);
     /* Features the NVN replay uses (nvn_vk.c), each where the device has it; dynamic rendering is
      * required (Vulkan 1.3). */
-    VkPhysicalDeviceDepthClipControlFeaturesEXT dcc = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT};
+    /* VK_KHR_portability_subset (MoltenVK) features, declared here to avoid the beta headers: what
+     * Metal can do of image-view swizzles, triangle fans and the rest must be enabled to be used. */
+    struct { VkStructureType sType; void *pNext; VkBool32 f[15]; } port = {.sType = (VkStructureType)1000163000};
+    VkPhysicalDeviceDepthClipControlFeaturesEXT dcc = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT,
+                                                       .pNext = vk.portability ? (void *)&port : NULL};
     VkPhysicalDeviceVulkan13Features f13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
-                                            .pNext = vk.depth_clip_control ? &dcc : NULL};
+                                            .pNext = vk.depth_clip_control ? (void *)&dcc : vk.portability ? (void *)&port : NULL};
     VkPhysicalDeviceFeatures2 f2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f13};
     vkGetPhysicalDeviceFeatures2(vk.phys, &f2);
     VkPhysicalDeviceFeatures have = f2.features, want = {0};
@@ -161,12 +165,18 @@ int vk_init(void) {
     want.multiDrawIndirect = have.multiDrawIndirect;
     want.wideLines = have.wideLines;
     want.largePoints = have.largePoints;
+    want.textureCompressionBC = have.textureCompressionBC;          /* BC1-7 textures (the game's DXT/RGTC/BPTC) */
+    want.textureCompressionASTC_LDR = have.textureCompressionASTC_LDR;
+    want.textureCompressionETC2 = have.textureCompressionETC2;
     vk.features = want;
+    port.pNext = NULL;  /* enable every portability feature the device reports */
+    if (vk.portability) rt_log("vk: portability features: view swizzle %u, triangle fans %u, 2D views of 3D %u", port.f[3], port.f[13], port.f[4]);
     VkPhysicalDeviceDepthClipControlFeaturesEXT dcc_on = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT,
+                                                          .pNext = vk.portability ? (void *)&port : NULL,
                                                           .depthClipControl = dcc.depthClipControl};
     if (!dcc.depthClipControl) vk.depth_clip_control = 0;
     VkPhysicalDeviceVulkan13Features f13_on = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
-                                               .pNext = vk.depth_clip_control ? &dcc_on : NULL,
+                                               .pNext = vk.depth_clip_control ? (void *)&dcc_on : vk.portability ? (void *)&port : NULL,
                                                .dynamicRendering = f13.dynamicRendering};
     if (!f13.dynamicRendering) rt_log("vk: no dynamic rendering: draws will not execute");
     float prio = 1.0f;

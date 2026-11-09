@@ -74,6 +74,41 @@ const NvshCacheReflect *shader_get(int index, const uint32_t **words, uint32_t *
     return &l->refl;
 }
 
+/* MKW_SHADER_CAPTURE=<corpus dir> (Mac diagnostics): programs the game sets that are not in the
+ * cache are written there as <hash>.prog with a line in index.tsv, the `nvsh extract` format, so
+ * `nvsh cache` can translate them offline. Game-derived: the directory is outside the repository. */
+static void capture(const void *code, size_t size, uint64_t hash, int stage) {
+    static const char *dir;
+    static int init;
+    if (!init) { init = 1; dir = getenv("MKW_SHADER_CAPTURE"); }
+    if (!dir || !*dir) return;
+    static uint64_t seen[4096];
+    static int nseen;
+    pthread_mutex_lock(&lock);
+    for (int k = 0; k < nseen; k++)
+        if (seen[k] == hash) { pthread_mutex_unlock(&lock); return; }
+    if (nseen < 4096) seen[nseen++] = hash;
+    char path[600];
+    snprintf(path, sizeof path, "%s/%016llx.prog", dir, (unsigned long long)hash);
+    FILE *f = fopen(path, "rb");
+    if (f) { fclose(f); pthread_mutex_unlock(&lock); return; }  /* captured in an earlier run */
+    f = fopen(path, "wb");
+    if (f) {
+        fwrite(code, 1, size, f);
+        fclose(f);
+        static const char *names[] = {"vertex", "tess-control", "tess-eval", "geometry", "fragment"};
+        snprintf(path, sizeof path, "%s/index.tsv", dir);
+        FILE *x = fopen(path, "a");
+        if (x) {
+            fprintf(x, "%016llx\t%s\truntime\t%zu\t1\truntime\t0\n", (unsigned long long)hash, stage >= 0 && stage < 5 ? names[stage] : "unknown",
+                    (size - 0x80) / 16);
+            fclose(x);
+        }
+        rt_log("shaders: captured %016llx (%zu bytes)", (unsigned long long)hash, size);
+    }
+    pthread_mutex_unlock(&lock);
+}
+
 /* ---- programs ---- */
 typedef struct { uint64_t prog; ShaderProgram p; } Slot;
 #define PROG_CAP (1u << 16)  /* open addressing, never more than half full */
@@ -96,11 +131,24 @@ void shader_program_set(uint64_t prog, uint32_t n, const uint64_t *code_cpu, con
         size_t size = nvsh_cache_program_size((const void *)(uintptr_t)code_cpu[i], (size_t)code_limit[i]);
         if (!size) continue;
         p.hash[i] = nvsh_cache_hash((const void *)(uintptr_t)code_cpu[i], size);
+        /* Constant bank 1 (compiler constants such as BRX jump tables) follows the code, aligned to
+         * 256 bytes: seen in the game's UI vertex shader, whose jump table there holds the code
+         * offsets of the BRX cases (D-035). */
+        uint64_t b1 = (size + 255) & ~255ull;
+        if (b1 < code_limit[i]) {
+            p.bank1[i] = code_cpu[i] + b1;
+            uint64_t n = code_limit[i] - b1;
+            p.bank1_size[i] = (uint32_t)(n > 65536 ? 65536 : n);
+        }
         p.entry[i] = ents ? find(p.hash[i]) : -1;
         __atomic_add_fetch(&st_stages, 1, __ATOMIC_RELAXED);
         if (p.entry[i] >= 0) {
             __atomic_add_fetch(&st_found, 1, __ATOMIC_RELAXED);
             if (ents[p.entry[i]].spirv_words) __atomic_add_fetch(&st_translated, 1, __ATOMIC_RELAXED);
+        } else {
+            capture((const void *)(uintptr_t)code_cpu[i], size, p.hash[i], p.stage[i]);
+        }
+        if (p.entry[i] >= 0) {
         } else if (__atomic_add_fetch(&st_unknown, 1, __ATOMIC_RELAXED) <= 8) {
             rt_log("shaders: program stage with hash %016llx (%zu bytes at 0x%llx) is not in the cache", (unsigned long long)p.hash[i],
                    size, (unsigned long long)code_cpu[i]);
