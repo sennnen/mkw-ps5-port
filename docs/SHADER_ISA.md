@@ -196,6 +196,115 @@ BSSY, 0x181 LDG, 0x182 LDC, 0x186 STG, 0x1b9 ULDC. Unlabelled and common: 0x0b9 
 probably a uniform-register load from a constant buffer, the first blocker in 1,325 programs),
 0x11a (14,976), 0x045, 0x169, 0x005, 0x08c.
 
+## Atomics, subgroup operations and 64-bit addresses (D-041)
+
+All readings below come from the game's own code (field surveys over the 10,734-program corpus,
+then the instructions around each sample); none is verified against a reference pair or the
+console, so all are **UNVERIFIED** and the translator marks them with `guess()`. "Confidence" says
+how strongly the surrounding code supports the reading.
+
+### Global atomics: ATOMG (0x1a8) and RED (0x18e)
+
+| Bits | Field | Evidence |
+|---|---|---|
+| 16..23 | ATOMG Rd (old value); RED: zero | all 174 samples |
+| 24..31 | Ra: 32-bit offset next to a uniform base, else the low register of a 64-bit address pair | |
+| 32..39 | data Rb | |
+| 40..63 | signed byte offset | 0 or 4 in the samples |
+| 64..69 | URb (uniform base) when bit 91 is set; zero otherwise | |
+| 70 | set on all 10 form-4 ATOMG, clear on RED and form-1 ATOMG; meaning unknown (treated as a hint) | |
+| 72 | .E (64-bit addressing) | always set |
+| 73..75 | size: 0 = 32 bits (the only value seen) | |
+| 76..79 | cache / scope hints | |
+| 81..83 | 7 on ATOMG, 0 on RED | |
+| 84 | set | always |
+| 87..89 | operation: 0 ADD, 1 MIN, 2 MAX | see below |
+| 90 | Ra is 64-bit (only next to a uniform base; seen with Ra = RZ, as on LDG) | |
+| 91 | uniform base present | |
+
+Forms: ATOMG 0x9a8 (form 4, uniform base) and 0x3a8 (form 1, register pair); RED 0x98e (form 4;
+bit 91 says whether URb is used).
+
+Operation numbering (confidence: good): fragment shaders reduce a depth range with a RED of
+operation 1 on the transformed minimum and operation 2 on the transformed maximum of the same
+quad (the transform is increasing); a compute shader clamps a counter with operation 1 and a
+constant capacity right after adding to it; another raises an indirect dispatch group count
+(`(count + 63) >> 6`) with operation 2; operation 0 follows the warp-aggregated increments
+(`VOTEU` ballot, `UBREV`/`UFLO.SH` leader, `POPC` count, then `SHFL` of the returned old value).
+MIN/MAX are translated as unsigned (all values seen are non-negative). Operations 3..7, sizes
+other than 0 and 64-bit data are refused.
+
+### 64-bit register-pair addresses
+
+`LDG`/`STG` form 1 (0x381 / 0x386: no uniform base, bits 32..39 resp. 64..69 zero), `ATOMG`
+form 1 and `RED` without bit 91 address memory through the register pair Ra:Ra+1. In the game the
+pair is always built from a bank-0 buffer-table entry: `IADD3 Rlo, Pn, Roff, c[0][T]` /
+`LEA Rlo, Pn, Ridx, c[0][T], sh` / `MOV` or `IMAD.MOV` of `c[0][T]`, then `IADD3.X` /
+`IMAD.X Rhi, RZ, RZ, c[0][T+4], Pn` (or `MOV` of `c[0][T+4]`), sometimes under a guard predicate
+that the access repeats. The translator tracks this with a forward dataflow (`base_step_r`) and
+addresses the storage buffer of entry T at byte `Rlo - c[0][T] + imm`, which is right whatever the
+carries were. Uniform bases get the same treatment when a register offset is added to them
+(`UIADD3`, and `UIMAD.WIDE URd, UR(=1), URtable, URoff` seen as `table + c[1][0]`).
+
+New encodings this needed (confidence: good, from the address idioms):
+- **IADD3.X / IMAD.X** carry-in predicate at 87..90 (IMAD bit 74 = .X).
+- **LEA carry-out** predicate at 81..83 (low word of an index-scaled address).
+- **LEA.HI.SX32** (bit 73 with .HI at 80): high word = sign of Ra, i.e. `Ra >> (32 - sh)`
+  arithmetic; seen as the rounding step of signed division by a power of two (`SHF.R.S32.HI`,
+  `LOP3 & (2^k - 1)`, `IADD3`, `LEA.HI.SX32 ..., 32 - k`). 222 instructions, the first blocker of
+  283 programs before this change.
+
+### Subgroup operations
+
+All assume 32-lane subgroups; the translator sets `NVSH_NOTE_SUBGROUP` so the runtime can require
+a subgroup size of 32.
+
+- **SHFL (0x189)** (confidence: good; 950 samples). Rd 16..23, value Ra 24..31; form 2 (0x589):
+  lane in a register at 32..39, c immediate 40..52; form 7 (0xf89): lane immediate 53..57, c
+  immediate 40..52; form 4 (0x989): lane immediate 53..57, c in a register at 64..71 (RZ in all
+  132). c holds the clamp in bits 0..4 and the segment mask in bits 8..12; mode 58..59: 0 IDX,
+  1 UP, 3 BFLY; Pd 81..83. Supporting samples: BFLY 1, 2, 4, 8, 16 with c = 0x1f (warp
+  reductions); BFLY 1, 2, 3 with c = 0x1c1f (quad swaps horizontal / vertical / diagonal); IDX
+  0..2 with c = 0x1c03 (quad broadcasts); IDX by register with c = 0x1f after a leader election
+  (broadcast of an atomic's result); UP 1 with c = 0 followed by a compare with the lane's own
+  value (neighbour test in a sorted list). Semantics as PTX `shfl.sync`. Mode 2 (presumably
+  DOWN) never occurs and is refused.
+- **VOTE (0x006) / VOTEU (0x086)** (confidence: good for the ballot). Rd 16..23 (VOTEU URd
+  16..21) = ballot of Pa (87..89, negate 90) over the active lanes; mode 72..73 (0, or 1 on 11
+  VOTEU); Pd 81..83. Pd is PT / UPT in all 141 VOTEU and 83 of 215 VOTE; the other 132 are
+  `VOTE RZ, Pn, Pn` (mode 0) in a few large compute programs that also use unsupported
+  half-precision instructions. Whether mode 0 is ALL or ANY is not established from them, so a
+  predicate result is refused.
+- **MATCH (0x1a1, form 1)** (confidence: fair). `MATCH.ALL Pd, RZ, Ra.64`: Rd 16..23 (RZ in all
+  10), Ra 24..31, bit 73 64-bit, Pd 81..83. Read as "all active lanes hold the same address"
+  because the code then takes either one ATOMG per lane (`@!P0`) or a warp-aggregated one (`@P0`).
+- **REDUX (0x1c4, form 1)** (confidence: fair). URd 16..21, Ra 24..31, operation 78..80: 3 = sum
+  (fed to an aggregated `ATOMG.ADD`), 5 = maximum (fed to a `RED.MAX` of a group count). Others
+  refused.
+- **UBREV (0x0be) / UFLO (0x0bd)**, uniform, form 1 (confidence: good): URd 16..21, URb 32..37,
+  bit 91; UFLO bit 74 `.SH` (shift amount `31 - position`, as PTX `bfind.shiftamt`). `UBREV` then
+  `UFLO.SH` gives the lowest set lane of a ballot. `FLO` and `POPC` also take a uniform register
+  (form 6).
+- **S2R SR 0x00 / 0x39** (lane id / lower-lane mask) also count as subgroup use.
+
+### Other instructions decoded with these
+
+- **S2UR (0x1c3, form 4)**: URd 16..21, SR 72..79 (0x25..0x27 workgroup id x, y, z).
+- **UMOV form 6**: URd, URb at 32..37 (seen with URZ).
+- **ULDC with an index (0x0bb, form 5)**: ULDC's layout plus URa at 24..29: `c[bank][URa + off]`
+  (121 samples, e.g. `c[0x3][UR4]`).
+- **ULEA (0x091)**: LEA in the uniform datapath (URd 16..21, URa 24..29, URc 64..69, bit 91).
+- **UIMAD.WIDE (0x0a5, form 1)**: URd:URd+1 = URa * URb + URc:URc+1.
+- **IMAD.HI (0x027)**: high word of Ra * B (seen with 0xaaaaaaab, division by 3; Rc = RZ).
+- **HADD2.F32 Rd, -RZ, B.H0_H0 / .H1_H1 (0x030)**: B a register at 32..39 (form 1, 5,396
+  samples) or a constant (form 3, 8 samples), half select at 60..61 (2 low, 3 high), bit 72
+  (negated RZ), bit 78; seen unpacking 64-bit loads of packed halves before float arithmetic.
+  Other HADD2 forms (a few hundred packed-half adds in compute programs) are refused.
+- **F2FP.F16.F32.PACK_AB Rd, Ra, Rb (0x03e, form 1)**: Rb rounded to half in the low 16 bits, Ra
+  in the high 16 (796 samples; with Ra = RZ the code keeps the low half with `PRMT 0x5410` and tests
+  it as a half bit pattern, so Rb is low; Ra high by elimination).
+- **WARPSYNC 0xffffffff (0x148)**: no-op.
+
 ## Translation model (gfx/shader/src/translate.cpp)
 
 - Registers: one Function-storage `uint` variable per register used, starting at 0; floats are

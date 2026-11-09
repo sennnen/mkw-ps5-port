@@ -61,6 +61,8 @@ enum {
     NVSH_NOTE_DISPATCH_LOOP = 1u << 3,  /* has branches: emitted as a dispatcher loop */
     NVSH_NOTE_DRIVER_CBUF = 1u << 4,    /* reads driver constant banks 0..2 */
     NVSH_NOTE_DEPTH_OUTPUT = 1u << 5,   /* fragment shader writes depth */
+    NVSH_NOTE_SUBGROUP = 1u << 6,       /* uses subgroup operations (lane id / masks, SHFL, VOTE,
+                                           MATCH): needs a subgroup size of exactly 32 */
 };
 
 /* Built-in inputs/outputs (bitmasks in NvshOutput). */
