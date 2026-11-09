@@ -54,7 +54,8 @@ typedef struct {
     uint32_t ssbo_written;  /* version 3: storage-buffer slots stored to */
     uint32_t image_count;   /* version 3: storage images */
     NvshTexture images[NVSH_MAX_IMAGES];
-    uint32_t reserved[2];
+    uint32_t mesh_info;     /* task / mesh stages (D-045; was reserved, zero in older caches): NvshOutput.mesh_info */
+    uint32_t reserved[1];
 } NvshCacheReflect;
 
 #ifdef __cplusplus

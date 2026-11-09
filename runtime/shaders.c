@@ -96,11 +96,11 @@ static void capture(const void *code, size_t size, uint64_t hash, int stage) {
     if (f) {
         fwrite(code, 1, size, f);
         fclose(f);
-        static const char *names[] = {"vertex", "tess-control", "tess-eval", "geometry", "fragment"};
+        static const char *names[] = {"vertex", "tess-control", "tess-eval", "geometry", "fragment", "unknown", "task", "mesh"};
         snprintf(path, sizeof path, "%s/index.tsv", dir);
         FILE *x = fopen(path, "a");
         if (x) {
-            fprintf(x, "%016llx\t%s\truntime\t%zu\t1\truntime\t0\n", (unsigned long long)hash, stage >= 0 && stage < 5 ? names[stage] : "unknown",
+            fprintf(x, "%016llx\t%s\truntime\t%zu\t1\truntime\t0\n", (unsigned long long)hash, stage >= 0 && stage < 8 ? names[stage] : "unknown",
                     (size - 0x80) / 16);
             fclose(x);
         }
@@ -134,6 +134,25 @@ void shader_program_set(uint64_t prog, uint32_t n, const uint64_t *code_cpu, con
         uint32_t w0;
         memcpy(&w0, (const void *)(uintptr_t)code_cpu[i], 4);
         if (header_plausible(w0)) p.stage[i] = (int)(w0 >> 10 & 15) - 1;  /* header: 1 vertex .. 5 pixel */
+        if (header_plausible(w0) && ctrl_cpu && ctrl_cpu[i]) {
+            /* Task and mesh programs carry ordinary-looking headers; their stage is in the control
+             * section (D-045, UNVERIFIED: read from the programs the game binds for DrawMeshTasks). */
+            const uint8_t *ctl = (const uint8_t *)(uintptr_t)ctrl_cpu[i];
+            uint32_t magic;
+            memcpy(&magic, ctl, 4);
+            if (magic == 0x98761234u && (ctl[0x56] == NVSH_STAGE_TASK || ctl[0x56] == NVSH_STAGE_MESH)) {
+                uint16_t wg, lim[2];
+                memcpy(&wg, ctl + 0x58, 2);
+                memcpy(lim, ctl + 0x60, 4);
+                p.stage[i] = ctl[0x56];
+                p.local[i][0] = wg ? wg : 1;
+                p.local[i][1] = p.local[i][2] = 1;
+                p.ms_payload[i] = 256u * ctl[0x5b];
+                p.ms_topology[i] = ctl[0x5f];
+                p.ms_vertices[i] = lim[0];
+                p.ms_primitives[i] = lim[1];
+            }
+        }
         else if (ctrl_cpu && ctrl_cpu[i]) {
             /* Compute: the control section (magic 0x98761234) holds what a header would (D-040):
              * +0x58 workgroup size x, y, z; +0x64 shared memory bytes; bytes +0xb1 uniform buffers,

@@ -805,7 +805,7 @@ static int cmd_survey(int argc, char **argv) {
                         : (!h.plausible() || !parse_program(d.data() + off, d.size() - off, p, err))) continue;
             programs++;
             here++;
-            stages[compute ? Stage::Compute : p.sph.stage()]++;
+            stages[program_stage(p)]++;
             bool all = true;
             TranslateOptions copt = opt;
             copt.collect = true;
@@ -940,6 +940,7 @@ static int cmd_cache(int argc, char **argv) {
         r.error_index = out.error_index; r.code_bytes = uint32_t(n);
         r.ssbo_mask = out.ssbo_mask;
         r.ssbo_written = out.ssbo_written;
+        r.mesh_info = out.mesh_info;
         r.image_count = out.image_count; std::memcpy(r.images, out.images, sizeof r.images);
         std::memcpy(r.message, out.message, sizeof r.message);
         if (out.status == NVSH_OK || out.status == NVSH_OK_UNVERIFIED) {
