@@ -922,12 +922,20 @@ static int vpool_import(VkPool *p) {
     return 1;
 }
 /* The pool buffer and offset holding guest GPU range [gpu, gpu + size), if imported (vk_lock held). */
-static int pool_range(uint64_t gpu, uint64_t size, uint64_t align, VkBuffer *buf, uint64_t *off) {
+static VkPool *pool_find(uint64_t gpu, uint64_t size) {
     pthread_mutex_lock(&vpool_lock);
     VkPool *p = 0;
     for (int i = 0; i < nvpools; i++)
         if (vpools[i].gpu && gpu >= vpools[i].gpu && gpu + size <= vpools[i].gpu + vpools[i].size) { p = &vpools[i]; break; }
     pthread_mutex_unlock(&vpool_lock);
+    return p;
+}
+static int pool_range(uint64_t gpu, uint64_t size, uint64_t align, VkBuffer *buf, uint64_t *off) {
+    VkPool *p = pool_find(gpu, size);
+    if (!p) {  /* a virtual pool's mapped pages, or the 4 GiB rule (nvn.c) */
+        uint64_t phys = nvn_gpu_resolve(gpu, size);
+        if (phys) { gpu = phys; p = pool_find(gpu, size); }
+    }
     if (!p || !vpool_import(p)) return 0;
     uint64_t o = p->off + (gpu - p->gpu);
     if (align && o % align) return 0;
@@ -935,6 +943,23 @@ static int pool_range(uint64_t gpu, uint64_t size, uint64_t align, VkBuffer *buf
     *off = o;
     return 1;
 }
+/* Why pool_range fails for (gpu, size, align) (diagnostics). */
+static const char *pool_why(uint64_t gpu, uint64_t size, uint64_t align) {
+    uint64_t phys = nvn_gpu_resolve(gpu, size);
+    if (phys) gpu = phys;
+    pthread_mutex_lock(&vpool_lock);
+    VkPool *p = 0, *near = 0;
+    for (int i = 0; i < nvpools; i++) {
+        if (vpools[i].gpu && gpu >= vpools[i].gpu && gpu + size <= vpools[i].gpu + vpools[i].size) { p = &vpools[i]; break; }
+        if (vpools[i].gpu && gpu >= vpools[i].gpu && gpu < vpools[i].gpu + vpools[i].size) near = &vpools[i];
+    }
+    pthread_mutex_unlock(&vpool_lock);
+    if (!p) return near ? "range runs past the end of its pool" : "in no known pool";
+    if (p->state < 0) return "pool not imported";
+    if (align && (p->off + (gpu - p->gpu)) % align) return "misaligned";
+    return "ok";
+}
+
 static void memory_barrier(VkCommandBuffer cb) {
     VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
                           .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
@@ -1768,6 +1793,17 @@ static void do_draw(CpuState *c, VkCommandBuffer cb, State *st, const NvnvkDraw 
         uint64_t span = (uint64_t)(d->max_draws ? d->max_draws - 1 : 0) * d->stride + (d->indexed ? 20 : 16);
         if (!pool_range(d->indirect_addr, span, 4, &indbuf, &indoff) || (d->count_addr && !pool_range(d->count_addr, 4, 4, &cntbuf, &cntoff)) ||
             (d->indexed && (d->index_type == 0 || !pool_range(d->index_addr, 4, d->index_type == 1 ? 2 : 4, &ibuf, &ioff)))) {
+            static int logged;
+            char where[200];
+            nvn_gpu_describe(d->index_addr, where, sizeof where);
+            char w2[200];
+            nvn_gpu_describe(d->index_addr - 0x100000000ull, w2, sizeof w2);
+            if (logged < 12) rt_log("nvn-vk: indices 0x%llx: %s; 4 GiB lower: %s", (unsigned long long)d->index_addr, where, w2);
+            if (logged++ < 12)
+                rt_log("nvn-vk: indirect draw skipped: arguments 0x%llx x%u stride %u: %s; count 0x%llx: %s; indices 0x%llx type %u: %s",
+                       (unsigned long long)d->indirect_addr, d->max_draws, d->stride, pool_why(d->indirect_addr, span, 4), (unsigned long long)d->count_addr,
+                       d->count_addr ? pool_why(d->count_addr, 4, 4) : "-", (unsigned long long)d->index_addr, d->index_type,
+                       d->indexed ? (d->index_type == 0 ? "8-bit indices" : pool_why(d->index_addr, 4, d->index_type == 1 ? 2 : 4)) : "-");
             skip(st, SK_DATA, &skip_data);
             return;
         }

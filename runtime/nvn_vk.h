@@ -71,6 +71,10 @@ void nvnvk_submit(CpuState *c, uint32_t n, const uint64_t *handles);
 void nvnvk_present(CpuState *c, uint64_t tex);
 void nvnvk_count_draw(void);
 void nvnvk_count_dispatch(void);
+/* nvn.c: the physical GPU address of a range in a virtual pool's mapped pages, 0 if not mapped
+ * (or not contiguous). */
+uint64_t nvn_gpu_resolve(uint64_t gpu, uint64_t size);
+void nvn_gpu_describe(uint64_t gpu, char *out, size_t n);
 /* nvnCommandBufferDispatchCompute (groups x, y, z) or DispatchComputeIndirect (indirect = the GPU
  * address of the three group counts, x/y/z ignored). */
 void nvnvk_dispatch(void *rec, uint32_t x, uint32_t y, uint32_t z, uint64_t indirect);
