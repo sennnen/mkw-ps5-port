@@ -56,6 +56,8 @@ void nvnvk_state(void *rec, uint32_t kind, uint32_t w0, uint32_t w1);
 void nvnvk_viewport(void *rec, uint32_t index, const float *xywh);
 void nvnvk_scissor(void *rec, uint32_t index, const int32_t *xywh);
 void nvnvk_depth_range(void *rec, float n, float f);
+void nvnvk_blend_color(void *rec, const float *rgba);
+void nvnvk_stencil(void *rec, uint32_t kind, uint32_t faces, uint32_t value);  /* kind: 0 reference, 1 compare mask, 2 write mask */
 void nvnvk_pool(void *rec, uint32_t kind, uint64_t pool);   /* kind 0 texture pool, 1 sampler pool */
 void nvnvk_draw(void *rec, const NvnvkDraw *d);
 void nvnvk_ubo_update(void *rec, uint64_t addr, const void *data, uint32_t size);

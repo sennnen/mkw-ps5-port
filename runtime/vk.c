@@ -192,6 +192,9 @@ int vk_init(void) {
     want.textureCompressionBC = have.textureCompressionBC;          /* BC1-7 textures (the game's DXT/RGTC/BPTC) */
     want.textureCompressionASTC_LDR = have.textureCompressionASTC_LDR;
     want.textureCompressionETC2 = have.textureCompressionETC2;
+    /* Out-of-range buffer and image accesses read zero and drop writes instead of faulting: the
+     * translated shaders' addresses are partly inferred, and the PS5 lost the device without it. */
+    want.robustBufferAccess = have.robustBufferAccess;
     want.shaderStorageImageReadWithoutFormat = have.shaderStorageImageReadWithoutFormat;    /* compute images (D-040) */
     want.shaderStorageImageWriteWithoutFormat = have.shaderStorageImageWriteWithoutFormat;
     want.fragmentStoresAndAtomics = have.fragmentStoresAndAtomics;
@@ -207,8 +210,10 @@ int vk_init(void) {
                                                .pNext = vk.depth_clip_control ? (void *)&dcc_on : vk.portability ? (void *)&port : NULL,
                                                .dynamicRendering = f13.dynamicRendering,
                                                .subgroupSizeControl = f13.subgroupSizeControl,
+                                               .robustImageAccess = f13.robustImageAccess,
                                                .computeFullSubgroups = f13.computeFullSubgroups};
     if (!f13.subgroupSizeControl) vk.subgroup32 = 0;
+    rt_log("vk: robust buffer access %u, robust image access %u", have.robustBufferAccess, f13.robustImageAccess);
     if (!f13.dynamicRendering) rt_log("vk: no dynamic rendering: draws will not execute");
     VkPhysicalDeviceVulkan12Features f12_on = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &f13_on,
                                                .drawIndirectCount = f12.drawIndirectCount};

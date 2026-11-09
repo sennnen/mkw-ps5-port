@@ -56,6 +56,11 @@ static uint64_t heap_size_now;
  * the game is told them through svcGetInfo and only needs them consistent (D-020). */
 void mem_init(uint64_t base, uint64_t size) {
     const uint64_t G = 1ull << 30;
+    /* Horizon's address space is 39 bits: the game's HIPC descriptors drop higher address bits, so
+     * a buffer above 2^39 reaches the services as another address (D-048). */
+    if (base + size > GUEST_ADDR_LIMIT)
+        rt_fatal("guest memory 0x%llx..0x%llx ends above 2^39 (Horizon's address space)", (unsigned long long)base,
+                 (unsigned long long)(base + size));
     rt_layout = (Layout){base, 1 * G, base + 1 * G, 10 * G, base + 11 * G, 2 * G, base + 13 * G, 1 * G, base + 14 * G, size - 14 * G};
     pool_base = pool_next = base;
     pool_size = rt_layout.code_size;

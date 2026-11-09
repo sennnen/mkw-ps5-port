@@ -13,11 +13,13 @@
 #include <errno.h>
 #include <ucontext.h>
 #include <fcntl.h>
+#include <math.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -49,11 +51,19 @@ static uint64_t res_base, res_size;
 static uint8_t *committed;           /* one bit per 64 KiB unit of the reservation */
 static pthread_mutex_t commit_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* The range must end at or below GUEST_ADDR_LIMIT (2^39, D-048): no hint at or above it, and a
+ * range the kernel placed elsewhere than the hint is given back when it does not fit (releasing a
+ * reserved range with munmap: UNVERIFIED on the PS5). */
 void *host_reserve(size_t size) {
-    static const uint64_t hints[] = {0x1000000000ull, 0x2000000000ull, 0x4000000000ull, 0x8000000000ull};
+    static const uint64_t hints[] = {0x1000000000ull, 0x2000000000ull, 0x3000000000ull, 0x4000000000ull,
+                                     0x5000000000ull, 0x6000000000ull};
     for (size_t i = 0; i < sizeof hints / sizeof hints[0]; i++) {
         void *p = (void *)(uintptr_t)hints[i];
         if (sceKernelReserveVirtualRange(&p, size, 0, UNIT) == 0) {
+            if ((uint64_t)(uintptr_t)p + size > GUEST_ADDR_LIMIT) {
+                munmap(p, size);
+                continue;
+            }
             res_base = (uint64_t)(uintptr_t)p;
             res_size = size;
             committed = calloc(size / UNIT / 8 + 1, 1);
@@ -234,8 +244,240 @@ static void map_lock_init(void) {
 void host_map_lock(void) { pthread_once(&map_once, map_lock_init); pthread_mutex_lock(&map_lock_m); }
 void host_map_unlock(void) { pthread_mutex_unlock(&map_lock_m); }
 
-/* ---- input, crashes, diagnostics ---- */
-void host_input(HostInput *out) { memset(out, 0, sizeof *out); }  /* the DualSense comes later (scePad) */
+/* ---- controllers, system language, user name (D-044) ----
+ * Prototypes, the pad data layout and constants are written from public PS4/PS5 homebrew knowledge
+ * (docs/REFERENCES.md); the payload SDK ships the libraries (libScePad, libSceUserService,
+ * libSceSystemService) but no headers. All of it UNVERIFIED until run on the console: the first
+ * reads are logged raw so the layout can be checked.
+ *
+ * Slot 0 (player 1) is the pad of the user who launched the title (sceUserServiceGetInitialUser);
+ * other logged-in users' pads take the next free slots, re-checked once a second. Buttons by
+ * meaning (Cross = A, Circle = B, Square = Y, Triangle = X), unless the system's confirm button is
+ * Circle or MKW_BUTTON_LAYOUT says otherwise ("meaning": Cross = A; "position": the Nintendo
+ * positions, Circle = A, Cross = B). Create usually stays with the system, so the touchpad click
+ * is Minus as well. */
+int scePadInit(void);
+int scePadOpen(int32_t user_id, int32_t type, int32_t index, const void *param);
+int scePadClose(int32_t handle);
+int scePadReadState(int32_t handle, void *data);
+int scePadSetVibration(int32_t handle, const void *param);  /* {u8 large motor, u8 small motor} */
+int sceUserServiceInitialize(const void *params);
+int sceUserServiceGetInitialUser(int32_t *user_id);
+int sceUserServiceGetLoginUserIdList(int32_t *list);       /* SceUserServiceLoginUserIdList: int32 ids[4] */
+int sceUserServiceGetUserName(int32_t user_id, char *name, size_t size);
+int sceSystemServiceParamGetInt(int32_t id, int32_t *value);
+
+enum { PAD_L3 = 0x2, PAD_R3 = 0x4, PAD_OPTIONS = 0x8, PAD_UP = 0x10, PAD_RIGHT = 0x20, PAD_DOWN = 0x40, PAD_LEFT = 0x80,
+       PAD_L2 = 0x100, PAD_R2 = 0x200, PAD_L1 = 0x400, PAD_R1 = 0x800, PAD_TRIANGLE = 0x1000, PAD_CIRCLE = 0x2000,
+       PAD_CROSS = 0x4000, PAD_SQUARE = 0x8000, PAD_TOUCHPAD = 0x100000, PAD_CREATE = 0x1 /* if it ever arrives */ };
+#define PARAM_LANG 1
+#define PARAM_ENTER_BUTTON 1000   /* 0 = Circle confirms, 1 = Cross */
+#define STICK_DEAD_ZONE 0.10f
+
+/* ScePadData offsets (PS4 layout): u32 buttons; u8 lx, ly, rx, ry; u8 l2, r2, pad[2];
+ * float orientation x, y, z, w (+12); acceleration x, y, z in G (+28); angular velocity x, y, z
+ * in rad/s (+40); touch data (24 bytes, +52); bool connected (+76); u64 timestamp; ... The
+ * buffer is larger than any known layout. */
+typedef struct { uint8_t raw[512]; } PadData;
+
+static struct { int32_t user, handle; int reads; } slot_pad[HOST_MAX_PADS];
+static pthread_mutex_t pad_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t pad_scan_ns;
+static int pad_ready, circle_confirms;
+
+static void pad_init(void) {
+    pad_ready = 1;
+    for (int i = 0; i < HOST_MAX_PADS; i++) slot_pad[i].user = -1, slot_pad[i].handle = -1;
+    int u = sceUserServiceInitialize(NULL);
+    int p = scePadInit();
+    int32_t enter = 1;
+    int e = sceSystemServiceParamGetInt(PARAM_ENTER_BUTTON, &enter);
+    const char *layout = getenv("MKW_BUTTON_LAYOUT");
+    if (layout && strcmp(layout, "position") == 0) circle_confirms = 1;
+    else if (layout && strcmp(layout, "meaning") == 0) circle_confirms = 0;
+    else circle_confirms = e == 0 && enter == 0;
+    rt_log("pad: sceUserServiceInitialize 0x%x, scePadInit 0x%x, confirm button %s (system setting 0x%x/%d, layout %s)", u, p,
+           circle_confirms ? "Circle = A" : "Cross = A", e, enter, layout ? layout : "system");
+}
+
+static void pad_open(int slot, int32_t user) {
+    int32_t h = scePadOpen(user, 0, 0, NULL);
+    char name[64] = "";
+    sceUserServiceGetUserName(user, name, sizeof name);
+    rt_log("pad: player %d = user 0x%x (%s): scePadOpen -> 0x%x", slot + 1, user, name, h);
+    if (h < 0) return;
+    slot_pad[slot].user = user;
+    slot_pad[slot].handle = h;
+    slot_pad[slot].reads = 0;
+}
+
+/* Lock held: keep each logged-in user's pad in its slot; the initial user gets slot 0, others the
+ * lowest free slot from 1. */
+static void pad_scan(void) {
+    int32_t initial = -1, list[16];
+    for (int i = 0; i < 16; i++) list[i] = -1;
+    sceUserServiceGetInitialUser(&initial);
+    sceUserServiceGetLoginUserIdList(list);
+    int32_t users[HOST_MAX_PADS];
+    int n = 0;
+    if (initial != -1) users[n++] = initial;
+    for (int i = 0; i < 4; i++)
+        if (list[i] != -1 && list[i] != initial && n < HOST_MAX_PADS) users[n++] = list[i];
+    for (int s = 0; s < HOST_MAX_PADS; s++) {  /* close the pads of users who logged out */
+        if (slot_pad[s].handle < 0) continue;
+        int found = 0;
+        for (int k = 0; k < n; k++) found |= users[k] == slot_pad[s].user;
+        if (!found) {
+            rt_log("pad: player %d (user 0x%x) logged out", s + 1, slot_pad[s].user);
+            scePadClose(slot_pad[s].handle);
+            slot_pad[s].handle = slot_pad[s].user = -1;
+        }
+    }
+    for (int k = 0; k < n; k++) {
+        int have = 0;
+        for (int s = 0; s < HOST_MAX_PADS; s++) have |= slot_pad[s].handle >= 0 && slot_pad[s].user == users[k];
+        if (have) continue;
+        int s = users[k] == initial ? 0 : 1;
+        if (s == 0 && slot_pad[0].handle >= 0) continue;
+        while (s > 0 && s < HOST_MAX_PADS && slot_pad[s].handle >= 0) s++;
+        if (s < HOST_MAX_PADS) pad_open(s, users[k]);
+    }
+}
+
+static int32_t stick_axis(float v) { return (int32_t)lrintf(v * 32767.0f); }
+/* Raw 0..255 (centre ~128, down = 255) to -32767..32767 (up = +), with a radial dead zone and the
+ * rest of the range rescaled so values start at 0 at its edge. */
+static void stick(uint8_t rx, uint8_t ry, int32_t *out) {
+    float x = ((float)rx - 127.5f) / 127.5f, y = (127.5f - (float)ry) / 127.5f;
+    float m = sqrtf(x * x + y * y);
+    if (m < STICK_DEAD_ZONE) { out[0] = out[1] = 0; return; }
+    float scale = (m > 1.0f ? 1.0f : (m - STICK_DEAD_ZONE) / (1.0f - STICK_DEAD_ZONE)) / m;
+    out[0] = stick_axis(x * scale);
+    out[1] = stick_axis(y * scale);
+}
+
+/* Sensor axes: Sony (assumed: x right, y up out of the face, z toward the player; acceleration as
+ * the push against gravity, lying flat y = +1 G) to Switch (x right, y toward the top edge, z out
+ * of the face; acceleration as gravity reads, lying flat z = -1 G) is (x, -z, y), a proper
+ * rotation; the acceleration is also negated. Angular velocity rad/s -> revolutions/s. The Switch
+ * frame is as documented by public homebrew; the Sony one is UNVERIFIED: check on the console (the
+ * raw values are logged) before relying on gyro steering. */
+static void axes(const float *ps, float *sw, float scale) { sw[0] = ps[0] * scale; sw[1] = -ps[2] * scale; sw[2] = ps[1] * scale; }
+
+static void pad_convert(const uint8_t *d, HostPad *p) {
+    uint32_t b;
+    memcpy(&b, d, 4);
+    uint64_t o = 0;
+    uint32_t a_bit = circle_confirms ? PAD_CIRCLE : PAD_CROSS, b_bit = circle_confirms ? PAD_CROSS : PAD_CIRCLE;
+    if (b & a_bit) o |= NPAD_A;
+    if (b & b_bit) o |= NPAD_B;
+    if (b & PAD_TRIANGLE) o |= NPAD_X;
+    if (b & PAD_SQUARE) o |= NPAD_Y;
+    if (b & PAD_L1) o |= NPAD_L;
+    if (b & PAD_R1) o |= NPAD_R;
+    if ((b & PAD_L2) || d[8] > 64) o |= NPAD_ZL;
+    if ((b & PAD_R2) || d[9] > 64) o |= NPAD_ZR;
+    if (b & PAD_OPTIONS) o |= NPAD_PLUS;
+    if (b & (PAD_TOUCHPAD | PAD_CREATE)) o |= NPAD_MINUS;
+    if (b & PAD_L3) o |= NPAD_LS;
+    if (b & PAD_R3) o |= NPAD_RS;
+    if (b & PAD_UP) o |= NPAD_UP;
+    if (b & PAD_DOWN) o |= NPAD_DOWN;
+    if (b & PAD_LEFT) o |= NPAD_LEFT;
+    if (b & PAD_RIGHT) o |= NPAD_RIGHT;
+    p->buttons = o;
+    stick(d[4], d[5], p->sticks);
+    stick(d[6], d[7], p->sticks + 2);
+    float q[4], acc[3], gyr[3];
+    memcpy(q, d + 12, 16);
+    memcpy(acc, d + 28, 12);
+    memcpy(gyr, d + 40, 12);
+    axes(acc, p->accel, -1.0f);
+    axes(gyr, p->gyro, 1.0f / 6.2831853f);
+    /* Orientation matrix from the quaternion (controller -> reference), into Switch axes
+     * (R_sw = P R P^T), stored as the Switch DirectionState: row i = controller axis i in the
+     * reference frame, i.e. column i of R_sw. */
+    float x = q[0], y = q[1], z = q[2], w = q[3], r[9] = {
+        1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w),
+        2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w),
+        2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)};
+    static const int perm[3] = {0, 2, 1};
+    static const float sign[3] = {1, -1, 1};
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++) p->rot[3 * j + i] = sign[i] * sign[j] * r[3 * perm[i] + perm[j]];
+    p->has_motion = 1;
+}
+
+void host_pads(HostPad pads[HOST_MAX_PADS]) {
+    memset(pads, 0, sizeof(HostPad) * HOST_MAX_PADS);
+    pthread_mutex_lock(&pad_lock);
+    if (!pad_ready) pad_init();
+    uint64_t now = host_ticks_ns();
+    if (!pad_scan_ns || now - pad_scan_ns > 1000000000ull) { pad_scan_ns = now; pad_scan(); }
+    for (int s = 0; s < HOST_MAX_PADS; s++) {
+        if (slot_pad[s].handle < 0) continue;
+        static PadData data;
+        memset(&data, 0, sizeof data);
+        int r = scePadReadState(slot_pad[s].handle, &data);
+        const uint8_t *d = data.raw;
+        int conn = r == 0 && (d[76] || d[4] || d[5] || d[6] || d[7]);
+        /* The first reads of each pad and the first failure are logged raw (layout check). */
+        if (slot_pad[s].reads < 3 || (r != 0 && slot_pad[s].reads < 1000000)) {
+            char hex[3 * 96 + 1];
+            for (int k = 0; k < 96; k++) snprintf(hex + 3 * k, 4, "%02x ", d[k]);
+            rt_log("pad: player %d read %d -> 0x%x, connected %d: %s", s + 1, slot_pad[s].reads, r, conn, hex);
+            if (r != 0) slot_pad[s].reads = 1000000;
+        }
+        slot_pad[s].reads++;
+        if (!conn) continue;
+        pads[s].connected = 1;
+        pad_convert(d, &pads[s]);
+    }
+    pthread_mutex_unlock(&pad_lock);
+}
+
+void host_rumble(int slot, float left, float right) {
+    if (slot < 0 || slot >= HOST_MAX_PADS) return;
+    pthread_mutex_lock(&pad_lock);
+    int32_t h = slot_pad[slot].handle;
+    if (h >= 0) {
+        uint8_t v[2] = {(uint8_t)lrintf(left * 255.0f), (uint8_t)lrintf(right * 255.0f)};
+        int r = scePadSetVibration(h, v);
+        static int said;
+        if (said < 3 && (r || v[0] || v[1])) { said++; rt_log("pad: player %d vibration %u/%u -> 0x%x", slot + 1, v[0], v[1], r); }
+    }
+    pthread_mutex_unlock(&pad_lock);
+}
+
+/* PS5 system language (SCE_SYSTEM_PARAM_LANG_* numbering as on the PS4: UNVERIFIED on the PS5) to
+ * the game's languages (romfs/Mals has ja, en-US/GB, fr/fr-CA, de, it, es/es-419, nl, pt/pt-BR,
+ * ru, ko, zh-Hans/Hant); languages the game does not have fall back to English. */
+int host_language(char code[8]) {
+    static const char *const map[] = {
+        "ja", "en-US", "fr", "es", "de", "it", "nl", "pt", "ru", "ko",                     /* 0-9 */
+        "zh-Hant", "zh-Hans", "en-GB", "en-GB", "en-GB", "en-GB", "en-GB", "pt-BR", "en-GB", /* 10-18 */
+        "en-GB", "es-419", "en-US", "fr-CA", "en-GB", "en-GB", "en-GB", "en-GB", "en-US",    /* 19-27 */
+        "en-US", "en-US", "en-GB"};                                                        /* 28-30 */
+    int32_t v = -1;
+    int r = sceSystemServiceParamGetInt(PARAM_LANG, &v);
+    rt_log("host: system language %d (0x%x)", v, r);
+    if (r || v < 0 || v >= (int32_t)(sizeof map / sizeof map[0])) return 0;
+    snprintf(code, 8, "%s", map[v]);
+    return 1;
+}
+
+int host_user_name(char *out, size_t size) {
+    pthread_mutex_lock(&pad_lock);
+    if (!pad_ready) pad_init();
+    pthread_mutex_unlock(&pad_lock);
+    int32_t user = -1;
+    int r = sceUserServiceGetInitialUser(&user);
+    int n = r == 0 ? sceUserServiceGetUserName(user, out, size) : r;
+    rt_log("host: initial user 0x%x (0x%x), name \"%s\" (0x%x)", user, r, n == 0 ? out : "", n);
+    return r == 0 && n == 0 && out[0];
+}
+
+/* ---- crashes, diagnostics ---- */
 
 static void on_crash(int sig, siginfo_t *si, void *uc) {
     (void)uc;
