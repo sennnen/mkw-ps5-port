@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "nvn_vinput.h"
 #include "nvn_vk.h"
 #include "nvtex.h"
 #include "shaders.h"
@@ -1294,6 +1295,13 @@ static VkPipeline pipeline_for(const PKey *k, DLayout *L) {
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = shader_module(k->vs, 0), .pName = "main"},
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = shader_module(k->fs, 1), .pName = "main"}};
     if (!stages[0].module || !stages[1].module) return VK_NULL_HANDLE;
+    {   /* Inputs fed by integer attribute formats: a vertex shader with them retyped (D-046). */
+        uint32_t um = 0, sm = 0;
+        for (uint32_t l = 0; l < 16; l++)
+            if (k->attr[l]) nvn_vinput_note(l, (k->attr[l] - 1) >> 8, &um, &sm);
+        VkShaderModule vm = um | sm ? nvn_vinput_module(k->vs, um, sm) : VK_NULL_HANDLE;
+        if (vm) stages[0].module = vm;
+    }
     /* 32-lane subgroups for stages whose code uses cross-lane operations (D-041), where allowed. */
     static const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rs32 = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, .requiredSubgroupSize = 32};

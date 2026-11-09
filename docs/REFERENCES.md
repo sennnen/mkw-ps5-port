@@ -112,6 +112,16 @@ against the binary or hardware.
   in 64-bit index arithmetic, F2FP.PACK_AB, BREAK, ULEA / UPLOP3 as uniform forms, SPH word 1 as the
   local memory size and the system-values-C map with point sprite S/T. They suggested where to
   look; every reading was then checked against how the game's own code uses the results.
+- **NX2navi** (static recompilation of another Switch 2 NVN2 title; its additions are "all rights
+  reserved" and its translator is a patched emulator translator; pointed at by the user
+  2026-11-09, read-only clone, nothing built, run or copied). Read for facts only, after the D-046
+  readings were made from our corpus: its notes on the Switch 2 instruction set (FSWZADD operation
+  codes 0 a+b, 1 a-b, 2 b-a, 3 b; EXIT's second predicate at 87..90; ISETP.EX taking the low words'
+  result at 68..71; HSETP2 field positions; TLD.MS sample index after the coordinates; packed-half
+  TEX results two per register, low half first) and its hardware notes (integer vertex inputs
+  read as raw bits, e.g. R8UI bone indices; unwritten vertex outputs read as (0, 0, 0, 1)). Where
+  it covers a reading of ours it agrees; HSETP2's field positions were taken from it and checked
+  only for consistency with the game's samples. Everything from it stays UNVERIFIED.
 - **Switch Toolbox** (KillzXGaming, GPL-3.0; suggested by the user 2026-11-08): reads Switch 1
   BFSHA/BNSH, BFRES, BNTX, and most of the game's other formats per the user's dataminer notes.
   Not consulted yet; the planned reference for the BNSH container (reflection, variations), and

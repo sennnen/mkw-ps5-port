@@ -4,7 +4,8 @@
 //   nvsh translate <file> <offset> <out.spv> [--lax]
 //   nvsh sead <file> <outdir> [--lax]        sead NVN2 shader container: write the shipped SPIR-V
 //                                            twins and our translations side by side
-//   nvsh survey [--lax] [--category c] [--spirv-val <path> --out <dir>] <files or corpus dirs...>
+//   nvsh survey [--lax] [--category c] [--spirv-val <path> --out <dir>] [--list <file>] <files or corpus dirs...>
+//     --list writes one line per program (file, offset, ok / failed, first reason) for comparing runs
 //                                            find every program (headers on 256-byte boundaries,
 //                                            zstd archives must be decompressed first) and report
 //                                            opcode and translator coverage
@@ -21,6 +22,7 @@
 //
 // Outputs derived from game files must stay outside the repository (CLAUDE.md).
 #include "nvsh_cache.h"
+#include "nvsh_vinput.h"
 
 #include <algorithm>
 #include <cmath>
@@ -560,6 +562,26 @@ static int cmd_selftest(int argc, char **argv) {
             continue;
         }
         std::printf("ok   %s\n", c.name);
+        // Integer vertex attributes (D-046): the vertex shader retyped for a uint and a sint
+        // format at location 0 must stay valid.
+        if (c.stage == Stage::Vertex) {
+            for (int sgn = 0; sgn < 2; sgn++) {
+                std::vector<uint32_t> w = r.words;
+                std::string f2 = out + "/self_" + c.name + (sgn ? "_sint.spv" : "_uint.spv");
+                if (!nvsh_vinput_retype(w.data(), w.size(), sgn ? 0 : 1, sgn ? 1 : 0) || w == r.words) {
+                    std::printf("FAIL %s: retype (%s)\n", c.name, sgn ? "sint" : "uint");
+                    failures++;
+                    continue;
+                }
+                write_words(f2, w);
+                if (run_spirv_val(val, f2, vout) != 0) {
+                    std::printf("FAIL %s retyped: spirv-val:\n%s", c.name, vout.c_str());
+                    failures++;
+                    continue;
+                }
+                std::printf("ok   %s retyped %s\n", c.name, sgn ? "sint" : "uint");
+            }
+        }
     }
     // Decoder field checks on the encodings above.
     Insn ffma = decode(self_vs().data() + 0x80 + 3 * 16);
@@ -756,10 +778,11 @@ static int cmd_opstats(int argc, char **argv) {
 
 static int cmd_survey(int argc, char **argv) {
     bool strict = true;
-    std::string val, out, category;
+    std::string val, out, category, list;
     std::vector<std::string> files;
     for (int i = 2; i < argc; i++) {
         if (!std::strcmp(argv[i], "--lax")) strict = false;
+        else if (!std::strcmp(argv[i], "--list") && i + 1 < argc) list = argv[++i];
         else if (!std::strcmp(argv[i], "--spirv-val") && i + 1 < argc) val = argv[++i];
         else if (!std::strcmp(argv[i], "--out") && i + 1 < argc) out = argv[++i];
         else if (!std::strcmp(argv[i], "--category") && i + 1 < argc) category = argv[++i];
@@ -792,6 +815,8 @@ static int cmd_survey(int argc, char **argv) {
     uint64_t programs = 0, insns = 0, insn_ok = 0, progs_insn_ok = 0, progs_translated = 0;
     TranslateOptions opt;
     opt.strict = strict;
+    std::ofstream listf;
+    if (!list.empty()) listf.open(list);
     for (auto &f : files) {
         auto d = read_file(f);
         uint64_t here = 0;
@@ -807,6 +832,7 @@ static int cmd_survey(int argc, char **argv) {
             here++;
             stages[compute ? Stage::Compute : p.sph.stage()]++;
             bool all = true;
+            std::set<std::string> blockers;  // distinct reasons, for --list
             TranslateOptions copt = opt;
             copt.collect = true;
             TranslateResult cr = translate(p, copt);
@@ -823,10 +849,18 @@ static int cmd_survey(int argc, char **argv) {
                 if (!ok) {
                     all = false;
                     reasons[mnemonic(in) + ": " + (cr.reason.empty() ? cr.error : cr.reason[i])]++;
+                    blockers.insert(mnemonic(in) + ": " + (cr.reason.empty() ? cr.error : cr.reason[i]));
                 }
             }
             progs_insn_ok += all;
             TranslateResult r = translate(p, opt);
+            if (listf.is_open())
+                listf << fs::path(f).filename().string() << '\t' << off << '\t' << (r.ok ? "ok" : "failed") << '\t'
+                      << (r.ok ? std::string() : r.error);
+            if (listf.is_open()) {
+                for (auto &bl : blockers) listf << '\t' << bl;
+                listf << '\n';
+            }
             if (r.ok) {
                 progs_translated++;
                 if (!val.empty()) {

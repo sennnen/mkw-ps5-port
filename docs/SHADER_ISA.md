@@ -329,10 +329,32 @@ suggested where to look.
 | 0x019 SHF (2) | form 2: the immediate is the high word, the shift the register at 64..71 (operands swapped as in FFMA forms 2/3) | 49 | `SHF.L.U32.HI R9, RZ, R9, 0xf` after `R9 = lane & ~3`: a quad's lane mask |
 | SPH 0x3a..0x3b | one bit per system-value word from 0x2c0; byte 0x3b bits 0..1 = point sprite S/T (0x2e0/0x2e4) | 8 programs, all 0x03 | those programs read a[0x2e0]/a[0x2e4] with IPA |
 
-Not decoded (left unsupported): EXIT with a predicate operand at 87..89 (10 programs; it names a
-predicate the program has just set, P1 with guard P0 or P0 with guard !P1, so it is not the
-branch hint seen on BRA, and whether it is an extra exit condition is open); IPA form 2 (attribute
-index in a uniform register, 4); op 0x03b (LDSM-like, next to HMMA, 9); op 0x123 (tess/geometry stages only).
+Not decoded in this batch: EXIT with a predicate operand and IPA form 2 (both decoded in the
+D-046 batch below); op 0x03b (LDSM-like, next to HMMA, 9); op 0x123 (tess/geometry stages only).
+
+### Readings from the game's code, batch of D-046 (all UNVERIFIED)
+
+Same method as above (corpus of 10,765 programs in `MKW-work/shaders`; counts are instructions).
+After the readings were made from the game's code, the NX2navi project's notes on the Switch 2
+instruction set were compared (REFERENCES.md): where they say something about the same field it
+agrees, and it is cited as "NX2navi agrees" (still UNVERIFIED: neither is a hardware check).
+
+| Op (form) | Reading | Fields | Evidence |
+|---|---|---|---|
+| 0x022 (4) FSWZADD | per-quad-lane `Rd = op(Ra, Rb)`: lane q = lane & 3 uses the 2-bit code at bits 6 - 2q of the pattern (lane 0 at the top): 1 Ra - Rb, 2 Rb - Ra, 3 Rb, 0 (not seen) refused | Rd 16..23, Ra 24..31, pattern 32..39, Rb 64..71 (102 in 37 fragment programs) | Ra = SHFL.BFLY 1 of Rb with 0x66 (fine d/dx), BFLY 2 with 0x5a (fine d/dy), Ra = quad lane 0 of Rb with 0xeb then broadcasts of lanes 1, 2 (coarse d/dx, d/dy): only this lane order gives all three the same sign; the codes give +derivative. NX2navi agrees on the codes |
+| 0x00c ISETP bit 72 (.EX) | high word of a 64-bit compare: the low words' result is the predicate at 68..70 (negate 71); EQ: hi == hi' && Pc, NE: hi != hi' \|\| Pc, ordered: hi strictly ordered, or equal and Pc | 12 in 6 vertex programs, all NE | `ISETP.NE P0, lo, lo'; ISETP.NE.EX P0, hi, hi', P0; @!P0 BRA` in a 64-bit key search loop. NX2navi agrees on 68..71 |
+| 0x14d EXIT, 87..90 | a second condition: the lane exits only where the guard and this predicate hold | 10 in 10 fragment programs | the operand always repeats a KILL's condition under the same guard (`@P1 KILL` with P1 = c && P0; P1 = c; `@P0 EXIT P1`): it ends discarded lanes; reading it as a hint would end live lanes before their colour is computed. NX2navi agrees |
+| 0x163 TLD4 bit 77 | four per-texel offsets (textureGatherOffsets) in the two registers after the coordinates: x0 y0 x1 y1, x2 y2 x3 y3 as signed bytes; result k = the i0j0 texel at offset k | 6 in 3 fragment programs, 2D, no depth compare | constants 0xff0000ff, 0x01000001 = (-1,0) (0,-1) (1,0) (0,1) (a cross) and 0xfe0000fe, 0 |
+| 0x166 TLD bit 78 | TLD.MS: fetch of one sample of a multisampled 2D texture, the sample index the value after the coordinates (Rb with split packing); LOD mode 1 | 14 in 3 fragment programs | indices 0, 1, 2, 3 (or more) in Rb, results summed and scaled by 1/n (MSAA resolves). NX2navi agrees |
+| 0x160 TEX bit 79 | results as packed halves: enabled components two per register, Rd then Rc, low half first | 3 in 3 fragment programs | mask 0xf: HADD2.F32 of Rd.H0, Rd.H1, Rc.H0 (colour) and Rc.H1 (alpha tested before KILL); mask 0x8: Rd.H0 alpha-tested. NX2navi agrees |
+| 0x126 IPA (2) | IPA with the attribute address plus a uniform register: URa 24..29 (bit 91), otherwise as form 1 | 12 in 4 fragment programs | URa = USHF.L(UMOV URZ, 4) = 0 in all; translated for any value by selecting among the declared inputs |
+| 0x034 (1, 3) HSETP2 | compare the two half lanes: Ra 24..31 (negate 72, abs 73, swizzle 74..75), B register 32..39 or constant (swizzle 60..61, abs 62, negate 63; 0 H1_H0, 2 H0_H0, 3 H1_H1), comparison 76..79 as FSETP, Pd 81..83 lane 0, Pq 84..86 lane 1, combined with Pc 87..90 by 69..70; H_AND (71) not seen | 132 in 30 compute programs (still blocked by HMMA / LDSM), 2 in 2 vertex programs (form 3) | swizzles 74..75 = 2 and 60..61 = 2 / 3 in every sample (EQ of a register's own halves; RZ > c.H1); field positions as NX2navi's notes, which the samples are consistent with |
+| CALL / RET | the game calls subroutines as `MOV Rx, <address after the CALL>; CALL`, RET jumping to that register | 559 CALL / RET in 232 programs | used by the dataflows: RET's successors are the instructions after the CALLs (it used to be "any block", which merged every block's storage-buffer bases; 7 compute programs could not trace their buffers) |
+
+Not decoded (left unsupported): the 30 compute programs with HMMA (0x23c), LDSM (0x83b), packed
+half arithmetic (0x230 HADD2, 0x240, 0x840) and VOTE predicate results; ops 0x123 / 0x127 in
+vertex-stage programs that look like task shaders (and in tess / geometry stages); STG through a
+pointer loaded from memory (1); ops 0x158, 0x19f and a misaligned branch (1 program each).
 
 ## Translation model (gfx/shader/src/translate.cpp)
 
@@ -342,7 +364,9 @@ index in a uniform register, 4); op 0x03b (LDSM-like, next to HMMA, 9); op 0x123
   set 0, binding n − 3. N covers the highest offset read.
 - Vertex: one `vec4` input per generic vector in the input map (location = vector index), one
   `vec4` output per generic vector in the output map, `Position` built-in. `ALD`/`AST` become
-  per-component loads/stores.
+  per-component loads/stores. Inputs fed by integer attribute formats are retyped to uvec4 /
+  ivec4 by the runtime per pipeline (`gfx/shader/include/nvsh_vinput.h`, D-046): the shader then
+  sees the raw integer words the hardware loads.
 - Fragment: `FragCoord` built-in, one `vec4` input per generic vector (perspective only in strict
   mode), one `vec4` output per render target; registers stored to the outputs at `EXIT`.
 - Straight-line programs only: a single unconditional `EXIT`, then the closing branch.

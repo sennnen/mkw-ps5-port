@@ -17,7 +17,8 @@
  *   - storage images (SULD / SUST): binding 160 + i, described in images[i];
  *   - compute: workgroup size = specialization constants 0, 1, 2; shared memory length in 32-bit
  *     words = specialization constant 3.
- * Vertex inputs: vec4 float at location = generic attribute index. Fragment outputs: vec4 at
+ * Vertex inputs: vec4 float at location = generic attribute index; the runtime retypes those fed
+ * by integer formats to uvec4 / ivec4 with nvsh_vinput.h (D-046). Fragment outputs: vec4 at
  * location = render target. Vertex outputs / fragment inputs: vec4 at location = generic index.
  */
 #ifndef NVSH_H
@@ -84,6 +85,7 @@ enum {
     NVSH_TEXF_ARRAY = 1u << 0,
     NVSH_TEXF_SHADOW = 1u << 1,  /* depth comparison */
     NVSH_TEXF_FETCH = 1u << 2,   /* texel fetch (integer coordinates, no sampler state) */
+    NVSH_TEXF_MULTISAMPLE = 1u << 3, /* multisampled image (fetch of one sample, D-046) */
 };
 
 #define NVSH_MAX_CBUFS 32

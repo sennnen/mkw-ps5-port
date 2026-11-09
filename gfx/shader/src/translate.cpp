@@ -427,6 +427,15 @@ private:
     void h_hadd2_f32();
     void h_f2fp();
     uint32_t lane_id();
+    // D-046 batch.
+    void h_fswzadd();
+    void h_isetp_ex(bool uni, uint32_t a, uint32_t bb);
+    void h_ipa_indexed();
+    void h_hsetp2();
+    uint32_t half_lane(uint32_t packed, unsigned swz, unsigned lane);
+    std::vector<size_t> ret_points;  // instructions RET may return to (find_ret_points)
+    bool ret_known = false;
+    void find_ret_points();
     uint32_t texture_var(unsigned bank, unsigned offset, unsigned dim, unsigned flags, uint32_t &si_type);
 };
 
@@ -535,6 +544,10 @@ bool Tr::declare_interface() {
                 res.outputs.push_back({g, omask, 0});
             }
         }
+        // The runtime retypes inputs fed by integer formats to uvec4 / ivec4 (D-046,
+        // nvsh_vinput.h): the types it needs must exist in the module.
+        if (!in_generic.empty())
+            for (uint32_t t : {tU(), tI()}) { b.t_ptr(spv::Input, b.t_vec(t, 4)); b.t_ptr(spv::Input, t); }
         for (unsigned addr = 0x280; addr < 4 * 240; addr += 4) {
             if (addr == 0x2f8 || addr == 0x2fc) continue;
             if (h.vtg_input(addr)) {
@@ -773,7 +786,7 @@ void Tr::h_isetp(bool uni) {
     if (uni) require(91, 1, 1, "UISETP without bit 91");  // set on every uniform ALU op in the game
     uint32_t a = uni ? UR(unsigned(F(24, 6))) : R(unsigned(F(24, 8)));
     uint32_t bb = slot32(uni);
-    if (Bt(72)) { unsup("ISETP.EX (64-bit compare)"); return; }
+    if (Bt(72)) { h_isetp_ex(uni, a, bb); return; }
     bool sgn = Bt(73);
     unsigned bo = unsigned(F(74, 2)), code = unsigned(F(76, 3));
     if (F(68, 4) != 7) { unsup("ISETP second predicate input (bits 68..71) other than PT"); return; }
@@ -1331,6 +1344,7 @@ void Tr::h_ald_ast(bool load) {
 }
 
 void Tr::h_ipa() {
+    if (in->form() == 2) { h_ipa_indexed(); return; }
     if (in->form() != 1) { unsup("IPA form"); return; }
     if (stage != Stage::Fragment) { unsup("IPA outside fragment shaders"); return; }
     unsigned rd = unsigned(F(16, 8));
@@ -1392,7 +1406,8 @@ uint32_t Tr::texture_var(unsigned bank, unsigned offset, unsigned dim, unsigned 
     bool arr = flags & NVSH_TEXF_ARRAY, shadow = flags & NVSH_TEXF_SHADOW;
     if (dim == NVSH_TEX_1D) b.capability(43);                 // Sampled1D
     if (dim == NVSH_TEX_CUBE && arr) b.capability(45);        // SampledCubeArray
-    uint32_t img = b.type({tF(), spv_dim[dim], shadow ? 1u : 0u, arr ? 1u : 0u, 0, 1, 0}, spv::OpTypeImage);
+    uint32_t ms = flags & NVSH_TEXF_MULTISAMPLE ? 1u : 0u;
+    uint32_t img = b.type({tF(), spv_dim[dim], shadow ? 1u : 0u, arr ? 1u : 0u, ms, 1, 0}, spv::OpTypeImage);
     si_type = b.type({img}, spv::OpTypeSampledImage);
     unsigned binding = opt.texture_binding_base + unsigned(textures.size());
     uint32_t v = global(spv::UniformConstant, si_type, "tex" + std::to_string(textures.size()));
@@ -1431,13 +1446,18 @@ void Tr::h_tex(unsigned kind) {
     // Bit 76 (TEX, 703 in the game): a texel offset, one more value in the list after the
     // coordinates and LOD, packed 4 bits signed per component (x 0..3, y 4..7, z 8..11): the game
     // loads it with `MOV Rb, 0x1 / 0x10 / 0xf0 / 0xf` before a cross of four samples. Bit 77
-    // (TLD4 only, 6 in the game): four per-texel offsets in a register pair; not translated.
+    // (TLD4 only, 6 in the game): four per-texel offsets in a register pair (D-046).
     bool aoffi = Bt(76);
-    if (Bt(77)) { unsup(std::string(name) + " per-texel offsets (bit 77)"); return; }
+    // Bit 77 (D-046): TLD4 with per-texel offsets (textureGatherOffsets); see the gather below.
+    bool ptp = Bt(77);
+    if (ptp && kind != 1) { unsup(std::string(name) + " bit 77"); return; }
     if (aoffi && kind != 0) { unsup(std::string(name) + " texel offset (bit 76)"); return; }
     bool dc = Bt(78);
+    if (ptp && (dc || aoffi)) { unsup("TLD4 per-texel offsets with depth compare or a single offset"); return; }
     if (aoffi && dc) { unsup("TEX texel offset with depth compare (value order unknown)"); return; }
-    if (Bt(79)) { unsup(std::string(name) + " bit 79"); return; }
+    // Bit 79 (TEX, 3 in the game, D-046): results as packed halves, see the end.
+    bool f16 = Bt(79);
+    if (f16 && (kind != 0 || dc)) { unsup(std::string(name) + " bit 79"); return; }
     if (kind == 3) require(80, 12, 0, "TMML bits 80..91");
     else {
         require(81, 3, 7, "TEX predicate output");
@@ -1447,7 +1467,16 @@ void Tr::h_tex(unsigned kind) {
     if (kind == 0 || kind == 2) lod = unsigned(F(87, 3));
     if (kind == 1) { comp = unsigned(F(87, 2)); if (F(89, 1)) { unsup("TLD4 bit 89"); return; } }
     if (kind != 3) F(90, 1); // derivative / dependency hint: no effect on the result (unverified)
-    if ((kind == 2 || kind == 3) && dc) { unsup(std::string(name) + " depth compare"); return; }
+    // TLD bit 78 (D-046): multisample fetch (TLD.MS), the sample index one more value after the
+    // coordinates. 14 in 3 fragment programs: 2D, level 0 (LOD mode 1), the four or eight samples
+    // fetched with indices 0, 1, 2, ... in Rb and averaged x 1/n (MSAA resolves).
+    bool ms = kind == 2 && dc;
+    if (ms) {
+        guess("TLD bit 78 as a multisample fetch");
+        dc = false;
+        if (lod != 1 || arr || dimf != 1) { unsup("TLD.MS other than 2D level 0"); return; }
+    }
+    if (kind == 3 && dc) { unsup(std::string(name) + " depth compare"); return; }
     if (!std_pack) guess(std::string(name) + " wide packing (bit 60 clear)");
     if (kind == 0 && lod > 3) { unsup("TEX LOD mode " + std::to_string(lod)); return; }
     if (kind == 2 && lod != 1 && lod != 3) { unsup("TLD LOD mode " + std::to_string(lod)); return; }
@@ -1468,7 +1497,7 @@ void Tr::h_tex(unsigned kind) {
     unsigned ncoordregs = (arr ? 1 : 0) + ncoord;
     bool has_lod = (kind == 0 && lod >= 2) || (kind == 2 && lod == 3);
     if (aoffi && dim == NVSH_TEX_CUBE) { unsup("TEX texel offset on a cube map"); return; }
-    unsigned slot = 0, total = ncoordregs + (has_lod ? 1 : 0) + (aoffi ? 1 : 0) + (dc ? 1 : 0);
+    unsigned slot = 0, total = ncoordregs + (has_lod ? 1 : 0) + (aoffi ? 1 : 0) + (dc ? 1 : 0) + (ptp ? 2 : 0) + (ms ? 1 : 0);
     unsigned regs[6];
     unsigned nregs = 0;
     unsigned nra = std_pack ? (total + 1) / 2 : ncoordregs;
@@ -1478,7 +1507,8 @@ void Tr::h_tex(unsigned kind) {
     for (unsigned k = 0; nregs < total && k < 2; k++) regs[nregs++] = rb == RZ ? RZ : rb + k;
     if (total > nregs || total > 6) { unsup(std::string(name) + " coordinate packing"); return; }
     auto next = [&]() { return regs[slot++]; };
-    unsigned flags = (arr ? NVSH_TEXF_ARRAY : 0) | (dc ? NVSH_TEXF_SHADOW : 0) | (kind == 2 ? NVSH_TEXF_FETCH : 0);
+    unsigned flags = (arr ? NVSH_TEXF_ARRAY : 0) | (dc ? NVSH_TEXF_SHADOW : 0) | (kind == 2 ? NVSH_TEXF_FETCH : 0) |
+                     (ms ? NVSH_TEXF_MULTISAMPLE : 0);
     uint32_t si_type = 0;
     uint32_t var = texture_var(hbank, hoff, dim, flags, si_type);
     uint32_t si = op(spv::OpLoad, si_type, {var});
@@ -1495,7 +1525,8 @@ void Tr::h_tex(unsigned kind) {
         uint32_t img_t = 0;
         for (auto &t : textures) if (t.var == var) img_t = t.img_type;
         uint32_t img = op(spv::OpImage, img_t, {si});
-        result = op(spv::OpImageFetch, tV4F(), {img, coord, 2, lv});
+        if (ms) result = op(spv::OpImageFetch, tV4F(), {img, coord, 0x40, asI(R(next()))});  // Sample
+        else result = op(spv::OpImageFetch, tV4F(), {img, coord, 2, lv});
     } else {
         uint32_t layer = 0;
         if (arr) layer = op(spv::OpConvertSToF, tF(), {asI(R(next()))});
@@ -1539,7 +1570,30 @@ void Tr::h_tex(unsigned kind) {
             return;
         }
         uint32_t rtype = dc && kind == 0 ? tF() : tV4F();
-        if (kind == 1) {
+        if (kind == 1 && ptp) {
+            // TLD4 per-texel offsets (bit 77; 6 in 3 fragment programs of the game, all 2D, no depth
+            // compare): the two registers after the coordinates hold four (x, y) offsets as signed
+            // bytes, x0 y0 x1 y1 in the first, x2 y2 x3 y3 in the second (the game loads them as
+            // constants: 0xff0000ff, 0x01000001 = (-1,0) (0,-1) (1,0) (0,1), a cross; 0xfe0000fe, 0 =
+            // (-2,0) (0,-2) (0,0) (0,0)). Result k = the i0j0 texel (gather component w) of the
+            // footprint at offset k, as GLSL textureGatherOffsets: four gathers with ConstOffset,
+            // which needs no extended-gather support (UNVERIFIED reading, D-046).
+            guess("TLD4 per-texel offsets (bit 77)");
+            if (dim != NVSH_TEX_2D) { unsup("TLD4 per-texel offsets outside 2D"); return; }
+            unsigned r0 = next(), r1 = next();
+            int64_t w0 = r0 == RZ ? 0 : reg_const(r0), w1 = r1 == RZ ? 0 : reg_const(r1);
+            if (w0 < 0 || w1 < 0) { unsup("TLD4 per-texel offsets not constants"); return; }
+            uint64_t all = uint64_t(w0) | uint64_t(w1) << 32;
+            std::vector<uint32_t> texels;
+            for (unsigned k = 0; k < 4; k++) {
+                int32_t ox = int8_t(uint8_t(all >> (16 * k))), oy = int8_t(uint8_t(all >> (16 * k + 8)));
+                uint32_t offc = b.id();
+                Builder::emit(b.types, 44, {b.t_vec(tI(), 2), offc, b.c_int(ox), b.c_int(oy)});  // OpConstantComposite
+                uint32_t g = op(spv::OpImageGather, tV4F(), {si, coord, b.c_int(int(comp)), 8, offc});
+                texels.push_back(op(spv::OpCompositeExtract, tF(), {g, 3}));
+            }
+            result = op(spv::OpCompositeConstruct, tV4F(), texels);
+        } else if (kind == 1) {
             result = dc ? op(spv::OpImageDrefGather, tV4F(), {si, coord, dref}) : op(spv::OpImageGather, tV4F(), {si, coord, b.c_int(int(comp))});
         } else if (dc) {
             if (lod == 0) result = op(spv::OpImageSampleDrefImplicitLod, rtype, {si, coord, dref});
@@ -1555,6 +1609,23 @@ void Tr::h_tex(unsigned kind) {
             else if (lod == 2) result = op(spv::OpImageSampleImplicitLod, rtype, {si, coord, 1, lodv});
             else result = op(spv::OpImageSampleExplicitLod, rtype, {si, coord, 2, lod == 1 ? cf(0) : lodv});
         }
+    }
+    if (f16) {
+        // TEX bit 79: the enabled components rounded to half and packed two per register, Rd then
+        // Rc, low half first (from the game's code: mask 0xf to Rd, Rc, then HADD2.F32 of Rd.H0,
+        // Rd.H1, Rc.H0 as colour and Rc.H1 as the alpha tested for discard; mask 0x8 to Rd, then
+        // Rd.H0 alpha-tested). A lone last component leaves the high half 0 (not seen).
+        guess("TEX bit 79 as packed half results");
+        std::vector<uint32_t> vals;
+        for (unsigned k = 0; k < 4; k++)
+            if (mask >> k & 1) vals.push_back(op(spv::OpCompositeExtract, tF(), {result, k}));
+        unsigned dsth[2] = {rd, rc};
+        for (unsigned j = 0; 2 * j < vals.size(); j++) {
+            uint32_t hi = 2 * j + 1 < vals.size() ? vals[2 * j + 1] : cf(0);
+            uint32_t pair = op(spv::OpCompositeConstruct, b.t_vec(tF(), 2), {vals[2 * j], hi});
+            setR(dsth[j], ext(tU(), 58, {pair}));  // GLSL.std.450 PackHalf2x16
+        }
+        return;
     }
     // Enabled components go to Rd, Rd+1, Rc, Rc+1 in order.
     unsigned dst[4] = {rd, rd == RZ ? RZ : rd + 1, rc, rc == RZ ? RZ : rc + 1};
@@ -1686,7 +1757,7 @@ void Tr::base_step_r(const Insn &x, Base *st) const {
     switch (o) {  // no general-register destination
     case 0x00b: case 0x00c: case 0x01c: case 0x004: case 0x186: case 0x188: case 0x18e: case 0x19b:
     case 0x147: case 0x144: case 0x149: case 0x150: case 0x14d: case 0x15b: case 0x11d: case 0x192:
-    case 0x1ab: case 0x118: case 0x145: case 0x141: case 0x11a: case 0x122: case 0x187: case 0x142:
+    case 0x1ab: case 0x118: case 0x145: case 0x141: case 0x11a: case 0x122: case 0x187: case 0x142: case 0x034:
         return;
     }
     auto kill = [&](unsigned r) {
@@ -1776,7 +1847,7 @@ void Tr::base_step_r(const Insn &x, Base *st) const {
         case 0x009: case 0x017: case 0x012: case 0x010: case 0x024: case 0x011: case 0x019: case 0x013:
         case 0x109: case 0x100: case 0x016: case 0x01a: case 0x045: case 0x106: case 0x107: case 0x119:
         case 0x126: case 0x189: case 0x006: case 0x003: case 0x105: case 0x1a1: case 0x027: case 0x030:
-        case 0x03e:
+        case 0x03e: case 0x022:
             w = 1;
             break;
         case 0x181: case 0x184: case 0x182: case 0x183: {
@@ -1822,7 +1893,7 @@ static unsigned pred_writes(const Insn &x) {
     unsigned o = x.op(), m = 0;
     switch (o) {
     case 0x004: return 0x7f;
-    case 0x00b: case 0x00c: case 0x01c: case 0x010:
+    case 0x00b: case 0x00c: case 0x01c: case 0x010: case 0x034:
         if (x.bits(84, 3) != PT) m |= 1u << x.bits(84, 3);
         [[fallthrough]];
     case 0x012: case 0x011: case 0x189: case 0x1a1:
@@ -1862,8 +1933,9 @@ void Tr::scan_ssbo_bases() {
                 int64_t t = int64_t(i) + 1 + off / 16;
                 if (t >= 0 && t < int64_t(n) && (block_of.empty() || block_of[size_t(t)] >= 0)) succ.push_back(block_index(size_t(t)));
                 if (always && o == 0x147) falls = false;
-            } else if (o == 0x149 || o == 0x150) {  // dynamic target: any block
-                for (size_t j = 0; j < nb; j++) succ.push_back(j);
+            } else if (o == 0x149 || o == 0x150) {  // dynamic target: any block (RET: the return points)
+                if (o == 0x150 && ret_known) for (size_t t : ret_points) succ.push_back(block_index(t));
+                else for (size_t j = 0; j < nb; j++) succ.push_back(j);
                 if (always) falls = false;
             } else if ((o == 0x14d || o == 0x15b) && always) {
                 falls = false;
@@ -2308,7 +2380,7 @@ void Tr::rconst_step(const Insn &x, int64_t *st) const {
     switch (o) {  // no general-register result
     case 0x00b: case 0x00c: case 0x01c: case 0x004: case 0x186: case 0x188: case 0x19b: case 0x18e: case 0x122:
     case 0x118: case 0x11d: case 0x192: case 0x11a: case 0x1ab: case 0x15b: case 0x14d: case 0x147: case 0x149:
-    case 0x144: case 0x150: case 0x145: case 0x141: case 0x1c2: case 0x148: case 0x187: case 0x142:
+    case 0x144: case 0x150: case 0x145: case 0x141: case 0x1c2: case 0x148: case 0x187: case 0x142: case 0x034:
         return;
     }
     if ((o >= 0x080 && o < 0x0c0) || o == 0x1c3 || o == 0x1c4) return;  // uniform registers only
@@ -2339,6 +2411,7 @@ void Tr::rconst_step(const Insn &x, int64_t *st) const {
     case 0x007: case 0x008: case 0x009: case 0x00a: case 0x012: case 0x016: case 0x019: case 0x01a: case 0x013:
     case 0x017: case 0x011: case 0x020: case 0x021: case 0x023: case 0x045: case 0x105: case 0x106: case 0x107:
     case 0x108: case 0x109: case 0x100: case 0x119: case 0x126: case 0x003: case 0x03e: case 0x030: case 0x027:
+    case 0x022:
         break;  // single-register results, not tracked
     default:
         single = false;  // loads, textures, wide results...: possibly several registers
@@ -2394,7 +2467,8 @@ void Tr::scan_reg_consts() {
                 if (t >= 0 && t < int64_t(n) && (block_of.empty() || block_of[size_t(t)] >= 0)) succ.push_back(block_index(size_t(t)));
                 if (always && o == 0x147) falls = false;
             } else if (o == 0x149 || o == 0x150) {
-                for (size_t j = 0; j < nb; j++) succ.push_back(j);
+                if (o == 0x150 && ret_known) for (size_t t : ret_points) succ.push_back(block_index(t));
+                else for (size_t j = 0; j < nb; j++) succ.push_back(j);
                 if (always) falls = false;
             } else if ((o == 0x14d || o == 0x15b) && always) {
                 falls = false;
@@ -2770,6 +2844,135 @@ void Tr::h_ubrev_uflo(bool flo) {
     setUR(rd, flo_value(v, false, sh));
 }
 
+// ---- D-046 batch (readings of the game's code, all UNVERIFIED; SHADER_ISA.md) ----
+
+// FSWZADD Rd, Ra, pattern, Rb (op 0x022, form 4; 102 in 37 fragment programs): a per-quad-lane
+// add / subtract used for screen-space derivatives. Rd 16..23, Ra 24..31, pattern 32..39, Rb
+// 64..71; no other bit is set in the game. Lane q = lane & 3 of the quad uses the 2-bit code at
+// bits 6 - 2q of the pattern (lane 0 the top pair): 1 Ra - Rb, 2 Rb - Ra, 3 Rb (its result is
+// never used in the game), 0 (not seen: refused). Evidence: Ra = SHFL.BFLY 1 of Rb with 0x66
+// (fine d/dx), BFLY 2 with 0x5a (fine d/dy), and Ra = quad lane 0 of Rb with 0xeb followed by
+// broadcasts of lanes 1 and 2 (coarse d/dx, d/dy): only the lane order above makes all three
+// compute the same-signed derivative; that it is +derivative rather than -derivative everywhere is
+// from the compiler having no reason to negate.
+void Tr::h_fswzadd() {
+    if (in->form() != 4) { unsup("FSWZADD form"); return; }
+    guess("FSWZADD (op 0x022) as a quad derivative step");
+    unsigned rd = unsigned(F(16, 8)), ra = unsigned(F(24, 8)), rb = unsigned(F(64, 8));
+    unsigned pat = unsigned(F(32, 8));
+    for (unsigned q = 0; q < 4; q++)
+        if ((pat >> (6 - 2 * q) & 3) == 0) { unsup("FSWZADD code 0 (not seen in the game)"); return; }
+    uint32_t a = Rf(ra), bb = Rf(rb);
+    uint32_t q = op(spv::OpBitwiseAnd, tU(), {lane_id(), cu(3)});
+    uint32_t sh = op(spv::OpISub, tU(), {cu(6), op(spv::OpShiftLeftLogical, tU(), {q, cu(1)})});
+    uint32_t code = op(spv::OpBitwiseAnd, tU(), {op(spv::OpShiftRightLogical, tU(), {cu(pat), sh}), cu(3)});
+    uint32_t amb = op(spv::OpFSub, tF(), {a, bb}), bma = op(spv::OpFSub, tF(), {bb, a});
+    uint32_t v = sel(tF(), op(spv::OpIEqual, tB(), {code, cu(1)}), amb,
+                     sel(tF(), op(spv::OpIEqual, tB(), {code, cu(2)}), bma, bb));
+    setRf(rd, v);
+}
+
+// ISETP.EX Pd, Ra, B, Pc (bit 72): the high-word step of a 64-bit comparison. Pc (68..70, negate
+// 71; PT for plain ISETP) is the result of the same comparison of the low words, which decides
+// when the high words are equal: EQ -> hi == hi' && Pc, NE -> hi != hi' || Pc, LT / LE / GT / GE
+// -> hi strictly ordered, or equal and Pc. Then combined with Pp (87..90) as plain ISETP. In the
+// game: 12, all `ISETP.NE P0, Rlo, Rlo'` then `ISETP.NE.EX P0, Rhi, Rhi', P0`, a 64-bit key
+// search in 6 vertex programs (UNVERIFIED reading of the code; the other comparisons follow the
+// same rule but are not seen).
+void Tr::h_isetp_ex(bool uni, uint32_t a, uint32_t bb) {
+    guess("ISETP.EX (64-bit compare, high word)");
+    bool sgn = Bt(73);
+    unsigned bo = unsigned(F(74, 2)), code = unsigned(F(76, 3));
+    uint32_t pc = P(unsigned(F(68, 3)), Bt(71), uni);
+    if (code == 0 || code == 7) { unsup("ISETP.EX with an F / T comparison"); return; }
+    uint32_t eq = op(spv::OpIEqual, tB(), {a, bb});
+    uint32_t strict;  // the result when the high words differ
+    if (code == 2) strict = b.c_bool(false);
+    else if (code == 5) strict = b.c_bool(true);
+    else strict = icmp(code == 1 || code == 3 ? 1 : 4, sgn, a, bb);  // LT / LE -> <, GT / GE -> >
+    uint32_t c = sel(tB(), eq, pc, strict);
+    uint32_t pp = Pp(uni);
+    unsigned pd = unsigned(F(81, 3)), pq = unsigned(F(84, 3));
+    if (pq != PT) { unsup("ISETP.EX with a second result (not seen)"); return; }
+    setP(pd, bop(bo, c, pp), uni);
+}
+
+// Lane 0 / 1 of a packed-half operand as a float, by its swizzle: 0 H1_H0 (lane n = half n),
+// 2 H0_H0, 3 H1_H1 (1 = a 32-bit float: refused by the callers).
+uint32_t Tr::half_lane(uint32_t packed, unsigned swz, unsigned lane) {
+    unsigned h = swz == 2 ? 0 : swz == 3 ? 1 : lane;
+    uint32_t v2 = ext(b.t_vec(tF(), 2), 62, {packed});  // GLSL.std.450 UnpackHalf2x16
+    return op(spv::OpCompositeExtract, tF(), {v2, h});
+}
+
+// HSETP2 Pd, Pq, Ra, B, Pc (op 0x034; 132 in 30 compute programs (form 1) that also need HMMA /
+// LDSM, 2 in 2 vertex programs (form 3)): compares the two half lanes of Ra and B. Fields: Ra 24..31
+// with negate 72, abs 73, swizzle 74..75; B a register at 32..39 (form 1) or a constant (form 3),
+// swizzle 60..61, abs 62, negate 63; comparison 76..79 (as FSETP), FTZ 80; Pd 81..83 gets lane 0,
+// Pq 84..86 lane 1, each combined with Pc (87..89, negate 90) by the operation at 69..70; bit 71
+// (H_AND, both lanes into Pd) not seen. In the game: Ra.H0_H0 against B.H1_H1 (EQ of a register
+// with its own halves in compute; RZ > c.H1 in the vertex programs), Pq = PT. UNVERIFIED reading:
+// consistent with the samples' fields and with the NX2navi notes (docs/REFERENCES.md, D-046).
+void Tr::h_hsetp2() {
+    unsigned form = in->form();
+    if (form != 1 && form != 3) { unsup("HSETP2 form"); return; }
+    guess("HSETP2 (op 0x034)");
+    uint32_t a = R(unsigned(F(24, 8)));
+    bool an = Bt(72), aa = Bt(73);
+    unsigned as = unsigned(F(74, 2));
+    uint32_t bv = slot32();
+    unsigned bs = unsigned(F(60, 2));
+    bool bab = Bt(62), bn = Bt(63);
+    unsigned bo = unsigned(F(69, 2)), code = unsigned(F(76, 4));
+    F(80, 1);  // flush-to-zero: halves here are compared as floats
+    if (Bt(71)) { unsup("HSETP2.H_AND (not seen)"); return; }
+    if (F(64, 5) != 0) { unsup("HSETP2 bits 64..68"); return; }
+    if (as == 1 || bs == 1) { unsup("HSETP2 32-bit operand swizzle"); return; }
+    uint32_t pc = Pp();
+    unsigned pd = unsigned(F(81, 3)), pq = unsigned(F(84, 3));
+    for (unsigned lane = 0; lane < 2; lane++) {
+        unsigned dst = lane ? pq : pd;
+        if (dst == PT) continue;
+        uint32_t x = fmod(half_lane(a, as, lane), an, aa), y = fmod(half_lane(bv, bs, lane), bn, bab);
+        setP(dst, bop(bo, fcmp(code, x, y), pc));
+    }
+}
+
+// IPA Rd, a[URa + addr] (op 0x126, form 2; 12 in 4 fragment programs): IPA with the attribute
+// byte address offset by a uniform register: URa 24..29 (bit 91 set), multiplier register 32..39,
+// word index 64..71, bits 81..83 = 7 as form 1. In the game URa is always USHF.L of a UMOV URZ
+// (0) by 4, i.e. a vec4 index times 16 (an unrolled array of varyings at element 0). Translated
+// exactly for any value: the generic input words the header declares are selected by the address
+// (an address the header does not declare reads 0), perspective ones scaled by 1/w as form 1.
+void Tr::h_ipa_indexed() {
+    if (stage != Stage::Fragment) { unsup("IPA outside fragment shaders"); return; }
+    guess("IPA form 2 (attribute address + uniform register)");
+    unsigned rd = unsigned(F(16, 8));
+    unsigned ura = unsigned(F(24, 6));
+    require(30, 2, 0, "IPA form 2 bits 30..31");
+    require(91, 1, 1, "IPA form 2 without bit 91");
+    unsigned mul = unsigned(F(32, 8));
+    unsigned base = unsigned(F(64, 8)) * 4;
+    if (Bt(76)) note(NVSH_NOTE_IGNORED_BITS);
+    if (Bt(78)) note(NVSH_NOTE_IGNORED_BITS);
+    require(81, 3, 7, "IPA bits 81..83");
+    uint32_t addr = op(spv::OpIAdd, tU(), {UR(ura), cu(base)});
+    uint32_t fcw = op(spv::OpLoad, tF(), {attr_ptr(v_fragcoord, 3, spv::Input)});
+    uint32_t v = cf(0);
+    for (auto &[g, var] : in_generic) {
+        for (unsigned k = 0; k < 4; k++) {
+            unsigned a = 0x80 + 16 * g + 4 * k;
+            unsigned mode = prog.sph.ps_input_mode(a);
+            if (!mode) continue;
+            uint32_t x = op(spv::OpLoad, tF(), {attr_ptr(var, k, spv::Input)});
+            if (mode == 2) x = op(spv::OpFMul, tF(), {x, fcw});
+            v = sel(tF(), op(spv::OpIEqual, tB(), {addr, cu(a)}), x, v);
+        }
+    }
+    if (mul != RZ) v = op(spv::OpFMul, tF(), {v, Rf(mul)});
+    setRf(rd, v);
+}
+
 void Tr::handle() {
     unsigned o = in->op();
     switch (o) {
@@ -2853,6 +3056,8 @@ void Tr::handle() {
     case 0x0a5: h_uimad_wide(); break;
     case 0x030: h_hadd2_f32(); break;
     case 0x03e: h_f2fp(); break;
+    case 0x022: h_fswzadd(); break;
+    case 0x034: h_hsetp2(); break;
     case 0x148:  // WARPSYNC mask (bits 32..63): all 0xffffffff in the game, nothing to do
         guess("WARPSYNC as a no-op");
         if (in->form() != 4 || F(32, 32) != 0xffffffffu) unsup("WARPSYNC with a partial mask");
@@ -3011,9 +3216,27 @@ void Tr::emit_one(size_t i) {
     }
     if (o == 0x14d) { // EXIT
         if (in->form() != 4) unsup("EXIT form");
-        require(87, 3, 7, "EXIT predicate");
         if (guarded) guess("predicated EXIT");
-        ret_or_kill(false);
+        unsigned ep = unsigned(F(87, 3));
+        bool epn = Bt(90);
+        if (ep != PT || epn) {
+            // EXIT with a predicate operand (D-046): the lane exits only where it holds as well.
+            // In the game (10 fragment programs) it always repeats a KILL's condition under the
+            // same guard some instructions later (`@P1 KILL` with P1 = c && P0, P1 = c, `@P0 EXIT
+            // P1`): it ends lanes already discarded, and live lanes (operand false) go on, which is
+            // the only reading under which the code after it computes their colour. UNVERIFIED.
+            if (!guarded) unsup("unguarded EXIT with a predicate operand (not seen)");
+            guess("EXIT with a predicate operand");
+            uint32_t l_x = b.id(), l_on = b.id(), c = P(ep, epn);
+            b.op_void(spv::OpSelectionMerge, {l_on, 0});
+            b.op_void(spv::OpBranchConditional, {c, l_x, l_on});
+            b.label(l_x);
+            ret_or_kill(false);
+            b.label(l_on);
+            term = false;
+        } else {
+            ret_or_kill(false);
+        }
     } else if (o == 0x15b) { // KILL (discard): verified by the header correlation (SHADER_ISA.md)
         if (stage != Stage::Fragment) unsup("KILL outside fragment shaders");
         if (in->form() != 4) unsup("KILL form");
@@ -3058,6 +3281,30 @@ void Tr::analyse_cfg() {
     int nb = 0;
     for (size_t i = 0; i < n; i++)
         if (leader[i]) block_of[i] = nb++;
+    find_ret_points();
+}
+
+// Where RET can go, for the dataflows (D-046): the game's subroutines (559 CALL / RET in 232
+// programs) are called as `MOV Rx, <byte address of the instruction after the CALL>; CALL`, and
+// RET jumps to that register (copied around in the callee). When every CALL has such a MOV among
+// the eight instructions before it, the successors of a RET are the instructions after the
+// CALLs; otherwise any block, as for BRX. The translated RET still jumps to the register's value.
+void Tr::find_ret_points() {
+    ret_points.clear();
+    ret_known = true;
+    size_t n = prog.code.size();
+    for (size_t i = 0; i + 1 < n; i++) {
+        if (prog.code[i].op() != 0x144) continue;
+        bool found = false;
+        for (size_t k = i; k-- > 0 && k + 8 >= i && !found;) {
+            const Insn &x = prog.code[k];
+            if (x.op() == 0x002 && (x.form() == 2 || x.form() == 4) && x.pred() == PT && !x.pred_neg() &&
+                x.bits(32, 32) == (i + 1) * 16)
+                found = true;
+        }
+        if (!found || block_of[i + 1] < 0) { ret_known = false; return; }
+        ret_points.push_back(i + 1);
+    }
 }
 
 void Tr::emit_code() {
