@@ -556,6 +556,7 @@ static Seg *seg_get(uint64_t h) {
 static uint64_t draws, draws_done, indirect_done, dispatches, dispatches_done, presents, submits;
 static uint64_t cs_no_shader, cs_untranslated, cs_pipeline, cs_data;  /* dispatches skipped, by reason */
 static uint64_t standins, standin_log;
+static uint64_t si_nohandle, si_nopool, si_noimage, si_noview;  /* stand-ins by cause */
 static uint64_t skip_no_shader, skip_untranslated, skip_mode, skip_target, skip_data, skip_indirect;  /* indirect: also draws not executed (rt_draws off) */
 void nvnvk_count_draw(void) { __atomic_add_fetch(&draws, 1, __ATOMIC_RELAXED); __atomic_add_fetch(&skip_indirect, 1, __ATOMIC_RELAXED); }
 void nvnvk_count_dispatch(void) { __atomic_add_fetch(&dispatches, 1, __ATOMIC_RELAXED); }
@@ -1724,6 +1725,9 @@ static void do_draw(CpuState *c, VkCommandBuffer cb, State *st, const NvnvkDraw 
             VkImageView v = t && !forced && !(t->aspect & VK_IMAGE_ASPECT_STENCIL_BIT && !(t->aspect & VK_IMAGE_ASPECT_DEPTH_BIT)) ? image_view_v(t, vt, tview) : VK_NULL_HANDLE;
             if (!v) {
                 standins++;
+                if (!handle) si_nohandle++;
+                else if (!t) { PoolEnt pe2; if (pool_get(0, st->texpool, (uint32_t)(handle & 0xfffff), &pe2) && pe2.obj) si_noimage++; else si_nopool++; }
+                else si_noview++;
                 if (t && standin_log++ < 6) rt_log("nvn-vk: stand-in for %s %ux%u target %u layers %u, view type %d", nvtex_info(t->format) ? nvtex_info(t->format)->name : "?",
                                                    t->w, t->h, t->info.target, t->layers, (int)vt);
                 VkImageViewType dt = vt == VK_IMAGE_VIEW_TYPE_3D || vt == VK_IMAGE_VIEW_TYPE_1D || vt == VK_IMAGE_VIEW_TYPE_1D_ARRAY ? VK_IMAGE_VIEW_TYPE_2D : vt;
@@ -2741,6 +2745,9 @@ void nvnvk_present(CpuState *c, uint64_t tex) {
                (unsigned long long)draws_done, (unsigned long long)skip_no_shader, (unsigned long long)skip_untranslated,
                (unsigned long long)skip_mode, (unsigned long long)skip_target, (unsigned long long)skip_data,
                (unsigned long long)skip_indirect, (unsigned long long)dispatches, (unsigned long long)standins, (unsigned long long)indirect_done);
+    if (presents % 600 == 1)
+        rt_log("nvn-vk: texture stand-ins: %llu no handle bound, %llu handle not in the pool, %llu image not made, %llu no view", (unsigned long long)si_nohandle,
+               (unsigned long long)si_nopool, (unsigned long long)si_noimage, (unsigned long long)si_noview);
     if (presents % 600 == 1) rt_log("nvn-vk: %llu images hold %llu MB of device memory", (unsigned long long)image_count, (unsigned long long)(image_bytes >> 20));
     if (presents % 120 == 1)
         rt_log("nvn-vk: dispatches: %llu recorded, %llu executed; skipped: %llu no shader, %llu untranslated, %llu pipeline, %llu data",
