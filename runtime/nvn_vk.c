@@ -42,12 +42,15 @@ typedef struct {
     int view_types[8];
     uint32_t view_sw[8], view_lv[8];
     uint64_t drawn, skipped[8];     /* diagnostics: draws into it as colour target 0, by skip reason */
+    uint32_t skip;                  /* top mip levels left out (CPU-decoded textures over 4096 texels) */
 } TexImage;
 static TexImage *texs;
 static int ntex, captex;
 static pthread_mutex_t tex_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static TexInfo (*tex_info)(CpuState *c, uint64_t tex);
+static uint64_t failed[256];  /* textures whose image could not be made (tex_image) */
+static unsigned nfailed;
 
 #ifdef __APPLE__
 #define NVTEX_HOST NVTEX_HOST_MAC
@@ -75,8 +78,9 @@ static int tex_desc(const TexInfo *t, nvtex_desc *d) {
     d->layers = has_layers(t->target) && t->depth ? t->depth : 1;
     d->levels = t->levels ? t->levels : 1;
     d->samples = t->samples;
-    /* NVN_TEXTURE_FLAGS_LINEAR (NVN 1 value 1 << 3, UNVERIFIED on NVN2): pitch-linear rows. */
-    if ((t->flags & 8) && t->stride) d->pitch = t->stride;
+    /* NVN 1 texture flags (UNVERIFIED on NVN2): 1 display, 2 video decode, 4 image, 8 compressible,
+     * 0x10 linear (pitch-linear rows), 0x20 sparse. */
+    if ((t->flags & 0x10) && t->stride) d->pitch = t->stride;
     if (t->packaged) nvtex_desc_set_packaged_layout(d, t->layout);
     else nvtex_desc_pick_block_dims(d, t->target);
     return 0;
@@ -107,11 +111,11 @@ static int upload(TexImage *t) {
     int astc = t->conv == NVTEX_CONV_ASTC_RGBA8;
     /* Staging size: every level of every layer, linear (RGBA8 for decoded ASTC). */
     uint64_t total = 0;
-    for (uint32_t l = 0; l < d.levels; l++) {
+    for (uint32_t l = t->skip; l < d.levels; l++) {
         nvtex_level lv;
         if (nvtex_level_info(&d, l, &lv)) return -1;
-        uint64_t one = astc ? (uint64_t)lv.width * lv.height * lv.depth * 4 : t->conv == 100 ? (uint64_t)lv.width * lv.height * lv.depth
-                                                                                                : nvtex_linear_size(&d, l);
+        uint64_t one = astc ? nvtex_bc3_size(lv.width, lv.height) * lv.depth : t->conv == 100 ? (uint64_t)lv.width * lv.height * lv.depth
+                                                                                                    : nvtex_linear_size(&d, l);
         total += ((one + 15) & ~15ull) * d.layers;
     }
     VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = total,
@@ -131,18 +135,19 @@ static int upload(TexImage *t) {
     VkBufferImageCopy regions[16 * 6];
     uint32_t nreg = 0;
     uint64_t off = 0;
-    uint8_t *tmp = 0;
+    uint8_t *tmp = 0, *rgba_tmp = 0;
     int ok = 1;
     long bad_blocks = 0;
     const void *src = (const void *)(uintptr_t)ti->storage;
     size_t src_size = (size_t)(ti->storage_size ? ti->storage_size : need);
-    for (uint32_t l = 0; l < d.levels && ok; l++) {
+    for (uint32_t l = t->skip; l < d.levels && ok; l++) {
         nvtex_level lv;
         nvtex_level_info(&d, l, &lv);
         uint64_t lin = nvtex_linear_size(&d, l);
         int bc4 = t->conv == 100;
-        uint64_t one = astc ? (uint64_t)lv.width * lv.height * lv.depth * 4 : bc4 ? (uint64_t)lv.width * lv.height * lv.depth : lin;
+        uint64_t one = astc ? nvtex_bc3_size(lv.width, lv.height) * lv.depth : bc4 ? (uint64_t)lv.width * lv.height * lv.depth : lin;
         if ((astc || bc4) && !(tmp = realloc(tmp, lin))) { ok = 0; break; }
+        if (astc && !(rgba_tmp = realloc(rgba_tmp, (size_t)lv.width * lv.height * 4))) { ok = 0; break; }
         for (uint32_t a = 0; a < d.layers; a++) {
             uint8_t *dst = map + off;
             if (nvtex_unswizzle(&d, l, a, src, src_size, astc || bc4 ? tmp : dst, 0)) { ok = 0; break; }
@@ -160,9 +165,9 @@ static int upload(TexImage *t) {
             if (astc) {
                 for (uint32_t z = 0; z < lv.depth; z++) {
                     long e = nvtex_decode_astc(tmp + (uint64_t)z * lv.row_bytes * lv.blocks_y, lv.width, lv.height, fi->block_w,
-                                               fi->block_h, (fi->flags & NVTEX_F_SRGB) != 0,
-                                               dst + (uint64_t)z * lv.width * lv.height * 4, 0);
+                                               fi->block_h, (fi->flags & NVTEX_F_SRGB) != 0, rgba_tmp, 0);
                     if (e > 0) bad_blocks += e;
+                    nvtex_encode_bc3(rgba_tmp, lv.width, lv.height, 0, dst + (uint64_t)z * nvtex_bc3_size(lv.width, lv.height));
                 }
             }
             /* MKW_DUMP_UPLOADS=<dir>: level 0 of the first ASTC textures uploaded, decoded on the CPU. */
@@ -216,12 +221,13 @@ static int upload(TexImage *t) {
             if (nreg < sizeof regions / sizeof regions[0])
                 regions[nreg++] = (VkBufferImageCopy){
                     .bufferOffset = off,
-                    .imageSubresource = {t->aspect, l, a, 1},
+                    .imageSubresource = {t->aspect, l - t->skip, a, 1},
                     .imageExtent = {lv.width, lv.height, lv.depth}};
             off += (one + 15) & ~15ull;
         }
     }
     free(tmp);
+    free(rgba_tmp);
     if (ok && nreg) {
         VkCommandBuffer cb = vk_begin();
         vkCmdCopyBufferToImage(cb, buf, t->img, VK_IMAGE_LAYOUT_GENERAL, nreg, regions);
@@ -234,7 +240,7 @@ static int upload(TexImage *t) {
     static uint64_t uploads;
     if (ok && (__atomic_add_fetch(&uploads, 1, __ATOMIC_RELAXED) <= 16 || bad_blocks))
         rt_log("nvn-vk: uploaded texture 0x%llx (%s %ux%u, %u levels, %u layers%s)%s", (unsigned long long)t->tex, fi->name,
-               t->w, t->h, d.levels, d.layers, astc ? ", ASTC decoded" : "", bad_blocks ? ", has ASTC error blocks" : "");
+               t->w, t->h, d.levels, d.layers, astc ? ", ASTC to BC3" : "", bad_blocks ? ", has ASTC error blocks" : "");
     return ok ? 0 : -1;
 }
 
@@ -258,6 +264,8 @@ static TexImage *tex_image(CpuState *c, uint64_t tex, int source) {
         }
         return found;
     }
+    /* Textures whose image could not be made are not tried again (each try costs allocations). */
+    for (unsigned i = 0; i < nfailed && i < 256; i++) if (failed[i] == tex) return 0;
     TexInfo ti = tex_info(c, tex);
     if (!ti.w || !ti.h || ti.w > 16384 || ti.h > 16384) return 0;
     if (ti.target == NVTEX_TARGET_BUFFER) return 0;
@@ -270,6 +278,13 @@ static TexImage *tex_image(CpuState *c, uint64_t tex, int source) {
     uint32_t vkfmt = 0;
     t.conv = (int)nvtex_upload_plan(ti.format, NVTEX_HOST, &vkfmt);
     if (ti.format == 73 && getenv("MKW_DECODE_BC4")) { vkfmt = VK_FORMAT_R8_UNORM; t.conv = 100; }  /* diagnostics: BC4 decoded on the CPU */
+    static int astc_bc3 = -1;  /* MKW_ASTC_TO_BC3=1 exercises the PS5's path on the Mac */
+    if (astc_bc3 < 0) astc_bc3 = getenv("MKW_ASTC_TO_BC3") != 0;
+    const nvtex_format_info *afi = nvtex_info(ti.format);
+    if (astc_bc3 && afi && (afi->flags & NVTEX_F_ASTC)) t.conv = NVTEX_CONV_ASTC_RGBA8;
+    /* ASTC decoded on the CPU is re-encoded to BC3: a quarter of RGBA8's memory (D-036). */
+    if (t.conv == NVTEX_CONV_ASTC_RGBA8 && afi)
+        vkfmt = (afi->flags & NVTEX_F_SRGB) ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK;
     const nvtex_format_info *fi = nvtex_info(ti.format);
     VkFormatFeatureFlags ff = vkfmt ? features(vkfmt) : 0;
     if (!vkfmt || t.conv == NVTEX_CONV_UNSUPPORTED || !(ff & (VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
@@ -282,6 +297,16 @@ static TexImage *tex_image(CpuState *c, uint64_t tex, int source) {
         ff = features(vkfmt);
     }
     t.vkfmt = vkfmt;
+    /* CPU-decoded ASTC (the PS5) over 4096 texels: start at the first mip level that fits, so one
+     * texture cannot take 256 MB (8192x8192 RGBA8); without such levels the texture is not uploaded. */
+    while (t.conv == NVTEX_CONV_ASTC_RGBA8 && (t.w > 4096 || t.h > 4096) && t.levels > 1) {
+        t.skip++;
+        t.levels--;
+        t.w = t.w > 1 ? t.w / 2 : 1;
+        t.h = t.h > 1 ? t.h / 2 : 1;
+    }
+    if (t.skip) rt_log("nvn-vk: texture 0x%llx: %ux%u ASTC decoded from mip level %u (%ux%u)", (unsigned long long)tex, ti.w, ti.h, t.skip, t.w, t.h);
+    if (t.conv == NVTEX_CONV_ASTC_RGBA8 && (t.w > 4096 || t.h > 4096)) { source = 0; rt_log("nvn-vk: texture 0x%llx too large to decode: left empty", (unsigned long long)tex); }
     int depth_fmt = fi && (fi->flags & (NVTEX_F_DEPTH | NVTEX_F_STENCIL)) && t.conv != NVTEX_CONV_UNSUPPORTED;
     t.aspect = !depth_fmt ? VK_IMAGE_ASPECT_COLOR_BIT
                : (fi->flags & NVTEX_F_DEPTH) && (fi->flags & NVTEX_F_STENCIL) ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT
@@ -301,13 +326,31 @@ static TexImage *tex_image(CpuState *c, uint64_t tex, int source) {
     if (vkCreateImage(vk.dev, &ici, NULL, &t.img)) {
         rt_log("nvn-vk: texture 0x%llx: vkCreateImage failed (format %u, %ux%ux%u, %u levels, %u layers)", (unsigned long long)tex,
                vkfmt, t.w, t.h, t.depth, t.levels, t.layers);
+        failed[nfailed++ % 256] = tex;
         return 0;
     }
     VkMemoryRequirements mr;
     vkGetImageMemoryRequirements(vk.dev, t.img, &mr);
+    /* Sparse textures (flag 0x20: only partly resident on the console) and single images over 256 MB
+     * are not made: the stand-in is sampled instead. Allocating them whole exhausted the PS5's
+     * memory (a 6 GB sparse array). */
+    if ((ti.flags & 0x20) || mr.size > (256ull << 20)) {
+        static int logged;
+        if (logged++ < 12) rt_log("nvn-vk: texture 0x%llx not made (%s, %llu MB: %s %ux%u, %u layers)", (unsigned long long)tex,
+                                  (ti.flags & 0x20) ? "sparse" : "too large", (unsigned long long)(mr.size >> 20), fi ? fi->name : "?", t.w, t.h, t.layers);
+        vkDestroyImage(vk.dev, t.img, NULL);
+        failed[nfailed++ % 256] = tex;
+        return 0;
+    }
     VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size,
                                 .memoryTypeIndex = vk_memory_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
-    if (mai.memoryTypeIndex == ~0u || vkAllocateMemory(vk.dev, &mai, NULL, &t.mem)) { vkDestroyImage(vk.dev, t.img, NULL); return 0; }
+    if (mai.memoryTypeIndex == ~0u || vkAllocateMemory(vk.dev, &mai, NULL, &t.mem)) {
+        rt_log("nvn-vk: texture 0x%llx: no memory for %llu bytes (%s %ux%ux%u, %u levels, %u layers, target %u, VkFormat %u, conv %d)",
+               (unsigned long long)tex, (unsigned long long)mr.size, fi ? fi->name : "?", t.w, t.h, t.depth, t.levels, t.layers, ti.target, vkfmt, t.conv);
+        vkDestroyImage(vk.dev, t.img, NULL);
+        failed[nfailed++ % 256] = tex;
+        return 0;
+    }
     vkBindImageMemory(vk.dev, t.img, t.mem, 0);
     /* To GENERAL, cleared (colour to opaque black, depth to 1), then the guest contents for sources. */
     vk_lock();
@@ -315,7 +358,7 @@ static TexImage *tex_image(CpuState *c, uint64_t tex, int source) {
     vk_barrier(cb, t.img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, t.aspect);
     VkImageSubresourceRange all = {t.aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
     if (t.aspect == VK_IMAGE_ASPECT_COLOR_BIT) {
-        if (!(fi && (fi->flags & NVTEX_F_COMPRESSED)) || t.conv == NVTEX_CONV_ASTC_RGBA8) {
+        if (!(fi && (fi->flags & NVTEX_F_COMPRESSED))) {  /* compressed images (BC3 from ASTC included) are not cleared */
             VkClearColorValue z = {{0, 0, 0, 1}};
             vkCmdClearColorImage(cb, t.img, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &all);
         }
@@ -329,6 +372,12 @@ static TexImage *tex_image(CpuState *c, uint64_t tex, int source) {
     pthread_mutex_lock(&tex_lock);
     for (int i = 0; i < ntex; i++)  /* another thread made it meanwhile */
         if (texs[i].tex == tex) { pthread_mutex_unlock(&tex_lock); vkDestroyImage(vk.dev, t.img, NULL); vkFreeMemory(vk.dev, t.mem, NULL); return &texs[i]; }
+    for (int i = 0; i < ntex; i++)  /* a slot freed by nvnvk_texture_finalized */
+        if (!texs[i].tex && !texs[i].img) {
+            texs[i] = t;
+            pthread_mutex_unlock(&tex_lock);
+            return &texs[i];
+        }
     if (ntex == captex) {
         /* Entries are referenced by pointer from recorded ops: grow by chunks that never move. */
         captex = captex ? captex * 2 : 256;
@@ -353,6 +402,27 @@ static TexImage *tex_find(uint64_t tex) {
         if (texs[i].tex == tex) r = &texs[i];
     pthread_mutex_unlock(&tex_lock);
     return r;
+}
+
+/* nvnTextureFinalize: the texture's image, views and memory are released (the game streams
+ * textures in and out; keeping every image ran the PS5 out of memory after ~2 minutes). Done under
+ * vk_lock, so no replay is using them; recorded ops look images up by texture each time. */
+void nvnvk_texture_finalized(uint64_t tex) {
+    if (!tex) return;
+    vk_lock();
+    pthread_mutex_lock(&tex_lock);
+    for (int i = 0; i < ntex; i++) {
+        TexImage *t = &texs[i];
+        if (t->tex != tex) continue;
+        for (int k = 0; k < 8; k++) if (t->views[k]) vkDestroyImageView(vk.dev, t->views[k], NULL);
+        if (t->rt_view) vkDestroyImageView(vk.dev, t->rt_view, NULL);
+        if (t->img) vkDestroyImage(vk.dev, t->img, NULL);
+        if (t->mem) vkFreeMemory(vk.dev, t->mem, NULL);
+        memset(t, 0, sizeof *t);
+    }
+    for (unsigned i = 0; i < nfailed && i < 256; i++) if (failed[i] == tex) failed[i] = 0;
+    pthread_mutex_unlock(&tex_lock);
+    vk_unlock();
 }
 
 void nvnvk_texture_written(uint64_t tex) {
@@ -1766,7 +1836,28 @@ static void prepare(CpuState *c, Seg *s, State *st, int depth) {
             break;
         case OP_COPY: tex_image(c, op->copy.src, 1); tex_image(c, op->copy.dst, 0); break;
         case OP_POOL: if (op->pool.kind) st->smppool = op->pool.pool; else st->texpool = op->pool.pool; break;
-        case OP_TEX: if (rt_draws && op->tex.handle) handle_texture(c, st, op->tex.handle, 1); break;
+        /* Bindings are tracked as replay will see them; textures are made (and uploaded) only for
+         * draws that will execute, for the slots their shaders really sample: binding alone is not
+         * use, and every image costs memory (the PS5 ran out when every bound texture was made). */
+        case OP_PROGRAM: bind_program(st, op->program.prog, op->program.stages); break;
+        case OP_TEX: if (op->tex.stage < NSTAGE && op->tex.index < 32) st->tex[op->tex.stage][op->tex.index] = op->tex.handle; break;
+        case OP_DRAW: {
+            int ents[2] = {st->entry[NVSH_STAGE_VERTEX], st->entry[NVSH_STAGE_FRAGMENT]};
+            const uint32_t *w;
+            uint32_t nw;
+            const NvshCacheReflect *r[2] = {shader_get(ents[0], &w, &nw), 0};
+            if (!r[0] || !w) break;
+            r[1] = shader_get(ents[1], &w, &nw);
+            if (!r[1] || !w) break;
+            for (int sx = 0; sx < 2; sx++)
+                for (uint32_t i = 0; i < r[sx]->texture_count; i++) {
+                    const NvshTexture *tx = &r[sx]->textures[i];
+                    if (tx->handle_bank != 2 || tx->handle_offset < 32 || (tx->handle_offset - 32) / 8 >= 32) continue;
+                    uint64_t h = st->tex[sx][(tx->handle_offset - 32) / 8];
+                    if (h) handle_texture(c, st, h, 1);
+                }
+            break;
+        }
         case OP_CALL: if (depth < 8) prepare(c, seg_get(op->call.handle), st, depth + 1); break;
         }
     }

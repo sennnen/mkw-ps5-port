@@ -301,15 +301,33 @@ main (the worktree branches are merged and can be deleted).
 - Mesh-shader draws (DrawMeshTasks), indirect draws, compute dispatches: counted, not executed.
 - 3D render targets are not drawn into (no 2D views of 3D images on Metal).
 
+### First frames (2026-11-09)
+
+- **The game renders its start-up loading screen through the port**, on the Mac (MoltenVK) and on
+  the PS5 (RADV, captured from the console's GPU with `game/framedump.txt` and pulled over FTP).
+  With draws on (`game/draws.txt` + `game/shaders.cache` on the console; `MKW_DRAWS=1`
+  `MKW_SHADER_CACHE=...` on the Mac) the PS5 runs the whole run limit: ~2,400 presents in 4 minutes,
+  ~50% of draws executed; the rest wait on shader coverage (top: LDG, op 0x291, ops 0xb63/0xb6f/0xb69).
+- After the loading screen (~frame 700 on the Mac, ~1200 on the PS5) frames are black again: the
+  title screen and menus need more shaders / features (next work).
+- Translator coverage (lax): 6,336 of 10,704 programs; 99.4% of the stages the game sets are in the
+  cache. Decisions D-036 (layouts found on the way) and D-037 (texture memory on the PS5).
+- Diagnostics (Mac): `MKW_FRAME_DUMP=<dir>` (+ `MKW_FRAME_DUMP_TARGETS=1`, `MKW_FRAME_DUMP_EVERY`),
+  `MKW_DRAW_LOG=n` (+ `MKW_DRAW_LOG_W=<target width>`), `MKW_DRAW_DEBUG=1..6` (debug fragment
+  shaders / state off), `MKW_SHADER_OVERRIDE=<entry>:<file.spv>`, `MKW_FORCE_STANDIN=<format>`,
+  `MKW_STANDIN_WHITE`, `MKW_DUMP_UPLOADS=<dir>`, `MKW_SHADER_CAPTURE=<corpus dir>`, `MKW_ASTC_TO_BC3`.
+- Known: an intermittent early-boot crash (RomFS read into an unmapped guest buffer, ~1 run in 10 on
+  the Mac); the draws-on stall of D-035 has not been seen since the memory-used change was gated.
+- docs/PS5_NATIVE.md lists the native-PS5 work (accounts, controllers, local multiplayer, system
+  UI, haptics, glyphs) with phases.
+
 ## Next three steps
 
-1. Shaders, the long pole for pixels: LDG, F2I, ops 0xb63/0xb6f/0xb69, LEA and TEX forms
-   (`nvsh survey <corpus> --lax`); then rebuild the cache and look at the frame dumps with
-   `MKW_DRAWS=1`. Also find the 8.5% of programs missing from the corpus.
-2. Draw path correctness once draws show something: verify the texture-handle slot rule (bank 2,
-   32 + 8 x slot), stage enums, blend/compare enums and viewport origin against frames; then the
-   stall with command buffers marked used; indirect and mesh draws; uniform data without copies
-   (import guest pools with VK_EXT_external_memory_host).
-3. PS5 speed: profile a PS5 run (`game/profile.txt`) now that the indirect-call path is cheap;
-   candidates are the hot NVN natives (40M BindTexture/min) and scheduler paths. Upload
-   `shaders.cache` to /app0/game and try draws on the console once the Mac shows frames.
+1. Past the loading screen: dump frames/targets after frame 700 on the Mac, rank blocked draws
+   (`draws blocked by untranslated shaders` in the log) and extend the translator (LDG with a
+   buffer-address scheme, ops 0x291/0xb63/0xb6f/0xb69), plus whatever the title screen needs
+   (indirect draws, compute dispatches).
+2. Input: DualSense as Pro Controller(s) through hid (PS5_NATIVE.md step 2), so the title screen
+   can be passed; system language and the PS5 user name at the same time.
+3. Speed with draws on (PS5 ~10 presents/s with draws): per-draw descriptor and staging costs,
+   uniform data without copies (import guest pools), pipeline cache on disk.

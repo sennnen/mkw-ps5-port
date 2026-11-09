@@ -27,7 +27,7 @@
     X(CmdBindPipeline) X(CmdBindDescriptorSets) X(CmdBindVertexBuffers) X(CmdBindIndexBuffer) X(CmdDraw)  \
     X(CmdDrawIndexed) X(CmdSetViewport) X(CmdSetScissor) X(CmdBeginRendering) X(CmdEndRendering)           \
     X(CmdSetBlendConstants) X(CmdSetStencilReference) X(CmdSetStencilCompareMask) X(CmdSetStencilWriteMask) \
-    X(CmdCopyBufferToImage2) X(CmdClearAttachments)
+    X(CmdCopyBufferToImage2) X(CmdClearAttachments) X(DestroyImageView)
 
 #define X(n) extern PFN_vk##n vk##n;
 VK_FNS(X)

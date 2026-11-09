@@ -70,6 +70,7 @@ void nvnvk_count_dispatch(void);
 /* The CPU changed a texture's memory (nvnTextureWriteTexels): its image is uploaded again at
  * its next use as a source. */
 void nvnvk_texture_written(uint64_t tex);
+void nvnvk_texture_finalized(uint64_t tex);  /* nvnTextureFinalize: release its image */
 /* Write a region (x, y, z, width, height, depth in texels) of level 0, layer 0 into the texture's
  * memory in its GPU layout. Rows `row_stride` bytes apart, slices `image_stride` (0 = packed).
  * 0 on success, -1 if the texture's layout or memory is not known. */

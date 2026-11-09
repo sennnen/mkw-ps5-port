@@ -414,3 +414,32 @@ amount; with that, about half the runs stall at the same point (a priority-30 th
 core 1 for good, starving a ready thread pinned there): open, so the nominal amount is reported
 only with draws on. (2) `nvnDeviceGetTimestampInNanoseconds` must keep returning 0: returning the
 recorded timestamps made the game see "GPU time" and run ~30% slower (Mac 102 -> 72 presents/s).
+
+## D-036 (2026-11-09) What the first frames needed: layouts and conventions established from the game
+
+Each was found by isolating one draw (frame and target dumps, debug fragment shaders, a hand-edited
+SPIR-V override) and checked against the game's own data:
+- **GOB order** (textures): the Switch 2 swaps two bits of the Tegra X1 GOB: `(x/16)&1` at 64 and
+  `(y/2)&1` at 32 (TEXTURES.md rule 1; all 120 orders scored on uncompressed textures).
+- **TEX operands**: the value list (layer, coordinates, LOD, depth reference) is split, the first
+  ceil(n/2) values in Ra, Ra+1 and the rest in Rb, Rb+1 (bit 60 set); with bit 60 clear the
+  coordinates fill Ra..Ra+3. 2D samples put x in Ra and y in Rb (23,797 TEX with Rb != Ra+1).
+- **Constant bank 1** is the data after a program's code, aligned to 256 bytes (compiler constants,
+  e.g. BRX jump tables of code offsets).
+- **nvnProgramSetShadersExt** entries are 24 bytes; **BindProgram** replaces the stages in its mask.
+- Vertex-stage outputs start at (0, 0, 0, 1) (a full-screen pass writes position x, y only).
+- **UpdateUniformBuffer** writes inline in the command stream (applied in replay order).
+- **Texture views** registered with pool entries carry swizzles (a BC4 mask is exposed as
+  (ONE, ONE, ONE, R)) and level ranges; MoltenVK needs its portability features enabled for them.
+- Uniform ALU ops always have bit 91 set; op 0x083 is UP2UR; F2I has a second 32-bit encoding.
+
+## D-037 (2026-11-09) Texture memory on the PS5: only what draws sample, BC3 instead of RGBA8, freed with the texture
+
+The first PS5 runs with draws ran out of memory within a minute. Now: images are made (and
+uploaded) only for textures that an executing draw samples (the pre-pass tracks programs and
+bindings like replay); ASTC, which the PS5 cannot sample, is decoded on the CPU and re-encoded to
+BC3 (`nvtex_encode_bc3`: a quarter of RGBA8's size; textures over 4096 texels start at the first
+mip that fits); sparse textures (flag 0x20) and single images over 256 MB are not made (the
+stand-in is sampled); an image is released at nvnTextureFinalize. Result: the PS5 runs the full
+4-minute limit with draws on (2,400 presents, ~826k draws executed). Revisit: a proper sparse
+texture path; BC7 instead of BC3 for quality; a memory budget across all images.

@@ -382,6 +382,7 @@ static void obj_get_from_builder(CpuState *c) {  /* nvnXGetY -> nvnXBuilderGetY 
     ret(c, builder_get(c, b));
 }
 static void obj_finalize(CpuState *c) { ((Obj *)gptr(c->x[0]))->tag = 0; }
+static void texture_finalize(CpuState *c) { nvnvk_texture_finalized(c->x[0]); obj_finalize(c); }
 static void texture_pool_register(CpuState *c) { nvnvk_register_texture(c->x[0], (uint32_t)c->x[1], c->x[2], c->x[3] ? gptr(c->x[3]) : 0); }  /* (pool, id, texture, view) */
 static void sampler_pool_register(CpuState *c) {  /* (pool, id, sampler): the sampler's builder copy (nvn_vk.c) */
     Obj *o = gptr(c->x[2]);
@@ -736,7 +737,7 @@ static const NvnNative natives[] = {
     {"nvnSamplerPoolSetDebugLabel", ignored}, {"nvnTexturePoolSetDebugLabel", ignored},
     {"nvnSamplerPoolFinalize", ignored}, {"nvnTexturePoolFinalize", ignored},
     {"nvnTextureInitialize", obj_from_builder},
-    {"nvnTextureFinalize", obj_finalize},
+    {"nvnTextureFinalize", texture_finalize},
     {"nvnTextureSetDebugLabel", ignored},
     {"nvnTextureGetTextureAddress", texture_address},
     {"nvnTextureGetDebugID", debug_id},

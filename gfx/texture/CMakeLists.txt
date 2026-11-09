@@ -1,5 +1,5 @@
 # nvtex: NVN 2 texture formats, block-linear layout, ASTC decoding (no dependencies).
-add_library(nvtex STATIC src/nvtex_format.c src/nvtex_layout.c src/nvtex_astc.c)
+add_library(nvtex STATIC src/nvtex_format.c src/nvtex_layout.c src/nvtex_astc.c src/nvtex_bc.c)
 target_include_directories(nvtex PUBLIC include)
 target_compile_options(nvtex PRIVATE -Wall -Wextra -Wpedantic)
 set_target_properties(nvtex PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)

@@ -149,6 +149,11 @@ long nvtex_decode_astc(const void *blocks, uint32_t width, uint32_t height, uint
 int nvtex_decode_astc_block16(const uint8_t block[16], uint32_t block_w, uint32_t block_h, int srgb,
                               uint16_t *rgba16);
 
+/* RGBA8 texels -> BC3 (DXT5) blocks, for hosts that sample BC but not ASTC (the PS5): a fast
+ * fixed-quality encoder. pitch 0 = width * 4. dst holds nvtex_bc3_size(width, height) bytes. */
+size_t nvtex_bc3_size(uint32_t width, uint32_t height);
+void nvtex_encode_bc3(const uint8_t *rgba, uint32_t width, uint32_t height, size_t pitch, uint8_t *dst);
+
 /* RGB3 -> RGBA: `count` elements of three `component_bytes`-byte components; the fourth is
  * `one` (the format's 1: 0xff, 0xffff, 0x3f800000, ...). */
 void nvtex_pad_rgba(const void *src, void *dst, size_t count, uint32_t component_bytes, uint32_t one);

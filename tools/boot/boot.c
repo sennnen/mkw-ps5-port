@@ -149,6 +149,15 @@ int boot_main(const char *dir, unsigned seconds) {
         snprintf(flag, sizeof flag, "%s/../draws.txt", dir);
         rt_draws = (getenv("MKW_DRAWS") && *getenv("MKW_DRAWS") == '1') || host_read_at(flag, 0, &probe, 1) >= 0;
         if (rt_draws) rt_log("draws: executed (draw path v1, D-035)");
+        /* framedump.txt (the PS5 has no environment): presented frames written to <game>/frames. */
+        snprintf(flag, sizeof flag, "%s/../framedump.txt", dir);
+        if (!getenv("MKW_FRAME_DUMP") && host_read_at(flag, 0, &probe, 1) >= 0) {
+            static char fd[512];
+            snprintf(fd, sizeof fd, "%s/../frames", dir);
+            setenv("MKW_FRAME_DUMP", fd, 1);
+            setenv("MKW_FRAME_DUMP_EVERY", "600", 1);
+            rt_log("frames: dumping every 600th presented frame to %s", fd);
+        }
         snprintf(flag, sizeof flag, "%s/../verbose.txt", dir);
         rt_verbose = (getenv("MKW_VERBOSE") && *getenv("MKW_VERBOSE") == '1') || host_read_at(flag, 0, &probe, 1) >= 0;
         sched_profile_start();
