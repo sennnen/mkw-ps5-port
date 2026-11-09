@@ -1231,6 +1231,57 @@ static VkStencilOp stencil_op(uint32_t o) {
                  case 7: return VK_STENCIL_OP_INCREMENT_AND_WRAP; case 8: return VK_STENCIL_OP_DECREMENT_AND_WRAP; default: return VK_STENCIL_OP_KEEP; }
 }
 
+/* Pipelines compiled in earlier runs (MKW_PIPELINE_CACHE, set by the boot to <game>/pipelines.bin):
+ * a VkPipelineCache loaded at the first pipeline and written back every 600 presents, so a run
+ * does not recompile everything (the drivers check the data belongs to them). */
+static VkPipelineCache pcache;
+static int pcache_state;  /* 0 not loaded, 1 loaded */
+static size_t pcache_saved;
+static VkPipelineCache pipeline_cache(void) {
+    if (pcache_state) return pcache;
+    pcache_state = 1;
+    const char *path = getenv("MKW_PIPELINE_CACHE");
+    void *data = 0;
+    size_t n = 0;
+    FILE *f = path ? fopen(path, "rb") : 0;
+    if (f) {
+        fseek(f, 0, SEEK_END);
+        long sz = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        if (sz > 0 && (data = malloc((size_t)sz))) n = fread(data, 1, (size_t)sz, f);
+        fclose(f);
+    }
+    VkPipelineCacheCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, .initialDataSize = n, .pInitialData = data};
+    if (vkCreatePipelineCache(vk.dev, &ci, NULL, &pcache)) {
+        ci.initialDataSize = 0;
+        ci.pInitialData = 0;
+        if (vkCreatePipelineCache(vk.dev, &ci, NULL, &pcache)) pcache = VK_NULL_HANDLE;
+    }
+    rt_log("nvn-vk: pipeline cache %s: %zu bytes loaded", path ? path : "(none)", n);
+    pcache_saved = n;
+    free(data);
+    return pcache;
+}
+static void pipeline_cache_save(void) {
+    const char *path = getenv("MKW_PIPELINE_CACHE");
+    if (!pcache || !path) return;
+    size_t n = 0;
+    if (vkGetPipelineCacheData(vk.dev, pcache, &n, NULL) || n <= pcache_saved) return;
+    void *data = malloc(n);
+    if (!data) return;
+    if (!vkGetPipelineCacheData(vk.dev, pcache, &n, data)) {
+        char tmp[600];
+        snprintf(tmp, sizeof tmp, "%s.tmp", path);
+        FILE *f = fopen(tmp, "wb");
+        if (f) {
+            size_t w = fwrite(data, 1, n, f);
+            fclose(f);
+            if (w == n && !rename(tmp, path)) { pcache_saved = n; rt_log("nvn-vk: pipeline cache written: %zu bytes", n); }
+        }
+    }
+    free(data);
+}
+
 static VkPipeline pipeline_for(const PKey *k, DLayout *L) {
     if (!pipes) pipes = calloc(PIPE_CAP, sizeof *pipes);
     uint32_t h = (uint32_t)(pkey_hash(k) & (PIPE_CAP - 1));
@@ -1248,7 +1299,10 @@ static VkPipeline pipeline_for(const PKey *k, DLayout *L) {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, .requiredSubgroupSize = 32};
     for (int k2 = 0; k2 < 2; k2++) {
         const NvshCacheReflect *rr = shader_get(k2 ? k->fs : k->vs, 0, 0);
-        if (rr && (rr->notes & NVSH_NOTE_SUBGROUP) && vk.subgroup_size != 32 && (vk.subgroup32 & stages[k2].stage)) stages[k2].pNext = &rs32;
+        if (rr && (rr->notes & NVSH_NOTE_SUBGROUP) && vk.subgroup_size != 32) {
+            if (!(vk.subgroup32 & stages[k2].stage)) return VK_NULL_HANDLE;  /* see compute_pipeline: not run */
+            stages[k2].pNext = &rs32;
+        }
     }
     VkVertexInputAttributeDescription va[16];
     VkVertexInputBindingDescription vb[16];
@@ -1331,7 +1385,7 @@ static VkPipeline pipeline_for(const PKey *k, DLayout *L) {
                                        .pRasterizationState = &rs, .pMultisampleState = &ms, .pDepthStencilState = &ds,
                                        .pColorBlendState = &cbs, .pDynamicState = &dy, .layout = L->pl};
     VkPipeline p = VK_NULL_HANDLE;
-    VkResult r = vkCreateGraphicsPipelines(vk.dev, VK_NULL_HANDLE, 1, &gp, NULL, &p);
+    VkResult r = vkCreateGraphicsPipelines(vk.dev, pipeline_cache(), 1, &gp, NULL, &p);
     if (r) {
         static int logged;
         if (logged++ < 8) rt_log("nvn-vk: vkCreateGraphicsPipelines failed (%d) for shaders %d/%d", r, k->vs, k->fs);
@@ -2056,16 +2110,18 @@ static VkPipeline compute_pipeline(int cs, const State *st, DLayout *L) {
                                                               .requiredSubgroupSize = 32};
     int need32 = rr && (rr->notes & NVSH_NOTE_SUBGROUP) && vk.subgroup_size != 32;
     if (need32 && !(vk.subgroup32 & VK_SHADER_STAGE_COMPUTE_BIT)) {
+        /* Its cross-lane code (leader election loops over 32-bit masks) can loop forever with
+         * more lanes than it sees: not run (seen as a lost device on the PS5's 64-lane default). */
         static int logged;
-        if (logged++ < 4) rt_log("nvn-vk: compute entry %d uses 32-lane subgroup operations; this device cannot require 32 lanes", cs);
+        if (logged++ < 4) rt_log("nvn-vk: compute entry %d uses 32-lane subgroup operations; this device cannot require 32 lanes: not run", cs);
+        return VK_NULL_HANDLE;
     }
-    if (need32 && (key[1] * key[2] * key[3]) % 32) need32 = 0;  /* full subgroups need a multiple of 32 invocations */
     VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
                                       .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                                                 .pNext = need32 && (vk.subgroup32 & VK_SHADER_STAGE_COMPUTE_BIT) ? &rs : NULL,
                                                 .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main", .pSpecializationInfo = &si},
                                       .layout = L->pl};
-    VkResult r = vkCreateComputePipelines(vk.dev, VK_NULL_HANDLE, 1, &ci, NULL, &e->p);
+    VkResult r = vkCreateComputePipelines(vk.dev, pipeline_cache(), 1, &ci, NULL, &e->p);
     if (r) {
         static int logged;
         if (logged++ < 16) rt_log("nvn-vk: compute pipeline for entry %d failed (%d)", cs, (int)r);
@@ -2773,6 +2829,7 @@ void nvnvk_present(CpuState *c, uint64_t tex) {
     vk_lock();
     ++presents;
     frame_dump(t);
+    if (presents % 600 == 0) pipeline_cache_save();
     vk_present_image(t ? t->img : VK_NULL_HANDLE, t ? t->w : 1, t ? t->h : 1, VK_IMAGE_LAYOUT_GENERAL);
     vk_unlock();
     if (presents % 600 == 1 && rt_draws) block_report();

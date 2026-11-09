@@ -158,6 +158,11 @@ int boot_main(const char *dir, unsigned seconds) {
             setenv("MKW_FRAME_DUMP_EVERY", "600", 1);
             rt_log("frames: dumping every 600th presented frame to %s", fd);
         }
+        if (!getenv("MKW_PIPELINE_CACHE")) {  /* compiled pipelines kept between runs (nvn_vk.c) */
+            static char pc[512];
+            snprintf(pc, sizeof pc, "%s/../pipelines.bin", dir);
+            setenv("MKW_PIPELINE_CACHE", pc, 1);
+        }
         snprintf(flag, sizeof flag, "%s/../verbose.txt", dir);
         rt_verbose = (getenv("MKW_VERBOSE") && *getenv("MKW_VERBOSE") == '1') || host_read_at(flag, 0, &probe, 1) >= 0;
         sched_profile_start();
