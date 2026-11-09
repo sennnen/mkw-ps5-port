@@ -544,3 +544,25 @@ reconverged (after BSYNC), which the loop does not guarantee for divergent paths
 
 Result (lax, all modules spirv-val valid, frozen corpus snapshot of 10,765 programs): 9,738 -> 10,238
 programs; compute 124 -> 185 of 226 (123 -> 184 of the 195 known at the start).
+
+## D-042 (2026-11-09) Uniform guards, PLOP3 bit 67, sub-word I2F, local memory, texture offsets
+
+A second batch of translator work for the title screen's lighting passes, merged with D-041 (one
+register-pair address dataflow: D-041's; where both sessions decoded the same instruction, D-041's
+handler was kept). Corpus readings, all UNVERIFIED (SHADER_ISA.md, "batch of 2026-11-09"):
+- **Uniform-datapath instructions (ops 0x080..0x0bf) are guarded by uniform predicates**, and
+  PLOP3 bit 67 makes its third input a uniform predicate. Both change how already translated
+  programs read predicates (the guard of a ULDC was last written by UISETP 7,012 times, by FSETP 92;
+  PLOP3 bit 67 copies UPn into Pk right after ULOP3 / UISETP set UPn).
+- **I2F (0x106) converts an 8- or 16-bit part** of its source (size 84..85, part 60..61, unsigned);
+  the first version read bit 84 as "signed" and converted all 32 bits. 32-bit conversions are I2FP.
+- **Constant registers**: a separate forward dataflow (`rconst_step`) finds registers holding a
+  known constant (MOV / IMAD.MOV / IADD3 of immediates); TEX texel offsets (bit 76), which SPIR-V
+  sampling takes only as constants (`ConstOffset`), come from it.
+- **Local memory** (LDL / STL): a Function array sized from SPH word 1; out-of-range indices are
+  clamped.
+- Also: UPLOP3, sub-word LDC (U8/U16) and LDS (U16), STG.U16 (atomic AND/OR on the word), IABS
+  with constant / uniform operands, SHF form 2 (immediate high word), BREAK, point-sprite header
+  bits (byte 0x3b).
+Result with D-041 (lax, frozen corpus of 10,765 programs): 10,238 (D-041 alone) / 10,448 (this
+batch alone) -> 10,621 merged, all modules spirv-val valid, no program lost.

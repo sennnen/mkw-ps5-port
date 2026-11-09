@@ -108,6 +108,10 @@ against the binary or hardware.
   `HADD2.F32 Rd, -RZ, Rb.H0_H0` as a half-to-float conversion, `IMAD.HI.U32` with 0xaaaaaaab
   for division by 3, warp-aggregated atomics (ballot, leader, popc, shuffle of the result). Each
   was checked against the surrounding code in the game before being used (D-041).
+- **Turing/Ampere mnemonics** (prior knowledge, for the second 2026-11-09 batch, D-042): LEA.HI.X.SX32
+  in 64-bit index arithmetic, F2FP.PACK_AB, BREAK, ULEA / UPLOP3 as uniform forms, SPH word 1 as the
+  local memory size and the system-values-C map with point sprite S/T. They suggested where to
+  look; every reading was then checked against how the game's own code uses the results.
 - **Switch Toolbox** (KillzXGaming, GPL-3.0; suggested by the user 2026-11-08): reads Switch 1
   BFSHA/BNSH, BFRES, BNTX, and most of the game's other formats per the user's dataminer notes.
   Not consulted yet; the planned reference for the BNSH container (reflection, variations), and

@@ -368,6 +368,19 @@ main (the worktree branches are merged and can be deleted).
   result, SHFL mode 2. Subgroup operations in programs with branches run inside the dispatcher
   loop and are only right where lanes stay converged.
 
+### Translator, second batch merged with D-041 (2026-11-09, D-042)
+
+- **10,621 of 10,765 corpus programs translate** in lax mode, all spirv-val valid (D-041 alone
+  10,238; this batch alone 10,448; no program that translated on either is lost). Added on top of
+  D-041: uniform-predicate guards for uniform-datapath instructions and PLOP3 bit 67 (both change
+  already translated programs), sub-word I2F (also a correction), UPLOP3, sub-word LDC / LDS,
+  LDL / STL local memory, TEX texel offsets (constants from a register-constant dataflow), STG.U16,
+  IABS with constant / uniform operands, SHF form 2, BREAK, point-sprite header bits.
+- **Rebuild the shader cache** (`nvsh cache`) to pick all of this up.
+- Still refused: FSWZADD-like op 0x022 (37 programs, quad derivatives in compute) and half-precision
+  op 0x234 (21), EXIT with a predicate operand (10), ISETP.EX (6), IPA indexed by a uniform register
+  (4), TLD4 per-texel offsets (3), LDSM/HMMA programs, tess and geometry stages.
+
 ## Next three steps
 
 1. Composite the world into the title screen: find why the 3D buffers do not reach the presented

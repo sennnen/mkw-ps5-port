@@ -305,6 +305,35 @@ a subgroup size of 32.
   it as a half bit pattern, so Rb is low; Ra high by elimination).
 - **WARPSYNC 0xffffffff (0x148)**: no-op.
 
+### Readings from the game's code, second batch of 2026-11-09 (D-042, all UNVERIFIED)
+
+Read from how the game's programs (the 10,765 in `MKW-work/shaders`) use inputs and outputs; none
+is checked against a reference pair. Counts are instructions in that corpus. Instructions
+decoded by both sessions are described in the D-041 section above. The translator marks
+each with `guess()`. "Prior knowledge" means the Volta-family naming (REFERENCES.md); it only
+suggested where to look.
+
+| Op (form) | Reading | Fields | Evidence |
+|---|---|---|---|
+| 0x09c | UPLOP3: PLOP3 on uniform predicates, no bit 91 | 105 | sets UP0 from UP3/UP5/UP6 computed by ULOP3 from a constant's bits |
+| 0x01c PLOP3 | bit 67: Pc (68..70) is a uniform predicate | 1,644 | `PLOP3 Pk = PT & PT & UPn` right after ULOP3/UISETP set UPn; the last writer of number n is a uniform op ~600 times, a regular compare ~45 |
+| guard (12..15) | on uniform-datapath ops (0x080..0x0bf) it names a uniform predicate | | the guard of a ULDC was last written by UISETP 7,012 times, by FSETP 92 |
+| 0x106 I2F | converts an 8/16-bit part: size 84..85 (0 8-bit, 1 16-bit; I2FP and F2I have 2 = 32-bit), part select 60..61, unsigned (bit 74 never set) | 909 | four I2F of one register with selects 0..3, each ×1/255 (RGBA8); `I2F R.B0` × 0.618034 and 1 − i/128 (a 256-point Fibonacci sphere); 16-bit select 1 after `LOP3 & 0xff0000`. Replaces the earlier reading of bit 84 as "signed 32-bit" |
+| 0x182 LDC | sizes 0 (U8) and 2 (U16) at any byte offset | 48 | `LDC R15, c[3][R6]` then `LDC.U8 R11, c[3][R6]` |
+| 0x184 LDS | size 2 (U16) | 764 | single halves of F2FP-packed pairs stored with STS |
+| 0x183 (4) / 0x187 (1) | LDL / STL: local memory, fields as LDS/STS (bit 84 set, 85 a hint) | 43 / 537 | constant-offset stores, register-indexed loads; size = SPH word 1 bits 0..23 (0x10, 0x30, 0x100, 0x130, 0x200, always ≥ the constant-offset extent) |
+| 0x186 STG | size 2: U16 store | 1 | `STG.U16 [R11 + UR4], R & 0xffff` |
+| 0x160 TEX | bit 76: texel offset, one more value after coordinates and LOD, 4 bits signed per component (x 0..3, y 4..7, z 8..11) | 703 (3D, 2D, arrays; never with depth compare) | `MOV Rb, 0x1 / 0x10 / 0xf0 / 0xf` before a cross of four samples; 3D with `0x33` after an explicit LOD |
+| 0x163 TLD4 | bit 77: four per-texel offsets in a register pair | 6 | not translated |
+| 0x142 | BREAK Bn (16..17) | 60 | `@!P1 BREAK B2; @!P1 BREAK B1; @!P1 BRA` out of loops |
+| 0x019 SHF (2) | form 2: the immediate is the high word, the shift the register at 64..71 (operands swapped as in FFMA forms 2/3) | 49 | `SHF.L.U32.HI R9, RZ, R9, 0xf` after `R9 = lane & ~3`: a quad's lane mask |
+| SPH 0x3a..0x3b | one bit per system-value word from 0x2c0; byte 0x3b bits 0..1 = point sprite S/T (0x2e0/0x2e4) | 8 programs, all 0x03 | those programs read a[0x2e0]/a[0x2e4] with IPA |
+
+Not decoded (left unsupported): EXIT with a predicate operand at 87..89 (10 programs; it names a
+predicate the program has just set, P1 with guard P0 or P0 with guard !P1, so it is not the
+branch hint seen on BRA, and whether it is an extra exit condition is open); IPA form 2 (attribute
+index in a uniform register, 4); op 0x03b (LDSM-like, next to HMMA, 9); op 0x123 (tess/geometry stages only).
+
 ## Translation model (gfx/shader/src/translate.cpp)
 
 - Registers: one Function-storage `uint` variable per register used, starting at 0; floats are

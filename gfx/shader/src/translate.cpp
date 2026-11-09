@@ -398,7 +398,16 @@ private:
     void h_tex(unsigned kind);
     void h_txq();
     void h_s2r();
-    void h_plop3();
+    void h_plop3(bool uni);
+    void h_ldl_stl(bool load);
+    uint32_t local_mem = 0;
+    unsigned local_words = 0;
+    // Constant registers (rconst_step): per block, general register -> constant value; -2 no
+    // information yet, -1 not a constant. Texture offsets must be constants in SPIR-V.
+    std::vector<std::vector<int64_t>> rconst_in;
+    void rconst_step(const Insn &x, int64_t *st) const;
+    void scan_reg_consts();
+    int64_t reg_const(unsigned r);
     void h_lds_sts(bool load);
     void h_stg();
     void h_suld_sust(bool load);
@@ -590,8 +599,11 @@ bool Tr::declare_interface() {
         res.inputs.push_back({g, mask, interp});
     }
     // Colour, fixed-function texture coordinates (bytes 0x38..0x47): not used by the game.
+    // Bytes 0x3a..0x3b: one bit per system value word from 0x2c0 (clip distances, then point sprite
+    // S/T at 0x2e0/0x2e4 = byte 0x3b bits 0..1). The 8 programs that set byte 0x3b (always 0x03)
+    // read a[0x2e0]/a[0x2e4] with IPA, which becomes PointCoord.
     for (unsigned i = 0x38; i < 0x48; i++)
-        if (h.raw[i]) return header_fail("fragment colour / fixed-function texture inputs");
+        if (h.raw[i] & (i == 0x3b ? ~3u : ~0u)) return header_fail("fragment colour / fixed-function texture inputs");
     unsigned slots = 0;
     for (unsigned t = 0; t < 8; t++) {
         unsigned mk = h.ps_target_mask(t);
@@ -974,13 +986,20 @@ void Tr::h_lea(bool uni) {
 
 void Tr::h_shf(bool uni) {
     unsigned form = in->form();
-    if (uni ? (form != 1 && form != 4) : (form != 1 && form != 4 && form != 5 && form != 6)) { unsup("SHF form"); return; }
+    if (uni ? (form != 1 && form != 4) : (form != 1 && form != 2 && form != 4 && form != 5 && form != 6)) { unsup("SHF form"); return; }
     guess(uni ? "USHF" : "SHF");
     if (uni) require(91, 1, 1, "USHF without bit 91");
     unsigned rd = uni ? unsigned(F(16, 6)) : unsigned(F(16, 8));
     uint32_t lo = uni ? UR(unsigned(F(24, 6))) : R(unsigned(F(24, 8)));
     uint32_t s = slot32(uni);
     uint32_t hiv = uni ? UR(unsigned(F(64, 6))) : R(unsigned(F(64, 8)));
+    // Form 2 (49 in the game): the immediate is the high word and the shift is the register at
+    // 64..71, as FFMA's forms 2/3 swap their operands: `SHF.L.U32.HI R9, RZ, R9, 0xf` after
+    // `R9 = lane & ~3` makes the lane mask of a quad (0xf << R9).
+    if (form == 2) {
+        guess("SHF form 2: immediate high word, shift at 64..71");
+        std::swap(s, hiv);
+    }
     unsigned type = unsigned(F(73, 2)); // 2 = S32, 3 = U32 (0/1 = 64-bit types)
     bool wrap = Bt(75), right = Bt(76), hi = Bt(80);
     if (Bt(72)) { unsup("SHF bit 72"); return; }
@@ -1005,8 +1024,11 @@ void Tr::h_shf(bool uni) {
     if (uni) setUR(rd, r); else setR(rd, r);
 }
 
+// IABS Rd, src: forms 1 (register 32..39), 5 (constant, 51 in the game) and 6 (uniform register,
+// bit 91; 28): the operand slot as for the other ALU ops.
 void Tr::h_iabs() {
-    if (in->form() != 1) { unsup("IABS form"); return; }
+    unsigned form = in->form();
+    if (form != 1 && form != 5 && form != 6) { unsup("IABS form"); return; }
     guess("IABS");
     unsigned rd = unsigned(F(16, 8));
     uint32_t v = slot32();
@@ -1094,15 +1116,25 @@ void Tr::h_i2fp() {
     setRf(rd, sgn ? op(spv::OpConvertSToF, tF(), {asI(v)}) : op(spv::OpConvertUToF, tF(), {v}));
 }
 
+// I2F (op 0x106; 909 in the game) converts an 8- or 16-bit part of the source: 32-bit integers
+// go through I2FP (op 0x045). Integer size at 84..85 (0 8-bit, 1 16-bit; I2FP and F2I always
+// have 2 there, bit 85), part select 60..61 (byte 0..3, or half 0..1), signed 74 (as I2FP; never
+// set). From the game's code: four I2F of one loaded register with selects 0..3, each times 1/255
+// (RGBA8 colours); `I2F Rx, R33.B0` times 0.618034 and (1 - i/128) (a 256-point Fibonacci
+// sphere); size 1 select 1 after `LOP3 R & 0xff0000`. Form 6: a uniform register source.
 void Tr::h_i2f() {
-    if (in->form() != 1) { unsup("I2F form"); return; }
-    guess("I2F");
+    unsigned form = in->form();
+    if (form != 1 && form != 6) { unsup("I2F form"); return; }
+    guess("I2F of an 8/16-bit part (size 84..85, select 60..61)");
     unsigned rd = unsigned(F(16, 8));
     uint32_t v = slot32();
-    if (in->bits(60, 2)) { unsup("I2F byte select"); return; }
+    unsigned sel = unsigned(F(60, 2)), size = unsigned(F(84, 2));
     require(76, 1, 1, "I2F bit 76");
-    bool sgn = Bt(84);
-    setRf(rd, sgn ? op(spv::OpConvertSToF, tF(), {asI(v)}) : op(spv::OpConvertUToF, tF(), {v}));
+    if (Bt(74)) { unsup("signed I2F"); return; }
+    if (size > 1 || (size == 1 && sel > 1)) { unsup("I2F size " + std::to_string(size) + " select " + std::to_string(sel)); return; }
+    unsigned w = size ? 16 : 8;
+    v = op(spv::OpBitFieldUExtract, tU(), {v, cu(sel * w), cu(w)});
+    setRf(rd, op(spv::OpConvertUToF, tF(), {v}));
 }
 
 void Tr::h_f2i() {
@@ -1200,6 +1232,20 @@ void Tr::h_ldc(bool uni) {
     unsigned bk = unsigned(F(54, 5));
     unsigned off = unsigned(F(38, 16));
     unsigned size = unsigned(F(73, 3));
+    if (size <= 3 && !uni) {
+        // Sub-word LDC (48 in the game): size 0 U8, 2 U16 (1 S8, 3 S16 by the LDG numbering, not
+        // seen), at any byte offset: `LDC R15, c[3][R6]` then `LDC.U8 R11, c[3][R6]` reads a
+        // 32-bit value and the byte at the same address.
+        guess("LDC of 8/16 bits");
+        unsigned w = size < 2 ? 8 : 16;
+        if (w == 16 && (off & 1)) { unsup("unaligned 16-bit LDC"); return; }
+        uint32_t byte = ra == RZ ? cu(off) : op(spv::OpIAdd, tU(), {R(ra), cu(off)});
+        uint32_t word = ra == RZ ? cbuf(bk, off & ~3u) : cbuf_dyn(bk, byte);
+        uint32_t sh = op(spv::OpShiftLeftLogical, tU(), {op(spv::OpBitwiseAnd, tU(), {byte, cu(3)}), cu(3)});
+        uint32_t v = op((size & 1) ? spv::OpBitFieldSExtract : spv::OpBitFieldUExtract, tU(), {word, sh, cu(w)});
+        setR(rd, v);
+        return;
+    }
     if (size != 4 && size != 5) { unsup("LDC size other than 32/64 bits"); return; }
     if (off & 3) { unsup("unaligned LDC offset"); return; }
     unsigned n = size == 5 ? 2 : 1;
@@ -1382,8 +1428,15 @@ void Tr::h_tex(unsigned kind) {
     bool arr = Bt(63);
     unsigned rc = unsigned(F(64, 8));
     unsigned mask = unsigned(F(72, 4));
-    if (F(76, 2)) { unsup(std::string(name) + " bits 76..77 (offsets?)"); return; }
+    // Bit 76 (TEX, 703 in the game): a texel offset, one more value in the list after the
+    // coordinates and LOD, packed 4 bits signed per component (x 0..3, y 4..7, z 8..11): the game
+    // loads it with `MOV Rb, 0x1 / 0x10 / 0xf0 / 0xf` before a cross of four samples. Bit 77
+    // (TLD4 only, 6 in the game): four per-texel offsets in a register pair; not translated.
+    bool aoffi = Bt(76);
+    if (Bt(77)) { unsup(std::string(name) + " per-texel offsets (bit 77)"); return; }
+    if (aoffi && kind != 0) { unsup(std::string(name) + " texel offset (bit 76)"); return; }
     bool dc = Bt(78);
+    if (aoffi && dc) { unsup("TEX texel offset with depth compare (value order unknown)"); return; }
     if (Bt(79)) { unsup(std::string(name) + " bit 79"); return; }
     if (kind == 3) require(80, 12, 0, "TMML bits 80..91");
     else {
@@ -1414,7 +1467,8 @@ void Tr::h_tex(unsigned kind) {
     // Ra.. and the extras follow in Rb, Rb+1 (cube-array samples; TMML 2D: x, y in Ra, Ra+1).
     unsigned ncoordregs = (arr ? 1 : 0) + ncoord;
     bool has_lod = (kind == 0 && lod >= 2) || (kind == 2 && lod == 3);
-    unsigned slot = 0, total = ncoordregs + (has_lod ? 1 : 0) + (dc ? 1 : 0);
+    if (aoffi && dim == NVSH_TEX_CUBE) { unsup("TEX texel offset on a cube map"); return; }
+    unsigned slot = 0, total = ncoordregs + (has_lod ? 1 : 0) + (aoffi ? 1 : 0) + (dc ? 1 : 0);
     unsigned regs[6];
     unsigned nregs = 0;
     unsigned nra = std_pack ? (total + 1) / 2 : ncoordregs;
@@ -1449,6 +1503,22 @@ void Tr::h_tex(unsigned kind) {
         for (unsigned k = 0; k < ncoord; k++) cs.push_back(Rf(next()));
         if (arr) cs.push_back(layer);
         uint32_t lodv = has_lod ? Rf(next()) : 0;
+        uint32_t offv = 0;  // ConstOffset: SPIR-V sampling needs the offset as a constant
+        if (aoffi) {
+            guess("TEX texel offset (bit 76)");
+            unsigned ro = next();
+            int64_t packed = ro == RZ ? 0 : reg_const(ro);
+            if (packed < 0) { unsup("TEX texel offset not a constant"); return; }
+            std::vector<uint32_t> oc;
+            for (unsigned k = 0; k < ncoord; k++) oc.push_back(b.c_int(int32_t(uint32_t(packed >> (4 * k)) << 28) >> 28));
+            if (ncoord == 1) offv = oc[0];
+            else {
+                offv = b.id();
+                std::vector<uint32_t> args = {b.t_vec(tI(), ncoord), offv};
+                args.insert(args.end(), oc.begin(), oc.end());
+                Builder::emit(b.types, 44, args);  // OpConstantComposite
+            }
+        }
         uint32_t dref = dc ? Rf(next()) : 0;
         uint32_t coord = cs.size() == 1 ? cs[0] : op(spv::OpCompositeConstruct, b.t_vec(tF(), unsigned(cs.size())), cs);
         if (kind == 3) {
@@ -1476,6 +1546,10 @@ void Tr::h_tex(unsigned kind) {
             else if (lod == 2) result = op(spv::OpImageSampleDrefImplicitLod, rtype, {si, coord, dref, 1, lodv});
             else result = op(spv::OpImageSampleDrefExplicitLod, rtype, {si, coord, dref, 2, lod == 1 ? cf(0) : lodv});
             nres = 1;
+        } else if (offv) {
+            if (lod == 0) result = op(spv::OpImageSampleImplicitLod, rtype, {si, coord, 8, offv});
+            else if (lod == 2) result = op(spv::OpImageSampleImplicitLod, rtype, {si, coord, 1 | 8, lodv, offv});
+            else result = op(spv::OpImageSampleExplicitLod, rtype, {si, coord, 2 | 8, lod == 1 ? cf(0) : lodv, offv});
         } else {
             if (lod == 0) result = op(spv::OpImageSampleImplicitLod, rtype, {si, coord});
             else if (lod == 2) result = op(spv::OpImageSampleImplicitLod, rtype, {si, coord, 1, lodv});
@@ -1612,7 +1686,7 @@ void Tr::base_step_r(const Insn &x, Base *st) const {
     switch (o) {  // no general-register destination
     case 0x00b: case 0x00c: case 0x01c: case 0x004: case 0x186: case 0x188: case 0x18e: case 0x19b:
     case 0x147: case 0x144: case 0x149: case 0x150: case 0x14d: case 0x15b: case 0x11d: case 0x192:
-    case 0x1ab: case 0x118: case 0x145: case 0x141: case 0x11a: case 0x122:
+    case 0x1ab: case 0x118: case 0x145: case 0x141: case 0x11a: case 0x122: case 0x187: case 0x142:
         return;
     }
     auto kill = [&](unsigned r) {
@@ -1705,7 +1779,7 @@ void Tr::base_step_r(const Insn &x, Base *st) const {
         case 0x03e:
             w = 1;
             break;
-        case 0x181: case 0x184: case 0x182: {
+        case 0x181: case 0x184: case 0x182: case 0x183: {
             unsigned sz = unsigned(x.bits(73, 3));
             w = sz == 5 ? 2 : sz == 6 ? 4 : 1;
             break;
@@ -2032,7 +2106,11 @@ void Tr::h_lds_sts(bool load) {
     guess(load ? "LDS fields" : "STS fields");
     unsigned ra = unsigned(F(24, 8)), size = unsigned(F(73, 3)), scale = unsigned(F(78, 2));
     int32_t imm = int32_t(uint32_t(F(40, 24)) << 8) >> 8;
-    if (size < 4 || size > 6) { unsup("shared memory access size " + std::to_string(size)); return; }
+    // LDS size 2 (764 in the game, 84 at byte offset 2): U16, zero-extended (0 U8, 1 S8, 3 S16 by the
+    // LDG numbering, not seen). The game stores F2FP-packed halves with STS and reads single halves.
+    bool sub = load && size < 4;
+    if (sub) guess("LDS of 8/16 bits");
+    else if (size < 4 || size > 6) { unsup("shared memory access size " + std::to_string(size)); return; }
     uint32_t byte = cu(uint32_t(imm));
     if (ra != RZ) {
         static const unsigned sh[] = {0, 2, 3, 4};
@@ -2050,6 +2128,13 @@ void Tr::h_lds_sts(bool load) {
         rb = unsigned(F(32, 8));
     }
     uint32_t word = op(spv::OpShiftRightLogical, tU(), {byte, cu(2)});
+    if (sub) {
+        uint32_t v = op(spv::OpLoad, tU(), {shared_ptr(word)});
+        uint32_t sh = op(spv::OpShiftLeftLogical, tU(), {op(spv::OpBitwiseAnd, tU(), {byte, cu(3)}), cu(3)});
+        v = op((size & 1) ? spv::OpBitFieldSExtract : spv::OpBitFieldUExtract, tU(), {v, sh, cu(size < 2 ? 8 : 16)});
+        if (rd != RZ) setR(rd, v);
+        return;
+    }
     unsigned n = size == 4 ? 1 : size == 5 ? 2 : 4;
     std::vector<uint32_t> vals;
     for (unsigned k = 0; k < n; k++) {
@@ -2065,6 +2150,9 @@ void Tr::h_lds_sts(bool load) {
 // LDG, D-038). Fields (from the game's code): Ra 24..31, data Rb 32..39, URb 64..69, signed byte
 // offset 40..63, size 73..75, bit 72 .E, 76..79 cache hints, bit 84 always set, bit 90 a hint.
 // Form 1 (op 0x386): STG [Ra.64 + imm], Rb with no URb (bits 64..69 zero).
+// Size 2 (U16, one in the game: the low half of `R & 0xffff`): the half at byte & 2 of its word,
+// written with an atomic AND then OR so that the other half, which another invocation may be
+// storing, is kept.
 void Tr::h_stg() {
     unsigned form = in->form();
     if (form != 4 && form != 1) { unsup("STG form"); return; }
@@ -2081,12 +2169,22 @@ void Tr::h_stg() {
         if (Bt(90) && ra != RZ) { unsup("STG bit 90 with an offset register (64-bit Ra?)"); return; }
         F(91, 1);
     }
-    if (size < 4 || size > 6) { unsup("STG size " + std::to_string(size)); return; }
+    if (size != 2 && (size < 4 || size > 6)) { unsup("STG size " + std::to_string(size)); return; }
     unsigned slot = 0;
     uint32_t byte = 0;
     if (!mem_address(form == 4, ub, ra, imm, "STG", slot, byte)) return;
     ssbo_written |= 1u << slot;
     uint32_t word = op(spv::OpShiftRightLogical, tU(), {byte, cu(2)});
+    if (size == 2) {
+        guess("STG.U16 as atomic AND/OR on the containing word");
+        uint32_t sh = op(spv::OpShiftLeftLogical, tU(), {op(spv::OpBitwiseAnd, tU(), {byte, cu(2)}), cu(3)});
+        uint32_t keep = op(spv::OpNot, tU(), {op(spv::OpShiftLeftLogical, tU(), {cu(0xffff), sh})});
+        uint32_t val = op(spv::OpShiftLeftLogical, tU(), {op(spv::OpBitwiseAnd, tU(), {R(rb), cu(0xffff)}), sh});
+        uint32_t ptr = ssbo_word_ptr(slot, word);
+        op(spv::OpAtomicAnd, tU(), {ptr, cu(spv::ScopeDevice), cu(0), keep});
+        op(spv::OpAtomicOr, tU(), {ptr, cu(spv::ScopeDevice), cu(0), val});
+        return;
+    }
     unsigned n = size == 4 ? 1 : size == 5 ? 2 : 4;
     for (unsigned k = 0; k < n; k++) {
         uint32_t wk = k ? op(spv::OpIAdd, tU(), {word, cu(k)}) : word;
@@ -2176,21 +2274,200 @@ void Tr::h_membar() {
 // (a = 0xf0, b = 0xcc, c = 0xaa). Fields (from the game's code): Pu 81..83, Pv 84..86 (PT in all
 // 1,096 sampled), Pa 87..89 (negate 90), Pb 77..79 (80), Pc 68..70 (71), table bits 64..66 then
 // 72..76 (decodes to the "clear" table 0x08 with PT inputs and the "copy" table 0x80, the idioms
-// expected); bits 16..23 and 67 are taken as Pv's table.
-void Tr::h_plop3() {
+// expected); bits 16..23 are taken as Pv's table. Bit 67 (1,644 in the game): Pc is a uniform
+// predicate: `PLOP3 Pk = PT & PT & UPn` copies UPn, set by ULOP3 / UISETP just before, into a
+// predicate the following branches and selects use (in 0cdf57e6ba3927fd no regular Pn is ever
+// written before such copies are read; over the game the last writer of predicate number n is a
+// uniform op ~600 times and a regular compare ~45 times).
+// UPLOP3 (op 0x09c, 105 in the game): the same on uniform predicates (UPu = lut(UPa, UPb, UPc)),
+// no bit 91; the game sets UP0 from UP3/UP5/UP6 that ULOP3s computed from a constant's bits.
+void Tr::h_plop3(bool uni) {
     if (in->form() != 4) { unsup("PLOP3 form"); return; }
-    guess("PLOP3 fields");
+    guess(uni ? "UPLOP3 (op 0x09c)" : "PLOP3 fields");
     unsigned pu = unsigned(F(81, 3)), pv = unsigned(F(84, 3));
-    uint32_t a = P(unsigned(F(87, 3)), Bt(90));
-    uint32_t bb = P(unsigned(F(77, 3)), Bt(80));
-    uint32_t c = P(unsigned(F(68, 3)), Bt(71));
+    uint32_t a = P(unsigned(F(87, 3)), Bt(90), uni);
+    uint32_t bb = P(unsigned(F(77, 3)), Bt(80), uni);
+    bool cuni = uni || Bt(67);
+    if (!uni && cuni) guess("PLOP3 bit 67: Pc a uniform predicate");
+    uint32_t c = P(unsigned(F(68, 3)), Bt(71), cuni);
     unsigned lut = unsigned(F(64, 3)) | unsigned(F(72, 5)) << 3;
     F(16, 8);
-    F(67, 1);
     if (pv != PT) { unsup("PLOP3 second destination"); return; }
     uint32_t idx = op(spv::OpIAdd, tU(), {op(spv::OpIAdd, tU(), {sel(tU(), a, cu(4), cu(0)), sel(tU(), bb, cu(2), cu(0))}), sel(tU(), c, cu(1), cu(0))});
     uint32_t bit = op(spv::OpBitwiseAnd, tU(), {op(spv::OpShiftRightLogical, tU(), {cu(lut), idx}), cu(1)});
-    setP(pu, op(spv::OpINotEqual, tB(), {bit, cu(0)}));
+    setP(pu, op(spv::OpINotEqual, tB(), {bit, cu(0)}), uni);
+}
+
+// Constant registers: a forward dataflow over the blocks (like scan_ssbo_bases) giving, per general
+// register at each instruction, its value when it is a known constant (MOV Rd, imm; IMAD.MOV Rd,
+// RZ, RZ, imm; IADD3 of constants; moves). Any other write makes it unknown. Used for texture
+// offsets, which SPIR-V sampling takes only as constants.
+void Tr::rconst_step(const Insn &x, int64_t *st) const {
+    unsigned o = x.op();
+    if (x.pred() == PT && x.pred_neg()) return;  // never executes
+    switch (o) {  // no general-register result
+    case 0x00b: case 0x00c: case 0x01c: case 0x004: case 0x186: case 0x188: case 0x19b: case 0x18e: case 0x122:
+    case 0x118: case 0x11d: case 0x192: case 0x11a: case 0x1ab: case 0x15b: case 0x14d: case 0x147: case 0x149:
+    case 0x144: case 0x150: case 0x145: case 0x141: case 0x1c2: case 0x148: case 0x187: case 0x142:
+        return;
+    }
+    if ((o >= 0x080 && o < 0x0c0) || o == 0x1c3 || o == 0x1c4) return;  // uniform registers only
+    unsigned rd = unsigned(x.bits(16, 8));
+    unsigned form = x.form();
+    auto creg = [&](unsigned r) -> int64_t { return r == RZ ? 0 : st[r] >= 0 ? st[r] : -1; };
+    int64_t v = -1;
+    bool single = true;  // writes only Rd
+    switch (o) {
+    case 0x002:  // MOV
+        if (form == 1) v = creg(unsigned(x.bits(32, 8)));
+        else if (form == 2 || form == 4) v = int64_t(x.bits(32, 32));
+        break;
+    case 0x010: {  // IADD3 (not .X, no negation) of constants
+        if (x.bit(74) || x.bit(72) || x.bit(75) || (form == 1 && x.bit(63))) break;
+        int64_t t[3] = {creg(unsigned(x.bits(24, 8))), form == 1 ? creg(unsigned(x.bits(32, 8))) : form == 2 || form == 4 ? int64_t(x.bits(32, 32)) : -1,
+                        creg(unsigned(x.bits(64, 8)))};
+        if (t[0] >= 0 && t[1] >= 0 && t[2] >= 0) v = (t[0] + t[1] + t[2]) & 0xffffffff;
+        break;
+    }
+    case 0x024: {  // IMAD.MOV Rd, RZ, RZ, imm / Rc
+        if (x.bit(74) || x.bit(75)) break;
+        bool c32 = form == 2 || form == 3 || form == 7;
+        bool zero = x.bits(24, 8) == RZ || (c32 ? x.bits(64, 8) == RZ : form == 1 && x.bits(32, 8) == RZ);
+        if (zero) v = c32 ? (form == 2 ? int64_t(x.bits(32, 32)) : -1) : creg(unsigned(x.bits(64, 8)));
+        break;
+    }
+    case 0x007: case 0x008: case 0x009: case 0x00a: case 0x012: case 0x016: case 0x019: case 0x01a: case 0x013:
+    case 0x017: case 0x011: case 0x020: case 0x021: case 0x023: case 0x045: case 0x105: case 0x106: case 0x107:
+    case 0x108: case 0x109: case 0x100: case 0x119: case 0x126: case 0x003: case 0x03e: case 0x030: case 0x027:
+        break;  // single-register results, not tracked
+    default:
+        single = false;  // loads, textures, wide results...: possibly several registers
+        break;
+    }
+    bool guarded = x.pred() != PT;
+    auto put = [&](unsigned r, int64_t val) {
+        if (r >= RZ) return;
+        if (guarded && st[r] != -2 && st[r] != val) val = -1;
+        st[r] = val;
+    };
+    if (single) { put(rd, v); return; }
+    if (o == 0x160 || o == 0x163 || o == 0x166 || o == 0x169 || o == 0x16f) {
+        // Texture family: the enabled components (mask 72..75) go to Rd, Rd+1, Rc (64..71), Rc+1.
+        unsigned rc = unsigned(x.bits(64, 8)), n = unsigned(__builtin_popcount(unsigned(x.bits(72, 4))));
+        unsigned dst[4] = {rd, rd == RZ ? RZ : rd + 1, rc, rc == RZ ? RZ : rc + 1};
+        for (unsigned k = 0; k < n; k++) put(dst[k], -1);
+        return;
+    }
+    unsigned n = 4;
+    if (o == 0x181 || o == 0x182 || o == 0x184 || o == 0x183) {  // LDG, LDC, LDS, LDL: size 73..75
+        unsigned size = unsigned(x.bits(73, 3));
+        n = size <= 4 ? 1 : size == 5 ? 2 : 4;
+    }
+    for (unsigned k = 0; k < n; k++) put(rd + k, -1);
+}
+
+void Tr::scan_reg_consts() {
+    size_t n = prog.code.size(), nb = block_start.size();
+    auto block_index = [&](size_t insn) { return size_t(block_of.empty() ? 0 : block_of[insn]); };
+    rconst_in.assign(nb, std::vector<int64_t>(RZ, -2));
+    if (!nb) return;
+    for (auto &x : rconst_in[0]) x = -1;
+    std::vector<bool> queued(nb, true);
+    std::vector<size_t> work;
+    for (size_t k = nb; k-- > 0;) work.push_back(k);
+    while (!work.empty()) {
+        size_t k = work.back();
+        work.pop_back();
+        queued[k] = false;
+        std::vector<int64_t> st = rconst_in[k];
+        size_t end = k + 1 < nb ? block_start[k + 1] : n;
+        std::vector<size_t> succ;
+        bool falls = true;
+        for (size_t i = block_start[k]; i < end; i++) {
+            const Insn &x = prog.code[i];
+            rconst_step(x, st.data());
+            unsigned o = x.op();
+            bool always = x.pred() == PT && !x.pred_neg();
+            if (o == 0x147 || o == 0x144) {
+                int64_t off = int64_t(x.bits(32, 50) << 14) >> 14;
+                int64_t t = int64_t(i) + 1 + off / 16;
+                if (t >= 0 && t < int64_t(n) && (block_of.empty() || block_of[size_t(t)] >= 0)) succ.push_back(block_index(size_t(t)));
+                if (always && o == 0x147) falls = false;
+            } else if (o == 0x149 || o == 0x150) {
+                for (size_t j = 0; j < nb; j++) succ.push_back(j);
+                if (always) falls = false;
+            } else if ((o == 0x14d || o == 0x15b) && always) {
+                falls = false;
+            }
+        }
+        if (falls && k + 1 < nb) succ.push_back(k + 1);
+        for (size_t j : succ) {
+            bool changed = false;
+            for (unsigned r = 0; r < RZ; r++) {
+                int64_t &d = rconst_in[j][r];
+                int64_t v = st[r];
+                if (v == -2 || d == -1) continue;
+                if (d == -2) { d = v; changed = true; }
+                else if (d != v) { d = -1; changed = true; }
+            }
+            if (changed && !queued[j]) { queued[j] = true; work.push_back(j); }
+        }
+    }
+}
+
+// The constant in register r at the current instruction, or -1.
+int64_t Tr::reg_const(unsigned r) {
+    if (r >= RZ || rconst_in.empty()) return -1;
+    size_t at = size_t(in - prog.code.data());
+    size_t k = size_t(std::upper_bound(block_start.begin(), block_start.end(), at) - block_start.begin()) - 1;
+    std::vector<int64_t> st = rconst_in[k];
+    for (size_t i = block_start[k]; i < at; i++) rconst_step(prog.code[i], st.data());
+    return st[r] >= 0 ? st[r] : -1;
+}
+
+// Local memory: LDL Rd, [Ra + imm] (op 0x183, form 4; 43 in the game) and STL [Ra + imm], Rb
+// (op 0x187, form 1; 537), as LDS/STS: Rd 16..23, Ra 24..31 (RZ = none), STL data Rb 32..39,
+// signed byte offset 40..63, size 73..75 (4 32, 5 64, 6 128 bits), bit 84 set, 85 a hint. The game
+// fills small arrays with constant offsets and reads them back with a register index. The size is
+// header word 1 (bytes 4..7, low 24 bits): over the 22 programs it is the extent of the constant-
+// offset accesses rounded up to 16 bytes (0x10, 0x30, 0x100, 0x200) or more (0x130 with 8 used).
+// One Function array of uints; indices are clamped to it (the hardware's out-of-range behaviour is
+// not modelled).
+void Tr::h_ldl_stl(bool load) {
+    if (in->form() != (load ? 4u : 1u)) { unsup(load ? "LDL form" : "STL form"); return; }
+    guess(load ? "LDL (op 0x183) as a function-local array" : "STL (op 0x187) as a function-local array");
+    if (stage == Stage::Compute) { unsup("local memory in compute shaders (size not in a header)"); return; }
+    unsigned bytes = prog.sph.word(1) & 0xffffff;
+    if (!bytes || bytes > 0x10000) { unsup("local memory size " + std::to_string(bytes)); return; }
+    unsigned ra = unsigned(F(24, 8)), size = unsigned(F(73, 3));
+    int32_t imm = int32_t(uint32_t(F(40, 24)) << 8) >> 8;
+    require(84, 1, 1, "local memory bit 84");
+    F(85, 1);
+    if (size < 4 || size > 6) { unsup("local memory access size " + std::to_string(size)); return; }
+    if (!local_mem) {
+        local_words = (bytes + 3) / 4;
+        uint32_t arr = b.id(), ptr = b.id();
+        Builder::emit(b.types, spv::OpTypeArray, {arr, tU(), cu(local_words)});
+        Builder::emit(b.types, spv::OpTypePointer, {ptr, spv::Function, arr});
+        local_mem = b.id();
+        Builder::emit(locals, spv::OpVariable, {ptr, local_mem, spv::Function});
+        if (opt.debug_names) b.name(local_mem, "local");
+    }
+    uint32_t byte = cu(uint32_t(imm));
+    if (ra != RZ) byte = op(spv::OpIAdd, tU(), {R(ra), byte});
+    uint32_t word = op(spv::OpShiftRightLogical, tU(), {byte, cu(2)});
+    unsigned n = size == 4 ? 1 : size == 5 ? 2 : 4;
+    unsigned rd = load ? unsigned(F(16, 8)) : RZ, rb = load ? RZ : unsigned(F(32, 8));
+    std::vector<uint32_t> vals;
+    for (unsigned k = 0; k < n; k++) {
+        uint32_t w = k ? op(spv::OpIAdd, tU(), {word, cu(k)}) : word;
+        w = ext(tU(), spv::UMin, {w, cu(local_words - 1)});
+        uint32_t p = op(spv::OpAccessChain, b.t_ptr(spv::Function, tU()), {local_mem, w});
+        if (load) vals.push_back(op(spv::OpLoad, tU(), {p}));
+        else b.op_void(spv::OpStore, {p, rb == RZ ? cu(0) : R(rb + k)});
+    }
+    for (unsigned k = 0; k < vals.size(); k++)
+        if (rd != RZ) setR(rd + k, vals[k]);
 }
 
 // ATOMG Rd, [address], Rb (op 0x1a8, returns the old value) / RED [address], Rb (op 0x18e, no
@@ -2545,7 +2822,8 @@ void Tr::handle() {
     case 0x169: h_tex(3); break;
     case 0x16f: h_txq(); break;
     case 0x119: h_s2r(); break;
-    case 0x01c: h_plop3(); break;
+    case 0x01c: h_plop3(false); break;
+    case 0x09c: h_plop3(true); break;
     case 0x184: h_lds_sts(true); break;
     case 0x188: h_lds_sts(false); break;
     case 0x186: h_stg(); break;
@@ -2555,6 +2833,13 @@ void Tr::handle() {
     case 0x192: h_membar(); break;
     case 0x18e: h_atom_global(false); break;
     case 0x1a8: h_atom_global(true); break;
+    case 0x183: h_ldl_stl(true); break;
+    case 0x187: h_ldl_stl(false); break;
+    case 0x142:  // BREAK Bn (16..17): leaves a convergence barrier (BSSY/BSYNC); no-op like them
+        guess("BREAK as a no-op");
+        if (in->form() != 4) { unsup("BREAK form"); break; }
+        F(16, 2); F(87, 3);
+        break;
     case 0x1a1: h_match(); break;
     case 0x189: h_shfl(); break;
     case 0x006: h_vote(false); break;
@@ -2715,7 +3000,9 @@ void Tr::emit_one(size_t i) {
     }
     uint32_t l_then = 0, l_after = 0;
     if (guarded) {
-        uint32_t c = P(gp, gn);
+        // Uniform-datapath instructions (ops 0x080..0x0bf) are guarded by uniform predicates: in the
+        // game the guard of a ULDC was last written by UISETP 7,012 times, by FSETP 92 times.
+        uint32_t c = P(gp, gn, o >= 0x080 && o < 0x0c0);
         l_then = b.id();
         l_after = b.id();
         b.op_void(spv::OpSelectionMerge, {l_after, 0});
@@ -2864,6 +3151,7 @@ TranslateResult Tr::run() {
     if (stage != Stage::Compute && !declare_interface() && !opt.collect) return res;
     analyse_cfg();
     scan_ssbo_bases();
+    scan_reg_consts();
     emit_code();
     if (global_fail) return res;
     finish_banks();
