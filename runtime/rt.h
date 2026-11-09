@@ -17,7 +17,10 @@ _Noreturn void rt_fatal(const char *fmt, ...) __attribute__((format(printf, 1, 2
 /* ---- host platform (platform/host_posix.c, platform/ps5/...) ---- */
 void host_log(const char *line);
 _Noreturn void host_exit(int code);
-void *host_reserve(size_t size);                 /* address range, no access */
+/* Guest addresses must stay below 2^39: Horizon's 39-bit address space. HIPC buffer descriptors
+ * carry address bits 0..38 only, so the game's IPC code silently drops bit 39 and above (D-048). */
+#define GUEST_ADDR_LIMIT (1ull << 39)
+void *host_reserve(size_t size);                 /* address range below GUEST_ADDR_LIMIT, no access */
 int host_commit(void *addr, size_t size);        /* make [addr, addr+size) readable and writable */
 uint64_t host_ticks_ns(void);                    /* monotonic nanoseconds */
 void *host_read_file(const char *path, size_t *size);

@@ -15,18 +15,39 @@
 void host_log(const char *line) { fprintf(stderr, "[mkw] %s\n", line); }
 _Noreturn void host_exit(int code) { fflush(stderr); exit(code); }
 
-/* Reserved at a fixed hint when the host allows it (not MAP_FIXED: never replaces a mapping), so
- * guest addresses repeat from run to run, which makes logs and watchpoints comparable. */
+/* The guest range must end at or below GUEST_ADDR_LIMIT (2^39, D-048). On the Mac (arm64) the
+ * only room for it there is 0x7000000000..0x8000000000: the kernel keeps 0x1000000000..0x7000000000
+ * permanently reserved and ignores lower hints. mmap with the hint 0x7000000000 (not MAP_FIXED:
+ * never replaces a mapping) returns the lowest free range at or above it, usually the hint itself,
+ * so guest addresses mostly repeat from run to run. libmalloc reserves ~24 GiB at a random place in
+ * the same window and scatters 4 MiB regions in it; in about 1 process in 20 no 16 GiB gap is left
+ * below 2^39 (measured, 15 of 300). The process then starts itself again, which draws a new
+ * placement (at most 8 times). */
+#if defined(__APPLE__)
+#include <crt_externs.h>
+#include <mach-o/dyld.h>
+#endif
 void *host_reserve(size_t size) {
-    static const uint64_t hints[] = {0x7000000000ull, 0x6000000000ull, 0x5000000000ull, 0x4000000000ull};
-    for (size_t i = 0; i < sizeof hints / sizeof hints[0]; i++) {
-        void *hint = (void *)(uintptr_t)hints[i];
-        void *p = mmap(hint, size, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        if (p == hint) return p;
-        if (p != MAP_FAILED) munmap(p, size);
+    void *p = mmap((void *)(uintptr_t)0x7000000000ull, size, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (p != MAP_FAILED && (uint64_t)(uintptr_t)p + size <= GUEST_ADDR_LIMIT) return p;
+    if (p != MAP_FAILED) munmap(p, size);
+#if defined(__APPLE__)
+    const char *e = getenv("MKW_RESERVE_RESTARTS");
+    int n = e ? atoi(e) : 0;
+    char path[4096];
+    uint32_t len = sizeof path;
+    if (n < 8 && _NSGetExecutablePath(path, &len) == 0) {
+        char v[16];
+        snprintf(v, sizeof v, "%d", n + 1);
+        setenv("MKW_RESERVE_RESTARTS", v, 1);
+        fprintf(stderr, "[mkw] host: no free %zu MiB below 2^39 (first fit at %p); restarting the process (%d)\n",
+                size >> 20, p, n + 1);
+        fflush(stdout);
+        fflush(stderr);
+        execv(path, *_NSGetArgv());
     }
-    void *p = mmap(NULL, size, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    return p == MAP_FAILED ? NULL : p;
+#endif
+    return NULL;
 }
 /* Guest pages are 4 KiB; host pages may be larger (16 KiB on Apple silicon): widen to whole host
  * pages. Neighbouring guest pages becoming accessible to the host is harmless: guest permissions

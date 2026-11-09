@@ -162,3 +162,9 @@ What this title was then measured to do (ours, from the native call counts of a 
 title screen): 78,545 `DrawMeshTasks`, 9,526 `SetRenderEnableConditional`, 9,524
 `SetRenderEnable`, 33,200 `SetStencilRef`, 331,037 `SetBlendColor`, 942 `PushGraphicsConstants`,
 no deferred binds, no `Downsample`/`Resolve`, no `CopyTextureToBuffer`.
+
+- **NX2navi** (a static recompilation of another Switch 2 NVN2 title; additions "all rights
+  reserved", read for facts only, nothing copied; pointed out by the user 2026-11-09): its runtime
+  also limits the guest address space to 2^39 and places its GPU address window at 2^39 and
+  above. Consistent with D-048, which was established independently from our own runs and the
+  HIPC descriptor layout; UNVERIFIED for the console.
