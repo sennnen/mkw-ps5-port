@@ -1,6 +1,6 @@
 # State
 
-Last updated: 2026-11-08, evening (three parallel sessions merged; draw path v1). Read this and DECISIONS.md first.
+Last updated: 2026-11-09 (translator: atomics, subgroup operations, D-041). Read this and DECISIONS.md first.
 
 ## Phase 0: exit criteria met (2026-11-07)
 
@@ -347,13 +347,34 @@ main (the worktree branches are merged and can be deleted).
 - Diagnostics: `MKW_COMPUTE_LOG=n`, `MKW_COMPUTE_PROBE=n` (+ `MKW_COMPUTE_PROBE_DIR`),
   `MKW_NOSHADER_LOG=n`. `run-title.py --tag` must be `mkw` (the log prefix).
 
+### Translator: atomics, subgroup operations, register-pair addresses (2026-11-09, D-041)
+
+- ATOMG / RED (ADD, MIN, MAX on storage buffers), SHFL (IDX / UP / BFLY), VOTE / VOTEU ballots,
+  MATCH.ALL, REDUX, UBREV / UFLO, and 64-bit register-pair addresses traced to the bank-0 buffer
+  table (LDG / STG form 1, IMAD.X, LEA carry-out), plus LEA.HI.SX32, IMAD.HI, UIMAD.WIDE, ULEA,
+  S2UR, indexed ULDC, HADD2.F32 and F2FP half conversions. All encodings UNVERIFIED readings of
+  the game's code (SHADER_ISA.md).
+- Coverage (lax, all spirv-val valid), on a frozen snapshot of the corpus (10,765 programs; the
+  corpus grew by 31 compute programs during the session): 9,738 -> 10,238 programs (90.5% ->
+  95.1%), no program lost. Compute, the 195 programs of the start of the session: 123 -> 184; all
+  226 now: 124 -> 185 (the 31 new ones need half-precision ops 0x234 HSETP2? / 0x83b).
+- **Runtime work needed** (not done here; runtime/ untouched): programs with `NVSH_NOTE_SUBGROUP`
+  (1 << 6, stored in the cache reflection) must run with subgroup size 32
+  (VK_EXT_subgroup_size_control `requiredSubgroupSize`, full subgroups for compute; UNVERIFIED that
+  the PS5's RADV offers 32 for every stage); fragment shaders with atomics need
+  `fragmentStoresAndAtomics`, fragment shuffles need subgroup operations in the fragment stage.
+  The shader cache must be rebuilt (`nvsh cache`) to pick these up.
+- Still refused: path-dependent buffer bases (7 compute programs), 16-bit stores, a VOTE predicate
+  result, SHFL mode 2. Subgroup operations in programs with branches run inside the dispatcher
+  loop and are only right where lanes stay converged.
+
 ## Next three steps
 
 1. Composite the world into the title screen: find why the 3D buffers do not reach the presented
    image (rank the passes between the world buffers and the final 2048x1152 target with
-   `MKW_FRAME_DUMP_TARGETS`; remaining untranslated compute programs: ATOMG/RED, SHFL/VOTE with a
-   required subgroup size of 32); PS5 GPU memory budget for render targets (free or alias, report
-   the total).
+   `MKW_FRAME_DUMP_TARGETS`); runtime: subgroup size 32 for `NVSH_NOTE_SUBGROUP` programs and
+   `fragmentStoresAndAtomics`, then rebuild the shader cache (D-041); PS5 GPU memory budget for
+   render targets (free or alias, report the total).
 2. Input: DualSense as Pro Controller(s) through hid (PS5_NATIVE.md step 2), so the title screen
    can be passed; system language and the PS5 user name at the same time.
 3. Speed with draws on: pipeline cache on disk (compile stalls), per-draw descriptor and staging

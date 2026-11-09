@@ -99,6 +99,15 @@ against the binary or hardware.
   for the Switch 2 from the barrier pairing in the reference pair.
 - **Volta-family opcode numbering** (prior knowledge from public reverse-engineering write-ups;
   no code read): only working labels for the survey, marked unverified.
+- **NVIDIA PTX ISA manual** (prior knowledge, not re-fetched): the semantics of `shfl.sync`
+  (clamp / segment mask packing of c, minLane / maxLane, the out-of-range predicate and own-lane
+  fallback), `bfind.shiftamt`, `vote.sync` ballot and `match.all.sync`. Used to give SHFL,
+  UFLO.SH, VOTE and MATCH their meaning once the game's code had shown which fields are which
+  (D-041); the SASS field positions themselves come only from the game's binaries.
+- **Common NVIDIA SASS idioms** (prior knowledge from reading disassembly in general):
+  `HADD2.F32 Rd, -RZ, Rb.H0_H0` as a half-to-float conversion, `IMAD.HI.U32` with 0xaaaaaaab
+  for division by 3, warp-aggregated atomics (ballot, leader, popc, shuffle of the result). Each
+  was checked against the surrounding code in the game before being used (D-041).
 - **Switch Toolbox** (KillzXGaming, GPL-3.0; suggested by the user 2026-11-08): reads Switch 1
   BFSHA/BNSH, BFRES, BNTX, and most of the game's other formats per the user's dataminer notes.
   Not consulted yet; the planned reference for the BNSH container (reflection, variations), and
