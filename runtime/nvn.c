@@ -819,11 +819,12 @@ static int in_pool(uint64_t gpu, uint64_t size) {
 /* Diagnostics: which pool a GPU address is in, and whether its virtual page is mapped. */
 void nvn_gpu_describe(uint64_t gpu, char *out, size_t n) {
     snprintf(out, n, "in no pool");
+    int mapped = nvn_gpu_resolve(gpu, 1) != 0;  /* takes the locks itself: not under host_sync_lock */
     host_sync_lock();
     for (int i = 0; i < npools; i++)
         if (gpu >= pools[i].gpu && gpu < pools[i].gpu + pools[i].size)
             snprintf(out, n, "pool %d gpu 0x%llx size 0x%llx storage 0x%llx, page %s", i, (unsigned long long)pools[i].gpu,
-                     (unsigned long long)pools[i].size, (unsigned long long)pools[i].storage, nvn_gpu_resolve(gpu, 1) ? "mapped" : "not mapped");
+                     (unsigned long long)pools[i].size, (unsigned long long)pools[i].storage, mapped ? "mapped" : "not mapped");
     host_sync_unlock();
 }
 static void *gpu_cpu_or_die(CpuState *c, uint64_t gpu, uint64_t size) {

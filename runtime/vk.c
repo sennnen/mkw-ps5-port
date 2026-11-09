@@ -150,6 +150,16 @@ int vk_init(void) {
         rt_log("vk: host memory import, alignment %llu", (unsigned long long)vk.host_align);
     }
     free(de);
+    {   /* Subgroups: the game's cross-lane code assumes NVIDIA's 32-lane warps (D-041). */
+        VkPhysicalDeviceVulkan13Properties p13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
+        VkPhysicalDeviceSubgroupProperties sp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES, .pNext = &p13};
+        VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &sp};
+        vkGetPhysicalDeviceProperties2(vk.phys, &p2);
+        vk.subgroup_size = sp.subgroupSize;
+        if (p13.minSubgroupSize <= 32 && p13.maxSubgroupSize >= 32) vk.subgroup32 = (int)p13.requiredSubgroupSizeStages;
+        rt_log("vk: subgroup size %u (range %u..%u, required-size stages 0x%x, operations 0x%x in stages 0x%x)", sp.subgroupSize,
+               p13.minSubgroupSize, p13.maxSubgroupSize, p13.requiredSubgroupSizeStages, sp.supportedOperations, sp.supportedStages);
+    }
     /* Features the NVN replay uses (nvn_vk.c), each where the device has it; dynamic rendering is
      * required (Vulkan 1.3). */
     /* VK_KHR_portability_subset (MoltenVK) features, declared here to avoid the beta headers: what
@@ -191,7 +201,10 @@ int vk_init(void) {
     if (!dcc.depthClipControl) vk.depth_clip_control = 0;
     VkPhysicalDeviceVulkan13Features f13_on = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
                                                .pNext = vk.depth_clip_control ? (void *)&dcc_on : vk.portability ? (void *)&port : NULL,
-                                               .dynamicRendering = f13.dynamicRendering};
+                                               .dynamicRendering = f13.dynamicRendering,
+                                               .subgroupSizeControl = f13.subgroupSizeControl,
+                                               .computeFullSubgroups = f13.computeFullSubgroups};
+    if (!f13.subgroupSizeControl) vk.subgroup32 = 0;
     if (!f13.dynamicRendering) rt_log("vk: no dynamic rendering: draws will not execute");
     VkPhysicalDeviceVulkan12Features f12_on = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &f13_on,
                                                .drawIndirectCount = f12.drawIndirectCount};
@@ -257,9 +270,13 @@ void vk_submit_wait(VkCommandBuffer cb, VkSemaphore wait, VkSemaphore signal) {
     VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = wait ? 1 : 0, .pWaitSemaphores = &wait,
                        .pWaitDstStageMask = &stage, .commandBufferCount = 1, .pCommandBuffers = &cb,
                        .signalSemaphoreCount = signal ? 1 : 0, .pSignalSemaphores = &signal};
-    vkQueueSubmit(vk.queue, 1, &si, vk.fence);
-    vkWaitForFences(vk.dev, 1, &vk.fence, VK_TRUE, UINT64_MAX);
+    VkResult r = vkQueueSubmit(vk.queue, 1, &si, vk.fence);
+    VkResult w = r ? r : vkWaitForFences(vk.dev, 1, &vk.fence, VK_TRUE, UINT64_MAX);
     vkResetFences(vk.dev, 1, &vk.fence);
+    if ((r || w) && !vk.lost) {
+        vk.lost = r ? r : w;
+        rt_log("vk: submit failed: vkQueueSubmit %d, vkWaitForFences %d (device lost = -4)", (int)r, (int)w);
+    }
 }
 
 /* Show an image (colour, in TRANSFER_SRC_OPTIMAL layout or `layout`) on the display, scaled to

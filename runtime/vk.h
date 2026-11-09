@@ -58,6 +58,9 @@ typedef struct {
     int portability;                    /* VK_KHR_portability_subset (MoltenVK) */
     int host_import;                    /* VK_EXT_external_memory_host enabled */
     int draw_indirect_count;            /* Vulkan 1.2 drawIndirectCount enabled */
+    int subgroup32;                     /* stages (VkShaderStageFlags) that can require 32-lane subgroups (D-041), 0 none */
+    uint32_t subgroup_size;             /* the default subgroup size */
+    int lost;                           /* first submit error (VkResult), 0 none */
     uint64_t host_align;                /* its minImportedHostPointerAlignment */
 } Vk;
 extern Vk vk;

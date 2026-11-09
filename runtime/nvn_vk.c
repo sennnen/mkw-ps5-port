@@ -335,10 +335,11 @@ static TexImage *tex_image(CpuState *c, uint64_t tex, int source) {
     }
     VkMemoryRequirements mr;
     vkGetImageMemoryRequirements(vk.dev, t.img, &mr);
-    /* Sparse textures (flag 0x20: only partly resident on the console) and single images over 256 MB
-     * are not made: the stand-in is sampled instead. Allocating them whole exhausted the PS5's
-     * memory (a 6 GB sparse array). */
-    if ((ti.flags & 0x20) || mr.size > (256ull << 20)) {
+    /* Single images over 256 MB, and sparse textures (flag 0x20: only partly resident on the
+     * console) over 128 MB, are not made: the stand-in is sampled instead. Allocating them whole
+     * exhausted the PS5's memory (a 6 GB sparse array). Smaller sparse textures are made whole:
+     * among them the title scene's 512x512x101 depth array and 512x512 terrain textures. */
+    if (((ti.flags & 0x20) && mr.size > (128ull << 20)) || mr.size > (256ull << 20)) {
         static int logged;
         if (logged++ < 12) rt_log("nvn-vk: texture 0x%llx not made (%s, %llu MB: %s %ux%u, %u layers)", (unsigned long long)tex,
                                   (ti.flags & 0x20) ? "sparse" : "too large", (unsigned long long)(mr.size >> 20), fi ? fi->name : "?", t.w, t.h, t.layers);
@@ -1242,6 +1243,13 @@ static VkPipeline pipeline_for(const PKey *k, DLayout *L) {
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = shader_module(k->vs, 0), .pName = "main"},
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = shader_module(k->fs, 1), .pName = "main"}};
     if (!stages[0].module || !stages[1].module) return VK_NULL_HANDLE;
+    /* 32-lane subgroups for stages whose code uses cross-lane operations (D-041), where allowed. */
+    static const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rs32 = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, .requiredSubgroupSize = 32};
+    for (int k2 = 0; k2 < 2; k2++) {
+        const NvshCacheReflect *rr = shader_get(k2 ? k->fs : k->vs, 0, 0);
+        if (rr && (rr->notes & NVSH_NOTE_SUBGROUP) && vk.subgroup_size != 32 && (vk.subgroup32 & stages[k2].stage)) stages[k2].pNext = &rs32;
+    }
     VkVertexInputAttributeDescription va[16];
     VkVertexInputBindingDescription vb[16];
     uint32_t na = 0, nb = 0, used = 0;
@@ -1553,6 +1561,9 @@ static TexImage *handle_texture(CpuState *c, const State *st, uint64_t handle, i
 static uint32_t align_ubo(void) { uint32_t a = (uint32_t)vk.props.limits.minUniformBufferOffsetAlignment; return a < 16 ? 16 : a; }
 
 enum { SK_NO_SHADER, SK_UNTRANSLATED, SK_MODE, SK_TARGET, SK_DATA, SK_PIPELINE };
+static int32_t recent_cs[1024];  /* compute entries dispatched in the current submit, + 1 (diagnostics) */
+static uint32_t recent_n;
+static int last_draw_vs = -1, last_draw_fs = -1;
 /* Diagnostics: draws skipped per untranslated shader (cache entry), reported with the reason. */
 static uint64_t *blocked;
 static uint32_t nblocked;
@@ -1726,7 +1737,22 @@ static void do_draw(CpuState *c, VkCommandBuffer cb, State *st, const NvnvkDraw 
             if (!v) {
                 standins++;
                 if (!handle) si_nohandle++;
-                else if (!t) { PoolEnt pe2; if (pool_get(0, st->texpool, (uint32_t)(handle & 0xfffff), &pe2) && pe2.obj) si_noimage++; else si_nopool++; }
+                else if (!t) {
+                    PoolEnt pe2;
+                    if (pool_get(0, st->texpool, (uint32_t)(handle & 0xfffff), &pe2) && pe2.obj) {
+                        si_noimage++;
+                        static int nlog;
+                        if (nlog++ < 12) {
+                            TexInfo ti2 = tex_info(c, pe2.obj);
+                            int fl = 0;
+                            for (unsigned q = 0; q < nfailed && q < 256; q++) if (failed[q] == pe2.obj) fl = 1;
+                            rt_log("nvn-vk: no image for texture 0x%llx: %s %ux%ux%u target %u levels %u flags 0x%x storage 0x%llx%s (fs %d slot of handle 0x%llx)",
+                                   (unsigned long long)pe2.obj, nvtex_info(ti2.format) ? nvtex_info(ti2.format)->name : "?", ti2.w, ti2.h, ti2.depth,
+                                   ti2.target, ti2.levels, ti2.flags, (unsigned long long)ti2.storage, fl ? ", creation failed earlier" : "", fs,
+                                   (unsigned long long)handle);
+                        }
+                    } else si_nopool++;
+                }
                 else si_noview++;
                 if (t && standin_log++ < 6) rt_log("nvn-vk: stand-in for %s %ux%u target %u layers %u, view type %d", nvtex_info(t->format) ? nvtex_info(t->format)->name : "?",
                                                    t->w, t->h, t->info.target, t->layers, (int)vt);
@@ -1894,6 +1920,7 @@ static void do_draw(CpuState *c, VkCommandBuffer cb, State *st, const NvnvkDraw 
         rt_log("  viewport %g %g %g %g (have %d) scissor %d %d %d %d (have %d) depth %g..%g poly 0x%x depth0 0x%x", st->vp[0], st->vp[1],
                st->vp[2], st->vp[3], st->have_vp, st->sc[0], st->sc[1], st->sc[2], st->sc[3], st->have_sc, st->dn, st->df, st->poly, st->depth0);
     }
+    last_draw_vs = vs; last_draw_fs = fs;
     vkUpdateDescriptorSets(vk.dev, nwr, wr, 0, NULL);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, L->pl, 0, 1, &set, 0, NULL);
@@ -2024,9 +2051,19 @@ static VkPipeline compute_pipeline(int cs, const State *st, DLayout *L) {
     VkSpecializationMapEntry me[4];
     for (uint32_t i = 0; i < 4; i++) me[i] = (VkSpecializationMapEntry){i, 4 * i, 4};
     VkSpecializationInfo si = {4, me, sizeof spec, spec};
+    const NvshCacheReflect *rr = shader_get(cs, 0, 0);
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+                                                              .requiredSubgroupSize = 32};
+    int need32 = rr && (rr->notes & NVSH_NOTE_SUBGROUP) && vk.subgroup_size != 32;
+    if (need32 && !(vk.subgroup32 & VK_SHADER_STAGE_COMPUTE_BIT)) {
+        static int logged;
+        if (logged++ < 4) rt_log("nvn-vk: compute entry %d uses 32-lane subgroup operations; this device cannot require 32 lanes", cs);
+    }
+    if (need32 && (key[1] * key[2] * key[3]) % 32) need32 = 0;  /* full subgroups need a multiple of 32 invocations */
     VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-                                      .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT,
-                                                .module = m, .pName = "main", .pSpecializationInfo = &si},
+                                      .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                                                .pNext = need32 && (vk.subgroup32 & VK_SHADER_STAGE_COMPUTE_BIT) ? &rs : NULL,
+                                                .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main", .pSpecializationInfo = &si},
                                       .layout = L->pl};
     VkResult r = vkCreateComputePipelines(vk.dev, VK_NULL_HANDLE, 1, &ci, NULL, &e->p);
     if (r) {
@@ -2054,6 +2091,17 @@ static VkImageView storage_view(TexImage *t, VkImageViewType type) {
 static void do_dispatch(CpuState *c, VkCommandBuffer cb, State *st, const Op *op) {
     int cs = st->entry[NVSH_STAGE_COMPUTE];
     if (cs < 0) { cs_no_shader++; return; }
+    /* MKW_SKIP_CS=<entry>,<entry>,... (diagnostics): do not run these compute entries. */
+    static int skip_list[64], nskip = -1;
+    if (nskip < 0) {
+        nskip = 0;
+        for (const char *e = getenv("MKW_SKIP_CS"); e && *e && nskip < 64;) {
+            skip_list[nskip++] = atoi(e);
+            e = strchr(e, ',');
+            if (e) e++;
+        }
+    }
+    for (int k = 0; k < nskip; k++) if (skip_list[k] == cs || skip_list[k] == -1) { cs_untranslated++; return; }  /* -1: all */
     const uint32_t *w;
     uint32_t nw;
     const NvshCacheReflect *r = shader_get(cs, &w, &nw);
@@ -2223,6 +2271,7 @@ static void do_dispatch(CpuState *c, VkCommandBuffer cb, State *st, const Op *op
     memory_barrier(cb);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, L->pl, 0, 1, &set, 0, NULL);
+    if (recent_n < 1024) recent_cs[recent_n++] = cs + 1;
     if (ib) vkCmdDispatchIndirect(cb, ib, io);
     else if (groups[0] && groups[1] && groups[2]) vkCmdDispatch(cb, groups[0], groups[1], groups[2]);
     memory_barrier(cb);
@@ -2538,6 +2587,8 @@ void nvnvk_submit(CpuState *c, uint32_t n, const uint64_t *handles) {
     stg_clear_tab();
     dpools_reset();
     VkCommandBuffer cb = vk_begin();
+    memset(recent_cs, 0, sizeof recent_cs);
+    recent_n = 0;
     State st;
     state_init(&st);
     st.texpool = last_texpool;
@@ -2549,7 +2600,18 @@ void nvnvk_submit(CpuState *c, uint32_t n, const uint64_t *handles) {
         replay(c, cb, s, &st, 0);
     }
     end_rendering(cb, &st);
+    int lost0 = vk.lost;
     vk_submit_wait(cb, VK_NULL_HANDLE, VK_NULL_HANDLE);
+    if (vk.lost && !lost0) {  /* the first failing submit: what it ran last (diagnostics) */
+        char b[4000] = "";
+        for (uint32_t k = 0, o = 0; k < recent_n && o + 24 < sizeof b; k++) {
+            int dup = 0;
+            for (uint32_t j = 0; j < k; j++) dup |= recent_cs[j] == recent_cs[k];
+            if (!dup) o += (uint32_t)snprintf(b + o, sizeof b - o, " %d", recent_cs[k] - 1);
+        }
+        rt_log("nvn-vk: the GPU failed in submit %llu; its last compute entries:%s; last draws (vs/fs) %d/%d", (unsigned long long)submits, b,
+               last_draw_vs, last_draw_fs);
+    }
     vk_unlock();
 }
 
