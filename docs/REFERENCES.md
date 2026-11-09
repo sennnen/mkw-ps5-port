@@ -116,3 +116,13 @@ against the binary or hardware.
   BFSHA/BNSH, BFRES, BNTX, and most of the game's other formats per the user's dataminer notes.
   Not consulted yet; the planned reference for the BNSH container (reflection, variations), and
   later models and textures. Formats may be learnt from it; code is not copied.
+- **NX2navi** (a static recompilation of another Switch 2 NVN 2 title; its additions are "all rights
+  reserved": read for facts and ideas only, no code or comments copied; suggested by the user
+  2026-11-09). Read for the renderer speed work (D-043), docs/architecture.md only. Learnt, all
+  UNVERIFIED for this game: that title rewrites per-object uniform blocks soon after submitting
+  the frame that reads them, so a replay that lets the GPU run later than the submit must
+  snapshot CPU-written uniform ranges at replay time (D-043 copies uniform buffers unless GPU work
+  still pending writes them); they replay on the submitting thread and hand the `vkCmd*` calls to
+  a recorder thread; pipelines are built ahead or on background threads, and a draw whose
+  pipeline is not ready is skipped when its targets were drawn the frame before (not done here:
+  the Mac's remaining stalls are pipeline compiles, docs/PERF.md).
