@@ -347,6 +347,21 @@ main (the worktree branches are merged and can be deleted).
 - Diagnostics: `MKW_COMPUTE_LOG=n`, `MKW_COMPUTE_PROBE=n` (+ `MKW_COMPUTE_PROBE_DIR`),
   `MKW_NOSHADER_LOG=n`. `run-title.py --tag` must be `mkw` (the log prefix).
 
+### Translator batch for the lighting passes (2026-11-09, later)
+
+- 10,448 of 10,765 corpus programs translate in lax mode (9,738 before), all valid SPIR-V (D-041,
+  SHADER_ISA.md "batch of 2026-11-09"). New: 64-bit register-pair addresses for LDG/STG (dataflow
+  from the bank-0 table), LEA .SX32 and carry-out, IMAD.X, IMAD.HI, ULEA, UIMAD.WIDE, indexed
+  ULDC, UPLOP3, S2UR, F2FP, HADD2.F32, sub-word I2F/LDC/LDS, LDL/STL local memory, TEX texel
+  offsets (constant), STG.U16, WARPSYNC, BREAK, point-sprite header bits.
+- Corrections that change already translated programs: uniform-datapath instructions are guarded
+  by uniform predicates; PLOP3 bit 67 reads a uniform predicate; I2F (0x106) converts a byte or
+  half, not the whole register. **The shader cache must be rebuilt** (`nvsh cache`) for the runtime
+  to see any of this.
+- Still refused: EXIT with a predicate operand (10), IPA indexed by a uniform register (4), TLD4
+  per-texel offsets (3), ISETP.EX (6), op 0x1c4 (warp reduction?), LDSM/HMMA programs, tess and
+  geometry stages; atomics, SHFL and VOTE are a parallel session's work.
+
 ## Next three steps
 
 1. Composite the world into the title screen: find why the 3D buffers do not reach the presented

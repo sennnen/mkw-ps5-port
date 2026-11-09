@@ -71,6 +71,13 @@ private:
     int table_slot(unsigned bank, unsigned off, unsigned size) const;
     int ssbo_slot_of(unsigned ub, int64_t &add);
     uint32_t ssbo_word_ptr(unsigned slot, uint32_t word);
+    // Register facts (rfact_step): per block, general register -> fact; -2 no information, -1 none.
+    enum { RF_BASE, RF_CONST, RF_KINDS };
+    std::vector<std::vector<int64_t>> rfact_in[RF_KINDS];
+    void rfact_step(int kind, const Insn &x, int64_t *st) const;
+    void scan_reg_facts();
+    int64_t reg_fact(int kind, unsigned r);
+    int reg_address(unsigned ra, int32_t imm, uint32_t &byte);
     // Compute (D-040): workgroup size and shared memory size are specialization constants 0..2
     // and 3 (in 32-bit words), set by the runtime from the program's NVN control section.
     uint32_t v_lid = 0, v_wgid = 0, v_lane = 0, v_ltmask = 0;
@@ -352,7 +359,7 @@ private:
     void h_lop3(bool uni);
     void h_iadd3(bool uni);
     void h_imad(bool uni);
-    void h_lea();
+    void h_lea(bool uni);
     void h_shf(bool uni);
     void h_iabs();
     void h_popc();
@@ -374,13 +381,23 @@ private:
     void h_tex(unsigned kind);
     void h_txq();
     void h_s2r();
-    void h_plop3();
+    void h_plop3(bool uni);
     void h_lds_sts(bool load);
     void h_stg();
     void h_suld_sust(bool load);
     void h_bar();
     void h_membar();
     void h_atom_global(bool ret);
+    void h_f2fp();
+    void h_hadd2_f32();
+    void h_imad_hi();
+    void h_uimad_wide();
+    void h_uldc_indexed();
+    void h_s2ur();
+    void h_atom_aggregate_test();
+    void h_ldl_stl(bool load);
+    uint32_t local_mem = 0;
+    unsigned local_words = 0;
     uint32_t texture_var(unsigned bank, unsigned offset, unsigned dim, unsigned flags, uint32_t &si_type);
 };
 
@@ -553,8 +570,11 @@ bool Tr::declare_interface() {
         res.inputs.push_back({g, mask, interp});
     }
     // Colour, fixed-function texture coordinates (bytes 0x38..0x47): not used by the game.
+    // Bytes 0x3a..0x3b: one bit per system value word from 0x2c0 (clip distances, then point sprite
+    // S/T at 0x2e0/0x2e4 = byte 0x3b bits 0..1). The 8 programs that set byte 0x3b (always 0x03)
+    // read a[0x2e0]/a[0x2e4] with IPA, which becomes PointCoord.
     for (unsigned i = 0x38; i < 0x48; i++)
-        if (h.raw[i]) return header_fail("fragment colour / fixed-function texture inputs");
+        if (h.raw[i] & (i == 0x3b ? ~3u : ~0u)) return header_fail("fragment colour / fixed-function texture inputs");
     unsigned slots = 0;
     for (unsigned t = 0; t < 8; t++) {
         unsigned mk = h.ps_target_mask(t);
@@ -609,6 +629,12 @@ void Tr::ret_or_kill(bool kill) {
 void Tr::h_mov(bool uni) {
     unsigned form = in->form();
     if (uni) {
+        if (form == 6) {  // UMOV URd, URb (32..37), bit 91 (87 in the game, mostly URb = URZ)
+            guess("UMOV from a uniform register");
+            require(91, 1, 1, "UMOV without bit 91");
+            setUR(unsigned(F(16, 6)), UR(unsigned(F(32, 6))));
+            return;
+        }
         if (form != 4) { unsup("UMOV form"); return; }
         guess("UMOV");
         setUR(unsigned(F(16, 6)), slot32(true));
@@ -860,42 +886,73 @@ void Tr::h_imad(bool uni) {
     uint32_t r64 = uni ? UR(unsigned(F(64, 6))) : R(unsigned(F(64, 8)));
     uint32_t bb = c_in_slot32() ? r64 : s, c = c_in_slot32() ? s : r64;
     F(73, 1); // signedness: no effect on the low 32 bits
-    if (Bt(74)) { unsup("IMAD.X"); return; }
+    // .X (bit 74): add the carry-in predicate at 87..90. In the game (149, all `IMAD.X Rd, RZ, RZ,
+    // c[0][table + 4], Pn`) it is the high half of a 64-bit address after LEA/IADD3 carry-outs.
+    bool x = Bt(74);
     if (Bt(75)) c = op(spv::OpSNegate, tU(), {c});
     if (form != 2 && form != 4 && Bt(63)) bb = op(spv::OpSNegate, tU(), {bb});
     require(81, 3, 7, "IMAD carry-out");
-    require(87, 4, 0xf, "IMAD carry-in");
+    uint32_t cin = 0;
+    if (x) {
+        guess("IMAD.X carry in");
+        cin = sel(tU(), Pp(uni), cu(1), cu(0));
+    } else {
+        require(87, 4, 0xf, "IMAD carry-in");
+    }
     uint32_t r = op(spv::OpIAdd, tU(), {op(spv::OpIMul, tU(), {a, bb}), c});
+    if (cin) r = op(spv::OpIAdd, tU(), {r, cin});
     if (uni) setUR(rd, r); else setR(rd, r);
 }
 
-void Tr::h_lea() {
+// LEA Rd, Pc, Ra, Rb, Rc, sh: Rd = (Ra << sh) + Rb; .HI (bit 80): Rd = Rb + high word of
+// (Rc:Ra) << sh. Fields: negate Ra 72, .SX32 73 (the high word is Ra's sign instead of Rc: seen
+// only with .HI and Rc = RZ, 222 in the game, e.g. `LEA.HI.SX32 R10, R4, R4, 25` = R4 + (R4 >>s 7)
+// in the alpha-dither code), .X 74 (never set in the game), shift 75..79, carry-out Pc 81..83
+// (157 in the game, all without .HI: the low half of a 64-bit address, table entry + index << sh,
+// whose high half is IADD3.X / IMAD.X of the entry's high word with Pc).
+// ULEA (op 0x091, 37 in the game): the same on uniform registers (URd 16..21, URa 24..29, URb
+// 32..37 or an immediate, URc 64..69), bit 91 set, no carries; e.g. `ULEA UR4, UR4, 0x30, 4` makes
+// the index of a dynamically indexed ULDC.
+void Tr::h_lea(bool uni) {
     unsigned form = in->form();
-    if (form != 1 && form != 4 && form != 5 && form != 6) { unsup("LEA form"); return; }
-    guess("LEA");
-    unsigned rd = unsigned(F(16, 8));
-    uint32_t a = R(unsigned(F(24, 8)));
-    uint32_t bb = slot32();
-    if (form == 1 && Bt(63)) bb = op(spv::OpSNegate, tU(), {bb});
-    if (Bt(72)) a = op(spv::OpSNegate, tU(), {a});
-    if (F(73, 2)) { unsup("LEA bits 73..74 (.X?)"); return; }
+    if (uni ? (form != 1 && form != 4) : (form != 1 && form != 4 && form != 5 && form != 6)) { unsup("LEA form"); return; }
+    guess(uni ? "ULEA (op 0x091)" : "LEA");
+    if (uni) require(91, 1, 1, "ULEA without bit 91");
+    unsigned rd = uni ? unsigned(F(16, 6)) : unsigned(F(16, 8));
+    uint32_t a = uni ? UR(unsigned(F(24, 6))) : R(unsigned(F(24, 8)));
+    uint32_t bb = slot32(uni);
+    const unsigned rz = uni ? URZ : RZ;
+    bool negb = form == 1 && Bt(63), nega = Bt(72);
+    if (negb) bb = op(spv::OpSNegate, tU(), {bb});
+    if (nega) a = op(spv::OpSNegate, tU(), {a});
+    bool sx = Bt(73);
+    if (Bt(74)) { unsup("LEA.X (bit 74)"); return; }
     unsigned sh = unsigned(F(75, 5));
     bool hi = Bt(80);
-    require(81, 3, 7, "LEA carry-out");
+    unsigned co = unsigned(F(81, 3));
     require(87, 4, 0xf, "LEA carry-in");
     uint32_t r;
     if (!hi) {
-        if (F(64, 8) != RZ) { unsup("LEA with a high register but no .HI"); return; }
-        r = op(spv::OpShiftLeftLogical, tU(), {a, cu(sh)});
+        if (F(64, uni ? 6 : 8) != rz) { unsup("LEA with a high register but no .HI"); return; }
+        r = op(spv::OpShiftLeftLogical, tU(), {a, cu(sh)});  // .SX32 changes only the (unused) high half
     } else {
-        uint32_t c = R(unsigned(F(64, 8)));
+        unsigned rc = unsigned(F(64, uni ? 6 : 8));
+        if (sx && rc != rz) { unsup("LEA.HI.SX32 with a high register"); return; }
+        uint32_t c = sx ? op(spv::OpShiftRightArithmetic, tU(), {a, cu(31)}) : uni ? UR(rc) : R(rc);
+        if (sx) guess("LEA.HI.SX32: high word = sign of Ra");
         uint32_t t64 = b.t_uint64();
         uint32_t v = op(spv::OpBitwiseOr, t64, {op(spv::OpShiftLeftLogical, t64, {op(spv::OpUConvert, t64, {c}), b.constant64(32)}),
                                                 op(spv::OpUConvert, t64, {a})});
         v = op(spv::OpShiftRightLogical, t64, {v, b.constant64(32 - sh)});
         r = op(spv::OpUConvert, tU(), {v});
     }
-    setR(rd, op(spv::OpIAdd, tU(), {r, bb}));
+    uint32_t sum = op(spv::OpIAdd, tU(), {r, bb});
+    if (co != PT) {
+        guess("LEA carry-out predicate");
+        if (hi || nega || negb || sx) { unsup("LEA carry-out with .HI, .SX32 or a negated operand"); return; }
+        setP(co, op(spv::OpULessThan, tB(), {sum, r}), uni);
+    }
+    if (uni) setUR(rd, sum); else setR(rd, sum);
 }
 
 void Tr::h_shf(bool uni) {
@@ -931,8 +988,11 @@ void Tr::h_shf(bool uni) {
     if (uni) setUR(rd, r); else setR(rd, r);
 }
 
+// IABS Rd, src: forms 1 (register 32..39), 5 (constant, 51 in the game) and 6 (uniform register,
+// bit 91; 28): the operand slot as for the other ALU ops.
 void Tr::h_iabs() {
-    if (in->form() != 1) { unsup("IABS form"); return; }
+    unsigned form = in->form();
+    if (form != 1 && form != 5 && form != 6) { unsup("IABS form"); return; }
     guess("IABS");
     unsigned rd = unsigned(F(16, 8));
     uint32_t v = slot32();
@@ -1008,15 +1068,25 @@ void Tr::h_i2fp() {
     setRf(rd, sgn ? op(spv::OpConvertSToF, tF(), {asI(v)}) : op(spv::OpConvertUToF, tF(), {v}));
 }
 
+// I2F (op 0x106; 909 in the game) converts an 8- or 16-bit part of the source: 32-bit integers
+// go through I2FP (op 0x045). Integer size at 84..85 (0 8-bit, 1 16-bit; I2FP and F2I always
+// have 2 there, bit 85), part select 60..61 (byte 0..3, or half 0..1), signed 74 (as I2FP; never
+// set). From the game's code: four I2F of one loaded register with selects 0..3, each times 1/255
+// (RGBA8 colours); `I2F Rx, R33.B0` times 0.618034 and (1 - i/128) (a 256-point Fibonacci
+// sphere); size 1 select 1 after `LOP3 R & 0xff0000`. Form 6: a uniform register source.
 void Tr::h_i2f() {
-    if (in->form() != 1) { unsup("I2F form"); return; }
-    guess("I2F");
+    unsigned form = in->form();
+    if (form != 1 && form != 6) { unsup("I2F form"); return; }
+    guess("I2F of an 8/16-bit part (size 84..85, select 60..61)");
     unsigned rd = unsigned(F(16, 8));
     uint32_t v = slot32();
-    if (in->bits(60, 2)) { unsup("I2F byte select"); return; }
+    unsigned sel = unsigned(F(60, 2)), size = unsigned(F(84, 2));
     require(76, 1, 1, "I2F bit 76");
-    bool sgn = Bt(84);
-    setRf(rd, sgn ? op(spv::OpConvertSToF, tF(), {asI(v)}) : op(spv::OpConvertUToF, tF(), {v}));
+    if (Bt(74)) { unsup("signed I2F"); return; }
+    if (size > 1 || (size == 1 && sel > 1)) { unsup("I2F size " + std::to_string(size) + " select " + std::to_string(sel)); return; }
+    unsigned w = size ? 16 : 8;
+    v = op(spv::OpBitFieldUExtract, tU(), {v, cu(sel * w), cu(w)});
+    setRf(rd, op(spv::OpConvertUToF, tF(), {v}));
 }
 
 void Tr::h_f2i() {
@@ -1114,6 +1184,20 @@ void Tr::h_ldc(bool uni) {
     unsigned bk = unsigned(F(54, 5));
     unsigned off = unsigned(F(38, 16));
     unsigned size = unsigned(F(73, 3));
+    if (size <= 3 && !uni) {
+        // Sub-word LDC (48 in the game): size 0 U8, 2 U16 (1 S8, 3 S16 by the LDG numbering, not
+        // seen), at any byte offset: `LDC R15, c[3][R6]` then `LDC.U8 R11, c[3][R6]` reads a
+        // 32-bit value and the byte at the same address.
+        guess("LDC of 8/16 bits");
+        unsigned w = size < 2 ? 8 : 16;
+        if (w == 16 && (off & 1)) { unsup("unaligned 16-bit LDC"); return; }
+        uint32_t byte = ra == RZ ? cu(off) : op(spv::OpIAdd, tU(), {R(ra), cu(off)});
+        uint32_t word = ra == RZ ? cbuf(bk, off & ~3u) : cbuf_dyn(bk, byte);
+        uint32_t sh = op(spv::OpShiftLeftLogical, tU(), {op(spv::OpBitwiseAnd, tU(), {byte, cu(3)}), cu(3)});
+        uint32_t v = op((size & 1) ? spv::OpBitFieldSExtract : spv::OpBitFieldUExtract, tU(), {word, sh, cu(w)});
+        setR(rd, v);
+        return;
+    }
     if (size != 4 && size != 5) { unsup("LDC size other than 32/64 bits"); return; }
     if (off & 3) { unsup("unaligned LDC offset"); return; }
     unsigned n = size == 5 ? 2 : 1;
@@ -1296,8 +1380,15 @@ void Tr::h_tex(unsigned kind) {
     bool arr = Bt(63);
     unsigned rc = unsigned(F(64, 8));
     unsigned mask = unsigned(F(72, 4));
-    if (F(76, 2)) { unsup(std::string(name) + " bits 76..77 (offsets?)"); return; }
+    // Bit 76 (TEX, 703 in the game): a texel offset, one more value in the list after the
+    // coordinates and LOD, packed 4 bits signed per component (x 0..3, y 4..7, z 8..11): the game
+    // loads it with `MOV Rb, 0x1 / 0x10 / 0xf0 / 0xf` before a cross of four samples. Bit 77
+    // (TLD4 only, 6 in the game): four per-texel offsets in a register pair; not translated.
+    bool aoffi = Bt(76);
+    if (Bt(77)) { unsup(std::string(name) + " per-texel offsets (bit 77)"); return; }
+    if (aoffi && kind != 0) { unsup(std::string(name) + " texel offset (bit 76)"); return; }
     bool dc = Bt(78);
+    if (aoffi && dc) { unsup("TEX texel offset with depth compare (value order unknown)"); return; }
     if (Bt(79)) { unsup(std::string(name) + " bit 79"); return; }
     if (kind == 3) require(80, 12, 0, "TMML bits 80..91");
     else {
@@ -1328,7 +1419,8 @@ void Tr::h_tex(unsigned kind) {
     // Ra.. and the extras follow in Rb, Rb+1 (cube-array samples; TMML 2D: x, y in Ra, Ra+1).
     unsigned ncoordregs = (arr ? 1 : 0) + ncoord;
     bool has_lod = (kind == 0 && lod >= 2) || (kind == 2 && lod == 3);
-    unsigned slot = 0, total = ncoordregs + (has_lod ? 1 : 0) + (dc ? 1 : 0);
+    if (aoffi && dim == NVSH_TEX_CUBE) { unsup("TEX texel offset on a cube map"); return; }
+    unsigned slot = 0, total = ncoordregs + (has_lod ? 1 : 0) + (aoffi ? 1 : 0) + (dc ? 1 : 0);
     unsigned regs[6];
     unsigned nregs = 0;
     unsigned nra = std_pack ? (total + 1) / 2 : ncoordregs;
@@ -1363,6 +1455,22 @@ void Tr::h_tex(unsigned kind) {
         for (unsigned k = 0; k < ncoord; k++) cs.push_back(Rf(next()));
         if (arr) cs.push_back(layer);
         uint32_t lodv = has_lod ? Rf(next()) : 0;
+        uint32_t offv = 0;  // ConstOffset: SPIR-V sampling needs the offset as a constant
+        if (aoffi) {
+            guess("TEX texel offset (bit 76)");
+            unsigned ro = next();
+            int64_t packed = ro == RZ ? 0 : reg_fact(RF_CONST, ro);
+            if (packed < 0) { unsup("TEX texel offset not a constant"); return; }
+            std::vector<uint32_t> oc;
+            for (unsigned k = 0; k < ncoord; k++) oc.push_back(b.c_int(int32_t(uint32_t(packed >> (4 * k)) << 28) >> 28));
+            if (ncoord == 1) offv = oc[0];
+            else {
+                offv = b.id();
+                std::vector<uint32_t> args = {b.t_vec(tI(), ncoord), offv};
+                args.insert(args.end(), oc.begin(), oc.end());
+                Builder::emit(b.types, 44, args);  // OpConstantComposite
+            }
+        }
         uint32_t dref = dc ? Rf(next()) : 0;
         uint32_t coord = cs.size() == 1 ? cs[0] : op(spv::OpCompositeConstruct, b.t_vec(tF(), unsigned(cs.size())), cs);
         if (kind == 3) {
@@ -1390,6 +1498,10 @@ void Tr::h_tex(unsigned kind) {
             else if (lod == 2) result = op(spv::OpImageSampleDrefImplicitLod, rtype, {si, coord, dref, 1, lodv});
             else result = op(spv::OpImageSampleDrefExplicitLod, rtype, {si, coord, dref, 2, lod == 1 ? cf(0) : lodv});
             nres = 1;
+        } else if (offv) {
+            if (lod == 0) result = op(spv::OpImageSampleImplicitLod, rtype, {si, coord, 8, offv});
+            else if (lod == 2) result = op(spv::OpImageSampleImplicitLod, rtype, {si, coord, 1 | 8, lodv, offv});
+            else result = op(spv::OpImageSampleExplicitLod, rtype, {si, coord, 2 | 8, lod == 1 ? cf(0) : lodv, offv});
         } else {
             if (lod == 0) result = op(spv::OpImageSampleImplicitLod, rtype, {si, coord});
             else if (lod == 2) result = op(spv::OpImageSampleImplicitLod, rtype, {si, coord, 1, lodv});
@@ -1461,6 +1573,10 @@ void Tr::base_step(const Insn &x, Base *st) const {
         Base src = st[unsigned(x.bits(24, 6)) < 63 ? unsigned(x.bits(24, 6)) : 0];
         if (unsigned(x.bits(24, 6)) >= 63 || src.slot < 0) st[rd] = Base{-1, 0};
         else st[rd] = Base{src.slot, src.off + int64_t(int32_t(uint32_t(x.bits(32, 32))))};
+        return;
+    }
+    if (o == 0x082 && x.form() == 6 && x.bits(32, 6) < 63) {  // UMOV URd, URb: a copy
+        st[rd] = st[unsigned(x.bits(32, 6))];
         return;
     }
     st[rd] = Base{-1, 0};
@@ -1571,28 +1687,211 @@ uint32_t Tr::ssbo_word_ptr(unsigned slot, uint32_t word) {
     return op(spv::OpAccessChain, b.t_ptr(spv::StorageBuffer, tU()), {ssbo(slot), b.c_int(0), word});
 }
 
+// Register facts: a forward dataflow over the blocks (like scan_ssbo_bases) giving, per general
+// register at each instruction, one int64 fact: -2 no information yet, -1 none, else a value.
+// Two kinds:
+// - RF_BASE, register-pair addresses. The game forms them as `LEA Rlo, P, Ridx, c[0][E], sh` (or
+//   IADD3 / IMAD with c[0][E] as the addend) then IADD3.X / IMAD.X Rhi = c[0][E + 4] + P, where E
+//   is a bank-0 buffer-table entry (table_slot), then LDG / STG / RED [Rlo.64 + imm]. The fact is E
+//   for Rlo: made by an add of c[0][E], kept by adding unrelated values (IADD3, LEA's and IMAD's
+//   addends) and by moves; any other write ends it. The byte offset into the buffer is then
+//   Rlo - c[0][E] (32-bit arithmetic: right whatever address the table holds, below 4 GiB).
+// - RF_CONST, registers holding a constant (MOV Rd, imm and moves of it): texture offsets.
+void Tr::rfact_step(int kind, const Insn &x, int64_t *st) const {
+    unsigned o = x.op();
+    if (x.pred() == PT && x.pred_neg()) return;  // never executes
+    switch (o) {  // no general-register result
+    case 0x00b: case 0x00c: case 0x01c: case 0x004: case 0x186: case 0x188: case 0x19b: case 0x18e: case 0x122:
+    case 0x118: case 0x11d: case 0x192: case 0x11a: case 0x1ab: case 0x15b: case 0x14d: case 0x147: case 0x149:
+    case 0x144: case 0x150: case 0x145: case 0x141: case 0x1c2: case 0x148: case 0x187: case 0x142:
+        return;
+    }
+    if ((o >= 0x080 && o < 0x0c0) || o == 0x1c3) return;  // uniform datapath, S2UR: uniform registers
+    unsigned rd = unsigned(x.bits(16, 8));
+    unsigned form = x.form();
+    bool cb = form == 3 || form == 5;
+    auto table_entry = [&]() -> int64_t {  // the 32-bit slot as a bank-0 table entry (low word)
+        if (!cb || kind != RF_BASE) return -1;
+        unsigned bk = unsigned(x.bits(54, 5)), off = unsigned(x.bits(40, 14)) * 4;
+        return table_slot(bk, off, 5) >= 0 ? int64_t(off) : -1;
+    };
+    auto reg = [&](unsigned r) -> int64_t { return r == RZ ? -1 : st[r] >= 0 ? st[r] : -1; };
+    auto creg = [&](unsigned r) -> int64_t { return r == RZ ? 0 : st[r] >= 0 ? st[r] : -1; };  // RF_CONST
+    int64_t v = -1;
+    bool single = true;  // writes only Rd
+    switch (o) {
+    case 0x002:  // MOV
+        if (form == 1) v = kind == RF_CONST ? creg(unsigned(x.bits(32, 8))) : reg(unsigned(x.bits(32, 8)));
+        else if (kind == RF_CONST && (form == 2 || form == 4)) v = int64_t(x.bits(32, 32));
+        else v = table_entry();
+        break;
+    case 0x011:  // LEA (not .HI, .X or negated): the addend carries the base
+        if (kind == RF_BASE && !x.bit(80) && !x.bit(74) && !x.bit(72) && !(form == 1 && x.bit(63)))
+            v = form == 1 ? reg(unsigned(x.bits(32, 8))) : table_entry();
+        break;
+    case 0x010: {  // IADD3 (not .X): exactly one operand a base, not negated
+        if (x.bit(74)) break;
+        if (kind == RF_CONST) {  // constants: RZ + imm + RZ and the like
+            if (x.bit(72) || x.bit(75) || (form == 1 && x.bit(63))) break;
+            int64_t t[3] = {creg(unsigned(x.bits(24, 8))), form == 1 ? creg(unsigned(x.bits(32, 8))) : form == 2 || form == 4 ? int64_t(x.bits(32, 32)) : -1,
+                            creg(unsigned(x.bits(64, 8)))};
+            if (t[0] >= 0 && t[1] >= 0 && t[2] >= 0) v = (t[0] + t[1] + t[2]) & 0xffffffff;
+            break;
+        }
+        int64_t cand[3] = {reg(unsigned(x.bits(24, 8))), form == 1 ? reg(unsigned(x.bits(32, 8))) : table_entry(),
+                           reg(unsigned(x.bits(64, 8)))};
+        bool neg[3] = {x.bit(72), form != 2 && form != 4 && x.bit(63), x.bit(75)};
+        int n = 0, k = -1;
+        for (int j = 0; j < 3; j++) if (cand[j] >= 0) { n++; k = j; }
+        if (n == 1 && !neg[k]) v = cand[k];
+        break;
+    }
+    case 0x024: {  // IMAD (not .X): the addend carries the base when the factors are not bases
+        if (x.bit(74) || x.bit(75)) break;
+        bool c32 = form == 2 || form == 3 || form == 7;
+        if (kind == RF_CONST) {  // IMAD.MOV Rd, RZ, RZ, imm / Rc
+            bool zero = x.bits(24, 8) == RZ || (c32 ? x.bits(64, 8) == RZ : form == 1 && x.bits(32, 8) == RZ);
+            if (zero) v = c32 ? (form == 2 ? int64_t(x.bits(32, 32)) : -1) : creg(unsigned(x.bits(64, 8)));
+            break;
+        }
+        int64_t c = c32 ? table_entry() : reg(unsigned(x.bits(64, 8)));
+        int64_t fa = reg(unsigned(x.bits(24, 8))), fb = c32 ? reg(unsigned(x.bits(64, 8))) : form == 1 ? reg(unsigned(x.bits(32, 8))) : -1;
+        if (fa < 0 && fb < 0) v = c;
+        break;
+    }
+    case 0x007: case 0x008: case 0x009: case 0x00a: case 0x012: case 0x016: case 0x019: case 0x01a: case 0x013:
+    case 0x017: case 0x020: case 0x021: case 0x023: case 0x045: case 0x105: case 0x106: case 0x107: case 0x108:
+    case 0x109: case 0x100: case 0x119: case 0x126: case 0x003: case 0x03e: case 0x030: case 0x027:
+        break;  // single-register results tracked by neither kind
+    default:
+        single = false;  // loads, textures, wide results...: possibly several registers
+        break;
+    }
+    bool guarded = x.pred() != PT;
+    auto put = [&](unsigned r, int64_t val) {
+        if (r >= RZ) return;
+        if (guarded && st[r] != -2 && st[r] != val) val = -1;
+        st[r] = val;
+    };
+    if (single) { put(rd, v); return; }
+    if (o == 0x160 || o == 0x163 || o == 0x166 || o == 0x169 || o == 0x16f) {
+        // Texture family: the enabled components (mask 72..75) go to Rd, Rd+1, Rc (64..71), Rc+1.
+        unsigned rc = unsigned(x.bits(64, 8)), n = unsigned(__builtin_popcount(unsigned(x.bits(72, 4))));
+        unsigned dst[4] = {rd, rd == RZ ? RZ : rd + 1, rc, rc == RZ ? RZ : rc + 1};
+        for (unsigned k = 0; k < n; k++) put(dst[k], -1);
+        return;
+    }
+    unsigned n = 4;
+    if (o == 0x181 || o == 0x182 || o == 0x184 || o == 0x183) {  // LDG, LDC, LDS, LDL: size 73..75
+        unsigned size = unsigned(x.bits(73, 3));
+        n = size <= 4 ? 1 : size == 5 ? 2 : 4;
+    }
+    for (unsigned k = 0; k < n; k++) put(rd + k, -1);
+}
+
+void Tr::scan_reg_facts() {
+    size_t n = prog.code.size(), nb = block_start.size();
+    auto block_index = [&](size_t insn) { return size_t(block_of.empty() ? 0 : block_of[insn]); };
+    for (int kind = 0; kind < RF_KINDS; kind++) {
+        auto &fin = rfact_in[kind];
+        fin.assign(nb, std::vector<int64_t>(RZ, -2));
+        if (!nb) continue;
+        for (auto &x : fin[0]) x = -1;
+        std::vector<bool> queued(nb, true);
+        std::vector<size_t> work;
+        for (size_t k = nb; k-- > 0;) work.push_back(k);
+        while (!work.empty()) {
+            size_t k = work.back();
+            work.pop_back();
+            queued[k] = false;
+            std::vector<int64_t> st = fin[k];
+            size_t end = k + 1 < nb ? block_start[k + 1] : n;
+            std::vector<size_t> succ;
+            bool falls = true;
+            for (size_t i = block_start[k]; i < end; i++) {
+                const Insn &x = prog.code[i];
+                rfact_step(kind, x, st.data());
+                unsigned o = x.op();
+                bool always = x.pred() == PT && !x.pred_neg();
+                if (o == 0x147 || o == 0x144) {
+                    int64_t off = int64_t(x.bits(32, 50) << 14) >> 14;
+                    int64_t t = int64_t(i) + 1 + off / 16;
+                    if (t >= 0 && t < int64_t(n) && (block_of.empty() || block_of[size_t(t)] >= 0)) succ.push_back(block_index(size_t(t)));
+                    if (always && o == 0x147) falls = false;
+                } else if (o == 0x149 || o == 0x150) {
+                    for (size_t j = 0; j < nb; j++) succ.push_back(j);
+                    if (always) falls = false;
+                } else if ((o == 0x14d || o == 0x15b) && always) {
+                    falls = false;
+                }
+            }
+            if (falls && k + 1 < nb) succ.push_back(k + 1);
+            for (size_t j : succ) {
+                bool changed = false;
+                for (unsigned r = 0; r < RZ; r++) {
+                    int64_t &d = fin[j][r];
+                    int64_t v = st[r];
+                    if (v == -2 || d == -1) continue;
+                    if (d == -2) { d = v; changed = true; }
+                    else if (d != v) { d = -1; changed = true; }
+                }
+                if (changed && !queued[j]) { queued[j] = true; work.push_back(j); }
+            }
+        }
+    }
+}
+
+// The fact of the given kind for register r at the current instruction, or -1.
+int64_t Tr::reg_fact(int kind, unsigned r) {
+    if (r >= RZ || rfact_in[kind].empty()) return -1;
+    size_t at = size_t(in - prog.code.data());
+    size_t k = size_t(std::upper_bound(block_start.begin(), block_start.end(), at) - block_start.begin()) - 1;
+    std::vector<int64_t> st = rfact_in[kind][k];
+    for (size_t i = block_start[k]; i < at; i++) rfact_step(kind, prog.code[i], st.data());
+    return st[r] >= 0 ? st[r] : -1;
+}
+
+// [Ra.64 + imm] as (storage-buffer slot, byte offset); slot -1 when Ra holds no tracked address.
+int Tr::reg_address(unsigned ra, int32_t imm, uint32_t &byte) {
+    int64_t e = reg_fact(RF_BASE, ra);
+    if (e < 0) return -1;
+    byte = op(spv::OpIAdd, tU(), {op(spv::OpISub, tU(), {R(ra), cbuf(0, unsigned(e))}), cu(uint32_t(imm))});
+    return table_slot(0, unsigned(e), 5);
+}
+
 // LDG Rd, [Ra + URb + imm]: a load from storage buffer `slot` when URb holds its address (D-038).
 // Fields (from the game's code): Rd 16..23, Ra 24..31 (32-bit offset, RZ = none), URb 32..37,
 // signed byte offset 40..63, size 73..75 (3 S16, 4 32, 5 64, 6 128), bit 72 .E (64-bit addressing).
 void Tr::h_ldg() {
-    if (in->form() != 4) { unsup("LDG form"); return; }
+    unsigned form = in->form();
+    if (form != 4 && form != 1) { unsup("LDG form"); return; }
     guess("LDG as a storage-buffer load");
-    unsigned rd = unsigned(F(16, 8)), ra = unsigned(F(24, 8)), ub = unsigned(F(32, 6));
+    unsigned rd = unsigned(F(16, 8)), ra = unsigned(F(24, 8));
     int32_t imm = int32_t(uint32_t(F(40, 24)) << 8) >> 8;
     unsigned size = unsigned(F(73, 3));
     F(72, 1);
     F(76, 12);  // caching / scope hints: no effect on a read here
-    F(91, 1);   // set when the base is a uniform register (as on uniform ALU ops)
-    if (Bt(90) && ra != RZ) { unsup("LDG bit 90 with an offset register (64-bit Ra?)"); return; }  // set with Ra = RZ
     require(81, 3, 7, "LDG predicate output");
-    int64_t add = 0;
-    int slot = ssbo_slot_of(ub, add);
-    imm += int32_t(add);
-    if (ub >= 63 || slot < 0) { unsup("LDG base not a storage-buffer address"); return; }
     if (size < 3 || size > 6) { unsup("LDG size"); return; }
+    uint32_t byte = 0;
+    int slot;
+    if (form == 1) {
+        // LDG Rd, [Ra.64 + imm] (826 in the game, bit 72 .E set on all): a register-pair address.
+        if (ra == RZ) { unsup("LDG from an absolute address"); return; }
+        slot = reg_address(ra, imm, byte);
+        if (slot < 0) { unsup("LDG register address not a tracked storage-buffer address"); return; }
+    } else {
+        unsigned ub = unsigned(F(32, 6));
+        F(91, 1);   // set when the base is a uniform register (as on uniform ALU ops)
+        if (Bt(90) && ra != RZ) { unsup("LDG bit 90 with an offset register (64-bit Ra?)"); return; }  // set with Ra = RZ
+        int64_t add = 0;
+        slot = ssbo_slot_of(ub, add);
+        imm += int32_t(add);
+        if (ub >= 63 || slot < 0) { unsup("LDG base not a storage-buffer address"); return; }
+        byte = cu(uint32_t(imm));
+        if (ra != RZ) byte = op(spv::OpIAdd, tU(), {R(ra), byte});
+    }
     uint32_t var = ssbo(unsigned(slot));
-    uint32_t byte = cu(uint32_t(imm));
-    if (ra != RZ) byte = op(spv::OpIAdd, tU(), {R(ra), byte});
     uint32_t word = op(spv::OpShiftRightLogical, tU(), {byte, cu(2)});
     auto load = [&](uint32_t w) {
         uint32_t p = op(spv::OpAccessChain, b.t_ptr(spv::StorageBuffer, tU()), {var, b.c_int(0), w});
@@ -1677,7 +1976,11 @@ void Tr::h_lds_sts(bool load) {
     guess(load ? "LDS fields" : "STS fields");
     unsigned ra = unsigned(F(24, 8)), size = unsigned(F(73, 3)), scale = unsigned(F(78, 2));
     int32_t imm = int32_t(uint32_t(F(40, 24)) << 8) >> 8;
-    if (size < 4 || size > 6) { unsup("shared memory access size " + std::to_string(size)); return; }
+    // LDS size 2 (764 in the game, 84 at byte offset 2): U16, zero-extended (0 U8, 1 S8, 3 S16 by the
+    // LDG numbering, not seen). The game stores F2FP-packed halves with STS and reads single halves.
+    bool sub = load && size < 4;
+    if (sub) guess("LDS of 8/16 bits");
+    else if (size < 4 || size > 6) { unsup("shared memory access size " + std::to_string(size)); return; }
     uint32_t byte = cu(uint32_t(imm));
     if (ra != RZ) {
         static const unsigned sh[] = {0, 2, 3, 4};
@@ -1695,6 +1998,13 @@ void Tr::h_lds_sts(bool load) {
         rb = unsigned(F(32, 8));
     }
     uint32_t word = op(spv::OpShiftRightLogical, tU(), {byte, cu(2)});
+    if (sub) {
+        uint32_t v = op(spv::OpLoad, tU(), {shared_ptr(word)});
+        uint32_t sh = op(spv::OpShiftLeftLogical, tU(), {op(spv::OpBitwiseAnd, tU(), {byte, cu(3)}), cu(3)});
+        v = op((size & 1) ? spv::OpBitFieldSExtract : spv::OpBitFieldUExtract, tU(), {v, sh, cu(size < 2 ? 8 : 16)});
+        if (rd != RZ) setR(rd, v);
+        return;
+    }
     unsigned n = size == 4 ? 1 : size == 5 ? 2 : 4;
     std::vector<uint32_t> vals;
     for (unsigned k = 0; k < n; k++) {
@@ -1709,26 +2019,50 @@ void Tr::h_lds_sts(bool load) {
 // STG [Ra + URb + imm], Rb: a store into storage buffer `slot` when URb holds its address (like
 // LDG, D-038). Fields (from the game's code): Ra 24..31, data Rb 32..39, URb 64..69, signed byte
 // offset 40..63, size 73..75, bit 72 .E, 76..79 cache hints, bit 84 always set, bit 90 a hint.
+// Form 1 (25 in the game): STG [Ra.64 + imm], Rb with a register-pair address (reg_address), no URb.
+// Size 2 (U16, one in the game: the low half of `R & 0xffff`): the half at byte & 2 of its word,
+// written with an atomic AND then OR so that the other half, which another invocation may be
+// storing, is kept.
 void Tr::h_stg() {
-    if (in->form() != 4) { unsup("STG form (64-bit register address)"); return; }
+    unsigned form = in->form();
+    if (form != 4 && form != 1) { unsup("STG form"); return; }
     guess("STG as a storage-buffer store");
-    unsigned ra = unsigned(F(24, 8)), rb = unsigned(F(32, 8)), ub = unsigned(F(64, 6));
+    unsigned ra = unsigned(F(24, 8)), rb = unsigned(F(32, 8));
     int32_t imm = int32_t(uint32_t(F(40, 24)) << 8) >> 8;
     unsigned size = unsigned(F(73, 3));
     F(72, 1);
     F(76, 4);
     require(84, 1, 1, "STG bit 84");
-    if (Bt(90) && ra != RZ) { unsup("STG bit 90 with an offset register (64-bit Ra?)"); return; }
-    F(91, 1);
-    int64_t add = 0;
-    int slot = ssbo_slot_of(ub, add);
-    imm += int32_t(add);
-    if (slot < 0) { unsup("STG base not a storage-buffer address"); return; }
-    if (size < 4 || size > 6) { unsup("STG size " + std::to_string(size)); return; }
+    if (size != 2 && (size < 4 || size > 6)) { unsup("STG size " + std::to_string(size)); return; }
+    uint32_t byte = 0;
+    int slot;
+    if (form == 1) {
+        if (ra == RZ) { unsup("STG to an absolute address"); return; }
+        slot = reg_address(ra, imm, byte);
+        if (slot < 0) { unsup("STG register address not a tracked storage-buffer address"); return; }
+    } else {
+        unsigned ub = unsigned(F(64, 6));
+        if (Bt(90) && ra != RZ) { unsup("STG bit 90 with an offset register (64-bit Ra?)"); return; }
+        F(91, 1);
+        int64_t add = 0;
+        slot = ssbo_slot_of(ub, add);
+        imm += int32_t(add);
+        if (slot < 0) { unsup("STG base not a storage-buffer address"); return; }
+        byte = cu(uint32_t(imm));
+        if (ra != RZ) byte = op(spv::OpIAdd, tU(), {R(ra), byte});
+    }
     ssbo_written |= 1u << slot;
-    uint32_t byte = cu(uint32_t(imm));
-    if (ra != RZ) byte = op(spv::OpIAdd, tU(), {R(ra), byte});
     uint32_t word = op(spv::OpShiftRightLogical, tU(), {byte, cu(2)});
+    if (size == 2) {
+        guess("STG.U16 as atomic AND/OR on the containing word");
+        uint32_t sh = op(spv::OpShiftLeftLogical, tU(), {op(spv::OpBitwiseAnd, tU(), {byte, cu(2)}), cu(3)});
+        uint32_t keep = op(spv::OpNot, tU(), {op(spv::OpShiftLeftLogical, tU(), {cu(0xffff), sh})});
+        uint32_t val = op(spv::OpShiftLeftLogical, tU(), {op(spv::OpBitwiseAnd, tU(), {R(rb), cu(0xffff)}), sh});
+        uint32_t p = ssbo_word_ptr(unsigned(slot), word);
+        op(spv::OpAtomicAnd, tU(), {p, cu(spv::ScopeDevice), cu(0), keep});
+        op(spv::OpAtomicOr, tU(), {p, cu(spv::ScopeDevice), cu(0), val});
+        return;
+    }
     unsigned n = size == 4 ? 1 : size == 5 ? 2 : 4;
     for (unsigned k = 0; k < n; k++) {
         uint32_t wk = k ? op(spv::OpIAdd, tU(), {word, cu(k)}) : word;
@@ -1818,21 +2152,202 @@ void Tr::h_membar() {
 // (a = 0xf0, b = 0xcc, c = 0xaa). Fields (from the game's code): Pu 81..83, Pv 84..86 (PT in all
 // 1,096 sampled), Pa 87..89 (negate 90), Pb 77..79 (80), Pc 68..70 (71), table bits 64..66 then
 // 72..76 (decodes to the "clear" table 0x08 with PT inputs and the "copy" table 0x80, the idioms
-// expected); bits 16..23 and 67 are taken as Pv's table.
-void Tr::h_plop3() {
+// expected); bits 16..23 are taken as Pv's table. Bit 67 (1,644 in the game): Pc is a uniform
+// predicate: `PLOP3 Pk = PT & PT & UPn` copies UPn, set by ULOP3 / UISETP just before, into a
+// predicate the following branches and selects use (in 0cdf57e6ba3927fd no regular Pn is ever
+// written before such copies are read; over the game the last writer of predicate number n is a
+// uniform op ~600 times and a regular compare ~45 times).
+// UPLOP3 (op 0x09c, 105 in the game): the same on uniform predicates (UPu = lut(UPa, UPb, UPc)),
+// no bit 91; the game sets UP0 from UP3/UP5/UP6 that ULOP3s computed from a constant's bits.
+void Tr::h_plop3(bool uni) {
     if (in->form() != 4) { unsup("PLOP3 form"); return; }
-    guess("PLOP3 fields");
+    guess(uni ? "UPLOP3 (op 0x09c)" : "PLOP3 fields");
     unsigned pu = unsigned(F(81, 3)), pv = unsigned(F(84, 3));
-    uint32_t a = P(unsigned(F(87, 3)), Bt(90));
-    uint32_t bb = P(unsigned(F(77, 3)), Bt(80));
-    uint32_t c = P(unsigned(F(68, 3)), Bt(71));
+    uint32_t a = P(unsigned(F(87, 3)), Bt(90), uni);
+    uint32_t bb = P(unsigned(F(77, 3)), Bt(80), uni);
+    bool cuni = uni || Bt(67);
+    if (!uni && cuni) guess("PLOP3 bit 67: Pc a uniform predicate");
+    uint32_t c = P(unsigned(F(68, 3)), Bt(71), cuni);
     unsigned lut = unsigned(F(64, 3)) | unsigned(F(72, 5)) << 3;
     F(16, 8);
-    F(67, 1);
     if (pv != PT) { unsup("PLOP3 second destination"); return; }
     uint32_t idx = op(spv::OpIAdd, tU(), {op(spv::OpIAdd, tU(), {sel(tU(), a, cu(4), cu(0)), sel(tU(), bb, cu(2), cu(0))}), sel(tU(), c, cu(1), cu(0))});
     uint32_t bit = op(spv::OpBitwiseAnd, tU(), {op(spv::OpShiftRightLogical, tU(), {cu(lut), idx}), cu(1)});
-    setP(pu, op(spv::OpINotEqual, tB(), {bit, cu(0)}));
+    setP(pu, op(spv::OpINotEqual, tB(), {bit, cu(0)}), uni);
+}
+
+// F2FP.PACK_AB (op 0x03e, form 1; 796 in the game): Rd = half(Ra) << 16 | half(Rb), Rc (64..71)
+// RZ. In the game `F2FP Rd, RZ, Rx` then `PRMT Rd, Rd, 0x5410, RZ` keeps the low half, which is
+// then compared with 0x8000 and has 0x400 (one f16 exponent step) subtracted: the low half is
+// Rb as an IEEE half (not bfloat16, whose exponent step would be 0x80).
+void Tr::h_f2fp() {
+    if (in->form() != 1) { unsup("F2FP form"); return; }
+    guess("F2FP.PACK_AB (op 0x03e)");
+    unsigned rd = unsigned(F(16, 8));
+    uint32_t a = Rf(unsigned(F(24, 8)));
+    uint32_t bb = asF(slot32());
+    if (F(64, 8) != RZ) { unsup("F2FP with a third register"); return; }
+    uint32_t v2 = op(spv::OpCompositeConstruct, b.t_vec(tF(), 2), {bb, a});
+    setR(rd, ext(tU(), 58, {v2}));  // PackHalf2x16: component 0 in the low half
+}
+
+// HADD2.F32 (op 0x030; 5,404 in the game): `HADD2.F32 Rd, -RZ, Rb.Hn` converts one half of Rb to a
+// float. Fields: Rd 16..23, Ra 24..31 (RZ, negated by bit 72 so that -0 stays -0), Rb 32..39 (form
+// 1) or a constant (form 3), Rb half select 60..61 (2 = H0, bits 0..15; 3 = H1, bits 16..31: used in
+// pairs on the same register after 32-bit loads of packed halves), bit 78 .F32 result. The other
+// encoding in the game (348, after HMMA, bit 77 and Ra != RZ, f16x2 result) is not translated.
+void Tr::h_hadd2_f32() {
+    unsigned form = in->form();
+    if (form != 1 && form != 3 && form != 5) { unsup("HADD2 form"); return; }
+    guess("HADD2.F32 -RZ, Rb.Hn as a half to float conversion");
+    unsigned rd = unsigned(F(16, 8));
+    if (F(24, 8) != RZ) { unsup("HADD2 with Ra other than RZ"); return; }
+    F(72, 1);  // -RZ
+    if (!Bt(78)) { unsup("HADD2 with a half-precision result"); return; }
+    unsigned hsel = unsigned(F(60, 2));
+    if (hsel != 2 && hsel != 3) { unsup("HADD2 Rb half select " + std::to_string(hsel)); return; }
+    uint32_t v2 = ext(b.t_vec(tF(), 2), 62, {slot32()});  // UnpackHalf2x16: component 0 = low half
+    setRf(rd, op(spv::OpCompositeExtract, tF(), {v2, hsel - 2}));
+}
+
+// IMAD.HI (op 0x027, form 4; 411 in the game, all `IMAD.HI.U32 Rd, Ra, imm, RZ`): Rd = high 32
+// bits of the unsigned product; used for division by constants (`IMAD.HI R4, R1, 0xba2e8ba3; SHF.R
+// R4, R4, 3` = R1 / 11, `0xaaaaaaab` then >> 1 = / 3).
+void Tr::h_imad_hi() {
+    if (in->form() != 4) { unsup("IMAD.HI form"); return; }
+    guess("IMAD.HI.U32 (op 0x027)");
+    unsigned rd = unsigned(F(16, 8));
+    uint32_t a = R(unsigned(F(24, 8)));
+    uint32_t bb = slot32();
+    if (F(64, 8) != RZ) { unsup("IMAD.HI with an addend"); return; }
+    require(81, 3, 7, "IMAD.HI carry-out");
+    require(87, 4, 0xf, "IMAD.HI carry-in");
+    uint32_t t64 = b.t_uint64();
+    uint32_t p = op(spv::OpIMul, t64, {op(spv::OpUConvert, t64, {a}), op(spv::OpUConvert, t64, {bb})});
+    setR(rd, op(spv::OpUConvert, tU(), {op(spv::OpShiftRightLogical, t64, {p, b.constant64(32)})}));
+}
+
+// UIMAD.WIDE.U32 (op 0x0a5, form 1; 15 in the game): URd:URd+1 = URa * URb + URc:URc+1, all
+// unsigned (URd 16..21, URa 24..29, URb 32..37, URc 64..69, bit 91). The game follows it with
+// `UIMAD URx, URa, URb+1` and `UIADD3 URd+1, URd+1, URx`: a 64-bit product added to a 64-bit value.
+void Tr::h_uimad_wide() {
+    if (in->form() != 1) { unsup("UIMAD.WIDE form"); return; }
+    guess("UIMAD.WIDE.U32 (op 0x0a5)");
+    require(91, 1, 1, "UIMAD.WIDE without bit 91");
+    unsigned rd = unsigned(F(16, 6));
+    uint32_t a = UR(unsigned(F(24, 6)));
+    uint32_t bb = slot32(true);
+    unsigned rc = unsigned(F(64, 6));
+    if (Bt(73)) { unsup("UIMAD.WIDE signed"); return; }
+    require(81, 3, 7, "UIMAD.WIDE carry-out");
+    require(87, 4, 0xf, "UIMAD.WIDE carry-in");
+    if (rd >= URZ - 1) { unsup("UIMAD.WIDE into UR62/URZ"); return; }
+    uint32_t t64 = b.t_uint64();
+    uint32_t c = rc == URZ ? b.constant64(0)
+               : op(spv::OpBitwiseOr, t64, {op(spv::OpShiftLeftLogical, t64, {op(spv::OpUConvert, t64, {UR(rc + 1)}), b.constant64(32)}),
+                                            op(spv::OpUConvert, t64, {UR(rc)})});
+    uint32_t v = op(spv::OpIAdd, t64, {op(spv::OpIMul, t64, {op(spv::OpUConvert, t64, {a}), op(spv::OpUConvert, t64, {bb})}), c});
+    uint32_t lo = op(spv::OpUConvert, tU(), {v});
+    uint32_t hi = op(spv::OpUConvert, tU(), {op(spv::OpShiftRightLogical, t64, {v, b.constant64(32)})});
+    setUR(rd, lo);
+    setUR(rd + 1, hi);
+}
+
+// ULDC URd, c[bank][URa + imm] (op 0x0bb, form 5; 121 in the game): ULDC with a uniform index
+// register at 24..29 (ULDC, op 0x0b9, has none). Fields as ULDC: URd 16..21, offset 38..53, bank
+// 54..58, size 73..75 (4 = 32, 5 = 64 bits), bit 91. The game indexes per-object constant arrays
+// with it (`ULEA UR4, UR4, 0x30, 4` then `ULDC UR5, c[3][UR4]`).
+void Tr::h_uldc_indexed() {
+    if (in->form() != 5) { unsup("ULDC indexed form"); return; }
+    guess("ULDC with a uniform index (op 0x0bb)");
+    require(91, 1, 1, "ULDC indexed without bit 91");
+    unsigned rd = unsigned(F(16, 6)), ra = unsigned(F(24, 6));
+    unsigned bk = unsigned(F(54, 5)), off = unsigned(F(38, 16)), size = unsigned(F(73, 3));
+    if (size != 4 && size != 5) { unsup("ULDC indexed size other than 32/64 bits"); return; }
+    if (off & 3) { unsup("unaligned ULDC offset"); return; }
+    unsigned n = size == 5 ? 2 : 1;
+    for (unsigned k = 0; k < n; k++) {
+        uint32_t v = ra == URZ ? cbuf(bk, off + 4 * k) : cbuf_dyn(bk, op(spv::OpIAdd, tU(), {UR(ra), cu(off + 4 * k)}));
+        setUR(rd + k, v);
+    }
+}
+
+// S2UR URd, SR (op 0x1c3, form 4; 8 in the game, compute only): URd 16..21, SR 72..79, as S2R's
+// numbering; seen only with 0x25..0x27, the workgroup id x, y, z (uniform across the workgroup).
+void Tr::h_s2ur() {
+    if (in->form() != 4) { unsup("S2UR form"); return; }
+    guess("S2UR (op 0x1c3)");
+    unsigned rd = unsigned(F(16, 6)), sr = unsigned(F(72, 8));
+    if (stage != Stage::Compute || sr < 0x25 || sr > 0x27) {
+        char m[48];
+        std::snprintf(m, sizeof m, "S2UR system register 0x%02x", sr);
+        unsup(m);
+        return;
+    }
+    uint32_t uv3 = b.t_vec(tU(), 3);
+    if (!v_wgid) v_wgid = builtin(spv::Input, uv3, spv::WorkgroupId, "workgroup_id");
+    setUR(rd, op(spv::OpCompositeExtract, tU(), {op(spv::OpLoad, uv3, {v_wgid}), sr - 0x25}));
+}
+
+// Op 0x1a1 (form 1; 10 in the game, compute): Pd (81..83), Rd = RZ, [Ra.64] (bit 73), a
+// variable-latency test of a 64-bit address. In all 10 the next instructions are `@!Pd ATOMG/RED
+// [Ra.64]` and a branch past a warp-aggregated version of the same atomic (VOTEU.ANY, FLO, POPC,
+// leader-only ATOMG, SHFL): Pd says whether the lanes can share one atomic (the address is the
+// same in every active lane). Translated as false, which takes the per-lane atomic path: correct
+// whatever the test is, as long as that path is the general one (as in all 10).
+void Tr::h_atom_aggregate_test() {
+    if (in->form() != 1) { unsup("op 0x1a1 form"); return; }
+    guess("op 0x1a1 (address-uniformity test before an atomic) as false");
+    if (F(16, 8) != RZ) { unsup("op 0x1a1 with a destination register"); return; }
+    F(24, 8);
+    F(73, 1);
+    unsigned pd = unsigned(F(81, 3));
+    setP(pd, b.c_bool(false));
+}
+
+// Local memory: LDL Rd, [Ra + imm] (op 0x183, form 4; 43 in the game) and STL [Ra + imm], Rb
+// (op 0x187, form 1; 537), as LDS/STS: Rd 16..23, Ra 24..31 (RZ = none), STL data Rb 32..39,
+// signed byte offset 40..63, size 73..75 (4 32, 5 64, 6 128 bits), bit 84 set, 85 a hint. The game
+// fills small arrays with constant offsets and reads them back with a register index. The size is
+// header word 1 (bytes 4..7, low 24 bits): over the 22 programs it is the extent of the constant-
+// offset accesses rounded up to 16 bytes (0x10, 0x30, 0x100, 0x200) or more (0x130 with 8 used).
+// One Function array of uints; indices are clamped to it (the hardware's out-of-range behaviour is
+// not modelled).
+void Tr::h_ldl_stl(bool load) {
+    if (in->form() != (load ? 4u : 1u)) { unsup(load ? "LDL form" : "STL form"); return; }
+    guess(load ? "LDL (op 0x183) as a function-local array" : "STL (op 0x187) as a function-local array");
+    if (stage == Stage::Compute) { unsup("local memory in compute shaders (size not in a header)"); return; }
+    unsigned bytes = prog.sph.word(1) & 0xffffff;
+    if (!bytes || bytes > 0x10000) { unsup("local memory size " + std::to_string(bytes)); return; }
+    unsigned ra = unsigned(F(24, 8)), size = unsigned(F(73, 3));
+    int32_t imm = int32_t(uint32_t(F(40, 24)) << 8) >> 8;
+    require(84, 1, 1, "local memory bit 84");
+    F(85, 1);
+    if (size < 4 || size > 6) { unsup("local memory access size " + std::to_string(size)); return; }
+    if (!local_mem) {
+        local_words = (bytes + 3) / 4;
+        uint32_t arr = b.id(), ptr = b.id();
+        Builder::emit(b.types, spv::OpTypeArray, {arr, tU(), cu(local_words)});
+        Builder::emit(b.types, spv::OpTypePointer, {ptr, spv::Function, arr});
+        local_mem = b.id();
+        Builder::emit(locals, spv::OpVariable, {ptr, local_mem, spv::Function});
+        if (opt.debug_names) b.name(local_mem, "local");
+    }
+    uint32_t byte = cu(uint32_t(imm));
+    if (ra != RZ) byte = op(spv::OpIAdd, tU(), {R(ra), byte});
+    uint32_t word = op(spv::OpShiftRightLogical, tU(), {byte, cu(2)});
+    unsigned n = size == 4 ? 1 : size == 5 ? 2 : 4;
+    unsigned rd = load ? unsigned(F(16, 8)) : RZ, rb = load ? RZ : unsigned(F(32, 8));
+    std::vector<uint32_t> vals;
+    for (unsigned k = 0; k < n; k++) {
+        uint32_t w = k ? op(spv::OpIAdd, tU(), {word, cu(k)}) : word;
+        w = ext(tU(), spv::UMin, {w, cu(local_words - 1)});
+        uint32_t p = op(spv::OpAccessChain, b.t_ptr(spv::Function, tU()), {local_mem, w});
+        if (load) vals.push_back(op(spv::OpLoad, tU(), {p}));
+        else b.op_void(spv::OpStore, {p, rb == RZ ? cu(0) : R(rb + k)});
+    }
+    for (unsigned k = 0; k < vals.size(); k++)
+        if (rd != RZ) setR(rd + k, vals[k]);
 }
 
 void Tr::h_atom_global(bool ret) {
@@ -1861,7 +2376,8 @@ void Tr::handle() {
     case 0x090: h_iadd3(true); break;
     case 0x024: h_imad(false); break;
     case 0x0a4: h_imad(true); break;
-    case 0x011: h_lea(); break;
+    case 0x011: h_lea(false); break;
+    case 0x091: h_lea(true); break;
     case 0x019: h_shf(false); break;
     case 0x099: h_shf(true); break;
     case 0x013: h_iabs(); break;
@@ -1890,7 +2406,27 @@ void Tr::handle() {
     case 0x169: h_tex(3); break;
     case 0x16f: h_txq(); break;
     case 0x119: h_s2r(); break;
-    case 0x01c: h_plop3(); break;
+    case 0x01c: h_plop3(false); break;
+    case 0x09c: h_plop3(true); break;
+    case 0x03e: h_f2fp(); break;
+    case 0x030: h_hadd2_f32(); break;
+    case 0x027: h_imad_hi(); break;
+    case 0x0a5: h_uimad_wide(); break;
+    case 0x0bb: h_uldc_indexed(); break;
+    case 0x1c3: h_s2ur(); break;
+    case 0x1a1: h_atom_aggregate_test(); break;
+    case 0x183: h_ldl_stl(true); break;
+    case 0x187: h_ldl_stl(false); break;
+    case 0x142:  // BREAK Bn (16..17): leaves a convergence barrier (BSSY/BSYNC); no-op like them
+        guess("BREAK as a no-op");
+        if (in->form() != 4) { unsup("BREAK form"); break; }
+        F(16, 2); F(87, 3);
+        break;
+    case 0x148:  // WARPSYNC 0xffffffff (3 in the game, before BAR): no divergence modelled, a no-op
+        if (in->form() != 4 || F(32, 32) != 0xffffffffu) { unsup("WARPSYNC with a partial mask"); break; }
+        guess("WARPSYNC as a no-op");
+        F(87, 3);
+        break;
     case 0x184: h_lds_sts(true); break;
     case 0x188: h_lds_sts(false); break;
     case 0x186: h_stg(); break;
@@ -2042,7 +2578,9 @@ void Tr::emit_one(size_t i) {
     }
     uint32_t l_then = 0, l_after = 0;
     if (guarded) {
-        uint32_t c = P(gp, gn);
+        // Uniform-datapath instructions (ops 0x080..0x0bf) are guarded by uniform predicates: in the
+        // game the guard of a ULDC was last written by UISETP 7,012 times, by FSETP 92 times.
+        uint32_t c = P(gp, gn, o >= 0x080 && o < 0x0c0);
         l_then = b.id();
         l_after = b.id();
         b.op_void(spv::OpSelectionMerge, {l_after, 0});
@@ -2191,6 +2729,7 @@ TranslateResult Tr::run() {
     if (stage != Stage::Compute && !declare_interface() && !opt.collect) return res;
     analyse_cfg();
     scan_ssbo_bases();
+    scan_reg_facts();
     emit_code();
     if (global_fail) return res;
     finish_banks();

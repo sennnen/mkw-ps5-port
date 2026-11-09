@@ -503,3 +503,24 @@ execute per run; the 2048x1152 scene buffer shows the sky and terrain. Not yet: 
 RED), SHFL/VOTE (needs subgroup size 32), barriers inside the dispatcher loop are only safe in
 uniform control flow, storage images assume float formats, mesh shaders (DrawMeshTasks, ~63k a
 minute) are not executed.
+
+## D-041 (2026-11-09) Register-pair addresses by dataflow; uniform guards; I2F is sub-word only
+
+- **64-bit addresses in register pairs** (`LEA Rlo, P, Ridx, c[0][E], sh` + `IADD3.X/IMAD.X Rhi`,
+  then `LDG/STG [Rlo.64]`): the translator does not model 64-bit pointers. A forward dataflow over
+  the blocks (`rfact_step`, kind RF_BASE) tracks which general registers hold "bank-0 table entry
+  E plus something" (made by an add of c[0][E], kept through further adds and moves, ended by any
+  other write); an access through such a register reads storage-buffer slot table_slot(E) at byte
+  `Rlo - c[0][E] + imm`. The difference is right whatever address the table holds (the runtime's
+  value, or zeros where it binds none), as long as buffers are below 4 GiB. The same dataflow, kind
+  RF_CONST, gives constant registers (texture offsets, which SPIR-V sampling needs as constants).
+  Pointers loaded from memory are refused.
+- **Uniform-datapath instructions are guarded by uniform predicates**, and PLOP3 bit 67 makes its
+  third input a uniform predicate (SHADER_ISA.md, the 2026-11-09 table). Both changed how already
+  translated programs read their predicates; both are corpus readings, UNVERIFIED.
+- **I2F (0x106) converts an 8- or 16-bit part** of its source (size 84..85, select 60..61); the
+  first version read bit 84 as "signed" and converted all 32 bits. 32-bit conversions are I2FP.
+- **Local memory** (LDL/STL) is a Function array sized from SPH word 1; out-of-range indices are
+  clamped.
+- Op 0x1a1 before atomics is translated as false (the per-lane path), not decoded.
+Result: 10,448 of 10,765 programs translate in lax mode (9,738 before), all valid SPIR-V.
