@@ -2186,6 +2186,31 @@ static void do_dispatch(CpuState *c, VkCommandBuffer cb, State *st, const Op *op
  * it, or unbound when the program has none usable (its draws are then skipped rather than drawn
  * with a stale shader). Stage bits are NVN 1's (vertex 1, fragment 2, geometry 4, tess control 8,
  * tess evaluation 16): UNVERIFIED on NVN 2. A stage's identity comes from its program header. */
+/* MKW_FRAME_TRACE=<present number> (diagnostics): every draw, dispatch, clear and copy replayed
+ * between that present and the next, with targets, shaders, the images read and written, and
+ * whether it executed (or the skip counter that moved). */
+static long frame_trace = -2;
+static int tracing(void) {
+    if (frame_trace == -2) frame_trace = getenv("MKW_FRAME_TRACE") ? atol(getenv("MKW_FRAME_TRACE")) : -1;
+    return frame_trace >= 0 && presents == (uint64_t)frame_trace;
+}
+static uint64_t trace_sum(void) { return draws_done + skip_no_shader + skip_untranslated + skip_mode + skip_target + skip_data; }
+static const char *trace_why(uint64_t done0, uint64_t ns0, uint64_t un0, uint64_t md0, uint64_t tg0, uint64_t dt0) {
+    return draws_done != done0 ? "drawn" : skip_no_shader != ns0 ? "SKIP no shader" : skip_untranslated != un0 ? "SKIP untranslated/pipeline"
+           : skip_mode != md0 ? "SKIP mode" : skip_target != tg0 ? "SKIP target" : skip_data != dt0 ? "SKIP data" : "SKIP ?";
+}
+static void trace_textures(CpuState *c, const State *st, const NvshCacheReflect *r, int ns, int compute, char *b, size_t n) {
+    size_t o = strlen(b);
+    for (uint32_t i = 0; r && i < r->texture_count && o + 40 < n; i++) {
+        const NvshTexture *tx = &r->textures[i];
+        int slot = compute ? cs_slot(st, tx->handle_bank, tx->handle_offset, 0)
+                           : tx->handle_bank == 2 && tx->handle_offset >= 32 && (tx->handle_offset - 32) / 8 < 32 ? (int)((tx->handle_offset - 32) / 8) : -1;
+        uint64_t h = slot >= 0 ? st->tex[ns][slot] : 0;
+        TexImage *t = handle_texture_view(c, st, h, 0, 0);
+        o += (size_t)snprintf(b + o, n - o, " r:%llx(%ux%u f%u)", t ? (unsigned long long)(t->tex & 0xffffff) : 0ull, t ? t->w : 0, t ? t->h : 0, t ? t->format : 0);
+    }
+}
+
 /* The texture and sampler pools stay set across submits (GPU state), so a command buffer that sets
  * none uses the ones set last (seen: compute command buffers binding images). */
 static uint64_t last_texpool, last_smppool;
@@ -2221,6 +2246,9 @@ static void replay(CpuState *c, VkCommandBuffer cb, Seg *s, State *st, int depth
             st->depth = op->targets.depth ? tex_find(op->targets.depth) : 0;
             break;
         case OP_CLEAR: {
+            if (tracing()) rt_log("trace: clear %u of %llx rgba %g %g %g %g mask %x", op->clear.index,
+                                  op->clear.index < st->n && st->color[op->clear.index] ? (unsigned long long)(st->color[op->clear.index]->tex & 0xffffff) : 0ull,
+                                  op->clear.rgba[0], op->clear.rgba[1], op->clear.rgba[2], op->clear.rgba[3], op->clear.mask);
             if (op->clear.index >= st->n || !st->color[op->clear.index] || (op->clear.mask & 0xf) != 0xf) break;
             TexImage *t = st->color[op->clear.index];
             if (t->aspect != VK_IMAGE_ASPECT_COLOR_BIT || !(features(t->vkfmt) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) break;
@@ -2247,6 +2275,7 @@ static void replay(CpuState *c, VkCommandBuffer cb, Seg *s, State *st, int depth
             break;
         }
         case OP_COPY: {
+            if (tracing()) rt_log("trace: copy %llx -> %llx", (unsigned long long)(op->copy.src & 0xffffff), (unsigned long long)(op->copy.dst & 0xffffff));
             TexImage *a = tex_find(op->copy.src), *b = tex_find(op->copy.dst);
             if (!a || !b || a == b) break;
             const int32_t *sr = op->copy.sr, *dr = op->copy.dr;  /* x, y, z, w, h, d */
@@ -2297,10 +2326,26 @@ static void replay(CpuState *c, VkCommandBuffer cb, Seg *s, State *st, int depth
         case OP_SSBO: if (op->ubo.stage < NSTAGE && op->ubo.index < 16) st->ssbo[op->ubo.stage][op->ubo.index] = (Range){op->ubo.addr, op->ubo.size}; break;
         case OP_TEX: if (op->tex.stage < NSTAGE && op->tex.index < 32) st->tex[op->tex.stage][op->tex.index] = op->tex.handle; break;
         case OP_IMAGE: if (op->tex.stage < NSTAGE && op->tex.index < 8) st->img[op->tex.stage][op->tex.index] = op->tex.handle; break;
-        case OP_DISPATCH:
+        case OP_DISPATCH: {
+            uint64_t e0 = dispatches_done, u0 = cs_untranslated, p0 = cs_pipeline, d0 = cs_data;
             if (!stg_full) do_dispatch(c, cb, st, op);
             else cs_data++;
+            if (tracing()) {
+                char tb[700] = "";
+                const NvshCacheReflect *r = st->entry[NVSH_STAGE_COMPUTE] >= 0 ? shader_get(st->entry[NVSH_STAGE_COMPUTE], 0, 0) : 0;
+                trace_textures(c, st, r, NVN_COMPUTE, 1, tb, sizeof tb);
+                size_t o = strlen(tb);
+                for (uint32_t i = 0; r && i < r->image_count && i < NVSH_MAX_IMAGES && o + 40 < sizeof tb; i++) {
+                    int slot = cs_slot(st, r->images[i].handle_bank, r->images[i].handle_offset, 1);
+                    TexImage *t = slot >= 0 ? handle_texture_view(c, st, st->img[NVN_COMPUTE][slot], 0, 0) : 0;
+                    o += (size_t)snprintf(tb + o, sizeof tb - o, " img:%llx(%ux%u f%u)", t ? (unsigned long long)(t->tex & 0xffffff) : 0ull, t ? t->w : 0, t ? t->h : 0, t ? t->format : 0);
+                }
+                rt_log("trace: dispatch entry %d groups %u %u %u%s %s%s:%s", st->entry[NVSH_STAGE_COMPUTE], op->dispatch.x, op->dispatch.y, op->dispatch.z,
+                       op->dispatch.indirect ? " indirect" : "", dispatches_done != e0 ? "run" : cs_untranslated != u0 ? "SKIP untranslated" : cs_pipeline != p0 ? "SKIP pipeline" : cs_data != d0 ? "SKIP data" : "SKIP no shader",
+                       r && (r->ssbo_written) ? " (writes buffers)" : "", tb);
+            }
             break;
+        }
         case OP_STATE:
             switch (op->state.kind) {
             case NVNVK_BLEND: st->blend[op->state.w0 & 7][0] = op->state.w0; st->blend[op->state.w0 & 7][1] = op->state.w1; break;
@@ -2333,7 +2378,18 @@ static void replay(CpuState *c, VkCommandBuffer cb, Seg *s, State *st, int depth
             break;
         }
         case OP_DRAW:
-            if (!stg_full) do_draw(c, cb, st, &op->draw);
+            if (tracing()) {
+                uint64_t d0 = draws_done, a = skip_no_shader, b2 = skip_untranslated, m = skip_mode, tg = skip_target, dt = skip_data;
+                if (!stg_full) do_draw(c, cb, st, &op->draw);
+                else skip_data++;
+                char tb[700] = "";
+                const NvshCacheReflect *rf = st->entry[NVSH_STAGE_FRAGMENT] >= 0 ? shader_get(st->entry[NVSH_STAGE_FRAGMENT], 0, 0) : 0;
+                trace_textures(c, st, rf, 1, 0, tb, sizeof tb);
+                rt_log("trace: draw -> %llx(%ux%u f%u)%s n%u vs %d fs %d%s %s count %u inst %u:%s", st->n && st->color[0] ? (unsigned long long)(st->color[0]->tex & 0xffffff) : 0ull,
+                       st->n && st->color[0] ? st->color[0]->w : 0, st->n && st->color[0] ? st->color[0]->h : 0, st->n && st->color[0] ? st->color[0]->format : 0,
+                       st->depth ? " +depth" : "", st->n, st->entry[NVSH_STAGE_VERTEX], st->entry[NVSH_STAGE_FRAGMENT], op->draw.indirect_addr ? " indirect" : "",
+                       trace_why(d0, a, b2, m, tg, dt), op->draw.count, op->draw.instances, tb);
+            } else if (!stg_full) do_draw(c, cb, st, &op->draw);
             else skip_data++;
             break;
         }

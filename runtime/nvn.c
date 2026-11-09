@@ -613,12 +613,24 @@ static void program_set_shaders_n(CpuState *c, unsigned sw) {
 }
 
 static uint64_t programs_built;
-static void program_from_builder(CpuState *c) {  /* (program, builder) -> bool */
-    uint64_t builder = c->x[1];
+/* (program, builder) -> bool. The builder keeps the caller's NVNshaderData array (count at +0x28,
+ * pointer at +0x30: nvnProgramBuilderSetShaders, sdk+0x5c09d0), registered here like
+ * nvnProgramSetShaders. The title screen's final composite passes are built this way. */
+static void program_from_builder(CpuState *c) {
+    uint64_t prog = c->x[0], builder = c->x[1];
     uint64_t n = SDK(c, "nvnProgramBuilderGetShaderCount", builder);
+    uint64_t sd = SDK(c, "nvnProgramBuilderGetShaders", builder);
     if (++programs_built % 100 == 1)
         rt_log("nvn: nvnProgramInitializeFromBuilder #%llu (%llu shaders)", (unsigned long long)programs_built, (unsigned long long)n);
+    c->x[0] = prog;
+    c->x[1] = builder;
     obj_from_builder(c);
+    uint64_t r = c->x[0];
+    if (n && n <= SHADER_MAX_STAGES && sd) {
+        c->x[0] = prog; c->x[1] = n; c->x[2] = sd;
+        program_set_shaders_n(c, 2);
+    }
+    c->x[0] = r;
 }
 
 /* Windows: textures rotate; acquisition always succeeds at once. */
