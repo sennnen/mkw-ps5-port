@@ -40,6 +40,7 @@ static void *watchdog(void *p) {
     sched_profile_report();
     rt_log("watchdog: native calls:");
     native_dump_counts();
+    nvn_report_conditional();
     ft_dump_stats();
     shaders_report();
     rt_log("watchdog: %u s elapsed; thread states:", s);
@@ -69,7 +70,7 @@ int boot_main(const char *dir, unsigned seconds) {
     watchdog_seconds = seconds;
     const uint64_t span = 16ull << 30;
     uint8_t *res = host_reserve(span);
-    if (!res) rt_fatal("cannot reserve 16 GiB");
+    if (!res) rt_fatal("cannot reserve 16 GiB below 2^39");
     mem_init((uint64_t)(uintptr_t)res, span);
 
     const char *names[4] = {"rtld", "main", "subsdk0", "sdk"};
@@ -174,6 +175,18 @@ int boot_main(const char *dir, unsigned seconds) {
             static char pc[512];
             snprintf(pc, sizeof pc, "%s/../pipelines.bin", dir);
             setenv("MKW_PIPELINE_CACHE", pc, 1);
+        }
+        /* input.txt: a scripted input for player 1 (runtime/hid.c), for runs without a controller. */
+        snprintf(flag, sizeof flag, "%s/../input.txt", dir);
+        if (!getenv("MKW_INPUT_SCRIPT")) {
+            size_t n;
+            char *script = host_read_file(flag, &n);
+            if (script) {
+                static char buf[4096];
+                snprintf(buf, sizeof buf, "%.*s", (int)n, script);
+                free(script);
+                setenv("MKW_INPUT_SCRIPT", buf, 1);
+            }
         }
         snprintf(flag, sizeof flag, "%s/../verbose.txt", dir);
         rt_verbose = (getenv("MKW_VERBOSE") && *getenv("MKW_VERBOSE") == '1') || host_read_at(flag, 0, &probe, 1) >= 0;

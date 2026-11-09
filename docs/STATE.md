@@ -316,8 +316,10 @@ main (the worktree branches are merged and can be deleted).
   `MKW_DRAW_LOG=n` (+ `MKW_DRAW_LOG_W=<target width>`), `MKW_DRAW_DEBUG=1..6` (debug fragment
   shaders / state off), `MKW_SHADER_OVERRIDE=<entry>:<file.spv>`, `MKW_FORCE_STANDIN=<format>`,
   `MKW_STANDIN_WHITE`, `MKW_DUMP_UPLOADS=<dir>`, `MKW_SHADER_CAPTURE=<corpus dir>`, `MKW_ASTC_TO_BC3`.
-- Known: an intermittent early-boot crash (RomFS read into an unmapped guest buffer, ~1 run in 10 on
-  the Mac); the draws-on stall of D-035 has not been seen since the memory-used change was gated.
+- Fixed (D-048): the intermittent early-boot crash (RomFS read into an unmapped guest buffer, ~1 run
+  in 4-10 on the Mac) was guest memory placed above 2^39, which HIPC descriptors cannot carry; the
+  reservation now always ends below 2^39. The draws-on stall of D-035 has not been seen since the
+  memory-used change was gated.
 - docs/PS5_NATIVE.md lists the native-PS5 work (accounts, controllers, local multiplayer, system
   UI, haptics, glyphs) with phases.
 
@@ -343,7 +345,7 @@ main (the worktree branches are merged and can be deleted).
   appears ("no memory for ..."); atomics (ATOMG, RED), SHFL/VOTE (need subgroup size 32), mesh
   shaders (DrawMeshTasks, ~63k a minute) are not executed; ~92k dispatches skipped as untranslated
   on the PS5; the Mac slows to ~10 presents/s once many pipelines compile; the intermittent RomFS
-  start-up crash is still there (~1 in 4 Mac runs this session).
+  start-up crash (~1 in 4 Mac runs this session) is fixed by D-048.
 - Diagnostics: `MKW_COMPUTE_LOG=n`, `MKW_COMPUTE_PROBE=n` (+ `MKW_COMPUTE_PROBE_DIR`),
   `MKW_NOSHADER_LOG=n`. `run-title.py --tag` must be `mkw` (the log prefix).
 
@@ -368,6 +370,28 @@ main (the worktree branches are merged and can be deleted).
   result, SHFL mode 2. Subgroup operations in programs with branches run inside the dispatcher
   loop and are only right where lanes stay converged.
 
+### Controllers, language, user name (2026-11-09, D-044)
+
+- **What the game uses from hid** (logged): supported ids 0-7 + 0x20, styles 0x1f, hold type 1;
+  every frame `GetNpadStates(full key, 16, id 0)` (the whole history); the full-key pad's six-axis
+  sensor (16 states); vibration through the SDK's VibrationTarget -> IHidServer 214 (two X
+  buffers: handles, values). All at the function level: the game never reads hid shared memory.
+- runtime/hid.c samples every npad at most every 4 ms into a 16-state history (sampling numbers,
+  stick-direction bits); npad 0 always connected; host pads 1-7 as further full-key npads;
+  six-axis states and vibration routed to the host (`host_pads`, `host_rumble`).
+- PS5 (platform/ps5/host_ps5.c, **not yet run on the console**): scePad per logged-in user (the
+  launching user = player 1), buttons by meaning (or the system confirm button /
+  `MKW_BUTTON_LAYOUT`), sticks with a 10% radial dead zone, motion, `scePadSetVibration`; system
+  language -> am GetDesiredLanguage; launching user's name -> acc nickname. First pad reads are
+  logged raw to check the (UNVERIFIED) ScePadData layout.
+- Any host: `MKW_INPUT_SCRIPT` / `game/input.txt` ("f=2400:A;f=2430:-A", t= for seconds),
+  `MKW_USER_NAME`, `MKW_LANGUAGE`, `MKW_HID_LOG=1`. `MKW_BOOT_OUT` sends `build-mac.sh`'s binary
+  elsewhere (sessions running in parallel).
+- Mac evidence: see D-044's result line (scripted A read by the game at the title screen).
+- Seen on the way (not from this change): with draws on, two of three long Mac runs stalled
+  (main thread in `WaitLightEvent`, frames stop at ~600 / ~1200 presents, core 1 held by thread
+  40008 while a priority-44 thread waits for it): the D-035 stall is back, or a new one.
+
 ### Translator, second batch merged with D-041 (2026-11-09, D-042)
 
 - **10,621 of 10,765 corpus programs translate** in lax mode, all spirv-val valid (D-041 alone
@@ -380,6 +404,16 @@ main (the worktree branches are merged and can be deleted).
 - Still refused: FSWZADD-like op 0x022 (37 programs, quad derivatives in compute) and half-precision
   op 0x234 (21), EXIT with a predicate operand (10), ISETP.EX (6), IPA indexed by a uniform register
   (4), TLD4 per-texel offsets (3), LDSM/HMMA programs, tess and geometry stages.
+
+### Start-up crash fixed: guest memory below 2^39 (2026-11-09, D-048)
+
+- The intermittent early-boot crash (`romfs: short read ... into 0xd87a3d40`) was guest memory
+  above 2^39: the game's HIPC descriptors carry 39 address bits, so a buffer at 0x80d87a3d40
+  reached fsp-srv as 0xd87a3d40. The Mac's reservation now always ends below 2^39 (one mmap at
+  0x7000000000; when libmalloc's random placement leaves no room, about 1 process in 20, the
+  process restarts itself and logs `host: no free ... restarting`); mem_init refuses a range above
+  2^39; the PS5 drops its 0x8000000000 hint (PS5 behaviour UNVERIFIED, rebuild needed to pick it up).
+- No lifted code changes; the runtime/platform change needs a relink on the Mac and a PS5 rebuild.
 
 ## Next three steps
 

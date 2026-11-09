@@ -480,6 +480,7 @@ int nvnvk_write_texels(const TexInfo *t, const int32_t *r, const void *data, uin
 enum {
     OP_TARGETS, OP_CLEAR, OP_COPY, OP_CALL, OP_CLEAR_DS, OP_PROGRAM, OP_VATTRIB, OP_VSTREAM, OP_VBUF, OP_UBO, OP_TEX,
     OP_STATE, OP_VIEWPORT, OP_SCISSOR, OP_DEPTH_RANGE, OP_POOL, OP_DRAW, OP_UBO_UPDATE, OP_SSBO, OP_DISPATCH, OP_IMAGE,
+    OP_BLEND_COLOR, OP_STENCIL,
 };
 typedef struct {
     uint32_t type;
@@ -500,6 +501,8 @@ typedef struct {
         struct { uint32_t index; float v[4]; } viewport;
         struct { uint32_t index; int32_t s[4]; } scissor;
         struct { float n, f; } depth_range;
+        struct { float c[4]; } blend_color;
+        struct { uint32_t kind, faces, value; } stencil;  /* kind: 0 reference, 1 compare mask, 2 write mask */
         struct { uint32_t kind; uint64_t pool; } pool;
         struct { uint64_t addr; uint32_t size; void *data; } update;  /* data owned by the op */
         NvnvkDraw draw;
@@ -682,6 +685,16 @@ void nvnvk_depth_range(void *rec, float n, float f) {
     Op *op = seg_push(cur(rec), OP_DEPTH_RANGE);
     op->depth_range.n = n; op->depth_range.f = f;
 }
+void nvnvk_blend_color(void *rec, const float *rgba) {
+    if (!rt_draws) return;
+    Op *op = seg_push(cur(rec), OP_BLEND_COLOR);
+    memcpy(op->blend_color.c, rgba, 16);
+}
+void nvnvk_stencil(void *rec, uint32_t kind, uint32_t faces, uint32_t value) {
+    if (!rt_draws) return;
+    Op *op = seg_push(cur(rec), OP_STENCIL);
+    op->stencil.kind = kind; op->stencil.faces = faces; op->stencil.value = value;
+}
 void nvnvk_pool(void *rec, uint32_t kind, uint64_t pool) {
     if (!rt_draws) return;  /* draw state is only needed when draws execute */
     Op *op = seg_push(cur(rec), OP_POOL);
@@ -792,6 +805,8 @@ typedef struct {
     int32_t sc[4];
     int have_vp, have_sc;
     float dn, df;
+    float blend_color[4];
+    uint32_t stencil[3][2];  /* [reference, compare mask, write mask][front, back] */
     uint64_t texpool, smppool;
     uint64_t last_prog; uint32_t last_stages;  /* diagnostics */
 } State;
@@ -805,6 +820,7 @@ static void state_init(State *st) {
     st->depth1 = 0x11181118u;
     st->poly = 0x14;
     st->df = 1;
+    for (int f = 0; f < 2; f++) { st->stencil[0][f] = 0; st->stencil[1][f] = st->stencil[2][f] = 0xff; }
 }
 
 /* ---- per-submit staging: uniform, vertex and index data copied from guest memory ---- */
@@ -857,7 +873,7 @@ static uint64_t stg_alloc(uint64_t n, uint64_t align) {
  * them: no copies, and GPU writes (compute) are visible to later reads and to the CPU. A pool whose
  * import fails falls back to the per-submit staging copies. */
 typedef struct { uint64_t gpu, size, storage; VkBuffer buf; VkDeviceMemory mem; uint64_t off; int state; } VkPool;
-#define MAX_VKPOOLS 4096
+#define MAX_VKPOOLS 16384  /* live pools; slots of finalized pools are reused */
 static VkPool vpools[MAX_VKPOOLS];
 static int nvpools;
 static pthread_mutex_t vpool_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -869,6 +885,10 @@ void nvnvk_pool_created(uint64_t gpu, uint64_t storage, uint64_t size) {
     for (int i = 0; i < nvpools; i++) if (!vpools[i].gpu) { slot = i; break; }
     if (slot < 0 && nvpools < MAX_VKPOOLS) slot = nvpools++;
     if (slot >= 0) vpools[slot] = (VkPool){.gpu = gpu, .size = size, .storage = storage};
+    else {
+        static int logged;
+        if (!logged++) rt_log("nvn-vk: more than %d live memory pools: the rest are read through copies", MAX_VKPOOLS);
+    }
     pthread_mutex_unlock(&vpool_lock);
 }
 void nvnvk_pool_destroyed(uint64_t gpu) {
@@ -1369,8 +1389,8 @@ static VkPipeline pipeline_for(const PKey *k, DLayout *L) {
     VkPipelineColorBlendStateCreateInfo cbs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
                                                .attachmentCount = k->ncolor, .pAttachments = cb};
     VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_BLEND_CONSTANTS,
-                            VK_DYNAMIC_STATE_STENCIL_REFERENCE};
-    VkPipelineDynamicStateCreateInfo dy = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 4, .pDynamicStates = dyn};
+                            VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK};
+    VkPipelineDynamicStateCreateInfo dy = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 6, .pDynamicStates = dyn};
     VkFormat cf[8];
     for (uint32_t t = 0; t < k->ncolor; t++) cf[t] = (VkFormat)k->cfmt[t];
     const nvtex_format_info *dfi = 0;
@@ -1617,6 +1637,41 @@ static uint32_t align_ubo(void) { uint32_t a = (uint32_t)vk.props.limits.minUnif
 enum { SK_NO_SHADER, SK_UNTRANSLATED, SK_MODE, SK_TARGET, SK_DATA, SK_PIPELINE };
 static int32_t recent_cs[1024];  /* compute entries dispatched in the current submit, + 1 (diagnostics) */
 static uint32_t recent_n;
+/* What each dispatch of the current submit ran with, as the CPU saw it at replay (diagnostics for a
+ * GPU failure: a loop bound or a group count read from memory decides how long a dispatch runs). */
+typedef struct {
+    int cs;
+    uint8_t indirect, have_ig;
+    uint32_t g[3], ig[3], local[3], shared;
+    uint64_t ua[4], sa[4];
+    uint32_t us[4], u[4][4], ss[4];
+    uint8_t uup[4];  /* the words come from an UpdateUniformBuffer earlier in the submit */
+} CsTrace;
+static CsTrace cs_trace[512];
+static uint32_t cs_trace_n;
+/* UpdateUniformBuffer calls of the current submit (they reach the pool in GPU order, so the CPU
+ * does not see them at replay), and the compute entries the submit did not run. */
+static struct { uint64_t addr; uint32_t size, w[4]; } upd_trace[256];
+static uint32_t upd_trace_n;
+static struct { int cs; uint8_t why; } cs_missed[64];
+static uint32_t cs_missed_n;
+static void cs_miss(int cs, int why) {
+    if (cs_missed_n < 64) { cs_missed[cs_missed_n].cs = cs; cs_missed[cs_missed_n++].why = (uint8_t)why; }
+}
+static void cs_trace_log(const CsTrace *q, uint32_t index) {
+    rt_log("  cs %d #%u: groups %u %u %u%s%s local %u %u %u shared %u", q->cs, index, q->have_ig ? q->ig[0] : q->g[0],
+           q->have_ig ? q->ig[1] : q->g[1], q->have_ig ? q->ig[2] : q->g[2], q->indirect ? " indirect" : "",
+           q->indirect && !q->have_ig ? " (arguments unreadable)" : "", q->local[0], q->local[1], q->local[2], q->shared);
+    for (uint32_t u = 0; u < 4; u++)
+        if (q->ua[u]) {
+            char where[160] = "";
+            nvn_gpu_describe(q->ua[u], where, sizeof where);
+            rt_log("    ubo %u 0x%llx +0x%x%s: %08x %08x %08x %08x (%s)", u, (unsigned long long)q->ua[u], q->us[u],
+                   q->uup[u] ? " (updated in this submit)" : "", q->u[u][0], q->u[u][1], q->u[u][2], q->u[u][3], where);
+        }
+    for (uint32_t u = 0; u < 4; u++)
+        if (q->sa[u]) rt_log("    ssbo %u 0x%llx +0x%x", u, (unsigned long long)q->sa[u], q->ss[u]);
+}
 static int last_draw_vs = -1, last_draw_fs = -1;
 /* Diagnostics: draws skipped per untranslated shader (cache entry), reported with the reason. */
 static uint64_t *blocked;
@@ -1998,9 +2053,13 @@ static void do_draw(CpuState *c, VkCommandBuffer cb, State *st, const NvnvkDraw 
     }
     if (dbg_on() >= 2) sc = (VkRect2D){{0, 0}, {tw, th}};
     vkCmdSetScissor(cb, 0, 1, &sc);
-    float bc[4] = {0, 0, 0, 0};
-    vkCmdSetBlendConstants(cb, bc);
-    vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
+    vkCmdSetBlendConstants(cb, st->blend_color);
+    for (int f = 0; f < 2; f++) {
+        VkStencilFaceFlags face = f ? VK_STENCIL_FACE_BACK_BIT : VK_STENCIL_FACE_FRONT_BIT;
+        vkCmdSetStencilReference(cb, face, st->stencil[0][f]);
+        vkCmdSetStencilCompareMask(cb, face, st->stencil[1][f]);
+        vkCmdSetStencilWriteMask(cb, face, st->stencil[2][f]);
+    }
     uint32_t inst = d->instances ? d->instances : 1;
     if (d->indirect_addr) {
         if (d->indexed) vkCmdBindIndexBuffer(cb, ibuf, ioff, itype);
@@ -2144,9 +2203,51 @@ static VkImageView storage_view(TexImage *t, VkImageViewType type) {
     return t->sviews[k];
 }
 
+static void cs_capture(CsTrace *q, const State *st, const Op *op, int cs, const uint32_t *groups) {
+    const int ns = NVN_COMPUTE;
+    memset(q, 0, sizeof *q);
+    q->cs = cs;
+    q->indirect = op->dispatch.indirect != 0;
+    memcpy(q->g, groups, 12);
+    const uint32_t *ig = op->dispatch.indirect ? nvn_gpu_cpu(op->dispatch.indirect, 12) : NULL;
+    if (ig) { memcpy(q->ig, ig, 12); q->have_ig = 1; }
+    memcpy(q->local, st->cs_local, 12);
+    q->shared = st->cs_shared;
+    for (uint32_t k = 0; k < 4 && k < st->cs_nubo; k++) {
+        Range u = st->ubo[ns][k];
+        q->ua[k] = u.addr;
+        q->us[k] = (uint32_t)u.size;
+        const void *src = u.addr && u.size >= 16 ? nvn_gpu_cpu(u.addr, 16) : NULL;
+        if (src) memcpy(q->u[k], src, 16);
+        for (uint32_t j = upd_trace_n > 256 ? upd_trace_n - 256 : 0; j < upd_trace_n; j++)
+            if (upd_trace[j % 256].addr == u.addr && upd_trace[j % 256].size >= 16) { memcpy(q->u[k], upd_trace[j % 256].w, 16); q->uup[k] = 1; }
+    }
+    for (uint32_t k = 0; k < 4 && k < st->cs_nssbo; k++) { q->sa[k] = st->ssbo[ns][k].addr; q->ss[k] = (uint32_t)st->ssbo[ns][k].size; }
+}
 static void do_dispatch(CpuState *c, VkCommandBuffer cb, State *st, const Op *op) {
     int cs = st->entry[NVSH_STAGE_COMPUTE];
     if (cs < 0) { cs_no_shader++; return; }
+    {   /* MKW_CS_TRACE=<entry>: what the first dispatches of that entry are given (diagnostics). */
+        static int want[4] = {-2, -1, -1, -1}, left[4] = {12, 12, 12, 12};
+        if (want[0] == -2) {
+            want[0] = -1;
+            int n = 0;
+            for (const char *e = getenv("MKW_CS_TRACE"); e && *e && n < 4;) {
+                want[n++] = atoi(e);
+                e = strchr(e, ',');
+                if (e) e++;
+            }
+        }
+        int wi = want[0] == cs ? 0 : want[1] == cs ? 1 : want[2] == cs ? 2 : want[3] == cs ? 3 : -1;
+        if (wi >= 0 && left[wi] > 0) {
+            CsTrace q;
+            uint32_t g[3] = {op->dispatch.x, op->dispatch.y, op->dispatch.z};
+            cs_capture(&q, st, op, cs, g);
+            left[wi]--;
+            rt_log("nvn-vk: submit %llu, present %llu:", (unsigned long long)submits, (unsigned long long)presents);
+            cs_trace_log(&q, cs_trace_n);
+        }
+    }
     /* MKW_SKIP_CS=<entry>,<entry>,... (diagnostics): do not run these compute entries. */
     static int skip_list[64], nskip = -1;
     if (nskip < 0) {
@@ -2157,16 +2258,16 @@ static void do_dispatch(CpuState *c, VkCommandBuffer cb, State *st, const Op *op
             if (e) e++;
         }
     }
-    for (int k = 0; k < nskip; k++) if (skip_list[k] == cs || skip_list[k] == -1) { cs_untranslated++; return; }  /* -1: all */
+    for (int k = 0; k < nskip; k++) if (skip_list[k] == cs || skip_list[k] == -1) { cs_miss(cs, 0); cs_untranslated++; return; }  /* -1: all */
     const uint32_t *w;
     uint32_t nw;
     const NvshCacheReflect *r = shader_get(cs, &w, &nw);
-    if (!r || !w) { block_count(cs); cs_untranslated++; return; }
+    if (!r || !w) { block_count(cs); cs_miss(cs, 1); cs_untranslated++; return; }
     DLayout *L = layout_for_compute(cs);
     VkPipeline p = L ? compute_pipeline(cs, st, L) : VK_NULL_HANDLE;
-    if (!p) { cs_pipeline++; return; }
+    if (!p) { cs_miss(cs, 2); cs_pipeline++; return; }
     VkDescriptorSet set = alloc_set(L->dsl);
-    if (!set) { cs_data++; return; }
+    if (!set) { cs_miss(cs, 3); cs_data++; return; }
     static int clog = -1;
     if (clog < 0) clog = getenv("MKW_COMPUTE_LOG") ? atoi(getenv("MKW_COMPUTE_LOG")) : 0;
     int log = clog > 0 && presents > 300 ? (clog--, 1) : 0;
@@ -2328,6 +2429,16 @@ static void do_dispatch(CpuState *c, VkCommandBuffer cb, State *st, const Op *op
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, L->pl, 0, 1, &set, 0, NULL);
     if (recent_n < 1024) recent_cs[recent_n++] = cs + 1;
+    {
+        CsTrace *q = &cs_trace[cs_trace_n++ % 512];
+        cs_capture(q, st, op, cs, groups);
+        uint64_t total = q->have_ig ? (uint64_t)q->ig[0] * q->ig[1] * q->ig[2] : (uint64_t)groups[0] * groups[1] * groups[2];
+        static int big;
+        if (total > (1u << 22) && big++ < 16)
+            rt_log("nvn-vk: compute entry %d dispatches %llu groups (%u %u %u%s) in submit %llu", cs, (unsigned long long)total,
+                   q->have_ig ? q->ig[0] : groups[0], q->have_ig ? q->ig[1] : groups[1], q->have_ig ? q->ig[2] : groups[2],
+                   q->indirect ? ", indirect" : "", (unsigned long long)submits);
+    }
     if (ib) vkCmdDispatchIndirect(cb, ib, io);
     else if (groups[0] && groups[1] && groups[2]) vkCmdDispatch(cb, groups[0], groups[1], groups[2]);
     memory_barrier(cb);
@@ -2510,11 +2621,21 @@ static void replay(CpuState *c, VkCommandBuffer cb, Seg *s, State *st, int depth
         case OP_VIEWPORT: if (op->viewport.index == 0) { memcpy(st->vp, op->viewport.v, 16); st->have_vp = 1; } break;
         case OP_SCISSOR: if (op->scissor.index == 0) { memcpy(st->sc, op->scissor.s, 16); st->have_sc = 1; } break;
         case OP_DEPTH_RANGE: st->dn = op->depth_range.n; st->df = op->depth_range.f; break;
+        case OP_BLEND_COLOR: memcpy(st->blend_color, op->blend_color.c, 16); break;
+        case OP_STENCIL:
+            /* Faces: bit 0 front, bit 1 back (the NVN 1 values; UNVERIFIED for NVN 2). */
+            if (op->stencil.kind < 3)
+                for (int f = 0; f < 2; f++)
+                    if (op->stencil.faces >> f & 1) st->stencil[op->stencil.kind][f] = op->stencil.value;
+            break;
         case OP_POOL:
             if (op->pool.kind) st->smppool = last_smppool = op->pool.pool;
             else st->texpool = last_texpool = op->pool.pool;
             break;
         case OP_UBO_UPDATE: {
+            upd_trace[upd_trace_n % 256].addr = op->update.addr;
+            upd_trace[upd_trace_n % 256].size = op->update.size;
+            memcpy(upd_trace[upd_trace_n++ % 256].w, op->update.data, op->update.size < 16 ? op->update.size : 16);
             /* In GPU order on the pool buffer when it is imported; else written now (copies snapshot). */
             VkBuffer pb;
             uint64_t po;
@@ -2645,6 +2766,9 @@ void nvnvk_submit(CpuState *c, uint32_t n, const uint64_t *handles) {
     VkCommandBuffer cb = vk_begin();
     memset(recent_cs, 0, sizeof recent_cs);
     recent_n = 0;
+    cs_trace_n = 0;
+    upd_trace_n = 0;
+    cs_missed_n = 0;
     State st;
     state_init(&st);
     st.texpool = last_texpool;
@@ -2667,6 +2791,18 @@ void nvnvk_submit(CpuState *c, uint32_t n, const uint64_t *handles) {
         }
         rt_log("nvn-vk: the GPU failed in submit %llu; its last compute entries:%s; last draws (vs/fs) %d/%d", (unsigned long long)submits, b,
                last_draw_vs, last_draw_fs);
+        /* The last dispatch of each entry, newest first. */
+        uint32_t first = cs_trace_n > 512 ? cs_trace_n - 512 : 0, shown = 0;
+        for (uint32_t k = cs_trace_n; k > first && shown < 48; k--) {
+            const CsTrace *q = &cs_trace[(k - 1) % 512];
+            int dup = 0;
+            for (uint32_t j = cs_trace_n; j > k; j--) dup |= cs_trace[(j - 1) % 512].cs == q->cs;
+            if (dup) continue;
+            shown++;
+            cs_trace_log(q, k - 1);
+        }
+        for (uint32_t k = 0; k < cs_missed_n; k++)
+            rt_log("  cs %d not run (%s)", cs_missed[k].cs, cs_missed[k].why == 0 ? "skip list" : cs_missed[k].why == 1 ? "untranslated" : cs_missed[k].why == 2 ? "pipeline" : "data");
     }
     vk_unlock();
 }

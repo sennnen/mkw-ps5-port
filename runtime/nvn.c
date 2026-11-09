@@ -101,8 +101,22 @@ typedef struct { uint64_t tag, unused8; uint32_t flags, pad20; uint64_t gpu, unu
 _Static_assert(__builtin_offsetof(Pool, flags) == 16 && __builtin_offsetof(Pool, gpu) == 24 &&
                __builtin_offsetof(Pool, storage) == 48 && __builtin_offsetof(Pool, size) == 56, "SDK pool layout");
 static uint64_t next_gpu = 0x100000000ull;
-static struct { uint64_t gpu, size, storage; } pools[4096];
-static int npools;
+/* Live pools, sorted by GPU address (addresses only grow, so new pools are appended). The game
+ * creates and finalizes thousands: the list has no fixed size, and a finalized pool leaves it (a
+ * table of 4,096 that only grew filled up on the PS5, after which buffers in new pools were read
+ * from wrong memory and a compute shader looped on garbage until the GPU was lost, D-049). */
+typedef struct { uint64_t gpu, size, storage; } PoolEnt;
+static PoolEnt *pools;
+static int npools, pools_cap;
+/* The pool that contains the address, or NULL (host_sync_lock held). */
+static PoolEnt *pool_find(uint64_t gpu) {
+    int lo = 0, hi = npools;
+    while (lo < hi) {
+        int mid = (lo + hi) / 2;
+        if (pools[mid].gpu <= gpu) lo = mid + 1; else hi = mid;
+    }
+    return lo && gpu - pools[lo - 1].gpu < pools[lo - 1].size ? &pools[lo - 1] : 0;
+}
 
 static void pool_initialize(CpuState *c) {  /* (pool, builder) -> bool */
     uint64_t b = c->x[1];
@@ -115,7 +129,12 @@ static void pool_initialize(CpuState *c) {  /* (pool, builder) -> bool */
     host_sync_lock();
     p->gpu = next_gpu;
     next_gpu += (p->size + 0xffff) & ~0xffffull;
-    if (npools < 4096) { pools[npools].gpu = p->gpu; pools[npools].size = p->size; pools[npools++].storage = p->storage; }
+    if (npools == pools_cap) {
+        pools_cap = pools_cap ? pools_cap * 2 : 1024;
+        pools = realloc(pools, (size_t)pools_cap * sizeof *pools);
+        if (!pools) rt_fatal("nvn: out of memory for the pool list");
+    }
+    pools[npools++] = (PoolEnt){p->gpu, p->size, p->storage};
     nvnvk_pool_created(p->gpu, p->storage, p->size);
     host_sync_unlock();
     rt_vlog("nvn: memory pool 0x%llx bytes at 0x%llx, flags 0x%x -> gpu 0x%llx", (unsigned long long)p->size,
@@ -227,7 +246,16 @@ static void pool_map_virtual(CpuState *c) {  /* (virtual pool, int count, const 
 
 static void pool_finalize(CpuState *c) {
     Pool *p = gptr(c->x[0]);
-    if (p->tag == POOL_TAG) nvnvk_pool_destroyed(p->gpu);
+    if (p->tag == POOL_TAG) {
+        nvnvk_pool_destroyed(p->gpu);
+        host_sync_lock();
+        PoolEnt *e = pool_find(p->gpu);
+        if (e && e->gpu == p->gpu) {
+            memmove(e, e + 1, (size_t)(pools + npools - (e + 1)) * sizeof *e);
+            npools--;
+        }
+        host_sync_unlock();
+    }
     p->tag = 0;
 }
 
@@ -433,6 +461,12 @@ static void cmd_set_scissors(CpuState *c) {  /* (cmd, first, count, const int* x
     const int32_t *v = gptr(c->x[3]);
     for (uint64_t i = 0; v && i < c->x[2] && i < 16; i++) nvnvk_scissor(rec(cmd(c)), (uint32_t)(c->x[1] + i), v + 4 * i);
 }
+/* Blend colour and stencil values: arguments as in NVN 1 (UNVERIFIED for NVN 2): (cmd, const float
+ * rgba[4]); (cmd, faces, value) with faces bit 0 front, bit 1 back. */
+static void cmd_set_blend_color(CpuState *c) { nvnvk_blend_color(rec(cmd(c)), gptr(c->x[1])); }
+static void cmd_set_stencil_ref(CpuState *c) { nvnvk_stencil(rec(cmd(c)), 0, (uint32_t)c->x[1], (uint32_t)c->x[2]); }
+static void cmd_set_stencil_value_mask(CpuState *c) { nvnvk_stencil(rec(cmd(c)), 1, (uint32_t)c->x[1], (uint32_t)c->x[2]); }
+static void cmd_set_stencil_mask(CpuState *c) { nvnvk_stencil(rec(cmd(c)), 2, (uint32_t)c->x[1], (uint32_t)c->x[2]); }
 static void cmd_set_depth_range(CpuState *c) { nvnvk_depth_range(rec(cmd(c)), fv(c, 0), fv(c, 1)); }  /* (cmd, float near, float far) */
 /* (cmd, buffer address, buffer size, update offset, update size, const void* data) */
 static void cmd_update_ubo(CpuState *c) { nvnvk_ubo_update(rec(cmd(c)), c->x[1] + c->x[3], gptr(c->x[5]), (uint32_t)c->x[4]); }
@@ -793,14 +827,10 @@ static void window_set_active(CpuState *c) { ((Win *)gptr(c->x[0]))->active = (u
 /* GPU address -> CPU pointer through the pool table (0 if not CPU-visible). */
 static void *gpu_cpu_direct(uint64_t gpu, uint64_t size) {
     host_sync_lock();
-    for (int i = 0; i < npools; i++)
-        if (gpu >= pools[i].gpu && gpu + size <= pools[i].gpu + pools[i].size && pools[i].storage) {
-            uint64_t a = pools[i].storage + (gpu - pools[i].gpu);
-            host_sync_unlock();
-            return gptr(a);
-        }
+    const PoolEnt *e = pool_find(gpu);
+    uint64_t a = e && gpu + size <= e->gpu + e->size && e->storage ? e->storage + (gpu - e->gpu) : 0;
     host_sync_unlock();
-    return 0;
+    return a ? gptr(a) : 0;
 }
 static void *gpu_cpu(uint64_t gpu, uint64_t size) {
     void *p = gpu_cpu_direct(gpu, size);
@@ -812,7 +842,8 @@ void *nvn_gpu_cpu(uint64_t gpu, uint64_t size) { return gpu_cpu(gpu, size); }
 static int in_pool(uint64_t gpu, uint64_t size) {
     int r = 0;
     host_sync_lock();
-    for (int i = 0; i < npools && !r; i++) r = gpu >= pools[i].gpu && gpu + size <= pools[i].gpu + pools[i].size;
+    const PoolEnt *e = pool_find(gpu);
+    r = e && gpu + size <= e->gpu + e->size;
     host_sync_unlock();
     return r;
 }
@@ -821,10 +852,10 @@ void nvn_gpu_describe(uint64_t gpu, char *out, size_t n) {
     snprintf(out, n, "in no pool");
     int mapped = nvn_gpu_resolve(gpu, 1) != 0;  /* takes the locks itself: not under host_sync_lock */
     host_sync_lock();
-    for (int i = 0; i < npools; i++)
-        if (gpu >= pools[i].gpu && gpu < pools[i].gpu + pools[i].size)
-            snprintf(out, n, "pool %d gpu 0x%llx size 0x%llx storage 0x%llx, page %s", i, (unsigned long long)pools[i].gpu,
-                     (unsigned long long)pools[i].size, (unsigned long long)pools[i].storage, mapped ? "mapped" : "not mapped");
+    const PoolEnt *e = pool_find(gpu);
+    if (e)
+        snprintf(out, n, "pool %d of %d, gpu 0x%llx size 0x%llx storage 0x%llx, page %s", (int)(e - pools), npools, (unsigned long long)e->gpu,
+                 (unsigned long long)e->size, (unsigned long long)e->storage, mapped ? "mapped" : "not mapped");
     host_sync_unlock();
 }
 static void *gpu_cpu_or_die(CpuState *c, uint64_t gpu, uint64_t size) {
@@ -836,15 +867,46 @@ static void *gpu_cpu_or_die(CpuState *c, uint64_t gpu, uint64_t size) {
 
 /* Commands whose results the CPU can read: carried out when recorded (null backend). Reports
  * are 16 bytes {u64 value, u64 timestamp} (the NVN 1 counter layout; UNVERIFIED for NVN 2). */
+static uint64_t report_types[16];
 static void cmd_report_counter(CpuState *c) {  /* (cmd, counter type, buffer address) */
     uint64_t *r = gpu_cpu_or_die(c, c->x[2], 16);
+    report_types[c->x[1] & 15]++;
     r[0] = 0;
     r[1] = host_ticks_ns();
 }
 static void cmd_report_value(CpuState *c) {  /* (cmd, uint32 value, buffer address) */
     uint64_t *r = gpu_cpu_or_die(c, c->x[2], 16);
+    static int logged;
+    if (logged++ < 24) rt_log("nvn: ReportValue(%llu) at 0x%llx", (unsigned long long)c->x[1], (unsigned long long)c->x[2]);
     r[0] = (uint32_t)c->x[1];
     r[1] = host_ticks_ns();
+}
+/* Conditional rendering (diagnostics only so far: what the game compares, and how often each
+ * outcome would switch drawing off). UNVERIFIED: mode 0 draws when the 64-bit values at the
+ * address and 16 bytes after it are equal, mode 1 when they differ (the NVN 1 meaning). */
+static uint64_t cond_stats[2][3];  /* [mode][equal, different, unreadable] */
+static void cmd_render_enable_cond(CpuState *c) {  /* (cmd, mode, buffer address) */
+    uint64_t *r = gpu_cpu(c->x[2], 32);
+    int m = (int)(c->x[1] & 1), k = !r ? 2 : r[0] == r[2] ? 0 : 1;
+    cond_stats[m][k]++;
+    static int logged;
+    if (logged++ < 40)
+        rt_log("nvn: SetRenderEnableConditional mode %llu at 0x%llx: %llx (t %llx) against %llx (t %llx)", (unsigned long long)c->x[1],
+               (unsigned long long)c->x[2], r ? (unsigned long long)r[0] : 0, r ? (unsigned long long)r[1] : 0,
+               r ? (unsigned long long)r[2] : 0, r ? (unsigned long long)r[3] : 0);
+}
+static void cmd_render_enable(CpuState *c) {  /* (cmd, bool) */
+    static uint64_t n[2];
+    static int logged;
+    n[c->x[1] & 1]++;
+    if (logged++ < 8) rt_log("nvn: SetRenderEnable(%llu)", (unsigned long long)c->x[1]);
+}
+void nvn_report_conditional(void) {
+    rt_log("nvn: conditional rendering: mode 0 %llu equal, %llu different, %llu unreadable; mode 1 %llu equal, %llu different, %llu unreadable",
+           (unsigned long long)cond_stats[0][0], (unsigned long long)cond_stats[0][1], (unsigned long long)cond_stats[0][2],
+           (unsigned long long)cond_stats[1][0], (unsigned long long)cond_stats[1][1], (unsigned long long)cond_stats[1][2]);
+    for (int i = 0; i < 16; i++)
+        if (report_types[i]) rt_log("nvn: ReportCounter type %d: %llu", i, (unsigned long long)report_types[i]);
 }
 static void cmd_copy_buffer(CpuState *c) {  /* (cmd, src address, dst address, size, flags) */
     if (!c->x[3]) return;
@@ -977,6 +1039,8 @@ static const NvnNative natives[] = {
     {"nvnCommandBufferSignalEvent", cmd_signal_event},
     {"nvnCommandBufferReportCounter", cmd_report_counter},
     {"nvnCommandBufferReportValue", cmd_report_value},
+    {"nvnCommandBufferSetRenderEnableConditional", cmd_render_enable_cond},
+    {"nvnCommandBufferSetRenderEnable", cmd_render_enable},
     {"nvnCommandBufferCopyBufferToBuffer", cmd_copy_buffer},
     {"nvnCommandBufferClearBuffer", cmd_clear_buffer},
     {"nvnSamplerPoolInitialize", desc_pool_initialize},
@@ -1059,6 +1123,10 @@ static const NvnNative natives[] = {
     {"nvnCommandBufferSetScissor", cmd_set_scissor},
     {"nvnCommandBufferSetScissors", cmd_set_scissors},
     {"nvnCommandBufferSetDepthRange", cmd_set_depth_range},
+    {"nvnCommandBufferSetBlendColor", cmd_set_blend_color},
+    {"nvnCommandBufferSetStencilRef", cmd_set_stencil_ref},
+    {"nvnCommandBufferSetStencilValueMask", cmd_set_stencil_value_mask},
+    {"nvnCommandBufferSetStencilMask", cmd_set_stencil_mask},
     {"nvnCommandBufferSetTexturePool", cmd_set_texture_pool},
     {"nvnCommandBufferBindStorageBuffer", cmd_bind_ssbo},
     {"nvnCommandBufferBindStorageBuffers", cmd_bind_ssbos},

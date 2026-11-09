@@ -62,7 +62,7 @@ int main(int argc, char **argv) {
     const char *dir = argv[1];
     const uint64_t span = 16ull << 30;  /* what a PS5 title can reserve (HARDWARE.md) */
     uint8_t *res = host_reserve(span);
-    if (!res) rt_fatal("cannot reserve 16 GiB");
+    if (!res) rt_fatal("cannot reserve 16 GiB below 2^39");
     mem_init((uint64_t)(uintptr_t)res, span);
 
     /* Contiguous modules, as Horizon lays them out: rtld, main, subsdk0, sdk. */
