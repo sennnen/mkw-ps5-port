@@ -158,6 +158,18 @@ int boot_main(const char *dir, unsigned seconds) {
             setenv("MKW_FRAME_DUMP_EVERY", "600", 1);
             rt_log("frames: dumping every 600th presented frame to %s", fd);
         }
+        /* skipcs.txt (diagnostics on the PS5): compute cache entries not to run, as MKW_SKIP_CS. */
+        snprintf(flag, sizeof flag, "%s/../skipcs.txt", dir);
+        if (!getenv("MKW_SKIP_CS")) {
+            static char sk[512];
+            long n = host_read_at(flag, 0, sk, sizeof sk - 1);
+            if (n > 0) {
+                sk[n] = 0;
+                for (long i = 0; i < n; i++) if (sk[i] == '\n' || sk[i] == '\r' || sk[i] == ' ') sk[i] = ',';
+                setenv("MKW_SKIP_CS", sk, 1);
+                rt_log("compute entries skipped: %s", sk);
+            }
+        }
         if (!getenv("MKW_PIPELINE_CACHE")) {  /* compiled pipelines kept between runs (nvn_vk.c) */
             static char pc[512];
             snprintf(pc, sizeof pc, "%s/../pipelines.bin", dir);
