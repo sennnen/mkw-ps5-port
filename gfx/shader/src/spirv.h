@@ -23,7 +23,7 @@ enum Op : uint16_t {
     OpVectorExtractDynamic = 77, OpCompositeConstruct = 80, OpCompositeExtract = 81,
     OpSampledImage = 86, OpImageSampleImplicitLod = 87, OpImageSampleExplicitLod = 88,
     OpImageSampleDrefImplicitLod = 89, OpImageSampleDrefExplicitLod = 90, OpImageFetch = 95,
-    OpImageGather = 96, OpImageDrefGather = 97, OpImageRead = 98, OpImageWrite = 99, OpImage = 100, OpImageQuerySizeLod = 103,
+    OpImageGather = 96, OpImageDrefGather = 97, OpImageRead = 98, OpImageWrite = 99, OpImage = 100, OpImageQuerySizeLod = 103, OpImageQueryLod = 105,
     OpImageQueryLevels = 106,
     OpConvertFToU = 109, OpConvertFToS = 110, OpConvertSToF = 111, OpConvertUToF = 112,
     OpUConvert = 113, OpSConvert = 114, OpBitcast = 124, OpSNegate = 126, OpFNegate = 127,

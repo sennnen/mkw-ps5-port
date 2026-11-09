@@ -79,7 +79,7 @@ private:
     struct Img { unsigned bank, offset, dim; uint32_t var, type; };
     std::vector<Img> images;
     uint32_t image_var(unsigned bank, unsigned offset, unsigned dim, uint32_t &type);
-    struct Tex { unsigned bank, offset, dim, flags; uint32_t var, type; };
+    struct Tex { unsigned bank, offset, dim, flags; uint32_t var, type, img_type; };
     std::vector<Tex> textures;
     std::map<unsigned, Bank> banks;
 
@@ -371,7 +371,8 @@ private:
     void h_r2ur();
     void h_ald_ast(bool load);
     void h_ipa();
-    void h_tex();
+    void h_tex(unsigned kind);
+    void h_txq();
     void h_s2r();
     void h_plop3();
     void h_lds_sts(bool load);
@@ -1265,7 +1266,7 @@ uint32_t Tr::texture_var(unsigned bank, unsigned offset, unsigned dim, unsigned 
     uint32_t v = global(spv::UniformConstant, si_type, "tex" + std::to_string(textures.size()));
     b.decorate(v, spv::DescriptorSet, {0});
     b.decorate(v, spv::Binding, {binding});
-    textures.push_back({bank, offset, dim, flags, v, si_type});
+    textures.push_back({bank, offset, dim, flags, v, si_type, img});
     TextureUse u;
     u.binding = binding;
     u.handle_bank = bank;
@@ -1278,9 +1279,16 @@ uint32_t Tr::texture_var(unsigned bank, unsigned offset, unsigned dim, unsigned 
 
 // TEX: Rd/Rc destination pairs, Ra/Rb coordinate pairs, bindless handle from a constant bank
 // (SHADER_ISA.md, "Texture sampling").
-void Tr::h_tex() {
-    if (in->form() != 5) { unsup("TEX form"); return; }
-    guess("TEX field layout");
+// TEX family (form 5): TEX 0xb60 (sample), TLD4 0xb63 (gather: the 4 texels' component at bits
+// 87..88), TLD 0xb66 (fetch: integer coordinates, LOD mode 1 = level 0, 3 = level from a register),
+// TMML 0xb69 (LOD query: 8.8 fixed-point results, read as `I2FP; FMUL 1/256` in the game's code).
+// Shared layout: Rd 16..23, Ra 24..31, Rb 32..39, handle bank 54..58 offset 40..53 (x4), bit 60
+// split packing, dimension 61..62, array 63, Rc 64..71, mask 72..75, depth compare 78 (TEX/TLD4).
+void Tr::h_tex(unsigned kind) {
+    static const char *nm[] = {"TEX", "TLD4", "TLD", "TMML"};
+    const char *name = nm[kind];
+    if (in->form() != 5) { unsup(std::string(name) + " form"); return; }
+    guess(std::string(name) + " field layout");
     unsigned rd = unsigned(F(16, 8)), ra = unsigned(F(24, 8)), rb = unsigned(F(32, 8));
     unsigned hbank = unsigned(F(54, 5)), hoff = unsigned(F(40, 14)) * 4;
     bool std_pack = Bt(60);
@@ -1288,67 +1296,141 @@ void Tr::h_tex() {
     bool arr = Bt(63);
     unsigned rc = unsigned(F(64, 8));
     unsigned mask = unsigned(F(72, 4));
-    if (F(76, 2)) { unsup("TEX bits 76..77 (offsets?)"); return; }
+    if (F(76, 2)) { unsup(std::string(name) + " bits 76..77 (offsets?)"); return; }
     bool dc = Bt(78);
-    if (Bt(79)) { unsup("TEX bit 79"); return; }
-    require(81, 3, 7, "TEX predicate output");
-    require(84, 1, 1, "TEX bit 84");
-    unsigned lod = unsigned(F(87, 3));
-    F(90, 1); // derivative / dependency hint: no effect on the result (unverified)
-    // Bit 60 clear: the coordinates fill Ra..Ra+3 (layer first) and LOD / depth reference follow in
-    // Rb, Rb+1 (seen on cube-array TEX: layer from F2I in Ra, direction in Ra+1..3, LOD in Rb).
-    if (!std_pack) guess("TEX wide packing (bit 60 clear)");
-    if (lod > 3) { unsup("TEX LOD mode " + std::to_string(lod)); return; }
-    if ((lod == 0 || lod == 2) && stage != Stage::Fragment) { unsup("implicit-LOD TEX outside fragment shaders"); return; }
+    if (Bt(79)) { unsup(std::string(name) + " bit 79"); return; }
+    if (kind == 3) require(80, 12, 0, "TMML bits 80..91");
+    else {
+        require(81, 3, 7, "TEX predicate output");
+        require(84, 1, 1, "TEX bit 84");
+    }
+    unsigned lod = 0, comp = 0;
+    if (kind == 0 || kind == 2) lod = unsigned(F(87, 3));
+    if (kind == 1) { comp = unsigned(F(87, 2)); if (F(89, 1)) { unsup("TLD4 bit 89"); return; } }
+    if (kind != 3) F(90, 1); // derivative / dependency hint: no effect on the result (unverified)
+    if ((kind == 2 || kind == 3) && dc) { unsup(std::string(name) + " depth compare"); return; }
+    if (!std_pack) guess(std::string(name) + " wide packing (bit 60 clear)");
+    if (kind == 0 && lod > 3) { unsup("TEX LOD mode " + std::to_string(lod)); return; }
+    if (kind == 2 && lod != 1 && lod != 3) { unsup("TLD LOD mode " + std::to_string(lod)); return; }
+    if (((kind == 0 && (lod == 0 || lod == 2)) || kind == 1 || kind == 3) && stage != Stage::Fragment && kind != 1) {
+        unsup(std::string("implicit-LOD ") + name + " outside fragment shaders");
+        return;
+    }
     static const unsigned dims[] = {NVSH_TEX_1D, NVSH_TEX_2D, NVSH_TEX_3D, NVSH_TEX_CUBE};
     unsigned dim = dims[dimf];
+    if (kind == 2 && dim == NVSH_TEX_CUBE) { unsup("TLD on a cube map"); return; }
+    if (kind == 1 && (dim == NVSH_TEX_1D || dim == NVSH_TEX_3D)) { unsup("TLD4 dimension"); return; }
     unsigned ncoord = dim == NVSH_TEX_1D ? 1 : dim == NVSH_TEX_2D ? 2 : 3;
     // The value list (layer, coordinates, LOD/bias, depth reference) is split between two register
     // ranges. Bit 60 set: the first ceil(n/2) values in Ra, Ra+1 and the rest in Rb, Rb+1 (from the
     // game's code: 2D x in Ra and y in Rb, 23,797 such TEX with Rb != Ra+1; 2D array layer in Ra, x
     // in Ra+1, y in Rb; 3D x, y in Ra, Ra+1 and z in Rb). Bit 60 clear: the coordinates fill
-    // Ra..Ra+3 and the extras follow in Rb, Rb+1 (cube-array samples).
+    // Ra.. and the extras follow in Rb, Rb+1 (cube-array samples; TMML 2D: x, y in Ra, Ra+1).
     unsigned ncoordregs = (arr ? 1 : 0) + ncoord;
-    unsigned slot = 0, total = ncoordregs + (lod >= 2 ? 1 : 0) + (dc ? 1 : 0);
+    bool has_lod = (kind == 0 && lod >= 2) || (kind == 2 && lod == 3);
+    unsigned slot = 0, total = ncoordregs + (has_lod ? 1 : 0) + (dc ? 1 : 0);
     unsigned regs[6];
     unsigned nregs = 0;
-    unsigned nra = std_pack ? (total + 1) / 2 : 4;
-    if (!std_pack && ncoordregs != 4) { unsup("TEX coordinate packing"); return; }
+    unsigned nra = std_pack ? (total + 1) / 2 : ncoordregs;
     if (nra > total) nra = total;
+    if (nra > 4) { unsup(std::string(name) + " coordinate packing"); return; }
     for (unsigned k = 0; k < nra; k++) regs[nregs++] = ra == RZ ? RZ : ra + k;
     for (unsigned k = 0; nregs < total && k < 2; k++) regs[nregs++] = rb == RZ ? RZ : rb + k;
-    if (total > nregs || total > 6) { unsup("TEX coordinate packing"); return; }
+    if (total > nregs || total > 6) { unsup(std::string(name) + " coordinate packing"); return; }
     auto next = [&]() { return regs[slot++]; };
-    uint32_t layer = 0;
-    if (arr) layer = op(spv::OpConvertSToF, tF(), {asI(R(next()))});
-    std::vector<uint32_t> cs;
-    for (unsigned k = 0; k < ncoord; k++) cs.push_back(Rf(next()));
-    if (arr) cs.push_back(layer);
-    uint32_t lodv = lod >= 2 ? Rf(next()) : 0;
-    uint32_t dref = dc ? Rf(next()) : 0;
-    uint32_t coord = cs.size() == 1 ? cs[0] : op(spv::OpCompositeConstruct, b.t_vec(tF(), unsigned(cs.size())), cs);
-    unsigned flags = (arr ? NVSH_TEXF_ARRAY : 0) | (dc ? NVSH_TEXF_SHADOW : 0);
+    unsigned flags = (arr ? NVSH_TEXF_ARRAY : 0) | (dc ? NVSH_TEXF_SHADOW : 0) | (kind == 2 ? NVSH_TEXF_FETCH : 0);
     uint32_t si_type = 0;
     uint32_t var = texture_var(hbank, hoff, dim, flags, si_type);
     uint32_t si = op(spv::OpLoad, si_type, {var});
-    uint32_t result;
-    uint32_t rtype = dc ? tF() : tV4F();
-    if (dc) {
-        if (lod == 0) result = op(spv::OpImageSampleDrefImplicitLod, rtype, {si, coord, dref});
-        else if (lod == 2) result = op(spv::OpImageSampleDrefImplicitLod, rtype, {si, coord, dref, 1, lodv});
-        else result = op(spv::OpImageSampleDrefExplicitLod, rtype, {si, coord, dref, 2, lod == 1 ? cf(0) : lodv});
+    uint32_t result = 0;
+    unsigned nres = 4;
+    if (kind == 2) {
+        // Integer coordinates (layer last in SPIR-V), level 0 or from the list.
+        uint32_t layer = arr ? R(next()) : 0;
+        std::vector<uint32_t> cs;
+        for (unsigned k = 0; k < ncoord; k++) cs.push_back(asI(R(next())));
+        if (arr) cs.push_back(asI(layer));
+        uint32_t coord = cs.size() == 1 ? cs[0] : op(spv::OpCompositeConstruct, b.t_vec(tI(), unsigned(cs.size())), cs);
+        uint32_t lv = lod == 3 ? asI(R(next())) : b.c_int(0);
+        uint32_t img_t = 0;
+        for (auto &t : textures) if (t.var == var) img_t = t.img_type;
+        uint32_t img = op(spv::OpImage, img_t, {si});
+        result = op(spv::OpImageFetch, tV4F(), {img, coord, 2, lv});
     } else {
-        if (lod == 0) result = op(spv::OpImageSampleImplicitLod, rtype, {si, coord});
-        else if (lod == 2) result = op(spv::OpImageSampleImplicitLod, rtype, {si, coord, 1, lodv});
-        else result = op(spv::OpImageSampleExplicitLod, rtype, {si, coord, 2, lod == 1 ? cf(0) : lodv});
+        uint32_t layer = 0;
+        if (arr) layer = op(spv::OpConvertSToF, tF(), {asI(R(next()))});
+        std::vector<uint32_t> cs;
+        for (unsigned k = 0; k < ncoord; k++) cs.push_back(Rf(next()));
+        if (arr) cs.push_back(layer);
+        uint32_t lodv = has_lod ? Rf(next()) : 0;
+        uint32_t dref = dc ? Rf(next()) : 0;
+        uint32_t coord = cs.size() == 1 ? cs[0] : op(spv::OpCompositeConstruct, b.t_vec(tF(), unsigned(cs.size())), cs);
+        if (kind == 3) {
+            b.capability(spv::CapImageQuery);
+            std::vector<uint32_t> qc(cs.begin(), cs.begin() + ncoord);  // no layer for the LOD query
+            uint32_t qcoord = qc.size() == 1 ? qc[0] : op(spv::OpCompositeConstruct, b.t_vec(tF(), unsigned(qc.size())), qc);
+            uint32_t q = op(spv::OpImageQueryLod, b.t_vec(tF(), 2), {si, qcoord});
+            // Component 0: the level accessed, 1: the computed LOD; as 8.8 fixed point.
+            unsigned out = 0;
+            for (unsigned k = 0; k < 2; k++) {
+                if (!(mask >> k & 1)) continue;
+                uint32_t v = op(spv::OpCompositeExtract, tF(), {q, k});
+                uint32_t fx = op(spv::OpBitcast, tU(), {op(spv::OpConvertFToS, tI(), {op(spv::OpFMul, tF(), {v, cf(256.0f)})})});
+                unsigned dst[2] = {rd, rd == RZ ? RZ : rd + 1};
+                setR(dst[out++], fx);
+            }
+            if (mask & 0xc) unsup("TMML mask bits 2..3");
+            return;
+        }
+        uint32_t rtype = dc && kind == 0 ? tF() : tV4F();
+        if (kind == 1) {
+            result = dc ? op(spv::OpImageDrefGather, tV4F(), {si, coord, dref}) : op(spv::OpImageGather, tV4F(), {si, coord, b.c_int(int(comp))});
+        } else if (dc) {
+            if (lod == 0) result = op(spv::OpImageSampleDrefImplicitLod, rtype, {si, coord, dref});
+            else if (lod == 2) result = op(spv::OpImageSampleDrefImplicitLod, rtype, {si, coord, dref, 1, lodv});
+            else result = op(spv::OpImageSampleDrefExplicitLod, rtype, {si, coord, dref, 2, lod == 1 ? cf(0) : lodv});
+            nres = 1;
+        } else {
+            if (lod == 0) result = op(spv::OpImageSampleImplicitLod, rtype, {si, coord});
+            else if (lod == 2) result = op(spv::OpImageSampleImplicitLod, rtype, {si, coord, 1, lodv});
+            else result = op(spv::OpImageSampleExplicitLod, rtype, {si, coord, 2, lod == 1 ? cf(0) : lodv});
+        }
     }
     // Enabled components go to Rd, Rd+1, Rc, Rc+1 in order.
     unsigned dst[4] = {rd, rd == RZ ? RZ : rd + 1, rc, rc == RZ ? RZ : rc + 1};
     unsigned out = 0;
     for (unsigned k = 0; k < 4; k++) {
         if (!(mask >> k & 1)) continue;
-        uint32_t v = dc ? (k == 0 ? result : cf(0)) : op(spv::OpCompositeExtract, tF(), {result, k});
+        uint32_t v = nres == 1 ? (k == 0 ? result : cf(0)) : op(spv::OpCompositeExtract, tF(), {result, k});
         setRf(dst[out++], v);
+    }
+}
+
+// TXQ Rd, Ra (level), handle, query (bits 32..39; 0 = size): width, height, depth / layers, level
+// count to the enabled components (mask 72..75) in Rd, Rd+1, Rc, Rc+1. The instruction does not
+// name the texture's dimension: the size is queried through a 2D view (from the game's code: the
+// results become texel sizes of 2D textures).
+void Tr::h_txq() {
+    if (in->form() != 5) { unsup("TXQ form"); return; }
+    guess("TXQ field layout");
+    unsigned rd = unsigned(F(16, 8)), ra = unsigned(F(24, 8)), q = unsigned(F(32, 8));
+    unsigned hbank = unsigned(F(54, 5)), hoff = unsigned(F(40, 14)) * 4;
+    unsigned rc = unsigned(F(64, 8)), mask = unsigned(F(72, 4));
+    if (q != 0) { unsup("TXQ query " + std::to_string(q)); return; }
+    b.capability(spv::CapImageQuery);
+    uint32_t si_type = 0;
+    uint32_t var = texture_var(hbank, hoff, NVSH_TEX_2D, 0, si_type);
+    uint32_t img_t = 0;
+    for (auto &t : textures) if (t.var == var) img_t = t.img_type;
+    uint32_t img = op(spv::OpImage, img_t, {op(spv::OpLoad, si_type, {var})});
+    uint32_t sz = op(spv::OpImageQuerySizeLod, b.t_vec(tI(), 2), {img, asI(R(ra))});
+    unsigned dst[4] = {rd, rd == RZ ? RZ : rd + 1, rc, rc == RZ ? RZ : rc + 1};
+    unsigned out = 0;
+    for (unsigned k = 0; k < 4; k++) {
+        if (!(mask >> k & 1)) continue;
+        uint32_t v = k < 2 ? op(spv::OpBitcast, tU(), {op(spv::OpCompositeExtract, tI(), {sz, k})})
+                   : k == 2 ? cu(1) : op(spv::OpBitcast, tU(), {op(spv::OpImageQueryLevels, tI(), {img})});
+        setR(dst[out++], v);
     }
 }
 
@@ -1802,7 +1884,11 @@ void Tr::handle() {
     case 0x121: h_ald_ast(true); break;
     case 0x122: h_ald_ast(false); break;
     case 0x126: h_ipa(); break;
-    case 0x160: h_tex(); break;
+    case 0x160: h_tex(0); break;
+    case 0x163: h_tex(1); break;
+    case 0x166: h_tex(2); break;
+    case 0x169: h_tex(3); break;
+    case 0x16f: h_txq(); break;
     case 0x119: h_s2r(); break;
     case 0x01c: h_plop3(); break;
     case 0x184: h_lds_sts(true); break;

@@ -784,6 +784,7 @@ typedef struct {
     int have_vp, have_sc;
     float dn, df;
     uint64_t texpool, smppool;
+    uint64_t last_prog; uint32_t last_stages;  /* diagnostics */
 } State;
 static void state_init(State *st) {
     memset(st, 0, sizeof *st);
@@ -1555,7 +1556,21 @@ static void skip(State *st, int why, uint64_t *counter) {
 static void do_draw(CpuState *c, VkCommandBuffer cb, State *st, const NvnvkDraw *d) {
     (void)c;
     int vs = st->entry[NVSH_STAGE_VERTEX], fs = st->entry[NVSH_STAGE_FRAGMENT];
-    if (vs < 0 || fs < 0) { skip(st, SK_NO_SHADER, &skip_no_shader); return; }
+    if (vs < 0 || fs < 0) {
+        static int nlog = -1;
+        if (nlog < 0) nlog = getenv("MKW_NOSHADER_LOG") ? atoi(getenv("MKW_NOSHADER_LOG")) : 0;
+        if (nlog > 0 && presents > 300) {
+            nlog--;
+            ShaderProgram sp;
+            int have = shader_program_get(st->last_prog, &sp);
+            rt_log("no shader: vs %d fs %d; last program 0x%llx stages 0x%x (%s, %u stages)", vs, fs, (unsigned long long)st->last_prog, st->last_stages,
+                   have ? "known" : "unknown", have ? sp.count : 0);
+            for (uint32_t i = 0; have && i < sp.count; i++)
+                rt_log("  stage %u: hash %016llx kind %d entry %d", i, (unsigned long long)sp.hash[i], sp.stage[i], sp.entry[i]);
+        }
+        skip(st, SK_NO_SHADER, &skip_no_shader);
+        return;
+    }
     const uint32_t *w;
     uint32_t nw;
     const NvshCacheReflect *rv = shader_get(vs, &w, &nw);
@@ -2269,7 +2284,7 @@ static void replay(CpuState *c, VkCommandBuffer cb, Seg *s, State *st, int depth
             if (t && depth < 8) replay(c, cb, t, st, depth + 1);
             break;
         }
-        case OP_PROGRAM: bind_program(st, op->program.prog, op->program.stages); break;
+        case OP_PROGRAM: bind_program(st, op->program.prog, op->program.stages); st->last_prog = op->program.prog; st->last_stages = op->program.stages; break;
         case OP_VATTRIB: st->nattr = op->vattrib.n; memcpy(st->attr, op->vattrib.w, op->vattrib.n * 4); break;
         case OP_VSTREAM:
             for (uint32_t k = 0; k < op->vstream.n; k++) {
