@@ -237,6 +237,43 @@ void host_map_unlock(void) { pthread_mutex_unlock(&map_lock_m); }
 /* ---- input, crashes, diagnostics ---- */
 void host_input(HostInput *out) { memset(out, 0, sizeof *out); }  /* the DualSense comes later (scePad) */
 
+/* Audio (D-047): one main-port output of the system audio, 48 kHz 16-bit stereo, 256-frame grains
+ * (sceAudioOutOutput blocks until the previous grain has been taken, which paces the mixer).
+ * Signatures and constants as in the PS4/PS5 SDKs and public homebrew (UNVERIFIED on this console):
+ * port type 0 = main, format 1 = S16 stereo; user: the initial user, else 255 (the system user).
+ * /app0/game/noaudio.txt turns the output off (the mixer then paces itself). */
+int sceUserServiceInitialize(const void *params);
+int sceUserServiceGetInitialUser(int *user);
+int sceAudioOutInit(void);
+int sceAudioOutOpen(int user, int type, int index, unsigned len, unsigned freq, unsigned param);
+int sceAudioOutOutput(int handle, const void *ptr);
+static int audio_handle = -1;
+unsigned host_audio_open(void) {
+    if (access("/app0/game/noaudio.txt", F_OK) == 0) { rt_log("host: audio output off (noaudio.txt)"); return 0; }
+    int r = sceUserServiceInitialize(0);
+    int user = -1;
+    int g = sceUserServiceGetInitialUser(&user);
+    int i = sceAudioOutInit();
+    rt_log("host: sceUserServiceInitialize 0x%x, initial user %d (0x%x), sceAudioOutInit 0x%x", r, user, g, i);
+    int h = g == 0 ? sceAudioOutOpen(user, 0, 0, 256, 48000, 1) : -1;
+    if (h < 0) {
+        rt_log("host: sceAudioOutOpen for the initial user: 0x%x; trying the system user", h);
+        h = sceAudioOutOpen(255, 0, 0, 256, 48000, 1);
+    }
+    rt_log("host: sceAudioOutOpen -> 0x%x", h);
+    if (h < 0) return 0;
+    audio_handle = h;
+    return 256;
+}
+void host_audio_output(const int16_t *frames) {
+    static int errors;
+    int r = audio_handle >= 0 ? sceAudioOutOutput(audio_handle, frames) : -1;
+    if (r < 0) {
+        if (errors++ < 5) rt_log("host: sceAudioOutOutput -> 0x%x", r);
+        host_sleep_ns(256ull * 1000000000ull / 48000);   /* keep the 48 kHz pace without the device */
+    }
+}
+
 static void on_crash(int sig, siginfo_t *si, void *uc) {
     (void)uc;
     rt_crash(sig, (uint64_t)(uintptr_t)si->si_addr);

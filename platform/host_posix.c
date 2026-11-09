@@ -243,6 +243,10 @@ long host_read_at(const char *path, uint64_t off, void *buf, size_t n) {
 /* No controller on the Mac yet: nothing pressed. */
 void host_input(HostInput *out) { memset(out, 0, sizeof *out); }
 
+/* Audio: no output device on the Mac (the mixer paces itself; MKW_AUDIO_WAV records the mix). */
+unsigned host_audio_open(void) { return 0; }
+void host_audio_output(const int16_t *frames) { (void)frames; }
+
 /* Recursive lock for the guest memory map (runtime/memory.c). */
 static pthread_mutex_t map_lock;
 static pthread_once_t map_once = PTHREAD_ONCE_INIT;

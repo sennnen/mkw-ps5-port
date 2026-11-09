@@ -32,6 +32,11 @@ int host_list_dir(const char *path, void (*cb)(void *ctx, const char *name, int 
 long host_read_at(const char *path, uint64_t off, void *buf, size_t n);  /* bytes read, -1 on error */
 typedef struct HostInput { uint64_t buttons; int32_t sticks[4]; } HostInput;  /* Switch button bits, sticks -32767..32767 */
 void host_input(HostInput *out);                 /* current controller state (zero if none) */
+/* System audio output (D-047): 48 kHz, interleaved 16-bit stereo. host_audio_open returns the
+ * frames each host_audio_output call takes (it blocks until the device takes them, which paces the
+ * mixer), or 0 when there is no output device (the mixer then paces itself by the clock). */
+unsigned host_audio_open(void);
+void host_audio_output(const int16_t *frames);
 void host_map_lock(void);                        /* recursive; guards the guest memory map */
 void host_map_unlock(void);
 size_t host_thread_stack_size(void);            /* host stack for each guest thread */
