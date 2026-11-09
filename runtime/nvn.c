@@ -292,6 +292,23 @@ static void cmd_set_scissors(CpuState *c) {  /* (cmd, first, count, const int* x
 static void cmd_set_depth_range(CpuState *c) { nvnvk_depth_range(rec(cmd(c)), fv(c, 0), fv(c, 1)); }  /* (cmd, float near, float far) */
 /* (cmd, buffer address, buffer size, update offset, update size, const void* data) */
 static void cmd_update_ubo(CpuState *c) { nvnvk_ubo_update(rec(cmd(c)), c->x[1] + c->x[3], gptr(c->x[5]), (uint32_t)c->x[4]); }
+/* (cmd, stage, index, address, size): recorded for the storage-buffer path (driver bank 0, D-038). */
+static void cmd_bind_ssbo(CpuState *c) {
+    static uint64_t hist[8][32], n;
+    if (c->x[1] < 8 && c->x[2] < 32) hist[c->x[1]][c->x[2]]++;
+    if (++n == 300000) {
+        for (int st = 0; st < 8; st++) {
+            char b[400] = "";
+            for (int i = 0, o = 0; i < 32; i++) if (hist[st][i]) o += snprintf(b + o, sizeof b - (size_t)o, " %d:%llu", i, (unsigned long long)hist[st][i]);
+            if (*b) rt_log("nvn: BindStorageBuffer stage %d:%s", st, b);
+        }
+    }
+    nvnvk_ssbo(rec(cmd(c)), (uint32_t)c->x[1], (uint32_t)c->x[2], c->x[3], c->x[4]);
+}
+static void cmd_bind_ssbos(CpuState *c) {  /* (cmd, stage, first, count, const NVNbufferRange*) */
+    const uint64_t *r = gptr(c->x[4]);
+    for (uint64_t i = 0; r && i < c->x[3] && i < 32; i++) nvnvk_ssbo(rec(cmd(c)), (uint32_t)c->x[1], (uint32_t)(c->x[2] + i), r[2 * i], r[2 * i + 1]);
+}
 static void cmd_set_texture_pool(CpuState *c) { nvnvk_pool(rec(cmd(c)), 0, c->x[1]); }
 static void cmd_set_sampler_pool(CpuState *c) { nvnvk_pool(rec(cmd(c)), 1, c->x[1]); }
 static void draw_check(const NvnvkDraw *d, const char *what) {
@@ -799,6 +816,8 @@ static const NvnNative natives[] = {
     {"nvnCommandBufferSetScissors", cmd_set_scissors},
     {"nvnCommandBufferSetDepthRange", cmd_set_depth_range},
     {"nvnCommandBufferSetTexturePool", cmd_set_texture_pool},
+    {"nvnCommandBufferBindStorageBuffer", cmd_bind_ssbo},
+    {"nvnCommandBufferBindStorageBuffers", cmd_bind_ssbos},
     {"nvnCommandBufferUpdateUniformBuffer", cmd_update_ubo},
     {"nvnCommandBufferSetSamplerPool", cmd_set_sampler_pool},
     {"nvnCommandBufferDrawArrays", cmd_draw_arrays},

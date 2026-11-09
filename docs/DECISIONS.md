@@ -443,3 +443,15 @@ mip that fits); sparse textures (flag 0x20) and single images over 256 MB are no
 stand-in is sampled); an image is released at nvnTextureFinalize. Result: the PS5 runs the full
 4-minute limit with draws on (2,400 presents, ~826k draws executed). Revisit: a proper sparse
 texture path; BC7 instead of BC3 for quality; a memory budget across all images.
+
+## D-038 (2026-11-09) Global-memory loads are storage-buffer reads
+
+`LDG Rd, [Ra + URb + imm]` in the game's shaders reads storage buffers bound with
+nvnCommandBufferBindStorageBuffer: URb is loaded by `ULDC.64` from driver bank 0 at
+`0x510 + 16 i`, the table of storage-buffer slot i (established by matching the offsets the shaders
+load, 0x520 in 5,121 programs, against the slots the game binds per stage). The translator follows
+the base register back to that load (within the block, else a whole-program rule) and emits a
+read from a StorageBuffer of uints at binding 96 + i (`ssbo_mask` in the reflection; cache format
+version 2); the renderer binds the slot's range copied into the staging buffer. Lax coverage
+60.3% -> 67.4% of programs, all valid SPIR-V. Stores (STG, 2,053 in the game) and atomics are
+not translated yet; address arithmetic on the base beyond an added offset is refused.

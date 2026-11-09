@@ -17,7 +17,7 @@
 #include "nvsh.h"
 
 #define NVSH_CACHE_MAGIC 0x48434853564e4d4bull /* "KMNVSHCH" */
-#define NVSH_CACHE_VERSION 1u
+#define NVSH_CACHE_VERSION 2u
 
 typedef struct {
     uint64_t magic;
@@ -50,6 +50,8 @@ typedef struct {
     int32_t error_index;
     uint32_t code_bytes;
     char message[256];
+    uint32_t ssbo_mask;  /* version 2 */
+    uint32_t reserved[3];
 } NvshCacheReflect;
 
 #ifdef __cplusplus

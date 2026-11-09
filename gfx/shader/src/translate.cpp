@@ -57,6 +57,12 @@ private:
     unsigned depth_reg = 0;
 
     struct Bank { uint32_t var = 0, st = 0; unsigned max_vec4 = 0; bool dyn = false; };
+    // Storage buffers (D-038): uniform registers holding a storage-buffer address (loaded only by
+    // ULDC.64 from driver bank 0 at 0x510 + 16 i) -> slot i; one StorageBuffer variable per slot.
+    int ur_ssbo[64];
+    uint32_t ssbo_var[16] = {0};
+    void scan_ssbo_bases();
+    uint32_t ssbo(unsigned slot);
     struct Tex { unsigned bank, offset, dim, flags; uint32_t var, type; };
     std::vector<Tex> textures;
     std::map<unsigned, Bank> banks;
@@ -343,6 +349,7 @@ private:
     void h_frnd();
     void h_cs2r();
     void h_p2r(bool uni);
+    void h_ldg();
     void h_r2p();
     void h_ldc(bool uni);
     void h_r2ur();
@@ -1300,6 +1307,108 @@ void Tr::h_tex() {
 // ---------------------------------------------------------------------------------------------
 // Dispatch and control flow.
 
+// Uniform registers that only ever hold a storage-buffer address: written only by ULDC.64 from
+// driver bank 0 at 0x510 + 16 i (the storage-buffer table, D-038). Any other write to the register
+// (or its pair) disqualifies it.
+void Tr::scan_ssbo_bases() {
+    for (int &x : ur_ssbo) x = -1;
+    int bad[64] = {0};
+    static const unsigned writers[] = {0x082, 0x083, 0x087, 0x090, 0x092, 0x099, 0x0a4, 0x1c2};
+    for (const Insn &x : prog.code) {
+        unsigned o = x.op(), rd = unsigned(x.bits(16, 6));
+        if (o == 0x0b9) {
+            unsigned bk = unsigned(x.bits(54, 5)), off = unsigned(x.bits(38, 16)), size = unsigned(x.bits(73, 3));
+            bool table = bk == 0 && size == 5 && off >= 0x510 && off < 0x510 + 16 * 16 && (off - 0x510) % 16 == 0;
+            if (rd >= 63) continue;
+            if (!table) { bad[rd] = 1; if (size == 5 && rd + 1 < 64) bad[rd + 1] = 1; continue; }
+            int slot = int((off - 0x510) / 16);
+            if (ur_ssbo[rd] >= 0 && ur_ssbo[rd] != slot) bad[rd] = 1;
+            ur_ssbo[rd] = slot;
+            if (rd + 1 < 64) bad[rd + 1] = 1;  // the high half: not a base of its own
+            continue;
+        }
+        for (unsigned w : writers)
+            if (o == w && rd < 64) bad[rd] = 1;
+    }
+    for (int r = 0; r < 64; r++)
+        if (bad[r]) ur_ssbo[r] = -1;
+}
+
+uint32_t Tr::ssbo(unsigned slot) {
+    if (ssbo_var[slot]) return ssbo_var[slot];
+    uint32_t rt = b.id(), st = b.id(), ptr = b.id(), var = b.id();
+    Builder::emit(b.types, spv::OpTypeRuntimeArray, {rt, tU()});
+    b.decorate(rt, spv::ArrayStride, {4});
+    Builder::emit(b.types, spv::OpTypeStruct, {st, rt});
+    b.decorate(st, spv::Block);
+    b.member_decorate(st, 0, spv::Offset, {0});
+    b.member_decorate(st, 0, spv::NonWritable);
+    Builder::emit(b.types, spv::OpTypePointer, {ptr, spv::StorageBuffer, st});
+    Builder::emit(b.vars, spv::OpVariable, {ptr, var, spv::StorageBuffer});
+    b.decorate(var, spv::DescriptorSet, {0});
+    b.decorate(var, spv::Binding, {96 + slot});
+    if (opt.debug_names) b.name(var, "ssbo" + std::to_string(slot));
+    if (opt.spirv_version >= 0x00010400) iface.push_back(var);
+    res.ssbo_mask |= 1u << slot;
+    return ssbo_var[slot] = var;
+}
+
+// LDG Rd, [Ra + URb + imm]: a load from storage buffer `slot` when URb holds its address (D-038).
+// Fields (from the game's code): Rd 16..23, Ra 24..31 (32-bit offset, RZ = none), URb 32..37,
+// signed byte offset 40..63, size 73..75 (3 S16, 4 32, 5 64, 6 128), bit 72 .E (64-bit addressing).
+void Tr::h_ldg() {
+    if (in->form() != 4) { unsup("LDG form"); return; }
+    guess("LDG as a storage-buffer load");
+    unsigned rd = unsigned(F(16, 8)), ra = unsigned(F(24, 8)), ub = unsigned(F(32, 6));
+    int32_t imm = int32_t(uint32_t(F(40, 24)) << 8) >> 8;
+    unsigned size = unsigned(F(73, 3));
+    F(72, 1);
+    F(76, 12);  // caching / scope hints: no effect on a read here
+    F(91, 1);   // set when the base is a uniform register (as on uniform ALU ops)
+    require(81, 3, 7, "LDG predicate output");
+    // The base's most recent write in this block decides; without one, the whole-program rule.
+    int slot = -2;
+    if (ub < 63) {
+        size_t idx = size_t(in - prog.code.data());
+        for (size_t k = idx; k-- > 0;) {
+            const Insn &x = prog.code[k];
+            unsigned o = x.op(), rd = unsigned(x.bits(16, 6));
+            bool writes = (o == 0x0b9 && (rd == ub || (x.bits(73, 3) == 5 && rd + 1 == ub))) ||
+                          ((o == 0x082 || o == 0x083 || o == 0x087 || o == 0x090 || o == 0x092 || o == 0x099 || o == 0x0a4 || o == 0x1c2) && rd == ub);
+            if (writes) {
+                unsigned bk = unsigned(x.bits(54, 5)), off = unsigned(x.bits(38, 16));
+                slot = o == 0x0b9 && rd == ub && bk == 0 && x.bits(73, 3) == 5 && off >= 0x510 && off < 0x610 && (off - 0x510) % 16 == 0
+                           ? int((off - 0x510) / 16) : -1;
+                break;
+            }
+            if (!block_of.empty() && block_of[k] >= 0) break;  // start of this block
+        }
+        if (slot == -2) slot = ur_ssbo[ub];
+    }
+    if (ub >= 63 || slot < 0) { unsup("LDG base not a storage-buffer address"); return; }
+    if (size < 3 || size > 6) { unsup("LDG size"); return; }
+    uint32_t var = ssbo(unsigned(slot));
+    uint32_t byte = cu(uint32_t(imm));
+    if (ra != RZ) byte = op(spv::OpIAdd, tU(), {R(ra), byte});
+    uint32_t word = op(spv::OpShiftRightLogical, tU(), {byte, cu(2)});
+    auto load = [&](uint32_t w) {
+        uint32_t p = op(spv::OpAccessChain, b.t_ptr(spv::StorageBuffer, tU()), {var, b.c_int(0), w});
+        return op(spv::OpLoad, tU(), {p});
+    };
+    if (size == 3) {  // S16: the half at byte & 2, sign-extended
+        uint32_t v = load(word);
+        uint32_t sh = op(spv::OpShiftLeftLogical, tU(), {op(spv::OpBitwiseAnd, tU(), {byte, cu(2)}), cu(3)});
+        uint32_t half = op(spv::OpShiftRightLogical, tU(), {v, sh});
+        setR(rd, op(spv::OpBitcast, tU(), {op(spv::OpBitFieldSExtract, tI(), {op(spv::OpBitcast, tI(), {half}), cu(0), cu(16)})}));
+        return;
+    }
+    unsigned n = size == 4 ? 1 : size == 5 ? 2 : 4;
+    for (unsigned k = 0; k < n; k++) {
+        uint32_t wk = k ? op(spv::OpIAdd, tU(), {word, cu(k)}) : word;
+        if (rd != RZ) setR(rd + k, load(wk));
+    }
+}
+
 void Tr::handle() {
     unsigned o = in->op();
     switch (o) {
@@ -1340,6 +1449,7 @@ void Tr::handle() {
     case 0x004: h_r2p(); break;
     case 0x182: h_ldc(false); break;
     case 0x0b9: h_ldc(true); break;
+    case 0x181: h_ldg(); break;
     case 0x1c2: h_r2ur(); break;
     case 0x121: h_ald_ast(true); break;
     case 0x122: h_ald_ast(false); break;
@@ -1631,6 +1741,7 @@ TranslateResult Tr::run() {
     b.emit(b.imports, spv::OpMemoryModel, {0, 1}); // Logical, GLSL450
     if (!declare_interface() && !opt.collect) return res;
     analyse_cfg();
+    scan_ssbo_bases();
     emit_code();
     if (global_fail) return res;
     finish_banks();
@@ -1726,6 +1837,7 @@ extern "C" uint32_t nvsh_translate(const NvshInput *in, NvshOutput *out) {
     for (auto &t : r.textures)
         if (out->texture_count < NVSH_MAX_TEXTURES)
             out->textures[out->texture_count++] = {t.binding, t.handle_bank, t.handle_offset, t.dim, t.flags};
+    out->ssbo_mask = r.ssbo_mask;
     return out->status = r.unverified ? NVSH_OK_UNVERIFIED : NVSH_OK;
 }
 

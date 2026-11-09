@@ -468,7 +468,7 @@ int nvnvk_write_texels(const TexInfo *t, const int32_t *r, const void *data, uin
  * (state objects are decoded from their words, layouts in nvn_vk.h). */
 enum {
     OP_TARGETS, OP_CLEAR, OP_COPY, OP_CALL, OP_CLEAR_DS, OP_PROGRAM, OP_VATTRIB, OP_VSTREAM, OP_VBUF, OP_UBO, OP_TEX,
-    OP_STATE, OP_VIEWPORT, OP_SCISSOR, OP_DEPTH_RANGE, OP_POOL, OP_DRAW, OP_UBO_UPDATE,
+    OP_STATE, OP_VIEWPORT, OP_SCISSOR, OP_DEPTH_RANGE, OP_POOL, OP_DRAW, OP_UBO_UPDATE, OP_SSBO,
 };
 typedef struct {
     uint32_t type;
@@ -482,7 +482,7 @@ typedef struct {
         struct { uint32_t n; uint32_t w[16]; } vattrib;
         struct { uint32_t first, n; uint32_t stride[8], divisor[8]; } vstream;
         struct { uint32_t index; uint64_t addr, size; } vbuf;
-        struct { uint32_t stage, index; uint64_t addr, size; } ubo;
+        struct { uint32_t stage, index; uint64_t addr, size; } ubo;  /* also OP_SSBO */
         struct { uint32_t stage, index; uint64_t handle; } tex;
         struct { uint32_t kind, w0, w1; } state;
         struct { uint32_t index; float v[4]; } viewport;
@@ -636,6 +636,11 @@ void nvnvk_ubo(void *rec, uint32_t stage, uint32_t index, uint64_t addr, uint64_
     Op *op = seg_push(cur(rec), OP_UBO);
     op->ubo.stage = stage; op->ubo.index = index; op->ubo.addr = addr; op->ubo.size = size;
 }
+void nvnvk_ssbo(void *rec, uint32_t stage, uint32_t index, uint64_t addr, uint64_t size) {
+    if (!rt_draws) return;
+    Op *op = seg_push(cur(rec), OP_SSBO);
+    op->ubo.stage = stage; op->ubo.index = index; op->ubo.addr = addr; op->ubo.size = size;
+}
 void nvnvk_tex(void *rec, uint32_t stage, uint32_t index, uint64_t handle) {
     if (!rt_draws) return;  /* draw state is only needed when draws execute */
     Op *op = seg_push(cur(rec), OP_TEX);
@@ -751,6 +756,7 @@ typedef struct {
     uint32_t stride[16], divisor[16];
     Range vbuf[16];
     Range ubo[NSTAGE][18];
+    Range ssbo[NSTAGE][16];
     uint64_t tex[NSTAGE][32];
     uint32_t blend[8][2], color_w, cmask, depth0, depth1, poly;
     float vp[4];
@@ -783,7 +789,7 @@ static int stg_reset(void) {
         uint64_t sz = stg_size ? stg_size : 64ull << 20;
         while (sz < stg_want) sz *= 2;
         VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = sz,
-                                  .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                                  .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
                                            VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
         if (vkCreateBuffer(vk.dev, &bci, NULL, &stg_buf)) return 0;
         VkMemoryRequirements mr;
@@ -1018,6 +1024,8 @@ static DLayout *layout_for(int vs, int fs) {
             L.b[L.nb++] = (VkDescriptorSetLayoutBinding){base + r->cbufs[i].binding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, sf, NULL};
         for (uint32_t i = 0; i < r->texture_count && L.nb < 96; i++)
             L.b[L.nb++] = (VkDescriptorSetLayoutBinding){base + r->textures[i].binding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, sf, NULL};
+        for (uint32_t i = 0; i < 16 && L.nb < 96; i++)  /* storage-buffer slots (D-038) */
+            if (r->ssbo_mask >> i & 1) L.b[L.nb++] = (VkDescriptorSetLayoutBinding){base + 96 + i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, sf, NULL};
     }
     VkDescriptorSetLayoutCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = L.nb, .pBindings = L.b};
     if (vkCreateDescriptorSetLayout(vk.dev, &dci, NULL, &L.dsl)) return 0;
@@ -1187,8 +1195,9 @@ static VkDescriptorSet alloc_set(VkDescriptorSetLayout l) {
     for (;;) {
         if (dpool_cur == ndpools) {
             if (ndpools == 64) return VK_NULL_HANDLE;
-            VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 65536}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 65536}};
-            VkDescriptorPoolCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 16384, .poolSizeCount = 2, .pPoolSizes = ps};
+            VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 65536}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 65536},
+                                          {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 32768}};
+            VkDescriptorPoolCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 16384, .poolSizeCount = 3, .pPoolSizes = ps};
             if (vkCreateDescriptorPool(vk.dev, &pci, NULL, &dpools[ndpools])) return VK_NULL_HANDLE;
             ndpools++;
         }
@@ -1561,6 +1570,24 @@ static void do_draw(CpuState *c, VkCommandBuffer cb, State *st, const NvnvkDraw 
                                              .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii[nwr]};
             nwr++;
         }
+        for (uint32_t i = 0; i < 16 && nwr < 96; i++) {  /* storage buffers: the bound range, copied */
+            if (!(r->ssbo_mask >> i & 1)) continue;
+            Range sb = st->ssbo[ns][i];
+            uint64_t sa = (uint64_t)vk.props.limits.minStorageBufferOffsetAlignment;
+            if (sa < 16) sa = 16;
+            uint64_t n = sb.size ? (sb.size > (64ull << 20) ? (64ull << 20) : sb.size) : 0;
+            uint64_t off = sb.addr && n ? stg_copy(sb.addr, n, sa) : ~0ull;
+            if (off == ~0ull) {  /* nothing bound: one zero word */
+                n = 16;
+                off = stg_alloc(n, sa);
+                if (off == ~0ull) { skip(st, SK_DATA, &skip_data); return; }
+                memset(stg_map + off, 0, n);
+            }
+            bi[nwr] = (VkDescriptorBufferInfo){stg_buf, off, (n + 3) & ~3ull};
+            wr[nwr] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = base + 96 + i,
+                                             .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi[nwr]};
+            nwr++;
+        }
     }
     /* Vertex and index data. */
     VkBuffer vbufs[16];
@@ -1600,7 +1627,9 @@ static void do_draw(CpuState *c, VkCommandBuffer cb, State *st, const NvnvkDraw 
     if (dlog < 0) dlog = getenv("MKW_DRAW_LOG") ? atoi(getenv("MKW_DRAW_LOG")) : 0;
     static long dlog_w = -1;
     if (dlog_w < 0) dlog_w = getenv("MKW_DRAW_LOG_W") ? atol(getenv("MKW_DRAW_LOG_W")) : 0;
-    if (dlog > 0 && presents > 300 && (!dlog_w || (long)tw == dlog_w)) {
+    static long dlog_after = -1;
+    if (dlog_after < 0) dlog_after = getenv("MKW_DRAW_LOG_AFTER") ? atol(getenv("MKW_DRAW_LOG_AFTER")) : 300;
+    if (dlog > 0 && presents > (uint64_t)dlog_after && (!dlog_w || (long)tw == dlog_w)) {
         dlog--;
         rt_log("draw log: mode %u indexed %u type %u count %u first %u basev %d inst %u/%u; vs %d (%u inputs) fs %d; target %ux%u fmt %u",
                d->mode, d->indexed, d->index_type, d->count, d->first, d->base_vertex, d->base_instance, d->instances, vs, rv->input_count, fs,
@@ -1796,6 +1825,7 @@ static void replay(CpuState *c, VkCommandBuffer cb, Seg *s, State *st, int depth
             break;
         case OP_VBUF: if (op->vbuf.index < 16) st->vbuf[op->vbuf.index] = (Range){op->vbuf.addr, op->vbuf.size}; break;
         case OP_UBO: if (op->ubo.stage < NSTAGE && op->ubo.index < 18) st->ubo[op->ubo.stage][op->ubo.index] = (Range){op->ubo.addr, op->ubo.size}; break;
+        case OP_SSBO: if (op->ubo.stage < NSTAGE && op->ubo.index < 16) st->ssbo[op->ubo.stage][op->ubo.index] = (Range){op->ubo.addr, op->ubo.size}; break;
         case OP_TEX: if (op->tex.stage < NSTAGE && op->tex.index < 32) st->tex[op->tex.stage][op->tex.index] = op->tex.handle; break;
         case OP_STATE:
             switch (op->state.kind) {

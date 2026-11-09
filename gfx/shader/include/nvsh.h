@@ -9,7 +9,10 @@
  *     bank's raw bytes as an array of uvec4;
  *   - driver banks b = 0..2: uniform block at binding driver_cbuf_binding_base + b;
  *   - each texture source: combined image sampler at texture_binding_base + i, described in
- *     textures[i] (where the shader reads the bindless handle).
+ *     textures[i] (where the shader reads the bindless handle);
+ *   - storage-buffer slot i (bound with nvnCommandBufferBindStorageBuffer; the shader reads its
+ *     address from driver bank 0 at 0x510 + 16 i and loads with LDG): a storage buffer of uints at
+ *     binding 96 + i (ssbo_mask).
  * Vertex inputs: vec4 float at location = generic attribute index. Fragment outputs: vec4 at
  * location = render target. Vertex outputs / fragment inputs: vec4 at location = generic index.
  */
@@ -132,6 +135,7 @@ typedef struct NvshOutput {
     NvshCbuf cbufs[NVSH_MAX_CBUFS];
     uint32_t texture_count;
     NvshTexture textures[NVSH_MAX_TEXTURES];
+    uint32_t ssbo_mask; /* storage-buffer slot i read: storage buffer at binding storage_binding_base + i */
 
     int32_t error_index; /* instruction index the message refers to; -1 = header / none */
     char message[256];   /* why UNSUPPORTED, or the first unverified encoding used */

@@ -921,6 +921,7 @@ static int cmd_cache(int argc, char **argv) {
         r.cbuf_count = out.cbuf_count; std::memcpy(r.cbufs, out.cbufs, sizeof r.cbufs);
         r.texture_count = out.texture_count; std::memcpy(r.textures, out.textures, sizeof r.textures);
         r.error_index = out.error_index; r.code_bytes = uint32_t(n);
+        r.ssbo_mask = out.ssbo_mask;
         std::memcpy(r.message, out.message, sizeof r.message);
         if (out.status == NVSH_OK || out.status == NVSH_OK_UNVERIFIED) {
             it.words.assign(out.words, out.words + out.word_count);

@@ -16,7 +16,7 @@ enum Op : uint16_t {
     OpName = 5, OpMemberName = 6, OpExtInstImport = 11, OpExtInst = 12, OpMemoryModel = 14,
     OpEntryPoint = 15, OpExecutionMode = 16, OpCapability = 17, OpTypeVoid = 19,
     OpTypeBool = 20, OpTypeInt = 21, OpTypeFloat = 22, OpTypeVector = 23, OpTypeImage = 25,
-    OpTypeSampler = 26, OpTypeSampledImage = 27, OpTypeArray = 28, OpTypeStruct = 30,
+    OpTypeSampler = 26, OpTypeSampledImage = 27, OpTypeArray = 28, OpTypeRuntimeArray = 29, OpTypeStruct = 30,
     OpTypePointer = 32, OpTypeFunction = 33, OpConstantTrue = 41, OpConstantFalse = 42,
     OpConstant = 43, OpFunction = 54, OpFunctionEnd = 56, OpVariable = 59, OpLoad = 61,
     OpStore = 62, OpAccessChain = 65, OpDecorate = 71, OpMemberDecorate = 72,
@@ -42,10 +42,10 @@ enum Op : uint16_t {
     OpLoopMerge = 246, OpSelectionMerge = 247, OpLabel = 248, OpBranch = 249,
     OpBranchConditional = 250, OpSwitch = 251, OpKill = 252, OpReturn = 253, OpUnreachable = 255,
 };
-enum StorageClass : uint32_t { UniformConstant = 0, Input = 1, Uniform = 2, Output = 3, Function = 7 };
+enum StorageClass : uint32_t { UniformConstant = 0, Input = 1, Uniform = 2, Output = 3, Function = 7, StorageBuffer = 12 };
 enum Decoration : uint32_t {
     Block = 2, ArrayStride = 6, BuiltIn = 11, NoPerspective = 13, Flat = 14, Location = 30,
-    Binding = 33, DescriptorSet = 34, Offset = 35,
+    NonWritable = 24, Binding = 33, DescriptorSet = 34, Offset = 35,
 };
 enum BuiltInKind : uint32_t {
     Position = 0, PointSize = 1, FragCoord = 15, PointCoord = 16, FrontFacing = 17,

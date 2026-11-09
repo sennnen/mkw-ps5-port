@@ -48,6 +48,7 @@ void nvnvk_vstream(void *rec, uint32_t n, const uint32_t *stride_divisor_pairs);
 void nvnvk_vbuf(void *rec, uint32_t index, uint64_t addr, uint64_t size);
 void nvnvk_ubo(void *rec, uint32_t stage, uint32_t index, uint64_t addr, uint64_t size);
 void nvnvk_tex(void *rec, uint32_t stage, uint32_t index, uint64_t handle);
+void nvnvk_ssbo(void *rec, uint32_t stage, uint32_t index, uint64_t addr, uint64_t size);
 void nvnvk_state(void *rec, uint32_t kind, uint32_t w0, uint32_t w1);
 void nvnvk_viewport(void *rec, uint32_t index, const float *xywh);
 void nvnvk_scissor(void *rec, uint32_t index, const int32_t *xywh);

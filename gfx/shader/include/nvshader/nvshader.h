@@ -138,6 +138,7 @@ struct TranslateResult {
     uint32_t builtin_inputs = 0, builtin_outputs = 0; // NVSH_BUILTIN_*
     std::vector<CbufUse> cbufs;
     std::vector<TextureUse> textures;
+    uint32_t ssbo_mask = 0;          // storage-buffer slots read (LDG through driver bank 0, D-038)
     // With TranslateOptions::collect: per instruction, and the reason when not Ok.
     std::vector<InsnStatus> status;
     std::vector<std::string> reason;
