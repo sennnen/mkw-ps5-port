@@ -15,7 +15,7 @@ Phases: **now** = small and useful as soon as frames show; **soon** = needed to 
 
 | Switch 2 (what the game calls) | PS5 equivalent | Phase |
 |---|---|---|
-| Preselected user at launch (PopLaunchParameter kind 2, D-028), `acc` profile: nickname, uid | The PS5 user who started the title (`sceUserServiceGetInitialUser`), name from `sceUserServiceGetUserName` | now |
+| Preselected user at launch (PopLaunchParameter kind 2, D-028), `acc` profile: nickname, uid | The PS5 user who started the title (`sceUserServiceGetInitialUser`), name from `sceUserServiceGetUserName` | now: **written (D-044)**, nickname from the launching user; not yet run on the console |
 | Profile image (`acc` IProfile LoadImage: 256x256 JPEG) | The user's PSN/local avatar (`sceUserServiceGetUserAvatar`-style call or the NP profile picture), re-encoded to JPEG | soon |
 | User list (ListAllUsers, ListOpenUsers) | Logged-in PS5 users (`sceUserServiceGetLoginUserIdList`) | soon |
 | User select applet (`OpenUserSelect`, used when a player picks an account) | Our own selection: the user holding the DualSense that pressed the button; if ambiguous, the PS5 system user picker if one exists for homebrew, else a small in-game overlay | soon |
@@ -25,13 +25,13 @@ Phases: **now** = small and useful as soon as frames show; **soon** = needed to 
 
 | Switch 2 | PS5 | Phase |
 |---|---|---|
-| Npad full key (Pro Controller) for player 1 (runtime/hid.c) | Every DualSense (and DualSense Edge) is a Pro Controller, one npad per pad (`scePadOpen` per user) | soon |
+| Npad full key (Pro Controller) for player 1 (runtime/hid.c) | Every DualSense (and DualSense Edge) is a Pro Controller, one npad per pad (`scePadOpen` per user) | **written (D-044)**: every logged-in user's pad, player 1 = launching user; Mac: `MKW_INPUT_SCRIPT`. Not yet run on the console |
 | Controller assignment (npad ids 0-7, the Controller Support applet for player count / join) | Pad order follows the PS5 users' pads: pad of user N = player N. The Controller Support applet is answered by our own join screen (press a button to join) or auto-assignment | soon |
 | Each player's account in local multiplayer | The PS5 user that owns the pad: their name and avatar show as that player | soon |
-| Button layout | Default: by meaning (Cross = A = confirm, Circle = B = back, Square = Y, Triangle = X), configurable to by position (Nintendo layout: Circle = A). L1/R1 = L/R, L2/R2 = ZL/ZR, Create = Minus, Options = Plus, PS button = Home (to the system), touchpad click = Capture (no-op: the PS5 Create button captures) | soon |
-| Six-axis (gyro steering, motion controls) | DualSense gyro and accelerometer (`scePadReadState` sensor fields), axes and units converted to nn::hid's | soon |
+| Button layout | Default: by meaning (Cross = A = confirm, Circle = B = back, Square = Y, Triangle = X), configurable to by position (Nintendo layout: Circle = A). L1/R1 = L/R, L2/R2 = ZL/ZR, Create = Minus, Options = Plus, PS button = Home (to the system), touchpad click = Capture (no-op: the PS5 Create button captures) | **written (D-044)** by meaning (or the system's confirm button, or `MKW_BUTTON_LAYOUT`); touchpad click = Minus too, since titles may not see Create |
+| Six-axis (gyro steering, motion controls) | DualSense gyro and accelerometer (`scePadReadState` sensor fields), axes and units converted to nn::hid's | **written (D-044)**, axis frames UNVERIFIED: check the logged raw values on the console |
 | Touch screen (handheld mode) | Not exposed by default; optionally the touchpad as a pointer | maybe |
-| HD rumble (`VibrationValue`: amplitude/frequency, low and high bands) | DualSense rumble: first `scePadSetVibration` (two motors, from the band amplitudes); later the DualSense's audio-driven haptics (`scePadSetVibrationMode` + haptics audio), synthesising the two bands as waveforms, which is what HD rumble really is | soon / later |
+| HD rumble (`VibrationValue`: amplitude/frequency, low and high bands) | DualSense rumble: first `scePadSetVibration` (two motors, from the band amplitudes); later the DualSense's audio-driven haptics (`scePadSetVibrationMode` + haptics audio), synthesising the two bands as waveforms, which is what HD rumble really is | **simple rumble written (D-044)** (left/right actuator to large/small motor); haptics later |
 | (none) Adaptive triggers | Game-aware effects: resistance on R2 when accelerating, a click on drift charge levels, item-hit feedback. Needs reading game state (kart speed, drift tier) from known structures, through hooks on lifted functions | later |
 | (none) DualSense light bar | Player colour (player 1 blue, 2 red, ...) like PS5 games; optionally item / position effects | later |
 | (none) DualSense speaker | Item-box and hit sounds through the pad speaker | maybe |
@@ -44,7 +44,7 @@ Phases: **now** = small and useful as soon as frames show; **soon** = needed to 
 | Error applet, message dialogs | `sceMsgDialog` / `sceErrorDialog` | later |
 | Home button, HOME menu, focus / suspend notifications (am: OnFocusStateChanged, Resume) | PS button to the system; PS5 suspend/resume (`sceSystemServiceGetStatus`-style events) mapped to am focus/suspend messages, so the game pauses and saves like on a Switch | soon / later |
 | Screenshots / video capture (album, capsrv) | The PS5's own Create button capture works on our output: the game's own capture calls are accepted and dropped | now (already dropped) |
-| System language and region (set:sys GetLanguageCode, am GetDesiredLanguage; today `MKW_LANGUAGE`) | PS5 system language (`sceSystemServiceParamGetInt(LANG)`) mapped to the game's languages | now |
+| System language and region (set:sys GetLanguageCode, am GetDesiredLanguage; today `MKW_LANGUAGE`) | PS5 system language (`sceSystemServiceParamGetInt(LANG)`) mapped to the game's languages | now: **written (D-044)**; `MKW_LANGUAGE` still overrides |
 | Time, time zone, network clock | PS5 clock and time zone | soon |
 | Parental controls (pctl) | PS5 parental settings, or always "no restriction" | later |
 | Notifications, news, eShop, online (friends, NEX servers) | Not available: answered "offline" (as today) | - |
@@ -66,7 +66,8 @@ Phases: **now** = small and useful as soon as frames show; **soon** = needed to 
 1. Pixels on screen (in progress).
 2. Input from every DualSense as Pro Controllers with the button layout above, gyro, simple rumble:
    without it nothing is playable. The language from the PS5 system settings and the PS5 user's
-   name for player 1 at the same time (both small).
+   name for player 1 at the same time (both small). **Written 2026-11-09 (D-044); scripted input
+   checked on the Mac; the console side waits for its first run.**
 3. Local multiplayer: one npad per pad, one PS5 user per player, join screen, user select.
 4. Software keyboard via the PS5 keyboard; suspend/resume; avatars; PS5 save data.
 5. Button glyphs in the font; DualSense haptics from HD rumble; light bar; adaptive triggers.

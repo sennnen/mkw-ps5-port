@@ -182,13 +182,13 @@ OBJ("IApplicationFunctions", application_functions) {
         x->result = 0x480;
         return;
     }
-    case 21: {  /* GetDesiredLanguage -> u64 language code (a string such as "en-GB"), from MKW_LANGUAGE */
-        const char *lang = getenv("MKW_LANGUAGE");
-        char code[8] = {0};
-        snprintf(code, sizeof code, "%s", lang && *lang ? lang : "en-GB");
+    case 21: {  /* GetDesiredLanguage -> u64 language code (a string such as "en-GB"): MKW_LANGUAGE, else the
+                 * host system's language (PS5 settings), else en-GB (hid.c) */
+        char code[8];
+        int from = hid_language(code);
         uint64_t v;
         memcpy(&v, code, 8);
-        rt_log("am: desired language %s", code);
+        rt_log("am: desired language %s (%s)", code, getenv("MKW_LANGUAGE") && *getenv("MKW_LANGUAGE") ? "MKW_LANGUAGE" : from ? "system" : "default");
         ipc_out_u64(x, v);
         return;
     }
