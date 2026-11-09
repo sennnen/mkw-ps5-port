@@ -134,12 +134,21 @@ int vk_init(void) {
     vkEnumerateDeviceExtensionProperties(vk.phys, NULL, &nde, NULL);
     VkExtensionProperties *de = calloc(nde + 1, sizeof *de);
     vkEnumerateDeviceExtensionProperties(vk.phys, NULL, &nde, de);
-    const char *dext[8];
+    const char *dext[12];
     uint32_t nd = 0;
     if (vk.display && has_ext(de, nde, "VK_KHR_swapchain")) dext[nd++] = "VK_KHR_swapchain";
     else vk.display = 0;
     if (has_ext(de, nde, "VK_KHR_portability_subset")) { dext[nd++] = "VK_KHR_portability_subset"; vk.portability = 1; }
     if (has_ext(de, nde, "VK_EXT_depth_clip_control")) { dext[nd++] = "VK_EXT_depth_clip_control"; vk.depth_clip_control = 1; }
+    if (has_ext(de, nde, "VK_EXT_external_memory_host") && !getenv("MKW_NO_HOST_IMPORT")) {
+        dext[nd++] = "VK_EXT_external_memory_host";
+        vk.host_import = 1;
+        VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+        VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &hp};
+        vkGetPhysicalDeviceProperties2(vk.phys, &p2);
+        vk.host_align = hp.minImportedHostPointerAlignment ? hp.minImportedHostPointerAlignment : 4096;
+        rt_log("vk: host memory import, alignment %llu", (unsigned long long)vk.host_align);
+    }
     free(de);
     /* Features the NVN replay uses (nvn_vk.c), each where the device has it; dynamic rendering is
      * required (Vulkan 1.3). */
@@ -150,7 +159,8 @@ int vk_init(void) {
                                                        .pNext = vk.portability ? (void *)&port : NULL};
     VkPhysicalDeviceVulkan13Features f13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
                                             .pNext = vk.depth_clip_control ? (void *)&dcc : vk.portability ? (void *)&port : NULL};
-    VkPhysicalDeviceFeatures2 f2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f13};
+    VkPhysicalDeviceVulkan12Features f12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &f13};
+    VkPhysicalDeviceFeatures2 f2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f12};
     vkGetPhysicalDeviceFeatures2(vk.phys, &f2);
     VkPhysicalDeviceFeatures have = f2.features, want = {0};
     want.independentBlend = have.independentBlend;
@@ -179,10 +189,13 @@ int vk_init(void) {
                                                .pNext = vk.depth_clip_control ? (void *)&dcc_on : vk.portability ? (void *)&port : NULL,
                                                .dynamicRendering = f13.dynamicRendering};
     if (!f13.dynamicRendering) rt_log("vk: no dynamic rendering: draws will not execute");
+    VkPhysicalDeviceVulkan12Features f12_on = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &f13_on,
+                                               .drawIndirectCount = f12.drawIndirectCount};
+    vk.draw_indirect_count = f12.drawIndirectCount;
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = vk.family,
                                    .queueCount = 1, .pQueuePriorities = &prio};
-    VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f13_on, .queueCreateInfoCount = 1,
+    VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f12_on, .queueCreateInfoCount = 1,
                               .pQueueCreateInfos = &qci, .enabledExtensionCount = nd, .ppEnabledExtensionNames = dext,
                               .pEnabledFeatures = &want};
     r = vkCreateDevice(vk.phys, &dci, NULL, &vk.dev);

@@ -27,7 +27,8 @@
     X(CmdBindPipeline) X(CmdBindDescriptorSets) X(CmdBindVertexBuffers) X(CmdBindIndexBuffer) X(CmdDraw)  \
     X(CmdDrawIndexed) X(CmdSetViewport) X(CmdSetScissor) X(CmdBeginRendering) X(CmdEndRendering)           \
     X(CmdSetBlendConstants) X(CmdSetStencilReference) X(CmdSetStencilCompareMask) X(CmdSetStencilWriteMask) \
-    X(CmdCopyBufferToImage2) X(CmdClearAttachments) X(DestroyImageView)
+    X(CmdCopyBufferToImage2) X(CmdClearAttachments) X(DestroyImageView) X(GetMemoryHostPointerPropertiesEXT) X(CmdUpdateBuffer) \
+    X(CmdDrawIndexedIndirect) X(CmdDrawIndirect) X(CmdDrawIndexedIndirectCount)
 
 #define X(n) extern PFN_vk##n vk##n;
 VK_FNS(X)
@@ -54,6 +55,9 @@ typedef struct {
     VkPhysicalDeviceProperties props;
     int depth_clip_control;             /* VK_EXT_depth_clip_control enabled */
     int portability;                    /* VK_KHR_portability_subset (MoltenVK) */
+    int host_import;                    /* VK_EXT_external_memory_host enabled */
+    int draw_indirect_count;            /* Vulkan 1.2 drawIndirectCount enabled */
+    uint64_t host_align;                /* its minImportedHostPointerAlignment */
 } Vk;
 extern Vk vk;
 

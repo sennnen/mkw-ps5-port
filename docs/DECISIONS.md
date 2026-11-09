@@ -455,3 +455,18 @@ read from a StorageBuffer of uints at binding 96 + i (`ssbo_mask` in the reflect
 version 2); the renderer binds the slot's range copied into the staging buffer. Lax coverage
 60.3% -> 67.4% of programs, all valid SPIR-V. Stores (STG, 2,053 in the game) and atomics are
 not translated yet; address arithmetic on the base beyond an added offset is refused.
+
+## D-039 (2026-11-09) Memory pools are Vulkan buffers over the game's own memory; indirect draws
+
+Uniform, storage, vertex and index data used to be copied into a staging buffer at every draw.
+Now every NVN memory pool is imported as a VkBuffer with VK_EXT_external_memory_host when the
+device has it (MoltenVK: host pointer alignment 16384; the PS5's RADV lists the extension,
+UNVERIFIED that the import works there), and bindings point straight into the pool buffer, so GPU
+writes (compute, transform feedback later) and CPU writes are seen by later draws without copies.
+UpdateUniformBuffer becomes vkCmdUpdateBuffer plus a memory barrier. Pools that cannot be imported
+(unaligned, or no extension) fall back to the staging copies. NVN's indirect argument layouts
+equal Vulkan's, so DrawArraysIndirect, DrawElementsIndirect and MultiDrawElementsIndirectCount
+map directly (drawIndirectCount is enabled). None execute yet: the scene after the loading screen
+fills its indirect arguments with compute shaders, which are next. `MKW_COMPUTE_PROBE=1` dumps
+compute programs' NVN control sections (magic 0x98761234, code size at +0x40, workgroup size at
++0x58).

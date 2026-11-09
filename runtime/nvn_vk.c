@@ -542,7 +542,7 @@ static Seg *seg_get(uint64_t h) {
 }
 
 /* ---- the NVN entry points (called from nvn.c with the command buffer's Rec) ---- */
-static uint64_t draws, draws_done, dispatches, presents, submits;
+static uint64_t draws, draws_done, indirect_done, dispatches, presents, submits;
 static uint64_t standins, standin_log;
 static uint64_t skip_no_shader, skip_untranslated, skip_mode, skip_target, skip_data, skip_indirect;  /* indirect: also draws not executed (rt_draws off) */
 void nvnvk_count_draw(void) { __atomic_add_fetch(&draws, 1, __ATOMIC_RELAXED); __atomic_add_fetch(&skip_indirect, 1, __ATOMIC_RELAXED); }
@@ -819,6 +819,99 @@ static uint64_t stg_alloc(uint64_t n, uint64_t align) {
     stg_used = o + n;
     return o;
 }
+/* ---- memory pools as Vulkan buffers (D-039) ----
+ * Each NVN memory pool with CPU storage gets a VkBuffer importing that host memory
+ * (VK_EXT_external_memory_host; the range is widened to the import alignment), made on first use.
+ * Uniform, storage, vertex, index and indirect data are then read by the GPU where the game wrote
+ * them: no copies, and GPU writes (compute) are visible to later reads and to the CPU. A pool whose
+ * import fails falls back to the per-submit staging copies. */
+typedef struct { uint64_t gpu, size, storage; VkBuffer buf; VkDeviceMemory mem; uint64_t off; int state; } VkPool;
+#define MAX_VKPOOLS 4096
+static VkPool vpools[MAX_VKPOOLS];
+static int nvpools;
+static pthread_mutex_t vpool_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void nvnvk_pool_created(uint64_t gpu, uint64_t storage, uint64_t size) {
+    if (!storage || !size) return;
+    pthread_mutex_lock(&vpool_lock);
+    int slot = -1;
+    for (int i = 0; i < nvpools; i++) if (!vpools[i].gpu) { slot = i; break; }
+    if (slot < 0 && nvpools < MAX_VKPOOLS) slot = nvpools++;
+    if (slot >= 0) vpools[slot] = (VkPool){.gpu = gpu, .size = size, .storage = storage};
+    pthread_mutex_unlock(&vpool_lock);
+}
+void nvnvk_pool_destroyed(uint64_t gpu) {
+    vk_lock();
+    pthread_mutex_lock(&vpool_lock);
+    for (int i = 0; i < nvpools; i++)
+        if (vpools[i].gpu == gpu) {
+            if (vpools[i].buf) vkDestroyBuffer(vk.dev, vpools[i].buf, NULL);
+            if (vpools[i].mem) vkFreeMemory(vk.dev, vpools[i].mem, NULL);
+            memset(&vpools[i], 0, sizeof vpools[i]);
+        }
+    pthread_mutex_unlock(&vpool_lock);
+    vk_unlock();
+}
+/* Import a pool's memory (vk_lock held). */
+static int vpool_import(VkPool *p) {
+    if (p->state) return p->state > 0;
+    p->state = -1;
+    if (!vk.host_import || !vkGetMemoryHostPointerPropertiesEXT) return 0;
+    uint64_t a = vk.host_align, base = p->storage & ~(a - 1), end = (p->storage + p->size + a - 1) & ~(a - 1);
+    VkMemoryHostPointerPropertiesEXT hp = {.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+    if (vkGetMemoryHostPointerPropertiesEXT(vk.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, (void *)(uintptr_t)base, &hp))
+        return 0;
+    VkExternalMemoryBufferCreateInfo eb = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+                                           .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT};
+    VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &eb, .size = end - base,
+                              .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                                       VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                       VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    if (vkCreateBuffer(vk.dev, &bci, NULL, &p->buf)) { p->buf = VK_NULL_HANDLE; return 0; }
+    VkMemoryRequirements mr;
+    vkGetBufferMemoryRequirements(vk.dev, p->buf, &mr);
+    uint32_t type = vk_memory_type(hp.memoryTypeBits & mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    VkImportMemoryHostPointerInfoEXT imp = {.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+                                            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, .pHostPointer = (void *)(uintptr_t)base};
+    VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &imp, .allocationSize = end - base, .memoryTypeIndex = type};
+    if (type == ~0u || vkAllocateMemory(vk.dev, &mai, NULL, &p->mem)) {
+        vkDestroyBuffer(vk.dev, p->buf, NULL);
+        p->buf = VK_NULL_HANDLE;
+        static int logged;
+        if (logged++ < 4) rt_log("nvn-vk: memory pool at 0x%llx (%llu MB): host import failed; data is copied", (unsigned long long)p->storage,
+                                 (unsigned long long)(p->size >> 20));
+        return 0;
+    }
+    vkBindBufferMemory(vk.dev, p->buf, p->mem, 0);
+    p->off = p->storage - base;
+    p->state = 1;
+    static uint64_t imported;
+    imported += p->size;
+    static int n;
+    if (n++ < 6) rt_log("nvn-vk: memory pool at 0x%llx (%llu MB) imported as a buffer (%llu MB in all so far)", (unsigned long long)p->storage,
+                        (unsigned long long)(p->size >> 20), (unsigned long long)(imported >> 20));
+    return 1;
+}
+/* The pool buffer and offset holding guest GPU range [gpu, gpu + size), if imported (vk_lock held). */
+static int pool_range(uint64_t gpu, uint64_t size, uint64_t align, VkBuffer *buf, uint64_t *off) {
+    pthread_mutex_lock(&vpool_lock);
+    VkPool *p = 0;
+    for (int i = 0; i < nvpools; i++)
+        if (vpools[i].gpu && gpu >= vpools[i].gpu && gpu + size <= vpools[i].gpu + vpools[i].size) { p = &vpools[i]; break; }
+    pthread_mutex_unlock(&vpool_lock);
+    if (!p || !vpool_import(p)) return 0;
+    uint64_t o = p->off + (gpu - p->gpu);
+    if (align && o % align) return 0;
+    *buf = p->buf;
+    *off = o;
+    return 1;
+}
+static void memory_barrier(VkCommandBuffer cb) {
+    VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+                          .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+}
+
 /* Guest GPU memory -> staging (deduplicated per submit by address and size). */
 typedef struct { uint64_t addr, size, off; } StgEnt;
 #define STG_CAP 16384
@@ -1501,10 +1594,17 @@ static void do_draw(CpuState *c, VkCommandBuffer cb, State *st, const NvnvkDraw 
         for (uint32_t i = 0; i < r->cbuf_count && nwr < 96; i++) {
             const NvshCbuf *cb_ = &r->cbufs[i];
             uint64_t off = ~0ull, range = cb_->size ? cb_->size : 16;
+            VkBuffer dbuf = stg_buf;
             if (range > 65536) range = 65536;
             if (cb_->bank >= 3 && cb_->bank - 3 < 18) {
                 Range u = st->ubo[ns][cb_->bank - 3];
-                if (u.addr && u.size) {
+                VkBuffer pb;
+                uint64_t po, pn = u.size < range ? u.size : range;
+                if (u.addr && pn && pool_range(u.addr, pn, align_ubo(), &pb, &po)) {
+                    dbuf = pb;
+                    off = po;
+                    range = (pn + 15) & ~15ull;
+                } else if (u.addr && u.size) {
                     uint64_t n = u.size < range ? u.size : range;
                     off = stg_copy(u.addr, n, align_ubo());
                     if (off != ~0ull && n < range) {
@@ -1533,7 +1633,7 @@ static void do_draw(CpuState *c, VkCommandBuffer cb, State *st, const NvnvkDraw 
                 if (off == ~0ull) { skip(st, SK_DATA, &skip_data); return; }
                 memset(stg_map + off, 0, range);
             }
-            bi[nwr] = (VkDescriptorBufferInfo){stg_buf, off, range};
+            bi[nwr] = (VkDescriptorBufferInfo){dbuf, off, range};
             wr[nwr] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = base + cb_->binding,
                                              .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &bi[nwr]};
             nwr++;
@@ -1576,14 +1676,20 @@ static void do_draw(CpuState *c, VkCommandBuffer cb, State *st, const NvnvkDraw 
             uint64_t sa = (uint64_t)vk.props.limits.minStorageBufferOffsetAlignment;
             if (sa < 16) sa = 16;
             uint64_t n = sb.size ? (sb.size > (64ull << 20) ? (64ull << 20) : sb.size) : 0;
-            uint64_t off = sb.addr && n ? stg_copy(sb.addr, n, sa) : ~0ull;
+            VkBuffer sbuf = stg_buf;
+            uint64_t off = ~0ull;
+            if (sb.addr && n && pool_range(sb.addr, n, sa, &sbuf, &off)) {
+            } else {
+                sbuf = stg_buf;
+                off = sb.addr && n ? stg_copy(sb.addr, n, sa) : ~0ull;
+            }
             if (off == ~0ull) {  /* nothing bound: one zero word */
                 n = 16;
                 off = stg_alloc(n, sa);
                 if (off == ~0ull) { skip(st, SK_DATA, &skip_data); return; }
                 memset(stg_map + off, 0, n);
             }
-            bi[nwr] = (VkDescriptorBufferInfo){stg_buf, off, (n + 3) & ~3ull};
+            bi[nwr] = (VkDescriptorBufferInfo){sbuf, off, (n + 3) & ~3ull};
             wr[nwr] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = base + 96 + i,
                                              .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi[nwr]};
             nwr++;
@@ -1598,16 +1704,35 @@ static void do_draw(CpuState *c, VkCommandBuffer cb, State *st, const NvnvkDraw 
     for (uint32_t s = 0; s < 16; s++) {
         if (!(used >> s & 1)) continue;
         Range vb = st->vbuf[s];
-        uint64_t off = vb.addr && vb.size ? stg_copy(vb.addr, vb.size, 16) : ~0ull;
+        VkBuffer vbb = stg_buf;
+        uint64_t off = ~0ull;
+        if (!(vb.addr && vb.size && pool_range(vb.addr, vb.size, 0, &vbb, &off))) {
+            vbb = stg_buf;
+            off = vb.addr && vb.size ? stg_copy(vb.addr, vb.size, 16) : ~0ull;
+        }
         if (off == ~0ull) { skip(st, SK_DATA, &skip_data); return; }
         if (!nvb) first_vb = s;
         while (first_vb + nvb < s) { vbufs[nvb] = stg_buf; voffs[nvb++] = 0; }
-        vbufs[nvb] = stg_buf;
+        vbufs[nvb] = vbb;
         voffs[nvb++] = off;
     }
     uint64_t ioff = 0;
+    VkBuffer ibuf = stg_buf;
     VkIndexType itype = VK_INDEX_TYPE_UINT16;
-    if (d->indexed) {
+    VkBuffer indbuf = VK_NULL_HANDLE, cntbuf = VK_NULL_HANDLE;
+    uint64_t indoff = 0, cntoff = 0;
+    if (d->indirect_addr) {  /* indirect: arguments, count and indices must be in imported pools */
+        uint64_t span = (uint64_t)(d->max_draws ? d->max_draws - 1 : 0) * d->stride + (d->indexed ? 20 : 16);
+        if (!pool_range(d->indirect_addr, span, 4, &indbuf, &indoff) || (d->count_addr && !pool_range(d->count_addr, 4, 4, &cntbuf, &cntoff)) ||
+            (d->indexed && (d->index_type == 0 || !pool_range(d->index_addr, 4, d->index_type == 1 ? 2 : 4, &ibuf, &ioff)))) {
+            skip(st, SK_DATA, &skip_data);
+            return;
+        }
+        itype = d->index_type == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
+    } else if (d->indexed && d->index_type != 0 && pool_range(d->index_addr, (uint64_t)d->count * (d->index_type == 1 ? 2 : 4), d->index_type == 1 ? 2 : 4, &ibuf, &ioff)) {
+        itype = d->index_type == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
+    } else if (d->indexed) {
+        ibuf = stg_buf;
         uint32_t isz = d->index_type == 0 ? 1 : d->index_type == 1 ? 2 : 4;
         const uint8_t *src = nvn_gpu_cpu(d->index_addr, (uint64_t)d->count * isz);
         if (!src) { skip(st, SK_DATA, &skip_data); return; }
@@ -1713,8 +1838,27 @@ static void do_draw(CpuState *c, VkCommandBuffer cb, State *st, const NvnvkDraw 
     vkCmdSetBlendConstants(cb, bc);
     vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
     uint32_t inst = d->instances ? d->instances : 1;
+    if (d->indirect_addr) {
+        if (d->indexed) vkCmdBindIndexBuffer(cb, ibuf, ioff, itype);
+        if (d->count_addr && vk.draw_indirect_count && vkCmdDrawIndexedIndirectCount && d->indexed)
+            vkCmdDrawIndexedIndirectCount(cb, indbuf, indoff, cntbuf, cntoff, d->max_draws, d->stride);
+        else if (d->indexed && d->count_addr) {
+            /* No indirect count on this device: the count is read now (written by the CPU or an earlier submit). */
+            const uint32_t *cnt = nvn_gpu_cpu(d->count_addr, 4);
+            uint32_t n = cnt ? *cnt : 0;
+            if (n > d->max_draws) n = d->max_draws;
+            if (n) vkCmdDrawIndexedIndirect(cb, indbuf, indoff, n, d->stride);
+        } else if (d->indexed)
+            vkCmdDrawIndexedIndirect(cb, indbuf, indoff, d->max_draws ? d->max_draws : 1, d->stride);
+        else
+            vkCmdDrawIndirect(cb, indbuf, indoff, d->max_draws ? d->max_draws : 1, d->stride);
+        draws_done++;
+        indirect_done++;
+        if (st->n && st->color[0]) st->color[0]->drawn++;
+        return;
+    }
     if (d->indexed) {
-        vkCmdBindIndexBuffer(cb, stg_buf, ioff, itype);
+        vkCmdBindIndexBuffer(cb, ibuf, ioff, itype);
         vkCmdDrawIndexed(cb, d->count, inst, 0, d->base_vertex, d->base_instance);
     } else {
         vkCmdDraw(cb, d->count, inst, d->first, d->base_instance);
@@ -1841,6 +1985,15 @@ static void replay(CpuState *c, VkCommandBuffer cb, Seg *s, State *st, int depth
         case OP_DEPTH_RANGE: st->dn = op->depth_range.n; st->df = op->depth_range.f; break;
         case OP_POOL: if (op->pool.kind) st->smppool = op->pool.pool; else st->texpool = op->pool.pool; break;
         case OP_UBO_UPDATE: {
+            /* In GPU order on the pool buffer when it is imported; else written now (copies snapshot). */
+            VkBuffer pb;
+            uint64_t po;
+            if (op->update.size % 4 == 0 && op->update.size <= 65536 && pool_range(op->update.addr, op->update.size, 4, &pb, &po)) {
+                end_rendering(cb, st);
+                vkCmdUpdateBuffer(cb, pb, po, op->update.size, op->update.data);
+                memory_barrier(cb);
+                break;
+            }
             void *dst = nvn_gpu_cpu(op->update.addr, op->update.size);
             if (dst) memcpy(dst, op->update.data, op->update.size);
             stg_clear_tab();  /* copies of this range made earlier in the submit are stale now */
@@ -2131,11 +2284,11 @@ void nvnvk_present(CpuState *c, uint64_t tex) {
     }
     if (presents % 120 == 1)
         rt_log("nvn-vk: present %llu (texture 0x%llx); %llu submits, %llu draws, %llu executed; skipped: %llu no shader, %llu untranslated, "
-               "%llu mode, %llu target, %llu data, %llu indirect/other; %llu dispatches not executed; %llu texture stand-ins",
+               "%llu mode, %llu target, %llu data, %llu indirect/other; %llu dispatches not executed; %llu texture stand-ins; %llu indirect executed",
                (unsigned long long)presents, (unsigned long long)tex, (unsigned long long)submits, (unsigned long long)draws,
                (unsigned long long)draws_done, (unsigned long long)skip_no_shader, (unsigned long long)skip_untranslated,
                (unsigned long long)skip_mode, (unsigned long long)skip_target, (unsigned long long)skip_data,
-               (unsigned long long)skip_indirect, (unsigned long long)dispatches, (unsigned long long)standins);
+               (unsigned long long)skip_indirect, (unsigned long long)dispatches, (unsigned long long)standins, (unsigned long long)indirect_done);
 }
 
 void nvnvk_set_tex_info(TexInfo (*f)(CpuState *c, uint64_t tex)) { tex_info = f; }

@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "nvn_vk.h"
 #include "rt.h"
 
 #define OBJ_TAG 0x4a424f4c4c554eull  /* "NULLOBJ": marks objects the null backend initialised */
@@ -114,6 +115,7 @@ static void pool_initialize(CpuState *c) {  /* (pool, builder) -> bool */
     p->gpu = next_gpu;
     next_gpu += (p->size + 0xffff) & ~0xffffull;
     if (npools < 4096) { pools[npools].gpu = p->gpu; pools[npools].size = p->size; pools[npools++].storage = p->storage; }
+    nvnvk_pool_created(p->gpu, p->storage, p->size);
     host_sync_unlock();
     rt_vlog("nvn: memory pool 0x%llx bytes at 0x%llx, flags 0x%x -> gpu 0x%llx", (unsigned long long)p->size,
            (unsigned long long)p->storage, p->flags, (unsigned long long)p->gpu);
@@ -136,12 +138,15 @@ static void pool_map(CpuState *c) { const Pool *p = pool(c); ret(c, p->flags & 1
 static void pool_buffer_address(CpuState *c) { ret(c, pool(c)->gpu); }
 static void pool_size(CpuState *c) { ret(c, pool(c)->size); }
 static void pool_flags(CpuState *c) { ret(c, pool(c)->flags); }
-static void pool_finalize(CpuState *c) { ((Pool *)gptr(c->x[0]))->tag = 0; }
+static void pool_finalize(CpuState *c) {
+    Pool *p = gptr(c->x[0]);
+    if (p->tag == POOL_TAG) nvnvk_pool_destroyed(p->gpu);
+    p->tag = 0;
+}
 
 /* ---- queues, syncs, command buffers (null: nothing executes) ---- */
 static uint64_t frames;
 /* Execution lives in nvn_vk.c (D-029). */
-#include "nvn_vk.h"
 #include "shaders.h"
 
 static void queue_present(CpuState *c);  /* (queue, window, texture index), below the window code */
@@ -340,6 +345,22 @@ static void cmd_draw_elements_base_vertex(CpuState *c) {  /* (cmd, mode, type, c
     draw_check(&d, "DrawElementsBaseVertex");
     nvnvk_draw(rec(cmd(c)), &d);
 }
+/* Indirect draws (NVN 1 argument orders, UNVERIFIED): the arguments are read by the GPU. */
+static void cmd_draw_arrays_indirect(CpuState *c) {  /* (cmd, mode, indirect address) */
+    NvnvkDraw d = {.mode = (uint32_t)c->x[1], .indirect_addr = c->x[2], .max_draws = 1, .stride = 16, .instances = 1};
+    nvnvk_draw(rec(cmd(c)), &d);
+}
+static void cmd_draw_elements_indirect(CpuState *c) {  /* (cmd, mode, type, index address, indirect address) */
+    NvnvkDraw d = {.mode = (uint32_t)c->x[1], .index_type = (uint32_t)c->x[2], .index_addr = c->x[3], .indirect_addr = c->x[4], .indexed = 1,
+                   .max_draws = 1, .stride = 20, .instances = 1};
+    nvnvk_draw(rec(cmd(c)), &d);
+}
+/* (cmd, mode, type, index address, indirect address, parameter (count) address, int max draws, ptrdiff_t stride) */
+static void cmd_multi_draw_elements_indirect_count(CpuState *c) {
+    NvnvkDraw d = {.mode = (uint32_t)c->x[1], .index_type = (uint32_t)c->x[2], .index_addr = c->x[3], .indirect_addr = c->x[4],
+                   .count_addr = c->x[5], .max_draws = (uint32_t)c->x[6], .stride = (uint32_t)c->x[7], .indexed = 1, .instances = 1};
+    nvnvk_draw(rec(cmd(c)), &d);
+}
 static void cmd_draw_elements_instanced(CpuState *c) {  /* (cmd, mode, type, count, index address, base vertex, base instance, instances) */
     NvnvkDraw d = {.mode = (uint32_t)c->x[1], .index_type = (uint32_t)c->x[2], .count = (uint32_t)c->x[3], .index_addr = c->x[4],
                    .base_vertex = (int32_t)c->x[5], .base_instance = (uint32_t)c->x[6], .instances = (uint32_t)c->x[7], .indexed = 1};
@@ -489,6 +510,24 @@ static void program_set_shaders_n(CpuState *c, unsigned sw) {
         mem_query(cpu[i], &m);
         lim[i] = m.base + m.size > cpu[i] ? m.base + m.size - cpu[i] : 0;
         if (lim[i] > (4u << 20)) lim[i] = 4u << 20;
+    }
+    /* MKW_COMPUTE_PROBE=n: describe the first n programs whose code has no program header
+     * (compute): the shader-data words and the head of the control section. */
+    static long cprobe = -1;
+    if (cprobe < 0) cprobe = getenv("MKW_COMPUTE_PROBE") ? atol(getenv("MKW_COMPUTE_PROBE")) : 0;
+    for (uint32_t i = 0; i < n && cprobe > 0; i++) {
+        if (!cpu[i]) continue;
+        uint32_t w0 = *(const uint32_t *)gptr(cpu[i]);
+        if ((w0 & 0x1f) == 1 || (w0 & 0x1f) == 2) continue;  /* has a header */
+        cprobe--;
+        const uint64_t *e = sd + i * sw;
+        const uint32_t *ctl = gptr(e[1]);
+        rt_log("compute probe: program 0x%llx stage %u: code 0x%llx control 0x%llx%s", (unsigned long long)c->x[0], i, (unsigned long long)e[0],
+               (unsigned long long)e[1], sw == 3 ? "" : " (no third word)");
+        if (sw == 3) rt_log("  third word 0x%llx", (unsigned long long)e[2]);
+        for (int k = 0; ctl && k < 64; k += 8)
+            rt_log("  ctl +%03x: %08x %08x %08x %08x %08x %08x %08x %08x", k * 4, ctl[k], ctl[k + 1], ctl[k + 2], ctl[k + 3], ctl[k + 4], ctl[k + 5],
+                   ctl[k + 6], ctl[k + 7]);
     }
     shader_program_set(c->x[0], n, cpu, lim);
     ret(c, 1);
@@ -825,6 +864,9 @@ static const NvnNative natives[] = {
     {"nvnCommandBufferDrawElements", cmd_draw_elements},
     {"nvnCommandBufferDrawElementsBaseVertex", cmd_draw_elements_base_vertex},
     {"nvnCommandBufferDrawElementsInstanced", cmd_draw_elements_instanced},
+    {"nvnCommandBufferDrawArraysIndirect", cmd_draw_arrays_indirect},
+    {"nvnCommandBufferDrawElementsIndirect", cmd_draw_elements_indirect},
+    {"nvnCommandBufferMultiDrawElementsIndirectCount", cmd_multi_draw_elements_indirect_count},
     {"nvnCommandBufferClearColor", cmd_clear_color},
     {"nvnCommandBufferCopyTextureToTexture", cmd_copy_texture},
     {"nvnCommandBufferCallCommands", cmd_call_commands},

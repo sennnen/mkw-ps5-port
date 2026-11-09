@@ -38,6 +38,9 @@ typedef struct {
     int32_t base_vertex;
     uint32_t base_instance, instances;
     uint64_t index_addr;
+    uint64_t indirect_addr;   /* != 0: arguments read by the GPU there (NVN/GL layout = Vulkan's) */
+    uint64_t count_addr;      /* != 0: draw count read there (MultiDraw*IndirectCount) */
+    uint32_t max_draws, stride; /* multi-draw indirect: up to max_draws records, stride bytes apart */
 } NvnvkDraw;
 
 void nvnvk_targets(void *rec, uint32_t n, const uint64_t *colors, uint64_t depth);
@@ -71,7 +74,9 @@ void nvnvk_count_dispatch(void);
 /* The CPU changed a texture's memory (nvnTextureWriteTexels): its image is uploaded again at
  * its next use as a source. */
 void nvnvk_texture_written(uint64_t tex);
-void nvnvk_texture_finalized(uint64_t tex);  /* nvnTextureFinalize: release its image */
+void nvnvk_texture_finalized(uint64_t tex);
+void nvnvk_pool_created(uint64_t gpu, uint64_t storage, uint64_t size);  /* memory pools (D-039) */
+void nvnvk_pool_destroyed(uint64_t gpu);  /* nvnTextureFinalize: release its image */
 /* Write a region (x, y, z, width, height, depth in texels) of level 0, layer 0 into the texture's
  * memory in its GPU layout. Rows `row_stride` bytes apart, slices `image_stride` (0 = packed).
  * 0 on success, -1 if the texture's layout or memory is not known. */
