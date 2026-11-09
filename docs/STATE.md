@@ -321,13 +321,40 @@ main (the worktree branches are merged and can be deleted).
 - docs/PS5_NATIVE.md lists the native-PS5 work (accounts, controllers, local multiplayer, system
   UI, haptics, glyphs) with phases.
 
+### Title screen (2026-11-09)
+
+- **The title screen renders through the port** on the Mac and on the PS5 (frame 1201 captured
+  from the console's GPU): the MARIO KART WORLD logo is drawn by the game's own shaders. The 3D world
+  behind it (sky, terrain, lit objects) renders into its own 2048x1152 buffers but is not yet
+  composited into the presented image.
+- Compute shaders run (D-040): headerless programs, the per-program bank-0 table described by the
+  NVN control section, workgroup and shared sizes as specialization constants, storage images,
+  dispatch and indirect dispatch. PS5, 300 s: ~1.29M draws executed, ~535k GPU-driven (indirect)
+  draws, ~140k compute dispatches.
+- Translator: 9,737 of 10,734 programs (90.7%) translate, all valid SPIR-V (was 66.5%): compute
+  instructions, PLOP3, IADD3 carries (64-bit addresses), storage-buffer bases by dataflow,
+  uniform-buffer address table at bank 0 + 0x100, TLD4/TLD/TMML/TXQ.
+- Images registered with nvnTexturePoolRegisterImage are now recorded; texture/sampler pools persist
+  across submits.
+- Shader cache format v3 (images, written buffers): rebuild with `nvsh cache` and re-upload
+  `game/shaders.cache` (665 MB) after translator changes. 30 more programs were captured at run
+  time (`MKW_SHADER_CAPTURE`).
+- Broken / missing: the PS5 runs out of GPU memory for some 2048x1152 targets after the title
+  appears ("no memory for ..."); atomics (ATOMG, RED), SHFL/VOTE (need subgroup size 32), mesh
+  shaders (DrawMeshTasks, ~63k a minute) are not executed; ~92k dispatches skipped as untranslated
+  on the PS5; the Mac slows to ~10 presents/s once many pipelines compile; the intermittent RomFS
+  start-up crash is still there (~1 in 4 Mac runs this session).
+- Diagnostics: `MKW_COMPUTE_LOG=n`, `MKW_COMPUTE_PROBE=n` (+ `MKW_COMPUTE_PROBE_DIR`),
+  `MKW_NOSHADER_LOG=n`. `run-title.py --tag` must be `mkw` (the log prefix).
+
 ## Next three steps
 
-1. Past the loading screen: dump frames/targets after frame 700 on the Mac, rank blocked draws
-   (`draws blocked by untranslated shaders` in the log) and extend the translator (LDG with a
-   buffer-address scheme, ops 0x291/0xb63/0xb6f/0xb69), plus whatever the title screen needs
-   (indirect draws, compute dispatches).
+1. Composite the world into the title screen: find why the 3D buffers do not reach the presented
+   image (rank the passes between the world buffers and the final 2048x1152 target with
+   `MKW_FRAME_DUMP_TARGETS`; remaining untranslated compute programs: ATOMG/RED, SHFL/VOTE with a
+   required subgroup size of 32); PS5 GPU memory budget for render targets (free or alias, report
+   the total).
 2. Input: DualSense as Pro Controller(s) through hid (PS5_NATIVE.md step 2), so the title screen
    can be passed; system language and the PS5 user name at the same time.
-3. Speed with draws on (PS5 ~10 presents/s with draws): per-draw descriptor and staging costs,
-   uniform data without copies (import guest pools), pipeline cache on disk.
+3. Speed with draws on: pipeline cache on disk (compile stalls), per-draw descriptor and staging
+   costs; mesh shaders (VK_EXT_mesh_shader on RADV) after that.
