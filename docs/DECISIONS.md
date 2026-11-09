@@ -567,6 +567,48 @@ handler was kept). Corpus readings, all UNVERIFIED (SHADER_ISA.md, "batch of 202
 Result with D-041 (lax, frozen corpus of 10,765 programs): 10,238 (D-041 alone) / 10,448 (this
 batch alone) -> 10,621 merged, all modules spirv-val valid, no program lost.
 
+## D-044 (2026-11-09) Controllers: every PS5 pad is a Pro Controller at the nn::hid function level
+
+What the game uses (main's imports and a logged run): `SetSupportedNpadIdType` with ids 0-7 and
+0x20 (handheld), `SetSupportedNpadStyleSet(0x1f)` (full key, handheld, joy-dual, joy-left,
+joy-right), `SetNpadJoyHoldType(1)`, then per frame `GetNpadStyleSet` and
+`GetNpadStates(NpadFullKeyState*, 16, id)` (it asks for the whole 16-state history), the six-axis
+sensor of the full-key pad (`GetSixAxisSensorHandles` / `StartSixAxisSensor` /
+`GetSixAxisSensorStates`, 16 states), and vibration through the SDK's VibrationPlayer / Mixer /
+Target / Writer, which ends in IHidServer command 214 with two X buffers (handles, 16-byte
+`VibrationValue`s). It never reads hid shared memory itself: every read goes through those SDK
+functions, which the runtime overrides (D-023), so no shared-memory layout is needed.
+
+Decisions:
+- **Each host pad is a full-key (Pro Controller) npad**: slot i = npad id i = player i + 1; npad 0
+  is always connected (so the game never waits for a controller), other slots only while a pad is
+  there. No handheld, joy-con or GameCube styles are ever reported.
+- **States are sampled, not made per call**: at most every 4 ms the runtime takes a sample of
+  every npad into a 16-entry history with increasing sampling numbers; `GetNpadStates` returns the
+  newest `count` of them. This is what a game that walks the history to find presses between
+  frames expects. Stick-direction bits (16-23) are set past half deflection (UNVERIFIED threshold).
+- **Six-axis**: the 96-byte state (size checked in the SDK) in Switch 1 field order; acceleration,
+  angular velocity and the orientation matrix from the DualSense, the angle integrated from the
+  angular velocity. Axis frames and units both ways UNVERIFIED (logged raw on the console first).
+- **Vibration**: the left Pro Controller actuator's stronger band drives the DualSense's left
+  (large) motor, the right one the right (small) motor, through `scePadSetVibration`, only when
+  a value changes. HD-rumble frequencies are dropped (PS5_NATIVE.md: haptics later).
+- **PS5 (platform/ps5)**: `scePadOpen` per logged-in user, the launching user's pad as player 1;
+  buttons by meaning (Cross = A) unless the system's confirm button is Circle or
+  `MKW_BUTTON_LAYOUT=position|meaning` says otherwise; touchpad click (and Create, if a title ever
+  sees it) = Minus; L2/R2 = ZL/ZR from the digital bit or past a quarter of the analog travel;
+  sticks with a 10% radial dead zone, rescaled. Prototypes and layouts are declared locally
+  (the payload SDK has the libraries, not the headers), UNVERIFIED until the console logs them.
+- **System language and nickname**: am GetDesiredLanguage = `MKW_LANGUAGE`, else the PS5 system
+  language mapped onto the game's 17 (ja, en-US/GB, fr/fr-CA, de, it, es/es-419, nl, pt/pt-BR, ru,
+  ko, zh-Hans/zh-Hant; others fall back to English), else en-GB. The acc nickname is
+  `MKW_USER_NAME`, else the launching PS5 user's name, else "Player", cut to 10 characters / 31
+  bytes (the Switch 1 limit, UNVERIFIED on Switch 2).
+- **Scripted input on any host** (`MKW_INPUT_SCRIPT`, or `input.txt` next to the exefs on the
+  console): events at seconds (`t=`) or presented frames (`f=`) press/release buttons or set
+  sticks on player 1, for automated runs past the title screen. The Mac stays headless (no
+  keyboard input).
+
 ## D-048 (2026-11-09) Guest memory ends below 2^39 (the intermittent RomFS start-up crash)
 
 About one Mac run in 4-10 stopped early with `romfs: short read ... into 0xd87a3d40` (EFAULT): the

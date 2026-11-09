@@ -83,6 +83,28 @@ against the binary or hardware.
 - ps5-payload-dev/elfldr source: payload stdout/stderr are `dup2`ed to the sending socket.
 - ps5-payload-sdk `bin/prospero-clang`: PS5 target defaults to flush-to-zero float; the wrapper
   overrides with IEEE.
+- ps5-payload-sdk `target/lib` stubs (libScePad, libSceUserService, libSceSystemService; listed
+  with `llvm-nm -D`): which pad, user and system-parameter functions a title can link (D-044).
+  The SDK has no headers for them; its `samples/browser` declares `sceUserServiceInitialize(void*)`
+  itself and passes NULL, which platform/ps5 does the same way.
+- Pad, user-service and system-parameter prototypes, the `ScePadData` field order (buttons,
+  sticks, triggers, orientation quaternion, acceleration, angular velocity, touch, connected),
+  the `SCE_PAD_BUTTON_*` bits, `ScePadVibrationParam` {large, small}, the system parameter ids
+  for language (1) and confirm button (1000) and the `SCE_SYSTEM_PARAM_LANG_*` numbering: prior
+  knowledge of the PS4 SDK as documented by public homebrew SDKs (OpenOrbis-style headers), not
+  re-fetched and no code copied. All UNVERIFIED on the PS5 until the console's logs confirm them
+  (platform/ps5 logs the first raw pad reads for that).
+- nn::hid (Switch 1) as documented by public homebrew (libnx headers, switchbrew): npad button
+  bit order, the 40-byte npad state, the 96-byte SixAxisSensorState field order and units,
+  VibrationValue {amplitude/frequency low, high}, the IHidServer SendVibrationValues buffers.
+  Prior knowledge, not re-fetched; the sizes were checked against this game's SDK (D-044).
+- **NX2navi** (a static recompilation of another Switch 2 NVN2 title; its additions are "all rights
+  reserved": read for facts only, no code or comments copied; user's pointer, 2026-11-09). From
+  its `runtime/input.c` / `motion_fusion.c` comments (D-044): the Switch six-axis frame (x right,
+  y toward the top edge, z out of the face; acceleration as gravity reads, lying flat z = -1 G;
+  angular velocity in revolutions per second; angle = integrated revolutions; direction = the
+  controller's axes in a z-up reference frame, one row per controller axis), and a stick-direction
+  threshold of 16384, which matches the one chosen here. UNVERIFIED claims about the Switch.
 
 ## GPU shaders (gfx/shader, docs/SHADER_ISA.md)
 
