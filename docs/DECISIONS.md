@@ -566,3 +566,122 @@ handler was kept). Corpus readings, all UNVERIFIED (SHADER_ISA.md, "batch of 202
   bits (byte 0x3b).
 Result with D-041 (lax, frozen corpus of 10,765 programs): 10,238 (D-041 alone) / 10,448 (this
 batch alone) -> 10,621 merged, all modules spirv-val valid, no program lost.
+
+## D-044 (2026-11-09) Controllers: every PS5 pad is a Pro Controller at the nn::hid function level
+
+What the game uses (main's imports and a logged run): `SetSupportedNpadIdType` with ids 0-7 and
+0x20 (handheld), `SetSupportedNpadStyleSet(0x1f)` (full key, handheld, joy-dual, joy-left,
+joy-right), `SetNpadJoyHoldType(1)`, then per frame `GetNpadStyleSet` and
+`GetNpadStates(NpadFullKeyState*, 16, id)` (it asks for the whole 16-state history), the six-axis
+sensor of the full-key pad (`GetSixAxisSensorHandles` / `StartSixAxisSensor` /
+`GetSixAxisSensorStates`, 16 states), and vibration through the SDK's VibrationPlayer / Mixer /
+Target / Writer, which ends in IHidServer command 214 with two X buffers (handles, 16-byte
+`VibrationValue`s). It never reads hid shared memory itself: every read goes through those SDK
+functions, which the runtime overrides (D-023), so no shared-memory layout is needed.
+
+Decisions:
+- **Each host pad is a full-key (Pro Controller) npad**: slot i = npad id i = player i + 1; npad 0
+  is always connected (so the game never waits for a controller), other slots only while a pad is
+  there. No handheld, joy-con or GameCube styles are ever reported.
+- **States are sampled, not made per call**: at most every 4 ms the runtime takes a sample of
+  every npad into a 16-entry history with increasing sampling numbers; `GetNpadStates` returns the
+  newest `count` of them. This is what a game that walks the history to find presses between
+  frames expects. Stick-direction bits (16-23) are set past half deflection (UNVERIFIED threshold).
+- **Six-axis**: the 96-byte state (size checked in the SDK) in Switch 1 field order; acceleration,
+  angular velocity and the orientation matrix from the DualSense, the angle integrated from the
+  angular velocity. Axis frames and units both ways UNVERIFIED (logged raw on the console first).
+- **Vibration**: the left Pro Controller actuator's stronger band drives the DualSense's left
+  (large) motor, the right one the right (small) motor, through `scePadSetVibration`, only when
+  a value changes. HD-rumble frequencies are dropped (PS5_NATIVE.md: haptics later).
+- **PS5 (platform/ps5)**: `scePadOpen` per logged-in user, the launching user's pad as player 1;
+  buttons by meaning (Cross = A) unless the system's confirm button is Circle or
+  `MKW_BUTTON_LAYOUT=position|meaning` says otherwise; touchpad click (and Create, if a title ever
+  sees it) = Minus; L2/R2 = ZL/ZR from the digital bit or past a quarter of the analog travel;
+  sticks with a 10% radial dead zone, rescaled. Prototypes and layouts are declared locally
+  (the payload SDK has the libraries, not the headers), UNVERIFIED until the console logs them.
+- **System language and nickname**: am GetDesiredLanguage = `MKW_LANGUAGE`, else the PS5 system
+  language mapped onto the game's 17 (ja, en-US/GB, fr/fr-CA, de, it, es/es-419, nl, pt/pt-BR, ru,
+  ko, zh-Hans/zh-Hant; others fall back to English), else en-GB. The acc nickname is
+  `MKW_USER_NAME`, else the launching PS5 user's name, else "Player", cut to 10 characters / 31
+  bytes (the Switch 1 limit, UNVERIFIED on Switch 2).
+- **Scripted input on any host** (`MKW_INPUT_SCRIPT`, or `input.txt` next to the exefs on the
+  console): events at seconds (`t=`) or presented frames (`f=`) press/release buttons or set
+  sticks on player 1, for automated runs past the title screen. The Mac stays headless (no
+  keyboard input).
+
+## D-048 (2026-11-09) Guest memory ends below 2^39 (the intermittent RomFS start-up crash)
+
+About one Mac run in 4-10 stopped early with `romfs: short read ... into 0xd87a3d40` (EFAULT): the
+IStorage::Read output buffer arrived without its high address bits. Horizon's address space is
+39 bits, and the game's HIPC buffer descriptors (A/B/W and X: low word plus address bits 32..35
+and 36..38; RomFS reads use a B descriptor) carry address bits 0..38 only. The runtime decodes
+them correctly; the game's own code drops bit 39 and above when it builds them, so a buffer at
+0x80d87a3d40 reached fsp-srv as 0xd87a3d40. Our guest range was sometimes above 2^39: the Mac's
+host_reserve tried fixed hints and then took whatever `mmap` gave. On the Mac (arm64) the kernel
+keeps 0x1000000000..0x7000000000 permanently reserved and ignores lower hints, so every hint
+returned the lowest free 16 GiB at or above 0x7000000000, and libmalloc reserves ~24 GiB at a
+random place in that window plus scattered 4 MiB regions: the range then often started at
+0x72..0x7d00000000 and its upper part (stack and mapping regions, base + 13 GiB and up) crossed
+2^39. Whether a run crashed depended on that base and on where the game's (randomly seeded)
+allocations put the buffer.
+
+Evidence: of 11 baseline runs the one that failed had its reservation at 0x7d36400000, the
+highest (the others 0x7000000000..0x79be000000); with the base forced to 0x7d00000000, 1 of 3 runs
+failed the same way; forced to 0x7fc0000000 (all but the code region above 2^39), 3 of 3 crash at
+the first RomFS read (buffer 0x8003600a80 written at 0x3600a80). In fresh processes no 16 GiB gap
+below 2^39 exists 15 times in 300 (mmap's placement matched an explicit first-fit search of the
+VM map every time).
+
+Decision: guest memory lies below `GUEST_ADDR_LIMIT` (2^39, rt.h) on every host, and mem_init
+refuses a range ending above it, so the condition can no longer corrupt addresses silently. Mac:
+one mmap at the hint 0x7000000000; when the range it returns does not fit, the process execs
+itself again (`MKW_RESERVE_RESTARTS` counts, at most 8), which redraws libmalloc's placement.
+PS5: the 0x8000000000 hint is dropped (hints 0x1000000000..0x6000000000), and a range the kernel
+placed elsewhere that does not fit is given back with munmap (UNVERIFIED on the console; the
+console has honoured 0x1000000000, HARDWARE.md, so the PS5 crash reported earlier, UNVERIFIED,
+would have needed that hint refused). Unchanged: the memory map reports free space up to 2^47
+above our range (Horizon would report it inaccessible above 2^39).
+
+## D-049 (2026-11-09) The PS5 GPU loss was a full pool table; stencil values, blend colour; what the game's dropped calls are
+
+**The GPU loss.** `vkWaitForFences` returned device-lost on the PS5 a few hundred frames in, always
+in a submit with compute dispatches. Skipping entries by list (`skipcs.txt`) pointed at four
+compute programs but never at one. The per-submit dispatch trace (below) showed the cause was not
+a shader: the uniform buffers of compute entry 964 were "in no pool". nvn.c kept a list of memory
+pools for GPU-to-CPU address translation with **4,096 slots that were never given back**; the game
+creates and finalizes pools all the time, the PS5 run passed 4,096, and from then on buffers in
+new pools were either unreadable or, through the "4 GiB lower" rule, read from an unrelated pool.
+Entry 964 loops up to a count in its first uniform buffer (24 on the Mac); with another pool's
+bytes there it loops for billions of iterations and indexes far outside its 48 KiB of shared
+memory. The list is now a sorted array without a size limit, searched by bisection, and a
+finalized pool leaves it. The Vulkan-side pool table (slots reused) went from 4,096 to 16,384 live
+pools and says so when full.
+
+**Diagnostics kept.** On a GPU failure the log lists the last dispatch of every compute entry of
+the failing submit: group counts (indirect ones as the CPU sees them), workgroup and shared sizes,
+the first four uniform buffers with their first words (taken from an UpdateUniformBuffer of the
+same submit where there is one) and their pool, the storage buffers, and the entries the submit
+did not run. `MKW_CS_TRACE=<entry>,...` logs the same for the first dispatches of chosen entries
+without a failure (taken before the pipeline is made, so it works where the Mac cannot run them).
+
+**What the game calls that the recorder dropped** (native call counts of a Mac run to the title
+screen): DrawMeshTasks 78,545 (mesh shaders: D-045); SetBlendColor 331,037; SetDepthClamp and
+SetPolygonOffsetClamp 322,432 each; Barrier 125,026; SetPrimitiveRestart 61,864;
+ShadingRateImagePalette 56,780; SetStencilRef 33,200; SetStencilValueMask and SetStencilMask
+17,542 each; BindMultisampleState 16,600; SetRasterizerDiscard, SetDepthBounds and
+SetConservativeRasterEnable 15,658 each; WaitEvent 15,373; SetPointSize 10,229;
+SetRenderEnableConditional 9,526 and SetRenderEnable 9,524; SetLineWidth 9,287;
+PushGraphicsConstants 942. No deferred binds, Downsample, Resolve or texture-to-buffer copies.
+
+- **Stencil reference, compare mask and write mask** (per face) and the **blend colour** are now
+  recorded and set as dynamic state; before, the reference was always 0 and the blend colour
+  (0, 0, 0, 0). Arguments as in NVN 1 (faces bit 0 front, bit 1 back; `const float rgba[4]`):
+  UNVERIFIED for NVN 2.
+- **Conditional rendering needs nothing yet**: every one of 7,325 calls in a run was mode 1 with
+  the two 64-bit words holding 1 and 0, written by the CPU, so "draw when different" always draws.
+  ReportCounter is only called with type 0 (13,257 times). Counted and logged; if a run ever shows
+  another mode or equal words, it has to be implemented (the comparison happens when the command
+  runs on the GPU). Mode numbering as in NVN 1: UNVERIFIED.
+- Still dropped, in the order they are likely to matter: depth clamp and polygon offset clamp
+  (pipeline state), rasterizer discard, depth bounds, PushGraphicsConstants (meaning unknown),
+  multisample state, point size, line width.

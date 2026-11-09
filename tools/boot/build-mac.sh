@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Build the whole game for the Mac (all four modules lifted, runtime, boot driver) and run it.
-#   tools/boot/build-mac.sh [--relift] [--run]
+#   [MKW_BOOT_OUT=<binary>] tools/boot/build-mac.sh [--relift] [--run]
 # Objects are cached per file (rebuilt when the lifted C is newer). Game-derived files stay in
 # MKW_WORK_DIR, outside the repository.
 set -euo pipefail
 . "$(dirname "$0")/../ps5/env.sh"
 EXEFS="$MKW_DUMP_DIR/base/exefs"
 W="$MKW_WORK_DIR/base"
+OUT="${MKW_BOOT_OUT:-$W/boot-mac}"  # another output path, e.g. for a session of its own
 cd "$MKW_ROOT"
 ninja -C build >/dev/null
 relift=0; run=0
@@ -31,6 +32,6 @@ find "$W/lifted/rtld" "$W/lifted/main" "$W/lifted/subsdk0" "$W/lifted/sdk" -name
         if [ ! -f "$o" ] || [ "$f" -nt "$o" ]; then clang $FLAGS -c "$f" -o "$o" || echo "FAILED $f"; fi' _ {}
 echo "lifted code compiled in $(( $(date +%s) - start )) s"
 clang -O1 -g -std=c11 -ffp-contract=off -Wall -Wno-unused-function -DRT_STORE_WATCH -I recomp/rt -I runtime -I gfx/texture/include -I gfx/shader/include -I "$MKW_WORK_DIR/vk-include" \
-    runtime/*.c gfx/texture/src/*.c platform/host_posix.c tools/boot/boot.c "$W"/mac-obj/*.o -o "$W/boot-mac"
-echo "built $W/boot-mac"
-if [ $run = 1 ]; then "$W/boot-mac" "$EXEFS"; fi
+    runtime/*.c gfx/texture/src/*.c platform/host_posix.c tools/boot/boot.c "$W"/mac-obj/*.o -o "$OUT"
+echo "built $OUT"
+if [ $run = 1 ]; then "$OUT" "$EXEFS"; fi

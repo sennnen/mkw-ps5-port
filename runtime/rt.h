@@ -17,7 +17,10 @@ _Noreturn void rt_fatal(const char *fmt, ...) __attribute__((format(printf, 1, 2
 /* ---- host platform (platform/host_posix.c, platform/ps5/...) ---- */
 void host_log(const char *line);
 _Noreturn void host_exit(int code);
-void *host_reserve(size_t size);                 /* address range, no access */
+/* Guest addresses must stay below 2^39: Horizon's 39-bit address space. HIPC buffer descriptors
+ * carry address bits 0..38 only, so the game's IPC code silently drops bit 39 and above (D-048). */
+#define GUEST_ADDR_LIMIT (1ull << 39)
+void *host_reserve(size_t size);                 /* address range below GUEST_ADDR_LIMIT, no access */
 int host_commit(void *addr, size_t size);        /* make [addr, addr+size) readable and writable */
 uint64_t host_ticks_ns(void);                    /* monotonic nanoseconds */
 void *host_read_file(const char *path, size_t *size);
@@ -30,8 +33,29 @@ void host_sync_wake_all(void);
 int host_sync_wait(uint64_t deadline_ns);
 int host_list_dir(const char *path, void (*cb)(void *ctx, const char *name, int is_dir, uint64_t size), void *ctx);
 long host_read_at(const char *path, uint64_t off, void *buf, size_t n);  /* bytes read, -1 on error */
-typedef struct HostInput { uint64_t buttons; int32_t sticks[4]; } HostInput;  /* Switch button bits, sticks -32767..32767 */
-void host_input(HostInput *out);                 /* current controller state (zero if none) */
+/* Controllers (runtime/hid.c, D-044): one HostPad per player slot (slot i = npad id i), already in
+ * nn::hid's terms: Switch npad button bits, sticks -32767..32767 after the dead zone, motion in
+ * Switch axes and units (x right, y toward the top edge, z out of the face; acceleration in G as
+ * gravity reads, angular velocity in revolutions per second; rot = DirectionState: rot[3i..3i+2]
+ * = controller axis i in the reference frame). */
+#define HOST_MAX_PADS 8
+typedef struct HostPad {
+    int connected, has_motion;
+    uint64_t buttons;
+    int32_t sticks[4];        /* left x, y, right x, y (up = +y) */
+    float accel[3], gyro[3], rot[9];
+} HostPad;
+void host_pads(HostPad pads[HOST_MAX_PADS]);    /* current state of every slot (zero = no pad) */
+void host_rumble(int slot, float left, float right); /* motor strengths 0..1 (left = large, right = small) */
+/* nn::hid npad button bits (Switch 1 numbering, which the SDK's state layout matches; Switch 2
+ * additions UNVERIFIED). The stick-direction bits 16-23 are derived in hid.c. */
+enum { NPAD_A = 1u << 0, NPAD_B = 1u << 1, NPAD_X = 1u << 2, NPAD_Y = 1u << 3, NPAD_LS = 1u << 4, NPAD_RS = 1u << 5,
+       NPAD_L = 1u << 6, NPAD_R = 1u << 7, NPAD_ZL = 1u << 8, NPAD_ZR = 1u << 9, NPAD_PLUS = 1u << 10,
+       NPAD_MINUS = 1u << 11, NPAD_LEFT = 1u << 12, NPAD_UP = 1u << 13, NPAD_RIGHT = 1u << 14, NPAD_DOWN = 1u << 15 };
+int host_language(char code[8]);                 /* the system language as a Switch language code; 0 if unknown */
+int host_user_name(char *out, size_t size);      /* the launching user's name (UTF-8); 0 if unknown */
+int hid_user_nickname(char out[33]);             /* acc nickname: MKW_USER_NAME, else the host user, else "Player" */
+int hid_language(char code[8]);                  /* MKW_LANGUAGE, else the host's, else "en-GB" */
 void host_map_lock(void);                        /* recursive; guards the guest memory map */
 void host_map_unlock(void);
 size_t host_thread_stack_size(void);            /* host stack for each guest thread */
@@ -191,6 +215,7 @@ void native_dump_counts(void);                             /* calls per native f
 void native_override(const char *module, const char *symbol, GuestFn fn);
 void gfx_install(void);                                    /* graphics boundary (gfx.c) */
 void nvn_install(void);                                    /* NVN (nvn.c) */
+void nvn_report_conditional(void);                         /* what conditional rendering compared (diagnostics) */
 void hid_install(void);                                    /* input (hid.c) */
 void trace_install(void);                                  /* diagnostic wrappers (trace.c) */
 void store_watch_init(void);                               /* MKW_STORE_WATCH (trace.c) */
