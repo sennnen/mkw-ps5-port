@@ -566,3 +566,36 @@ handler was kept). Corpus readings, all UNVERIFIED (SHADER_ISA.md, "batch of 202
   bits (byte 0x3b).
 Result with D-041 (lax, frozen corpus of 10,765 programs): 10,238 (D-041 alone) / 10,448 (this
 batch alone) -> 10,621 merged, all modules spirv-val valid, no program lost.
+
+## D-048 (2026-11-09) Guest memory ends below 2^39 (the intermittent RomFS start-up crash)
+
+About one Mac run in 4-10 stopped early with `romfs: short read ... into 0xd87a3d40` (EFAULT): the
+IStorage::Read output buffer arrived without its high address bits. Horizon's address space is
+39 bits, and the game's HIPC buffer descriptors (A/B/W and X: low word plus address bits 32..35
+and 36..38; RomFS reads use a B descriptor) carry address bits 0..38 only. The runtime decodes
+them correctly; the game's own code drops bit 39 and above when it builds them, so a buffer at
+0x80d87a3d40 reached fsp-srv as 0xd87a3d40. Our guest range was sometimes above 2^39: the Mac's
+host_reserve tried fixed hints and then took whatever `mmap` gave. On the Mac (arm64) the kernel
+keeps 0x1000000000..0x7000000000 permanently reserved and ignores lower hints, so every hint
+returned the lowest free 16 GiB at or above 0x7000000000, and libmalloc reserves ~24 GiB at a
+random place in that window plus scattered 4 MiB regions: the range then often started at
+0x72..0x7d00000000 and its upper part (stack and mapping regions, base + 13 GiB and up) crossed
+2^39. Whether a run crashed depended on that base and on where the game's (randomly seeded)
+allocations put the buffer.
+
+Evidence: of 11 baseline runs the one that failed had its reservation at 0x7d36400000, the
+highest (the others 0x7000000000..0x79be000000); with the base forced to 0x7d00000000, 1 of 3 runs
+failed the same way; forced to 0x7fc0000000 (all but the code region above 2^39), 3 of 3 crash at
+the first RomFS read (buffer 0x8003600a80 written at 0x3600a80). In fresh processes no 16 GiB gap
+below 2^39 exists 15 times in 300 (mmap's placement matched an explicit first-fit search of the
+VM map every time).
+
+Decision: guest memory lies below `GUEST_ADDR_LIMIT` (2^39, rt.h) on every host, and mem_init
+refuses a range ending above it, so the condition can no longer corrupt addresses silently. Mac:
+one mmap at the hint 0x7000000000; when the range it returns does not fit, the process execs
+itself again (`MKW_RESERVE_RESTARTS` counts, at most 8), which redraws libmalloc's placement.
+PS5: the 0x8000000000 hint is dropped (hints 0x1000000000..0x6000000000), and a range the kernel
+placed elsewhere that does not fit is given back with munmap (UNVERIFIED on the console; the
+console has honoured 0x1000000000, HARDWARE.md, so the PS5 crash reported earlier, UNVERIFIED,
+would have needed that hint refused). Unchanged: the memory map reports free space up to 2^47
+above our range (Horizon would report it inaccessible above 2^39).

@@ -69,7 +69,7 @@ int boot_main(const char *dir, unsigned seconds) {
     watchdog_seconds = seconds;
     const uint64_t span = 16ull << 30;
     uint8_t *res = host_reserve(span);
-    if (!res) rt_fatal("cannot reserve 16 GiB");
+    if (!res) rt_fatal("cannot reserve 16 GiB below 2^39");
     mem_init((uint64_t)(uintptr_t)res, span);
 
     const char *names[4] = {"rtld", "main", "subsdk0", "sdk"};

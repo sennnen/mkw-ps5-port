@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -49,11 +50,19 @@ static uint64_t res_base, res_size;
 static uint8_t *committed;           /* one bit per 64 KiB unit of the reservation */
 static pthread_mutex_t commit_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* The range must end at or below GUEST_ADDR_LIMIT (2^39, D-048): no hint at or above it, and a
+ * range the kernel placed elsewhere than the hint is given back when it does not fit (releasing a
+ * reserved range with munmap: UNVERIFIED on the PS5). */
 void *host_reserve(size_t size) {
-    static const uint64_t hints[] = {0x1000000000ull, 0x2000000000ull, 0x4000000000ull, 0x8000000000ull};
+    static const uint64_t hints[] = {0x1000000000ull, 0x2000000000ull, 0x3000000000ull, 0x4000000000ull,
+                                     0x5000000000ull, 0x6000000000ull};
     for (size_t i = 0; i < sizeof hints / sizeof hints[0]; i++) {
         void *p = (void *)(uintptr_t)hints[i];
         if (sceKernelReserveVirtualRange(&p, size, 0, UNIT) == 0) {
+            if ((uint64_t)(uintptr_t)p + size > GUEST_ADDR_LIMIT) {
+                munmap(p, size);
+                continue;
+            }
             res_base = (uint64_t)(uintptr_t)p;
             res_size = size;
             committed = calloc(size / UNIT / 8 + 1, 1);

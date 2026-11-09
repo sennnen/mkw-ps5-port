@@ -316,8 +316,10 @@ main (the worktree branches are merged and can be deleted).
   `MKW_DRAW_LOG=n` (+ `MKW_DRAW_LOG_W=<target width>`), `MKW_DRAW_DEBUG=1..6` (debug fragment
   shaders / state off), `MKW_SHADER_OVERRIDE=<entry>:<file.spv>`, `MKW_FORCE_STANDIN=<format>`,
   `MKW_STANDIN_WHITE`, `MKW_DUMP_UPLOADS=<dir>`, `MKW_SHADER_CAPTURE=<corpus dir>`, `MKW_ASTC_TO_BC3`.
-- Known: an intermittent early-boot crash (RomFS read into an unmapped guest buffer, ~1 run in 10 on
-  the Mac); the draws-on stall of D-035 has not been seen since the memory-used change was gated.
+- Fixed (D-048): the intermittent early-boot crash (RomFS read into an unmapped guest buffer, ~1 run
+  in 4-10 on the Mac) was guest memory placed above 2^39, which HIPC descriptors cannot carry; the
+  reservation now always ends below 2^39. The draws-on stall of D-035 has not been seen since the
+  memory-used change was gated.
 - docs/PS5_NATIVE.md lists the native-PS5 work (accounts, controllers, local multiplayer, system
   UI, haptics, glyphs) with phases.
 
@@ -343,7 +345,7 @@ main (the worktree branches are merged and can be deleted).
   appears ("no memory for ..."); atomics (ATOMG, RED), SHFL/VOTE (need subgroup size 32), mesh
   shaders (DrawMeshTasks, ~63k a minute) are not executed; ~92k dispatches skipped as untranslated
   on the PS5; the Mac slows to ~10 presents/s once many pipelines compile; the intermittent RomFS
-  start-up crash is still there (~1 in 4 Mac runs this session).
+  start-up crash (~1 in 4 Mac runs this session) is fixed by D-048.
 - Diagnostics: `MKW_COMPUTE_LOG=n`, `MKW_COMPUTE_PROBE=n` (+ `MKW_COMPUTE_PROBE_DIR`),
   `MKW_NOSHADER_LOG=n`. `run-title.py --tag` must be `mkw` (the log prefix).
 
@@ -380,6 +382,16 @@ main (the worktree branches are merged and can be deleted).
 - Still refused: FSWZADD-like op 0x022 (37 programs, quad derivatives in compute) and half-precision
   op 0x234 (21), EXIT with a predicate operand (10), ISETP.EX (6), IPA indexed by a uniform register
   (4), TLD4 per-texel offsets (3), LDSM/HMMA programs, tess and geometry stages.
+
+### Start-up crash fixed: guest memory below 2^39 (2026-11-09, D-048)
+
+- The intermittent early-boot crash (`romfs: short read ... into 0xd87a3d40`) was guest memory
+  above 2^39: the game's HIPC descriptors carry 39 address bits, so a buffer at 0x80d87a3d40
+  reached fsp-srv as 0xd87a3d40. The Mac's reservation now always ends below 2^39 (one mmap at
+  0x7000000000; when libmalloc's random placement leaves no room, about 1 process in 20, the
+  process restarts itself and logs `host: no free ... restarting`); mem_init refuses a range above
+  2^39; the PS5 drops its 0x8000000000 hint (PS5 behaviour UNVERIFIED, rebuild needed to pick it up).
+- No lifted code changes; the runtime/platform change needs a relink on the Mac and a PS5 rebuild.
 
 ## Next three steps
 
