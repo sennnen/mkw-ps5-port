@@ -163,6 +163,18 @@ int boot_main(const char *dir, unsigned seconds) {
             snprintf(pc, sizeof pc, "%s/../pipelines.bin", dir);
             setenv("MKW_PIPELINE_CACHE", pc, 1);
         }
+        /* input.txt: a scripted input for player 1 (runtime/hid.c), for runs without a controller. */
+        snprintf(flag, sizeof flag, "%s/../input.txt", dir);
+        if (!getenv("MKW_INPUT_SCRIPT")) {
+            size_t n;
+            char *script = host_read_file(flag, &n);
+            if (script) {
+                static char buf[4096];
+                snprintf(buf, sizeof buf, "%.*s", (int)n, script);
+                free(script);
+                setenv("MKW_INPUT_SCRIPT", buf, 1);
+            }
+        }
         snprintf(flag, sizeof flag, "%s/../verbose.txt", dir);
         rt_verbose = (getenv("MKW_VERBOSE") && *getenv("MKW_VERBOSE") == '1') || host_read_at(flag, 0, &probe, 1) >= 0;
         sched_profile_start();

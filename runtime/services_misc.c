@@ -21,8 +21,8 @@ void pctl_service(CpuState *c, IpcCtx *x) {
     }
 }
 
-/* ---- acc:u0: accounts. One local offline user ("Player"), always open and selected. Uid and
- * nickname are ours (no console account exists here). Switch 1 command numbers. ---- */
+/* ---- acc:u0: accounts. One local offline user, always open and selected. The uid is ours; the
+ * nickname is the PS5 user who launched the title (MKW_USER_NAME overrides; "Player" otherwise). Switch 1 command numbers. ---- */
 const uint32_t rt_player_uid[4] = {0x504b4d00u, 0x00000001u, 0x7265796cu, 0x00000001u};  /* any non-zero 128-bit id */
 #define player_uid rt_player_uid
 
@@ -33,7 +33,11 @@ static void acc_profile(CpuState *c, IpcCtx *x) {
         memcpy(base, player_uid, 16);              /* uid */
         uint64_t stamp = 0;                        /* last edit time */
         memcpy(base + 0x10, &stamp, 8);
-        snprintf((char *)base + 0x18, 0x20, "Player");
+        char nick[33];
+        static int said;
+        int host = hid_user_nickname(nick);
+        if (!said++) rt_log("acc: nickname \"%s\" (%s)", nick, host ? "host user" : "MKW_USER_NAME or default");
+        memcpy(base + 0x18, nick, 0x20);  /* 0x20 bytes, NUL-terminated: at most 31 bytes of name */
         uint32_t w[14];
         memcpy(w, base, sizeof base);
         for (int i = 0; i < 14; i++) ipc_out_u32(x, w[i]);

@@ -240,8 +240,11 @@ long host_read_at(const char *path, uint64_t off, void *buf, size_t n) {
     return (long)r;
 }
 
-/* No controller on the Mac yet: nothing pressed. */
-void host_input(HostInput *out) { memset(out, 0, sizeof *out); }
+/* No controllers on the Mac (headless): input comes from MKW_INPUT_SCRIPT (runtime/hid.c). */
+void host_pads(HostPad pads[HOST_MAX_PADS]) { memset(pads, 0, sizeof(HostPad) * HOST_MAX_PADS); }
+void host_rumble(int slot, float left, float right) { (void)slot; (void)left; (void)right; }
+int host_language(char code[8]) { (void)code; return 0; }   /* MKW_LANGUAGE on the Mac */
+int host_user_name(char *out, size_t size) { (void)out; (void)size; return 0; }  /* MKW_USER_NAME */
 
 /* Recursive lock for the guest memory map (runtime/memory.c). */
 static pthread_mutex_t map_lock;
