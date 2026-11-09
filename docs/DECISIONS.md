@@ -566,3 +566,47 @@ handler was kept). Corpus readings, all UNVERIFIED (SHADER_ISA.md, "batch of 202
   bits (byte 0x3b).
 Result with D-041 (lax, frozen corpus of 10,765 programs): 10,238 (D-041 alone) / 10,448 (this
 batch alone) -> 10,621 merged, all modules spirv-val valid, no program lost.
+
+## D-049 (2026-11-09) The PS5 GPU loss was a full pool table; stencil values, blend colour; what the game's dropped calls are
+
+**The GPU loss.** `vkWaitForFences` returned device-lost on the PS5 a few hundred frames in, always
+in a submit with compute dispatches. Skipping entries by list (`skipcs.txt`) pointed at four
+compute programs but never at one. The per-submit dispatch trace (below) showed the cause was not
+a shader: the uniform buffers of compute entry 964 were "in no pool". nvn.c kept a list of memory
+pools for GPU-to-CPU address translation with **4,096 slots that were never given back**; the game
+creates and finalizes pools all the time, the PS5 run passed 4,096, and from then on buffers in
+new pools were either unreadable or, through the "4 GiB lower" rule, read from an unrelated pool.
+Entry 964 loops up to a count in its first uniform buffer (24 on the Mac); with another pool's
+bytes there it loops for billions of iterations and indexes far outside its 48 KiB of shared
+memory. The list is now a sorted array without a size limit, searched by bisection, and a
+finalized pool leaves it. The Vulkan-side pool table (slots reused) went from 4,096 to 16,384 live
+pools and says so when full.
+
+**Diagnostics kept.** On a GPU failure the log lists the last dispatch of every compute entry of
+the failing submit: group counts (indirect ones as the CPU sees them), workgroup and shared sizes,
+the first four uniform buffers with their first words (taken from an UpdateUniformBuffer of the
+same submit where there is one) and their pool, the storage buffers, and the entries the submit
+did not run. `MKW_CS_TRACE=<entry>,...` logs the same for the first dispatches of chosen entries
+without a failure (taken before the pipeline is made, so it works where the Mac cannot run them).
+
+**What the game calls that the recorder dropped** (native call counts of a Mac run to the title
+screen): DrawMeshTasks 78,545 (mesh shaders: D-045); SetBlendColor 331,037; SetDepthClamp and
+SetPolygonOffsetClamp 322,432 each; Barrier 125,026; SetPrimitiveRestart 61,864;
+ShadingRateImagePalette 56,780; SetStencilRef 33,200; SetStencilValueMask and SetStencilMask
+17,542 each; BindMultisampleState 16,600; SetRasterizerDiscard, SetDepthBounds and
+SetConservativeRasterEnable 15,658 each; WaitEvent 15,373; SetPointSize 10,229;
+SetRenderEnableConditional 9,526 and SetRenderEnable 9,524; SetLineWidth 9,287;
+PushGraphicsConstants 942. No deferred binds, Downsample, Resolve or texture-to-buffer copies.
+
+- **Stencil reference, compare mask and write mask** (per face) and the **blend colour** are now
+  recorded and set as dynamic state; before, the reference was always 0 and the blend colour
+  (0, 0, 0, 0). Arguments as in NVN 1 (faces bit 0 front, bit 1 back; `const float rgba[4]`):
+  UNVERIFIED for NVN 2.
+- **Conditional rendering needs nothing yet**: every one of 7,325 calls in a run was mode 1 with
+  the two 64-bit words holding 1 and 0, written by the CPU, so "draw when different" always draws.
+  ReportCounter is only called with type 0 (13,257 times). Counted and logged; if a run ever shows
+  another mode or equal words, it has to be implemented (the comparison happens when the command
+  runs on the GPU). Mode numbering as in NVN 1: UNVERIFIED.
+- Still dropped, in the order they are likely to matter: depth clamp and polygon offset clamp
+  (pipeline state), rasterizer discard, depth bounds, PushGraphicsConstants (meaning unknown),
+  multisample state, point size, line width.

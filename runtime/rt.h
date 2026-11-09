@@ -191,6 +191,7 @@ void native_dump_counts(void);                             /* calls per native f
 void native_override(const char *module, const char *symbol, GuestFn fn);
 void gfx_install(void);                                    /* graphics boundary (gfx.c) */
 void nvn_install(void);                                    /* NVN (nvn.c) */
+void nvn_report_conditional(void);                         /* what conditional rendering compared (diagnostics) */
 void hid_install(void);                                    /* input (hid.c) */
 void trace_install(void);                                  /* diagnostic wrappers (trace.c) */
 void store_watch_init(void);                               /* MKW_STORE_WATCH (trace.c) */

@@ -116,3 +116,49 @@ against the binary or hardware.
   BFSHA/BNSH, BFRES, BNTX, and most of the game's other formats per the user's dataminer notes.
   Not consulted yet; the planned reference for the BNSH container (reflection, variations), and
   later models and textures. Formats may be learnt from it; code is not copied.
+
+## Other NVN 2 ports (Ocarina of Time remake, Switch 2; suggested by the user 2026-11-09)
+
+Read for facts only. Nothing is copied: the licences do not allow it and the repository rule
+forbids it. Everything below is **unverified for this title** until checked against our binary,
+our shaders or the console; each item says so again where it is used.
+
+- **NX2navi** (github.com/tangerineturtle1/NX2navi, read at 52cf976): static recompilation with a
+  Vulkan renderer. The base import is MIT; everything added since is "all rights reserved"
+  (LICENSE-ADDITIONS: no licence to copy, modify or distribute). Its shader translator is a patched
+  emulator translator, so its ISA notes are second-hand. Read: `docs/maxwell.md` and the headers of
+  the translator patches. Not built, not run.
+- **Hookshot** (github.com/NotRexed/Hookshot) and **Echora** (github.com/Mars7x/echora): GPL-3.0.
+  Not cloned, not read. Flagged to the user; they stay unused unless the user decides otherwise.
+- **nx2navi-rx6800xt-investigation** (github.com/MitsuSarkar): a report on NX2navi with an RX 6800 XT
+  (the PS5's GPU family): memory growth, crashes when pipeline libraries are linked in the AMD
+  Windows driver, whole pipelines as the workaround. A different driver from RADV on the PS5.
+- **Ocarina-of-Lain** (github.com/jabroni1kanobi, MIT): an AMD-fixed build of NX2navi. Skimmed.
+
+What was learnt (their findings for their game, to be checked here before use):
+
+- *Command buffers.* `SetRenderEnableConditional` compares two 64-bit counters at the address and
+  16 bytes after it; their game wraps nearly every clear in it. Deferred texture binds read the
+  handle from memory when the command runs, not when it is recorded. Counter reports are
+  {counter, timestamp}. Indirect mesh draws read a {count, first} record.
+- *Stage interfaces.* A vertex output the shader never writes reads as (0, 0, 0, 1) in the next
+  stage. A colour target or component the fragment shader never writes keeps its old value (write
+  mask off). Registers read before any write are 0. Integer vertex inputs arrive as raw bits. The
+  provoking vertex is the last one.
+- *Instructions.* FMNMX has NaN-ignoring min/max. BFE/BFI fields are cut at bit 31; SHF by 0
+  returns the word unshifted. `ATOMG.CAS` stores Rb+1's value where the word equals Rb and returns
+  the old word. Bank c1 holds compiler constants, never a buffer address. Storage tables can sit at
+  computed offsets in bank 0. A jump-table bound scan has to look past BSSY.
+- *AMD.* NaN, infinity and integer bit patterns carried in float registers need the SPIR-V
+  `SignedZeroInfNanPreserve` execution mode. In a compare-and-swap loop a plain load may be served
+  from a stale copy so the loop never ends; reading through an atomic operation avoids it.
+  Subgroup size has to be pinned to 32 and subgroup operations kept out of branches they were not
+  in (D-041 already pins 32).
+- *Memory and formats.* Compute shared memory is 48 KiB per block and new memory reads as zero.
+  D24 maps to D32F. Depth compare through a sampler with compare off still compares. Textures the
+  CPU writes without a flush need write detection.
+
+What this title was then measured to do (ours, from the native call counts of a Mac run to the
+title screen): 78,545 `DrawMeshTasks`, 9,526 `SetRenderEnableConditional`, 9,524
+`SetRenderEnable`, 33,200 `SetStencilRef`, 331,037 `SetBlendColor`, 942 `PushGraphicsConstants`,
+no deferred binds, no `Downsample`/`Resolve`, no `CopyTextureToBuffer`.

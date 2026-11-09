@@ -40,6 +40,7 @@ static void *watchdog(void *p) {
     sched_profile_report();
     rt_log("watchdog: native calls:");
     native_dump_counts();
+    nvn_report_conditional();
     ft_dump_stats();
     shaders_report();
     rt_log("watchdog: %u s elapsed; thread states:", s);
