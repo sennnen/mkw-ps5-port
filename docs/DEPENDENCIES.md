@@ -1,7 +1,7 @@
 # Dependencies
 
-Nothing in this table is vendored into the repository; paths are configured in
-`config/local.env`.
+Nothing in this table is vendored into the repository except mkw-recomp and volk (in `mkwr/`,
+with their licences); paths are configured in `config/local.env`.
 
 | Dependency | Version | Licence | How it is used | Linked into our binaries? |
 |---|---|---|---|---|
@@ -16,6 +16,15 @@ Nothing in this table is vendored into the repository; paths are configured in
 | Vulkan headers (from PS5_Mesa) | 1.4.354 | Apache-2.0 OR MIT | Headers for capdump; parsed by `capdump_decode.py` | Headers only |
 | Debian trixie packages (container image) | trixie | various (GPL/LGPL/MIT toolchain packages) | Build environment for titles only | No |
 | SPIRV-Tools `spirv-val` (Homebrew) | v2026.3 | Apache-2.0 | Validates translated shaders in the `shader-*` tests | No (command-line tool) |
+| **mkw-recomp** (adriadam10/mkw-recomp), in `mkwr/` | `e3f3b99` | MIT (its parts from totk-pc-recomp, MacNativeGames, LAS Recomp keep their `LICENSE.*`) | The base of the port since D-054: generator, runtime, shader translator; vendored with its licences (`mkwr/UPSTREAM.md`) | **Yes**: the title |
+| volk (zeux/volk), in `mkwr/runtime/third_party/volk` | `b8f91c0` (header 368) | MIT | Vulkan entry points from RADV's ICD on the PS5 | Yes: the title |
+| Dear ImGui, bc7enc (inside mkw-recomp) | as vendored upstream | MIT | The in-game menu; BC7 encoding | Yes: the title |
+| Vulkan Memory Allocator | 3.4.0 (`$MKW_WORK_DIR/mkwr/vma`) | MIT | mkw-recomp's GPU memory | Yes: the title (header-only) |
+| Vulkan headers (`$MKW_WORK_DIR/vk-include`) | 1.4.357 | Apache-2.0 OR MIT | mkw-recomp's runtime on the PS5 | Headers only |
+| zstd, xxHash, Opus, libvpx (VP9 decoder) | 1.5.7, 0.8.3, 1.5.2, 1.15.2 | BSD-3, BSD-2, BSD-3, BSD-3 | Built for the PS5 by `tools/ps5/deps-mkwr.sh` into `$MKW_WORK_DIR/ps5-deps` (not in the repository) | Yes: the title |
+| libc++, libc++abi (from the payload SDK) | as in the SDK | Apache-2.0 WITH LLVM-exception | The runtime's C++ (menu, VMA) | Yes: the title |
+| shaderc `glslc`, SPIRV-Tools (Homebrew) | as installed | Apache-2.0 | mkw-recomp's offline shader translation (`tools/shaders/translate.py`) | No (tools) |
+| CUDA 12.8 `nvdisasm` (NVIDIA, fetched by `sm86/spec/spec.py`) | 12.8 | NVIDIA EULA: fetched to `$MKW_WORK_DIR/mkwr/nvidia`, run in an x86-64 container, never distributed | Builds the SM86 instruction spec the translator decodes with | No |
 | Console runtime: elfldr, klogsrv, ftpsrv (ps5-payload-dev), ps5vkctl (PS5_Vulkan), etaHEN 2.5B + kstuff, ShadowMountPlus v1.6beta9 | as on the console | GPL-3.0 (elfldr, ftpsrv, klogsrv, ps5vkctl); etaHEN, ShadowMountPlus: not checked | Run on the console; we only send them | No |
 
 ## Licence flag (needs your decision)
@@ -27,8 +36,9 @@ our code must be GPL-compatible (MIT, BSD, Apache-2.0 or GPL-3.0 itself). Recomm
 license this repository GPL-3.0-or-later for simplicity, or MIT if you want the lifter reusable
 elsewhere. No licence file is in the repository until you choose.
 
-## Not used, deliberately
+## Not copied
 
 No code from Eden, Eglantine, EglantinePS5, Ryujinx/yuzu, LASRecomp, EoWRecomp, N64Recomp,
-nxnative or OunceCake is in this repository. Eden-lineage projects are GPL-3.0; studying them
-for formats is fine (REFERENCES.md), copying is not.
+nxnative or OunceCake is in this repository (mkw-recomp's own borrowings keep their licences
+inside `mkwr/`). GPL projects are read and learnt from (REFERENCES.md); copying GPL code would
+make the port GPL, so that is asked first (CLAUDE.md).

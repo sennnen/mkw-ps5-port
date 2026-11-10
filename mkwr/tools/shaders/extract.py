@@ -1,0 +1,243 @@
+"""Extract every GPU program of the game's shader archives into build/shaders/, one file per distinct stage.
+
+Why: the game's shaders are a closed set (BNSH inside .bfsha, and agl .sharcb packages), so they are translated ahead
+of time, never discovered in play. Layout as in NVN1 (BNSH variations -> program -> stage records at +0x08 vs, +0x10
+tcs, +0x18 tes, +0x20 gs, +0x28 ps, +0x30 cs); NVN2 changed the control section (0xd8 bytes, same 0x98761234 magic)
+and the code: graphics stages start with a 0x80-byte program header (SPH), compute stages are bare SASS SM86.
+BNSH walk adapted from totk-pc-recomp tools/shader_census.py @ c3b9a4e (MIT).
+
+Usage: uv run tools/shaders/extract.py [--romfs DIR] [--out build/shaders]
+Writes <sha1>.ctl and <sha1>.code per stage and index.csv (sha1, stage, code bytes, source file, program index), and
+<sha1>.c1 with the program's own constants (bank c[1]) when it has any: a BRX's jump table lives there.
+"""
+
+import argparse
+import csv
+import hashlib
+import itertools
+import os
+import struct
+import sys
+from collections import Counter
+from compression import zstd
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_ROMFS = Path(os.environ.get("MKW_GAME", "game")) / "romfs"
+CONTROL_MAGIC = b"\x34\x12\x76\x98"
+CONTROL_SIZE = 0xD8
+SPH_SIZE = 0x80
+NOP_LOW16 = 0x7918  # low 16 bits of the SM86 NOP encoding (padding)
+CODE_SIZE_AT = 0x44  # u32 in the control section: code bytes, SPH included
+C1_AT = 0x3C  # u32 size and u32 offset in the code blob of the program's constants, bank c[1] (vk_exec_bind.c ubo_info)
+
+
+def constants(ctl: bytes, blob: bytes) -> bytes:
+    """The program's c[1] bytes from its untrimmed code blob; b'' without them."""
+    size, off = struct.unpack_from("<2I", ctl, C1_AT)
+    return blob[off : off + size] if size and off + size <= len(blob) else b""
+SLOT_STAGES = {0x08: "vs", 0x10: "tcs", 0x18: "tes", 0x20: "gs", 0x28: "ps", 0x30: "cs"}
+# Type 3 is TES on Maxwell; MKW has no tessellation and its 12 type-3 programs match the 12 task/mesh programs
+# eden-nx2 could not lower (NX2_NOTES.md row 88), so it is named apart until the SPH fields are read.
+SPH_STAGES = {1: "vs", 2: "tcs", 3: "tes?", 4: "gs", 5: "ps"}
+
+
+def sph_stage(code: bytes) -> str | None:
+    """Stage named by a Maxwell-style SPH (type 1 VTG / 2 PS, version 4), or None for bare code."""
+    w = struct.unpack_from("<I", code)[0]
+    if w & 0x1F not in (1, 2) or (w >> 5) & 0x1F != 4:
+        return None
+    return SPH_STAGES.get((w >> 10) & 0xF)
+
+
+def trim(code: bytes, stage: str) -> bytes:
+    """Cut a program where it ends: at its first all-zero 128-bit word (no SASS instruction encodes as zero), or at a
+    program header right after NOP padding (agl packages lay programs back to back, so the next one's SPH follows)."""
+    start = 0 if stage == "cs" else SPH_SIZE
+    for at in range(start, len(code), 16):
+        word = code[at : at + 16]
+        if word == bytes(16):
+            return code[:at]
+        after_nop = at > start and int.from_bytes(code[at - 16 : at - 14], "little") == NOP_LOW16
+        if after_nop and sph_stage(word):
+            return code[:at]
+    return code
+
+
+def bnsh_stages(bnsh: bytes):
+    """(program index, slot stage, control, code) for every stage of one BNSH."""
+    if bnsh[:4] != b"BNSH" or bnsh[12:14] != b"\xff\xfe" or bnsh[0x60:0x64] != b"grsc":
+        raise ValueError("unsupported BNSH header")
+    bnsh = bnsh[: struct.unpack_from("<I", bnsh, 28)[0]]
+    count, variations = struct.unpack_from("<IQ", bnsh, 124)
+    for i in range(count):
+        program = struct.unpack_from("<Q", bnsh, variations + i * 64 + 16)[0]
+        for rel, stage in SLOT_STAGES.items():
+            rec = struct.unpack_from("<Q", bnsh, program + rel)[0]
+            if not rec:
+                continue
+            ctl_off, code_off, code_size, ctl_size = struct.unpack_from("<QQII", bnsh, rec + 8)
+            ctl = bnsh[ctl_off : ctl_off + ctl_size]
+            if ctl[:4] != CONTROL_MAGIC:
+                raise ValueError(f"program {i} {stage}: control without magic")
+            yield i, stage, ctl, bnsh[code_off : code_off + code_size]
+
+
+def sharcb_stages(data: bytes):
+    """Stages of an agl package (BAHS): records <u64 code offset in pool, u32 control size, i32 control offset>."""
+    start, pool_size, pool = struct.unpack_from("<3I", data, 20)
+    at, found = start, {}
+    size_word = struct.pack("<I", CONTROL_SIZE)
+    while (at := data.find(size_word, at, pool)) >= 0:
+        rec, at = at - 8, at + 4
+        if rec < start or rec % 4:
+            continue
+        code_off = struct.unpack_from("<Q", data, rec)[0]
+        ctl_at = rec + struct.unpack_from("<i", data, rec + 12)[0]
+        if not start <= ctl_at <= pool - CONTROL_SIZE or code_off >= pool_size:
+            continue
+        ctl = data[ctl_at : ctl_at + CONTROL_SIZE]
+        if ctl[:4] == CONTROL_MAGIC:
+            found.setdefault(code_off, ctl)
+    # Records carry no code size; the control section does at +0x44 (equal to the BNSH record's size in all 3,238
+    # programs of the .bfsha files, SPH included).
+    for n, (code_off, ctl) in enumerate(sorted(found.items())):
+        size = struct.unpack_from("<I", ctl, CODE_SIZE_AT)[0]
+        if code_off + size > pool_size:
+            raise ValueError(f"agl program {n}: code past the pool")
+        yield n, None, ctl, data[pool + code_off : pool + code_off + size]
+
+
+def ndsr_stages(data: bytes):
+    """Stages of the ndsr upscaler's package (Lib/agl/agl_resource...sarc/agl_ndsr.pck, magic NDSR): 16-byte records
+    from +0x10 <u32 control offset, u32 kind, u32 code offset, u32 code size << 4 | stage> before the first control
+    (36 in 1.0.0: 3 vs, 3 ps, 30 cs). The controls are found by magic, their records by offset."""
+    controls, at = [], 0
+    while (at := data.find(CONTROL_MAGIC, at)) >= 0:
+        controls.append(at)
+        at += 4
+    for n, ctl_at in enumerate(controls):
+        rec = data.find(struct.pack("<I", ctl_at), 0x10, controls[0])
+        if rec < 0 or rec % 4:
+            continue
+        code_off = struct.unpack_from("<I", data, rec + 8)[0]
+        ctl = data[ctl_at : ctl_at + CONTROL_SIZE]
+        yield n, None, ctl, data[code_off : code_off + struct.unpack_from("<I", ctl, CODE_SIZE_AT)[0]]
+
+
+def sarc_members(data: bytes) -> dict[str, bytes]:
+    header = struct.unpack_from("<H", data, 4)[0]
+    data_start = struct.unpack_from("<I", data, 12)[0]
+    count = struct.unpack_from("<H", data, header + 6)[0]
+    names = header + 12 + count * 16 + 8
+    out = {}
+    for i in range(count):
+        _, attr, lo, hi = struct.unpack_from("<4I", data, header + 12 + i * 16)
+        off = names + (attr & 0xFFFFFF) * 4
+        out[data[off : data.index(0, off)].decode()] = data[data_start + lo : data_start + hi]
+    return out
+
+
+def containers(name: str, data: bytes, depth: int = 0) -> list[tuple[str, bytes]]:
+    """Every BNSH (tagged FSHA, walked as one) and agl package in data, opening zstd frames and SARC members at any
+    depth. All BNSH of a file count: DriveRefreshUber.Procedural...bfsha holds 4 (one per shading model) and only the
+    first was read, which left 25 programs of run76 out of the census (31/10/2026)."""
+    if data[:4] == b"\x28\xb5\x2f\xfd":
+        try:
+            data = zstd.decompress(data)
+        except zstd.ZstdError:
+            return []
+    if data[:4] == b"SARC" and depth < 4:   # agl_resource...sarc, Drive...sarc.zs; members may be archives again
+        try:
+            members = sarc_members(data)
+        except (struct.error, ValueError, UnicodeDecodeError):
+            members = {}
+        if members:
+            return [c for m, member in members.items() for c in containers(f"{name}/{m}", member, depth + 1)]
+    out, pos = [], 0
+    while (pos := data.find(b"BNSH\0\0\0\0", pos)) >= 0:
+        size = struct.unpack_from("<I", data, pos + 28)[0] if pos + 32 <= len(data) else 0
+        if 0x60 < size <= len(data) - pos and data[pos + 0x60 : pos + 0x64] == b"grsc":
+            out.append((f"{name}@{pos:#x}", b"FSHA" + data[pos : pos + size]))
+        pos += 8
+    if data[:4] in (b"BAHS", b"NDSR") or b"BAHS" in data[:16]:
+        out.append((name, data))
+    return out
+
+
+def archives(romfs: Path):
+    """(name, bytes) of every BNSH container and agl package under romfs/Shader."""
+    for path in sorted((romfs / "Shader").glob("*.zs")):
+        yield from containers(path.name, path.read_bytes())
+
+
+def scan_one(path: str) -> list[tuple[str, bytes]]:
+    """containers() of one RomFS file or NSO (NSO: its LZ4 segments, where main keeps two BNSH of its own,
+    main+0x3328000 and main+0x3345000)."""
+    if Path(path).read_bytes()[:4] == b"NSO0":
+        sys.path.insert(0, str(ROOT / "recomp"))
+        from nso import Nso
+
+        return containers(path, bytes(Nso(path).image))
+    return containers(path, Path(path).read_bytes())
+
+
+def everywhere(romfs: Path, exefs: Path):
+    """BNSH outside romfs/Shader (effects, layouts, the SDK), scanning every file in parallel."""
+    import os
+    from concurrent.futures import ProcessPoolExecutor
+
+    files = [str(p) for p in romfs.rglob("*") if p.is_file() and "Shader" not in p.parts]
+    files += [str(exefs / m) for m in ("main", "sdk", "subsdk0")]
+    with ProcessPoolExecutor(os.cpu_count()) as pool:
+        for found in pool.map(scan_one, files, chunksize=64):
+            yield from found
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--romfs", type=Path, default=DEFAULT_ROMFS)
+    ap.add_argument("--out", type=Path, default=ROOT / "build/shaders")
+    ap.add_argument("--shader-dir", action="store_true", help="only romfs/Shader (~10 s instead of ~2 min)")
+    ap.add_argument("--exefs", type=Path, default=Path(os.environ.get("MKW_GAME", "game")) / "exefs")
+    args = ap.parse_args()
+    args.out.mkdir(parents=True, exist_ok=True)
+    rows, seen, stages = [], set(), Counter()
+    sources = archives(args.romfs)
+    if not args.shader_dir:
+        sources = itertools.chain(sources, everywhere(args.romfs, args.exefs))
+    for name, data in sources:
+        if data[:4] == b"FSHA":
+            try:
+                found = list(bnsh_stages(data[4:]))
+            except ValueError, struct.error:
+                continue
+        elif data[:4] == b"BAHS":
+            found = sharcb_stages(data)
+        elif data[:4] == b"NDSR":
+            found = ndsr_stages(data)
+        else:
+            continue
+        for index, slot_stage, ctl, code in found:
+            stage = sph_stage(code) or slot_stage or "cs"
+            c1 = constants(ctl, code)
+            code = trim(code, stage)
+            key = hashlib.sha1(ctl + code).hexdigest()
+            if key in seen:
+                continue
+            seen.add(key)
+            stages[stage] += 1
+            (args.out / f"{key}.ctl").write_bytes(ctl)
+            (args.out / f"{key}.code").write_bytes(code)
+            if c1:
+                (args.out / f"{key}.c1").write_bytes(c1)
+            rows.append((key, stage, len(code), name, index))
+    with (args.out / "index.csv").open("w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(("sha1", "stage", "code_bytes", "source", "program"))
+        w.writerows(rows)
+    print(f"{len(rows)} distinct stages: " + ", ".join(f"{s} {n}" for s, n in stages.most_common()))
+
+
+if __name__ == "__main__":
+    main()

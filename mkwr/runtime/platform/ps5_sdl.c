@@ -1,0 +1,361 @@
+// platform/ps5/SDL3/SDL.h on the console: gamepads over libScePad, the audio stream over libSceAudioOut. Ours (D-054).
+//
+// Gamepads: one per logged-in user, the user who started the title first (sceUserServiceGetInitialUser), the others
+// in the order the system lists them; ids are slot + 1. The pad library's prototypes, constants and the ScePadData
+// layout are the public PS4/PS5 homebrew ones the earlier PS5 runtime used (D-044; UNVERIFIED in parts: the first
+// reads of each pad are logged raw). The face buttons report their PlayStation labels, so the game's button icons
+// and input.c's layout follow (Cross is south, as SDL maps a DualSense).
+//
+// Audio: a thread pulls 256-frame grains from the stream's callback and hands them to one port of the system output
+// (48 kHz, 16-bit stereo; sceAudioOutOutput blocks until the previous grain is taken, which paces it), as the earlier
+// runtime did (D-047).
+#include <math.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "SDL3/SDL.h"
+#include "platform.h"
+#include "ps5_int.h"
+
+int scePadInit(void);
+int scePadOpen(int32_t user_id, int32_t type, int32_t index, const void *param);
+int scePadClose(int32_t handle);
+int scePadReadState(int32_t handle, void *data);
+int scePadSetVibration(int32_t handle, const void *param);   // {u8 large motor, u8 small motor}
+int scePadSetMotionSensorState(int32_t handle, bool enable);
+int sceUserServiceInitialize(const void *params);
+int sceUserServiceGetInitialUser(int32_t *user_id);
+int sceUserServiceGetLoginUserIdList(int32_t *list);
+int sceAudioOutInit(void);
+int sceAudioOutOpen(int32_t user_id, int32_t type, int32_t index, uint32_t len, uint32_t freq, uint32_t param);
+int sceAudioOutOutput(int32_t handle, const void *ptr);
+int scePthreadSetprio(pthread_t thread, int prio);
+
+static char err[128] = "";
+static void set_err(const char *s) { snprintf(err, sizeof err, "%s", s); }
+const char *SDL_GetError(void) { return err; }
+void SDL_free(void *mem) { free(mem); }
+void SDL_SetEventEnabled(Uint32 type, bool enabled) { (void)type, (void)enabled; }
+SDL_JoystickID SDL_AttachVirtualJoystick(const SDL_VirtualJoystickDesc *desc) {
+    (void)desc;
+    set_err("no virtual joysticks on the console");
+    return 0;
+}
+
+static void user_service(void) {
+    static PlatOnce once = PLAT_ONCE_INIT;
+    plat_once(&once, (void (*)(void *))sceUserServiceInitialize, NULL);
+}
+
+// ---- gamepads
+#define MAX_PADS 4
+enum { PAD_L3 = 0x2, PAD_R3 = 0x4, PAD_OPTIONS = 0x8, PAD_UP = 0x10, PAD_RIGHT = 0x20, PAD_DOWN = 0x40,
+       PAD_LEFT = 0x80, PAD_L2 = 0x100, PAD_R2 = 0x200, PAD_L1 = 0x400, PAD_R1 = 0x800, PAD_TRIANGLE = 0x1000,
+       PAD_CIRCLE = 0x2000, PAD_CROSS = 0x4000, PAD_SQUARE = 0x8000, PAD_TOUCHPAD = 0x100000 };
+
+struct SDL_Gamepad {
+    int slot;
+};
+
+static struct {
+    int32_t user, handle;
+    int reads, connected;
+    uint8_t d[512];          // the last ScePadData
+    uint64_t rumble_until;   // ns; 0 none
+    SDL_Gamepad g;
+} pads[MAX_PADS];
+static PlatMutex pad_lock = PLAT_MUTEX_INIT;
+static int pads_ready;
+static uint64_t scan_ns;
+
+static void pad_open(int s, int32_t user) {
+    int32_t h = scePadOpen(user, 0, 0, NULL);
+    char line[96];
+    snprintf(line, sizeof line, "sdl: pad of user %#x in slot %d: scePadOpen -> %#x", user, s, h);
+    ps5_log(line);
+    if (h < 0) return;
+    pads[s].user = user, pads[s].handle = h, pads[s].reads = 0, pads[s].connected = 0;
+    scePadSetMotionSensorState(h, true);
+}
+
+static void scan(void) {   // pad_lock held: each logged-in user's pad keeps its slot; the first user gets slot 0
+    int32_t initial = -1, list[16];
+    for (int i = 0; i < 16; i++) list[i] = -1;
+    sceUserServiceGetInitialUser(&initial);
+    sceUserServiceGetLoginUserIdList(list);
+    int32_t users[MAX_PADS];
+    int n = 0;
+    if (initial != -1) users[n++] = initial;
+    for (int i = 0; i < 4 && n < MAX_PADS; i++)
+        if (list[i] != -1 && list[i] != initial) users[n++] = list[i];
+    for (int s = 0; s < MAX_PADS; s++) {
+        if (pads[s].handle < 0) continue;
+        int found = 0;
+        for (int k = 0; k < n; k++) found |= users[k] == pads[s].user;
+        if (!found) scePadClose(pads[s].handle), pads[s].handle = pads[s].user = -1, pads[s].connected = 0;
+    }
+    for (int k = 0; k < n; k++) {
+        int have = 0;
+        for (int s = 0; s < MAX_PADS; s++) have |= pads[s].handle >= 0 && pads[s].user == users[k];
+        if (have) continue;
+        int s = users[k] == initial ? 0 : 1;
+        if (s == 0 && pads[0].handle >= 0) continue;
+        while (s > 0 && s < MAX_PADS && pads[s].handle >= 0) s++;
+        if (s < MAX_PADS) pad_open(s, users[k]);
+    }
+}
+
+static void pads_init(void) {   // pad_lock held
+    if (pads_ready) return;
+    pads_ready = 1;
+    for (int s = 0; s < MAX_PADS; s++) pads[s].user = pads[s].handle = -1, pads[s].g.slot = s;
+    user_service();
+    char line[64];
+    snprintf(line, sizeof line, "sdl: scePadInit -> %#x", scePadInit());
+    ps5_log(line);
+}
+
+static void read_all(void) {   // pad_lock held
+    uint64_t now = plat_now_ns();
+    if (!scan_ns || now - scan_ns > 1000000000ull) scan_ns = now, scan();
+    for (int s = 0; s < MAX_PADS; s++) {
+        if (pads[s].handle < 0) continue;
+        uint8_t d[512] = {0};
+        int r = scePadReadState(pads[s].handle, d);
+        int conn = r == 0 && (d[76] || d[4] || d[5] || d[6] || d[7]);
+        if (pads[s].reads < 3) {
+            char hex[3 * 80 + 96];
+            int k = snprintf(hex, sizeof hex, "sdl: pad %d read %d -> %#x, connected %d:", s, pads[s].reads, r, conn);
+            for (int i = 0; i < 80 && k < (int)sizeof hex - 4; i++) k += snprintf(hex + k, sizeof hex - (size_t)k, " %02x", d[i]);
+            ps5_log(hex);
+        }
+        pads[s].reads++;
+        pads[s].connected = conn;
+        if (conn) memcpy(pads[s].d, d, sizeof d);
+        if (pads[s].rumble_until && now >= pads[s].rumble_until) {
+            uint8_t v[2] = {0, 0};
+            scePadSetVibration(pads[s].handle, v);
+            pads[s].rumble_until = 0;
+        }
+    }
+}
+
+bool SDL_Init(SDL_InitFlags flags) { return SDL_InitSubSystem(flags); }
+
+bool SDL_InitSubSystem(SDL_InitFlags flags) {
+    if (flags & SDL_INIT_GAMEPAD) {
+        plat_mutex_lock(&pad_lock);
+        pads_init();
+        read_all();
+        plat_mutex_unlock(&pad_lock);
+    }
+    if (flags & SDL_INIT_AUDIO) user_service();
+    return true;
+}
+
+void SDL_QuitSubSystem(SDL_InitFlags flags) { (void)flags; }
+
+SDL_JoystickID *SDL_GetGamepads(int *count) {
+    SDL_JoystickID *ids = calloc(MAX_PADS + 1, sizeof *ids);
+    int n = 0;
+    plat_mutex_lock(&pad_lock);
+    pads_init();
+    for (int s = 0; s < MAX_PADS; s++)
+        if (pads[s].handle >= 0 && pads[s].connected && ids) ids[n++] = (SDL_JoystickID)(s + 1);
+    plat_mutex_unlock(&pad_lock);
+    if (count) *count = n;
+    return ids;
+}
+
+SDL_Gamepad *SDL_OpenGamepad(SDL_JoystickID id) { return id >= 1 && id <= MAX_PADS ? &pads[id - 1].g : NULL; }
+void SDL_CloseGamepad(SDL_Gamepad *g) { (void)g; }
+
+bool SDL_GamepadConnected(SDL_Gamepad *g) {
+    if (!g) return false;
+    plat_mutex_lock(&pad_lock);
+    int c = pads[g->slot].handle >= 0 && pads[g->slot].connected;
+    plat_mutex_unlock(&pad_lock);
+    return c;
+}
+
+SDL_JoystickID SDL_GetGamepadID(SDL_Gamepad *g) { return g ? (SDL_JoystickID)(g->slot + 1) : 0; }
+const char *SDL_GetGamepadName(SDL_Gamepad *g) { (void)g; return "DualSense Wireless Controller"; }
+SDL_PropertiesID SDL_GetGamepadProperties(SDL_Gamepad *g) { return g ? 1 : 0; }
+
+bool SDL_GetBooleanProperty(SDL_PropertiesID props, const char *name, bool def) {
+    if (props && !strcmp(name, SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN)) return true;
+    return def;
+}
+
+SDL_GamepadButtonLabel SDL_GetGamepadButtonLabel(SDL_Gamepad *g, SDL_GamepadButton b) {
+    (void)g;
+    return b == SDL_GAMEPAD_BUTTON_SOUTH ? SDL_GAMEPAD_BUTTON_LABEL_CROSS
+         : b == SDL_GAMEPAD_BUTTON_EAST ? SDL_GAMEPAD_BUTTON_LABEL_CIRCLE
+         : b == SDL_GAMEPAD_BUTTON_WEST ? SDL_GAMEPAD_BUTTON_LABEL_SQUARE
+         : b == SDL_GAMEPAD_BUTTON_NORTH ? SDL_GAMEPAD_BUTTON_LABEL_TRIANGLE
+         : SDL_GAMEPAD_BUTTON_LABEL_UNKNOWN;
+}
+
+void SDL_UpdateGamepads(void) {
+    plat_mutex_lock(&pad_lock);
+    pads_init();
+    read_all();
+    plat_mutex_unlock(&pad_lock);
+}
+
+static uint32_t buttons_of(SDL_Gamepad *g) {
+    uint32_t b;
+    memcpy(&b, pads[g->slot].d, 4);
+    return b;
+}
+
+bool SDL_GetGamepadButton(SDL_Gamepad *g, SDL_GamepadButton b) {
+    if (!g) return false;
+    static const uint32_t bit[SDL_GAMEPAD_BUTTON_COUNT] = {
+        [SDL_GAMEPAD_BUTTON_SOUTH] = PAD_CROSS, [SDL_GAMEPAD_BUTTON_EAST] = PAD_CIRCLE,
+        [SDL_GAMEPAD_BUTTON_WEST] = PAD_SQUARE, [SDL_GAMEPAD_BUTTON_NORTH] = PAD_TRIANGLE,
+        [SDL_GAMEPAD_BUTTON_BACK] = PAD_TOUCHPAD, [SDL_GAMEPAD_BUTTON_START] = PAD_OPTIONS,
+        [SDL_GAMEPAD_BUTTON_LEFT_STICK] = PAD_L3, [SDL_GAMEPAD_BUTTON_RIGHT_STICK] = PAD_R3,
+        [SDL_GAMEPAD_BUTTON_LEFT_SHOULDER] = PAD_L1, [SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER] = PAD_R1,
+        [SDL_GAMEPAD_BUTTON_DPAD_UP] = PAD_UP, [SDL_GAMEPAD_BUTTON_DPAD_DOWN] = PAD_DOWN,
+        [SDL_GAMEPAD_BUTTON_DPAD_LEFT] = PAD_LEFT, [SDL_GAMEPAD_BUTTON_DPAD_RIGHT] = PAD_RIGHT,
+        [SDL_GAMEPAD_BUTTON_TOUCHPAD] = PAD_TOUCHPAD};
+    if (b < 0 || b >= SDL_GAMEPAD_BUTTON_COUNT || !bit[b]) return false;
+    plat_mutex_lock(&pad_lock);
+    int on = (buttons_of(g) & bit[b]) != 0;
+    plat_mutex_unlock(&pad_lock);
+    return on;
+}
+
+// Sticks 0..255 (centre ~128, down 255, as SDL's +y) to -32768..32767; triggers 0..255 to 0..32767.
+Sint16 SDL_GetGamepadAxis(SDL_Gamepad *g, SDL_GamepadAxis a) {
+    if (!g || a < 0 || a >= SDL_GAMEPAD_AXIS_COUNT) return 0;
+    plat_mutex_lock(&pad_lock);
+    const uint8_t *d = pads[g->slot].d;
+    int v = a <= SDL_GAMEPAD_AXIS_RIGHTY ? ((int)d[4 + a] - 128) * 256 + (d[4 + a] > 128 ? d[4 + a] - 128 : 0)
+                                         : (int)d[8 + (a - SDL_GAMEPAD_AXIS_LEFT_TRIGGER)] * 32767 / 255;
+    plat_mutex_unlock(&pad_lock);
+    return (Sint16)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
+}
+
+bool SDL_RumbleGamepad(SDL_Gamepad *g, Uint16 low, Uint16 high, Uint32 ms) {
+    if (!g) return false;
+    plat_mutex_lock(&pad_lock);
+    int ok = 0;
+    if (pads[g->slot].handle >= 0) {
+        uint8_t v[2] = {(uint8_t)(low >> 8), (uint8_t)(high >> 8)};
+        ok = scePadSetVibration(pads[g->slot].handle, v) == 0;
+        pads[g->slot].rumble_until = (low || high) && ms ? plat_now_ns() + (uint64_t)ms * 1000000u : 0;
+    }
+    plat_mutex_unlock(&pad_lock);
+    return ok;
+}
+
+bool SDL_RumbleGamepadTriggers(SDL_Gamepad *g, Uint16 l, Uint16 r, Uint32 ms) {
+    (void)g, (void)l, (void)r, (void)ms;
+    return false;   // the adaptive triggers: not yet (docs/PS5_NATIVE.md)
+}
+
+bool SDL_GamepadHasSensor(SDL_Gamepad *g, SDL_SensorType t) { return g && (t == SDL_SENSOR_ACCEL || t == SDL_SENSOR_GYRO); }
+bool SDL_SetGamepadSensorEnabled(SDL_Gamepad *g, SDL_SensorType t, bool on) { (void)on; return SDL_GamepadHasSensor(g, t); }
+float SDL_GetGamepadSensorDataRate(SDL_Gamepad *g, SDL_SensorType t) { (void)g, (void)t; return 250.0f; }   // UNVERIFIED
+
+// ScePadData: acceleration in G at +28, angular velocity in rad/s at +40, in the controller's frame (x right, y up out
+// of the face, z toward the player: assumed the same as SDL's gamepad frame, UNVERIFIED).
+bool SDL_GetGamepadSensorData(SDL_Gamepad *g, SDL_SensorType t, float *data, int n) {
+    if (!SDL_GamepadHasSensor(g, t) || n < 3) return false;
+    plat_mutex_lock(&pad_lock);
+    float v[3];
+    memcpy(v, pads[g->slot].d + (t == SDL_SENSOR_ACCEL ? 28 : 40), sizeof v);
+    plat_mutex_unlock(&pad_lock);
+    float k = t == SDL_SENSOR_ACCEL ? SDL_STANDARD_GRAVITY : 1.0f;
+    for (int i = 0; i < 3; i++) data[i] = v[i] * k;
+    return true;
+}
+
+// ---- audio
+#define GRAIN 256u
+struct SDL_AudioStream {
+    SDL_AudioStreamCallback cb;
+    void *user;
+    int handle, rate;
+    float buf[2 * GRAIN];
+    uint32_t have;   // frames in buf
+    volatile int32_t run;
+    PlatThread *thread;
+};
+
+bool SDL_PutAudioStreamData(SDL_AudioStream *s, const void *data, int len) {
+    uint32_t frames = (uint32_t)len / (2 * sizeof(float)), room = GRAIN - s->have;
+    if (frames > room) frames = room;
+    memcpy(s->buf + 2 * s->have, data, frames * 2 * sizeof(float));
+    s->have += frames;
+    return true;
+}
+
+static void audio_main(void *arg) {
+    SDL_AudioStream *s = arg;
+    int prio = scePthreadSetprio(pthread_self(), 256);   // above the game's threads (PS4 scale, UNVERIFIED here)
+    char line[96];
+    snprintf(line, sizeof line, "sdl: audio thread priority 256 -> %#x", prio);
+    ps5_log(line);
+    int16_t out[2 * GRAIN];
+    while (__atomic_load_n(&s->run, __ATOMIC_ACQUIRE)) {
+        s->have = 0;
+        s->cb(s->user, s, (int)(GRAIN * 2 * sizeof(float)), (int)(GRAIN * 2 * sizeof(float)));
+        for (uint32_t i = 0; i < 2 * GRAIN; i++) {
+            float v = i < 2 * s->have ? s->buf[i] : 0.0f;
+            v = v > 1.0f ? 1.0f : v < -1.0f ? -1.0f : v;
+            out[i] = (int16_t)lrintf(v * 32767.0f);
+        }
+        if (sceAudioOutOutput(s->handle, out) < 0) plat_sleep_ns((uint64_t)GRAIN * 1000000000ull / 48000);
+    }
+}
+
+SDL_AudioStream *SDL_OpenAudioDeviceStream(SDL_AudioDeviceID devid, const SDL_AudioSpec *spec,
+                                           SDL_AudioStreamCallback cb, void *user) {
+    (void)devid;
+    if (!spec || spec->format != SDL_AUDIO_F32 || spec->channels != 2 || spec->freq != 48000 || !cb) {
+        set_err("the console's output takes 48 kHz float stereo through a callback only");
+        return NULL;
+    }
+    user_service();
+    int i = sceAudioOutInit();
+    int h = sceAudioOutOpen(255, 0, 0, GRAIN, 48000, 1);   // the system user, the main port, S16 stereo
+    if (h < 0) {
+        int32_t u = -1;
+        if (!sceUserServiceGetInitialUser(&u)) h = sceAudioOutOpen(u, 0, 0, GRAIN, 48000, 1);
+    }
+    char line[96];
+    snprintf(line, sizeof line, "sdl: sceAudioOutInit %#x, sceAudioOutOpen -> %#x", i, h);
+    ps5_log(line);
+    if (h < 0) {
+        set_err("sceAudioOutOpen failed");
+        return NULL;
+    }
+    SDL_AudioStream *s = calloc(1, sizeof *s);
+    if (!s) return NULL;
+    s->cb = cb, s->user = user, s->handle = h, s->rate = spec->freq;
+    return s;
+}
+
+bool SDL_ResumeAudioStreamDevice(SDL_AudioStream *s) {
+    if (s->thread) return true;
+    s->run = 1;
+    s->thread = plat_thread_new(audio_main, s, "audio out");
+    return s->thread != NULL;
+}
+
+void SDL_DestroyAudioStream(SDL_AudioStream *s) {
+    if (!s) return;
+    if (s->thread) {
+        __atomic_store_n(&s->run, 0, __ATOMIC_RELEASE);
+        plat_thread_join(s->thread);
+    }
+    free(s);
+}
+
+SDL_AudioDeviceID SDL_GetAudioStreamDevice(SDL_AudioStream *s) { return s ? 1 : 0; }
+const char *SDL_GetAudioDeviceName(SDL_AudioDeviceID devid) { return devid ? "PS5 audio out" : NULL; }

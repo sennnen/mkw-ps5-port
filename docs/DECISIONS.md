@@ -1210,3 +1210,79 @@ after weeks of a black world behind the title logo.
 - Mac run to present 961: 5,227 conditions evaluated, 2,052 switched drawing off (all of them before
   clears: no draw was skipped), and the title scene's sun flare appears for the first time (frame
   901). Console result: STATE.md.
+
+## D-054 (2026-11-10) The port is rebased on mkw-recomp
+
+The user chose to base the PS5 port on mkw-recomp (MIT; REFERENCES.md, "Other Mario Kart World
+ports") after our own renderer regressed to a black scene: mkw-recomp is a static recompilation of
+the same 1.0.0 binary that reaches races on RADV, the PS5's driver. It lives in `mkwr/` at upstream
+`e3f3b99` with its licence files (`mkwr/UPSTREAM.md` lists every change we make to its files);
+CLAUDE.md's rule on code from other projects now says this.
+
+What carries over from our own work: the PS5 console loop and title packaging (`tools/ps5/`), the
+host layer's console knowledge (direct memory, scePad, sceAudioOut, signals, the RADV display
+swapchain), and the findings in DECISIONS / REFERENCES. Our lifter, runtime and translator stay in
+the repository for reference until the new path runs, then go.
+
+Measured before starting (2026-11-10):
+- mkw-recomp's generator runs on our dump on the Mac: 864 MB of C in 2.4 min (main 183,406
+  functions, sdk 46,255, subsdk0 7,141; 0 unsupported traps). Its shader extractor finds the same
+  11,561 stages it reports.
+- **The PS5 takes mkw-recomp's whole address layout** (vmprobe2): reservations held at once at the
+  exact addresses: the module window at 0x7000000000 (72 MiB), its kernel (0x7010000000, 256 MiB)
+  and host-function (0x7020000000) windows, a 14 GiB low block at 0x240000000, a 64 GiB alias region
+  at 0x1000000000, then 40 more 1 GiB ranges. HARDWARE.md's "one 16 GiB reservation at a time" was a
+  misreading (hints below 0x240000000 and around 0x600000000-0xf00000000 land elsewhere or fail).
+- Vulkan: their code calls `vk*` directly; the PS5's RADV exports only `vk_icdGetInstanceProcAddr`,
+  so the calls go through volk (MIT) set up from it.
+- Their shader pipeline needs CUDA 12.8's `nvdisasm` (x86-64 Linux, fetched by `sm86/spec/spec.py`,
+  never shipped), run here in an x86-64 container under emulation, and `glslc` (shaderc, Homebrew).
+
+## D-055 (2026-11-10) mkw-recomp on the PS5: the platform layer, the build, the first runs
+
+How the port of D-054 is put together (file by file in `mkwr/UPSTREAM.md`):
+- **Platform layer** (`mkwr/runtime/platform/ps5*.c`), mkw-recomp's `platform.h` on the console:
+  linux_sync.c's lock words with the futex replaced by condition variables hashed by address;
+  threads, signal interruption (SIGUSR2) and the fiber switch from linux.c; every stack in direct
+  memory. Memory: each range is a `sceKernelReserveVirtualRange` reservation at the exact address
+  (hint without the fixed flag, answer checked, as vmprobe2 measured); direct memory is mapped in
+  64 KiB units the first time a unit is touched (the fault handler backs the 2 MiB around a fault;
+  `ps5_mem_touch` before the kernel or the GPU sees memory, since they get EFAULT or a GPU fault
+  instead of a CPU fault); a backed unit stays backed (decommit zeroes it). The game's 4 KiB
+  protections fold onto 16 KiB host pages: a host page takes the most permissive of its four, so a
+  finer protection lets more through, never less. Every mapping keeps GPU read/write. No write
+  watch (`plat_mem_written` says untracked) and no writes through the protection
+  (`plat_mem_poke` fails: no read traps).
+- **Console check first** (`titles/platprobe`, PPSA99205): lazy memory through the fault handler
+  (16 MiB first touched in 2 ms), decommit/recommit zeroes, a write to a read-only page reaching the
+  fault hook once, a 4 KiB protection leaving its 16 KiB neighbour writable, `pread` into lazy
+  memory, 64 MiB of recursion on a 256 MiB lazy stack, 1000 fiber round trips, 100 of 100 signal
+  stops (137 us each), 4 x 100,000 locked increments, a condition-variable wake: all pass. The
+  title thread may run on CPUs 0x1fff (13 CPUs); 418 MiB of flexible memory free at start.
+- **SDL**: input.c and audio_mixer.c keep their SDL3 calls; `platform/ps5/SDL3/SDL.h` declares
+  the part they use and `ps5_sdl.c` implements it over libScePad (the DualSense reports its
+  PlayStation labels, so the glyph code picks PS icons) and libSceAudioOut (48 kHz S16 grains,
+  as D-047). The window is the TV through `VK_KHR_display` (`gfx_window_ps5.c`); no keyboard,
+  mouse or start screen. Vulkan goes through volk from RADV's ICD entry point.
+- **Build**: `mkwr/tools/build/build.py --target ps5` compiles on the Mac with the payload SDK's
+  clang (the 864 MB of generated C in ~75 min at two jobs; zero failures) and writes the object
+  list; `tools/ps5/build-mkwr.sh` links in the PS5 container with RADV, libc++ and zstd/xxHash/
+  Opus/libvpx built for the console (`tools/ps5/deps-mkwr.sh`), and signs: a 244 MB eboot. Only
+  one name clashed with the statically linked RADV (`vk_sync_finish`, renamed by a define).
+  The title keeps PPSA99203, so `game/exefs` and `game/romfs.img` stay on the console:
+  mkw-recomp's RomFS reads loose files, so it gained an image mode (the Switch RomFS tables give
+  its index). Paths live in `/app0/game` (`plat_exe_path` says `/app0/game/mkw`); the log goes to
+  klog with each line tagged `[mkw]`; `game/env.txt` sets settings before main.
+- **Shaders**: mkw-recomp's SM86 spec built under x86-64 emulation came out corrupted: every
+  9,989-byte piece of nvdisasm's text ends in a terminator byte that is 0 natively but 0x40 ('@',
+  a byte of qemu's addresses) in 249 of 452 pieces, which `strings()` kept as stray '@'.
+  `spec.py` now clears the last byte of every largest-size copy (a no-op on a native capture);
+  the parser then reports only its one known self-repaired item. With that spec, 11,561 of 11,561
+  programs translate to valid SPIR-V on the Mac (4 jobs, ~1 h), 340 MiB of .spv/.res.json.
+- Console findings: `lstat` always fails in a title while `stat` works (the file layer falls
+  back); `mkdir` over an existing folder gives EEXIST but the kind check needed `stat`; the C heap
+  is the flexible memory (~270 MiB already used by the time the RomFS loads), so large host tables
+  go to `plat_mem_alloc` (direct memory).
+- First runs (no shaders): the guest address space, Vulkan 1.4 on RADV NAVI21, the 4K display
+  swapchain, the three modules, `nnMain`, the RomFS image (205,781 files), the DualSense, audio
+  output and the frame loop all run: 240 s without a crash at ~6 fps with nothing drawn.

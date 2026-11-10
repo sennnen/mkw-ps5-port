@@ -1,6 +1,35 @@
 # State
 
-Last updated: 2026-11-10 (sparse textures, D-051; renderer speed: frames in flight, D-043; sound, D-047). Read this and DECISIONS.md first.
+Last updated: 2026-11-10 (the port now runs mkw-recomp on the PS5, D-054/D-055). Read this and DECISIONS.md first.
+
+## Now: mkw-recomp on the PS5 (2026-11-10, D-054, D-055)
+
+The port is mkw-recomp (MIT, `mkwr/`) with a PS5 platform layer of ours. Our own lifter, runtime and
+translator (below this section) are superseded and stay only for reference.
+
+What works on the console (PPSA99203, `tools/ps5/build-mkwr.sh` then `run-title.py <out>/PPSA99203 --tag mkw`):
+- The platform layer, checked piece by piece by `titles/platprobe` (all pass, DECISIONS D-055).
+- The game boots: guest address space at mkw-recomp's addresses, Vulkan 1.4 on RADV, the 4K
+  display swapchain, all three modules loaded, `nnMain`, the RomFS image (205,781 files), the
+  DualSense (with gyro), audio output, the frame loop; 240 s without a crash (run without shaders).
+- All 11,561 shader programs translate to valid SPIR-V on the Mac (spec bug under emulation fixed).
+
+Broken / not known yet:
+- Nothing drawn yet in a console run: the first run with the shaders installed is the next step
+  (`tools/ps5/upload-spirv.sh` sends them to `game/spirv`).
+- Speed unknown: the run without shaders spent its frames looking up missing shader files.
+- Flexible memory (the C heap) is ~270 MiB used early; host tables that grow must use
+  `plat_mem_alloc`. Direct memory left for the game and RADV: to watch.
+- Video (VP9 through libvpx, generic C) and Opus are linked but not yet exercised.
+
+Next three steps:
+1. Run with the shaders and `game/env.txt` (`MKW_SHOTS=w20-400:20`, `MKW_SHOTS_DIR=/app0/game/shots`,
+   `MKW_SHOTS_FULL=1`), pull `game/shots/*.png` and look at the frames.
+2. Fix what stops the picture or the game (logs in klog and `game/logs/mkw.log`).
+3. Measure the frame time and memory; then the PS5-native side (PS5_NATIVE.md) on this base.
+
+## Before: our own lifter and runtime (superseded by the section above)
+
 
 ## Phase 0: exit criteria met (2026-11-07)
 

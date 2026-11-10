@@ -6,8 +6,11 @@
   derived from the game. The dump lives outside the repo (`MKW_DUMP_DIR` in `config/local.env`).
 - Ground truth is the real Switch 2 (captures from the user), the Arm ARM and the binary, never an
   emulator. Label every unverified Switch 2 or PS5 claim as unverified.
-- No copied code from other projects; note what was learned in `docs/REFERENCES.md`. New
-  dependencies and their licences go in `docs/DEPENDENCIES.md`; flag GPL ones to the user first.
+- Code from other projects only as the user decided: mkw-recomp (MIT) is the base of the port and
+  lives in `mkwr/` with its licence files (D-054); anything else taken keeps its licence file and
+  is noted in `docs/REFERENCES.md`. GPL projects are fine to read and learn from; copying GPL code
+  would make the port GPL, so ask first. New dependencies and their licences go in
+  `docs/DEPENDENCIES.md`.
 - Lifter changes: `ninja -C build && ctest --test-dir build --output-on-failure`, then
   `make -C payloads liftcheck && tools/ps5/run-payload.sh build/ps5/liftcheck.elf` on the console.
 - Console loop: the user runs the jailbreak (elfldr on 9021); everything after that is

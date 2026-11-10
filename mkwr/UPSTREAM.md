@@ -1,0 +1,40 @@
+# mkwr: mkw-recomp, the base of the PS5 port (D-054)
+
+`mkwr/` is [adriadam10/mkw-recomp](https://github.com/adriadam10/mkw-recomp) at commit `e3f3b99`
+(2026-11-10), MIT (`LICENSE`; the parts it took from others keep their own `LICENSE.*` files).
+Copied whole, minus its virtual environment and two launcher screenshots. The user chose it as the
+base of the port on 2026-11-10 (D-054): it is a static recompilation of the same Mario Kart World
+1.0.0 binary, with NVN2 over Vulkan, that reaches races on RADV.
+
+What this repository adds lives beside upstream's files so updates stay mergeable (all ours, MIT
+like the rest of the repository, except volk):
+
+| File | What it is |
+|---|---|
+| `runtime/platform/ps5.c` | Threads, interruption by signal (SIGUSR2), fibers; every stack from direct memory |
+| `runtime/platform/ps5_sync.c` | Time, locks and condition variables: `linux_sync.c` with its futex replaced by condition variables hashed by address |
+| `runtime/platform/ps5_mem.c` | Virtual memory over `sceKernelReserveVirtualRange`, direct memory mapped in 64 KiB units on first touch (fault handler, `ps5_mem_touch` for the kernel and the GPU), 4 KiB protections folded onto 16 KiB pages, the crash hook |
+| `runtime/platform/ps5_fs.c` | `linux_fs.c` without Linux calls; reads touch their buffer first |
+| `runtime/platform/ps5_sys.c` | Process, time, the system language, the console log (klog), start-up paths in `/app0/game` |
+| `runtime/platform/ps5_sdl.c`, `runtime/platform/ps5/SDL3/SDL.h` | The part of SDL3 that `input.c` and `audio_mixer.c` use: gamepads over libScePad, the audio stream over libSceAudioOut |
+| `runtime/platform/ps5/vulkan/vulkan.h` | Makes every `<vulkan/vulkan.h>` volk's header |
+| `runtime/platform/ps5_int.h` | What the PS5 files share |
+| `runtime/gfx/nvn/host/gfx_window_ps5.c` | The window back end: the TV through `VK_KHR_display` |
+| `runtime/input/input_ps5.c` | No keyboard or mouse |
+| `runtime/ui/launcher/launcher_ps5.c` | No start screen: straight to the game |
+| `runtime/third_party/volk/` | [zeux/volk](https://github.com/zeux/volk) at `b8f91c0` (MIT, `LICENSE.md`): Vulkan entry points from RADV's ICD |
+| `../tools/ps5/build-mkwr.sh`, `../tools/ps5/deps-mkwr.sh` | The PS5 build and its libraries |
+| `../titles/platprobe/` | Console check of the platform layer |
+
+Changes to upstream files are kept small, marked `D-054` or `__PROSPERO__` in the code, and each is
+listed here.
+
+| File | Change | Why |
+|---|---|---|
+| `tools/build/build.py` | `--target ps5`: the payload SDK's clang, `platform/ps5` first on the include path, `VK_NO_PROTOTYPES`, `vk_sync_finish` renamed (RADV, linked into the title, has one), the PS5's sources (no Linux, Win32 or SDL file, no start screen); ninja stops at the objects and writes `link.txt`. Linux and Windows leave the PS5's files out. `mem_total_gb` on macOS | The PS5 build compiles on the Mac and links in the PS5 container |
+| `runtime/gfx/vk/device/vk_device.c` | `volkInitializeCustom(vk_icdGetInstanceProcAddr)` before the instance, `volkLoadInstance`/`volkLoadDevice` after | RADV on the PS5 exports only its ICD entry point |
+| `runtime/gfx/vk/device/vk_vma.cpp` | `#undef VOLK_HEADER_VERSION` before VMA's implementation | VMA's volk helper names table members that the destroy-counting macros rename; unused |
+| `runtime/gfx/vk/mem/vk_mem_log.c` | Imports by default on the PS5, as on Windows (no shadow storage) | No write watch on the PS5: shadows would upload whole pools at every submit; the GPU reads guest memory directly (unified memory) |
+| `runtime/gfx/vk/mem/vk_mem_back.c` | `ps5_mem_touch` over a pool before it is imported | Lazy direct memory: the GPU cannot fault pages in |
+| `runtime/sdk/fs/romfs.c` | A romfs path ending in `.img` is read as one Switch RomFS image (its tables give the index, each entry its offset) | The console already holds the 22 GB RomFS as `romfs.img` (tools/ps5/upload-romfs.sh); loose files would mean sending it again |
+| `runtime/core/boot/main.c` | `rt_log_raw` writes to the console log on the PS5 | A title's stderr goes nowhere |

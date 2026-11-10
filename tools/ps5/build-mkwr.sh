@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Build mkw-recomp's port (mkwr/, D-054) as the PS5 title PPSA99203: the runtime and the generated game code compiled
+# on the Mac by mkwr/tools/build/build.py --target ps5 (objects in mkwr/build/obj-ps5, outside git), then linked with
+# RADV, the PS5 builds of zstd/xxHash/Opus/libvpx (tools/ps5/deps-mkwr.sh) and libc++, and signed, in the build
+# container as build-mkw.sh does. The title keeps PPSA99203's id, so its folder on the console (the game's exefs/
+# and romfs.img in game/) stays. Output (game-derived, outside the repository): $MKW_WORK_DIR/mkwr/ps5-title/PPSA99203.
+#   tools/ps5/build-mkwr.sh [--link-only] [--jobs N]
+set -euo pipefail
+. "$(dirname "$0")/env.sh"
+export PS5_PAYLOAD_SDK MKW_WORK_DIR
+export PATH="$PS5_LLVM_BIN:/opt/homebrew/bin:$PATH"
+M="$MKW_ROOT/mkwr"
+OBJ="$M/build/obj-ps5"
+DEPS="$MKW_WORK_DIR/ps5-deps/prefix/lib"
+OUT="$MKW_WORK_DIR/mkwr/ps5-title"
+link_only=0 jobs=2
+while [ $# -gt 0 ]; do
+    case "$1" in
+    --link-only) link_only=1 ;;
+    --jobs) jobs="$2"; shift ;;
+    *) echo "unknown option $1" >&2; exit 2 ;;
+    esac
+    shift
+done
+if [ "$link_only" = 0 ]; then
+    [ -f "$DEPS/libvpx.a" ] || "$MKW_ROOT/tools/ps5/deps-mkwr.sh"
+    MKW_CCACHE=0 python3 "$M/tools/build/build.py" --target ps5 --gen "$MKW_WORK_DIR/mkwr/generated" \
+        --exefs "$MKW_DUMP_DIR/base/exefs" --romfs /app0/game/romfs.img --jobs "$jobs"
+fi
+[ -f "$OBJ/link.txt" ] || { echo "no $OBJ/link.txt: the compile did not finish" >&2; exit 1; }
+mkdir -p "$OUT"
+colima status >/dev/null 2>&1 || colima start --memory 4
+docker run --rm -v "$MKW_VOLUME:/work" -v "$MKW_ROOT:/mkw:ro" -v "$OBJ:$OBJ:ro" -v "$DEPS:/deps:ro" -v "$OUT:/out" \
+    -e OBJ="$OBJ" -w /work/PS5_Vulkan "$MKW_IMAGE" bash -euo pipefail -c '
+root=$PWD
+sdk_root=$root/.deps/native/ps5-payload-sdk
+native=$root/tooling/native
+tool=$root/build/host/ps5-native-tool
+archive=$root/.deps/native/radv-release/lib/libvulkan_radeon.ps5.a
+param=/mkw/titles/mkw/param.json
+work=/work/mkw-build/mkwr
+title_id=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"titleId\"])" "$param")
+mkdir -p "$work/obj" "$work/stubs"
+cc() { PS5_PAYLOAD_SDK="$sdk_root" sh "$root/tooling/prospero-clang18" "$@"; }
+cc -std=c++20 -O2 -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -c "$native/app_crt.cpp" -o "$work/obj/app_crt.o"
+cc -std=c++20 -O2 -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -c "$native/app_cpp_runtime.cpp" -o "$work/obj/app_cpp_runtime.o"
+stub() {
+    cc -std=c11 -O2 -fPIC -c "$root/$2" -o "$work/obj/$1_stub.o"
+    "$sdk_root/bin/prospero-lld" --shared -soname "$1.prx" -o "$work/stubs/$1.so" "$work/obj/$1_stub.o"
+}
+stub libSceAgc vendor/ps5/sdk/stubs/agc_canary_link_stub.c
+stub libSceAgcDriver vendor/ps5/sdk/stubs/agc_driver_canary_link_stub.c
+source "$root/tools/radv-link.sh"
+radv_link_recipe "$root" "$sdk_root" "$archive"
+mapfile -t objs < "$OBJ/link.txt"
+"$sdk_root/bin/prospero-lld" "${radv_linker_script[@]}" --eh-frame-hdr "${radv_link_flags[@]}" \
+    --version-script "$native/app-symbols.map" --exclude-libs=ALL -e _start -o "$work/llvm-pie.elf" \
+    "$work/obj/app_crt.o" "$work/obj/app_cpp_runtime.o" "${objs[@]}" \
+    /deps/libopus.a /deps/libvpx.a /deps/libzstd.a /deps/libxxhash.a \
+    "$sdk_root/target/lib/libc++.a" "$sdk_root/target/lib/libc++abi.a" \
+    "$work/stubs/libSceAgc.so" "$work/stubs/libSceAgcDriver.so" "${radv_link_inputs[@]}" \
+    --as-needed "$sdk_root"/target/lib/*.so
+"$tool" link --in "$work/llvm-pie.elf" --out "$work/eboot.elf" --stub-dir "$sdk_root/target/lib" \
+    --stub "$work/stubs/libSceAgc.so" --stub "$work/stubs/libSceAgcDriver.so" \
+    --module-sdk 0x02000009 --companion-sdk 0x08050001 --file-name eboot.elf
+app=/out/$title_id
+rm -rf "$app"; mkdir -p "$app/sce_sys" "$app/sce_module"
+"$tool" self --sign --in "$work/eboot.elf" --out "$app/eboot.bin" --magic 0x1D3D154F
+cp "$param" "$app/sce_sys/param.json"
+cp "$root/sce_sys/icon0.png" "$app/sce_sys/" 2>/dev/null || true
+cp "$root/runtime/libc.prx" "$app/sce_module/libc.prx"
+"$tool" self --inspect --file "$app/eboot.bin" > /dev/null
+echo "title $title_id: $(stat -c %s "$app/eboot.bin") bytes"
+'
