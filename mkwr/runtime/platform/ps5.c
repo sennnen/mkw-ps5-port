@@ -53,14 +53,116 @@ void alt_stack(void) {
 
 static uint64_t usable_cpus(void);
 
+// ---- the stack report (MKW_PS5_STACKS=<seconds> in game/env.txt): every so often each thread the runtime started,
+// and the main thread, logs where it is: its name, the instruction's offset in its module and the return addresses
+// of the rbp chain (the runtime keeps frame pointers in the C it compiles at -O2? not always: the chain is a hint).
+// Offsets in the title resolve against llvm-pie.elf (tools/ps5/build-mkwr.sh keeps it beside the title).
+#include <dlfcn.h>
+#define REG_MAX 1024
+static struct { pthread_t t; char name[32]; volatile int32_t live; } reg[REG_MAX];
+static PlatMutex reg_lock = PLAT_MUTEX_INIT;
+
+void ps5_thread_register(const char *name) {
+    plat_mutex_lock(&reg_lock);
+    for (int i = 0; i < REG_MAX; i++)
+        if (!reg[i].live) {
+            reg[i].t = pthread_self();
+            snprintf(reg[i].name, sizeof reg[i].name, "%s", name ? name : "?");
+            reg[i].live = 1;
+            break;
+        }
+    plat_mutex_unlock(&reg_lock);
+}
+
+static void reg_drop(void) {
+    plat_mutex_lock(&reg_lock);
+    for (int i = 0; i < REG_MAX; i++)
+        if (reg[i].live && pthread_equal(reg[i].t, pthread_self())) reg[i].live = 0;
+    plat_mutex_unlock(&reg_lock);
+}
+
+static void where(char *out, size_t cap, uint64_t a) {
+    Dl_info d = {0};
+    if (dladdr((void *)(uintptr_t)a, &d) && d.dli_fbase) {
+        const char *n = d.dli_fname ? strrchr(d.dli_fname, '/') : NULL;
+        snprintf(out, cap, "%s+%#llx", n ? n + 1 : d.dli_fname ? d.dli_fname : "?",
+                 (unsigned long long)(a - (uint64_t)(uintptr_t)d.dli_fbase));
+    } else {
+        snprintf(out, cap, "%#llx", (unsigned long long)a);
+    }
+}
+
+static void stack_handler(int sig, siginfo_t *si, void *uc) {
+    (void)sig, (void)si;
+    int saved = errno;
+    const mcontext_t *m = &((const ucontext_t *)uc)->uc_mcontext;
+    const char *name = "?";
+    for (int i = 0; i < REG_MAX; i++)
+        if (reg[i].live && pthread_equal(reg[i].t, pthread_self())) name = reg[i].name;
+    char line[900], w[96];
+    where(w, sizeof w, (uint64_t)m->mc_rip);
+    int n = snprintf(line, sizeof line, "stacks: %s at %s rsp %#llx:", name, w, (unsigned long long)m->mc_rsp);
+    uint64_t sp = (uint64_t)m->mc_rsp, bp = (uint64_t)m->mc_rbp;
+    for (int i = 0; i < 10 && bp > sp && bp < sp + (8u << 20) && !(bp & 7) && n < (int)sizeof line - 100; i++) {
+        where(w, sizeof w, ((const uint64_t *)(uintptr_t)bp)[1]);
+        n += snprintf(line + n, sizeof line - (size_t)n, " %s", w);
+        bp = ((const uint64_t *)(uintptr_t)bp)[0];
+    }
+    ps5_log(line);
+    // Return addresses into the title found on the stack (a thread stopped inside a system library has no usable
+    // rbp chain): the first ten words that point into the title's code.
+    static uint64_t lo, hi;
+    if (!hi) {
+        Dl_info d = {0};
+        dladdr((void *)stack_handler, &d);
+        lo = (uint64_t)(uintptr_t)d.dli_fbase, hi = lo + 0xd000000;   // the code of the title (LOAD 0 is ~0xc1a7000)
+    }
+    n = snprintf(line, sizeof line, "stacks:   %s scan:", name);
+    const uint64_t *q = (const uint64_t *)(uintptr_t)(m->mc_rsp & ~7ull);
+    for (int i = 0, k = 0; i < 4096 && k < 12 && n < (int)sizeof line - 24; i++) {
+        uint64_t v = q[i];
+        if (v > lo + 0x1000 && v < hi) n += snprintf(line + n, sizeof line - (size_t)n, " %#llx", (unsigned long long)v), k++;
+        if (((uintptr_t)(q + i + 1) & 0xfff) == 0 && !plat_mem_readable((uint64_t)(uintptr_t)(q + i + 1), 8)) break;
+    }
+    ps5_log(line);
+    errno = saved;
+}
+
+static void stacks_main(void *arg) {
+    unsigned period = (unsigned)(uintptr_t)arg;
+    for (;;) {
+        plat_sleep_ns((uint64_t)period * 1000000000ull);
+        ps5_log("stacks: report");
+        plat_mutex_lock(&reg_lock);
+        for (int i = 0; i < REG_MAX; i++)
+            if (reg[i].live && !pthread_equal(reg[i].t, pthread_self())) {
+                pthread_kill(reg[i].t, SIGUSR1);
+                plat_sleep_ns(2000000);   // one at a time, so the lines do not interleave
+            }
+        plat_mutex_unlock(&reg_lock);
+    }
+}
+
+void ps5_stacks_start(void) {
+    const char *e = getenv("MKW_PS5_STACKS");
+    unsigned period = e ? (unsigned)atoi(e) : 0;
+    if (!period) return;
+    struct sigaction sa = {.sa_sigaction = stack_handler, .sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK};
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGUSR1, &sa, NULL);
+    plat_thread_spawn(stacks_main, (void *)(uintptr_t)period, "ps5 stacks", 0);
+}
+
 static void *thread_main(void *p) {
     PlatThread *t = p;
     alt_stack();
+    ps5_thread_register(t->name);
     __atomic_store_n(&t->tid, (int32_t)pthread_getthreadid_np(), __ATOMIC_RELEASE);
     if (t->name[0]) pthread_set_name_np(pthread_self(), t->name);
     uint64_t m = usable_cpus();   // a title thread starts on fewer CPUs than it may use (the earlier runtime's log)
     if (m) scePthreadSetaffinity(pthread_self(), m);
     t->fn(t->arg);
+    reg_drop();
     // A detached thread's stack is reused once the thread is surely off it (ps5_stack_free_later).
     if (__atomic_load_n(&t->detached, __ATOMIC_ACQUIRE)) ps5_stack_free_later(t->stack, t->size);
     __atomic_store_n(&t->done, 1, __ATOMIC_RELEASE);
@@ -160,7 +262,8 @@ static void intr_handler(int sig, siginfo_t *si, void *uc) {
     (void)sig, (void)si;
     PlatIntr *t = intr_me;
     ucontext_t *u = uc;
-    if (!t) return;
+    extern _Thread_local volatile int ps5_in_futex;
+    if (!t || ps5_in_futex) return;   // holding a futex bucket (ps5_sync.c): the caller times out, as for a blocked thread
     int saved = errno;
     t->rip = (uint64_t)u->uc_mcontext.mc_rip;
     t->rsp = (uint64_t)u->uc_mcontext.mc_rsp;

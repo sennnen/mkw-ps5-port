@@ -240,7 +240,12 @@ static void series_shot(const tex_t *t, uint64_t n) {
     }
     int fmt = t->d.format;
     int bgra = fmt == NVN_FORMAT_BGRA8 || fmt == NVN_FORMAT_BGRA8_SRGB;
-    if (!bgra && fmt != NVN_FORMAT_RGBA8 && fmt != NVN_FORMAT_RGBA8_SRGB) return;
+    if (!bgra && fmt != NVN_FORMAT_RGBA8 && fmt != NVN_FORMAT_RGBA8_SRGB) {
+        static int said;   // ours (D-055): a skipped shot says why, once
+        if (!said++) rt_log("boot: MKW_SHOTS: present %llu has format %#x, not 8-bit RGBA or BGRA: no shot",
+                            (unsigned long long)n, fmt);
+        return;
+    }
     uint32_t w = t->d.width, h = t->d.height, ow = full ? w : 480, oh = full ? h : 270;
     uint8_t *px = malloc(4ull * w * h), *out = malloc(4ull * ow * oh);
     if (!px || !out) rt_fatal("boot: out of memory for a MKW_SHOTS frame");

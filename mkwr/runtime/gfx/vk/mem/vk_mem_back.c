@@ -140,7 +140,7 @@ int import_pool(VkCtx *c, PoolRec *r, uint64_t addr, uint64_t size) {
     r->import_hi = (addr + size + al - 1) & ~(al - 1);
     uint64_t n = r->import_hi - r->import_lo;
 #ifdef __PROSPERO__   // PS5 (D-054): guest memory gets direct memory on first touch; the GPU must find it there
-    { extern void ps5_mem_touch(const void *p, size_t n); ps5_mem_touch((const void *)(uintptr_t)r->import_lo, n); }
+    { extern void ps5_mem_pin(const void *p, size_t n); ps5_mem_pin((const void *)(uintptr_t)r->import_lo, n); }
 #endif
     VkMemoryHostPointerPropertiesEXT hp = {.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
     VkResult res = p_host_props ? p_host_props(c->device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,

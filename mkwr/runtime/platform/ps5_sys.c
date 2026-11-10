@@ -76,6 +76,8 @@ __attribute__((constructor)) static void ps5_start(void) {
     setenv("MKW_PROFILE_DIR", "/app0/game/profile", 0);
     ps5_log("platform: PS5 title start");
     env_file();
+    ps5_thread_register("main");
+    ps5_stacks_start();
 }
 
 uintptr_t plat_exe_base(void) {

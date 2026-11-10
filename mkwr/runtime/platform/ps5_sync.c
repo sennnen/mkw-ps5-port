@@ -30,7 +30,14 @@ static void fx_init(void) {
         pthread_condattr_destroy(&a);
     }
 }
+// A thread inside futex_emul holds a bucket's mutex, which other threads' lock operations need: an interruption
+// (ps5.c, plat_intr_stop) must not stop it there, or the interrupting thread can wait on that bucket forever while
+// the stopped thread waits for it to resume (a real futex is one system call, so Linux never meets this).
+_Thread_local volatile int ps5_in_futex;
+
 static long futex_emul(volatile uint32_t *w, int op, uint32_t val, const struct timespec *rel) {
+    ps5_in_futex = 1;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
     pthread_once(&fx_once, fx_init);
     uintptr_t a = (uintptr_t)w;
     unsigned b = (unsigned)((a >> 2) * 0x9E3779B1u) % FX_BUCKETS;
@@ -58,6 +65,8 @@ static long futex_emul(volatile uint32_t *w, int op, uint32_t val, const struct 
         pthread_cond_broadcast(&fx[b].c);
     }
     pthread_mutex_unlock(&fx[b].m);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    ps5_in_futex = 0;
     return r;
 }
 

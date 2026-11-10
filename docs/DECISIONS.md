@@ -1286,3 +1286,11 @@ How the port of D-054 is put together (file by file in `mkwr/UPSTREAM.md`):
 - First runs (no shaders): the guest address space, Vulkan 1.4 on RADV NAVI21, the 4K display
   swapchain, the three modules, `nnMain`, the RomFS image (205,781 files), the DualSense, audio
   output and the frame loop all run: 240 s without a crash at ~6 fps with nothing drawn.
+- First frames (runs 6-17): with the shaders installed the game draws; the world-map loading screen
+  comes out right at 1920x1080 (presents 100-300). Native mesh shaders again stop the GPU long
+  enough that the console kills its Shell UI and suspends the title (D-045's NGG hang): task/mesh go
+  through mkw-recomp's compute form (`MKW_MESH_COMPUTE=1`). Decommit now gives whole 64 KiB units
+  back (their mapping replaced by a fixed reservation, the direct memory released; checked in
+  platprobe) and zeroes partial ones in batches; GPU-imported pools are pinned (`ps5_mem_pin`) and
+  only they are mapped for the GPU. A futex-stand-in guard keeps interruptions out of its bucket
+  lock. The remaining wall is a mapping refusal (ENOMEM) at ~8-9 GiB allocated: STATE.md.

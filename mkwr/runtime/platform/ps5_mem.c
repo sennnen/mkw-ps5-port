@@ -9,8 +9,8 @@
 // Pages: the console's are 16 KiB, platform.h's 4 KiB. A byte per 4 KiB guest page (pstate, as on Linux) keeps the
 // state the runtime asked for; each 16 KiB host page gets the most permissive state of its four, so a protection finer
 // than a host page lets more through, never less (a write to a 4 KiB page made read-only next to a writable one is not
-// caught). Every mapping keeps GPU read and write, so the GPU can use guest memory directly (imports) whatever the
-// CPU protection.
+// caught). Only memory the GPU imports (ps5_mem_pin) is mapped for the GPU too: the console caps GPU-visible
+// mappings, and RADV's own allocations take most of that budget.
 //
 // Not available: the write watch (plat_mem_written says untracked: the back end uploads whole ranges) and writes
 // through the protection (plat_mem_poke fails: no read traps, GPU writes are copied back at the fence).
@@ -46,7 +46,9 @@ enum { PS_FREE, PS_RESERVED, PS_NONE, PS_READ, PS_RW };
 typedef struct {
     uint8_t allowed[UNITS_PER_GIB / 8];
     uint8_t backed[UNITS_PER_GIB / 8];
-    uint8_t tracked;                   // a guest reservation (below PS_LIMIT, pstate applies)
+    uint8_t pinned[UNITS_PER_GIB / 8];  // imported by the GPU (ps5_mem_pin): never given back
+    uint32_t phys[UNITS_PER_GIB];       // the backing's direct memory offset >> 16, for giving it back
+    uint8_t tracked;                    // a guest reservation (below PS_LIMIT, pstate applies)
 } GibMap;
 static GibMap *gib[VA_LIMIT >> GIB_SHIFT];
 static uint8_t *pstate;                // PS_LIMIT / PG bytes, itself lazily backed
@@ -54,12 +56,18 @@ static PlatMutex vm_lock = PLAT_MUTEX_INIT;   // reservations, commits and prote
 static volatile int32_t back_lock;     // backing: a spin lock, taken in the fault handler too
 static int64_t dmem_end;
 static volatile int64_t backed_bytes;
+static uint64_t released_bytes;    // back_lock
 
 static GibMap *gm(uint64_t a) { return a < VA_LIMIT ? gib[a >> GIB_SHIFT] : NULL; }
 static int unit_bit(const uint8_t *m, uint64_t a) { uint64_t u = (a >> 16) & (UNITS_PER_GIB - 1); return m[u >> 3] >> (u & 7) & 1; }
 static void unit_set(uint8_t *m, uint64_t a) { uint64_t u = (a >> 16) & (UNITS_PER_GIB - 1); m[u >> 3] |= (uint8_t)(1u << (u & 7)); }
+static void unit_clear(uint8_t *m, uint64_t a) { uint64_t u = (a >> 16) & (UNITS_PER_GIB - 1); m[u >> 3] &= (uint8_t)~(1u << (u & 7)); }
+static uint32_t *unit_phys(uint64_t a) { return &gm(a)->phys[(a >> 16) & (UNITS_PER_GIB - 1)]; }
 static int is_allowed(uint64_t a) { GibMap *g = gm(a); return g && unit_bit(g->allowed, a); }
 static int is_backed(uint64_t a) { GibMap *g = gm(a); return g && unit_bit(g->backed, a); }
+// GPU access only where the GPU imports memory (ps5_mem_pin): the console refuses CPU+GPU mappings past a budget
+// (sceKernelMapDirectMemory ENOMEM at ~3 GiB of ours with RADV's own allocations; run 13, 2026-11-10).
+static int gpu_of(uint64_t a) { GibMap *g = gm(a); return g && unit_bit(g->pinned, a) ? GPU_RW : 0; }
 
 static int maps_for(uint64_t a, uint64_t n, int tracked) {   // vm_lock held
     for (uint64_t g = a >> GIB_SHIFT; g <= (a + n - 1) >> GIB_SHIFT; g++) {
@@ -95,9 +103,9 @@ static void apply_prot(uint64_t a, uint64_t n) {   // host pages over [a, a + n)
             continue;
         }
         uint64_t e = h + HPG;
-        int p = host_prot(h);
-        while (e < a + n && is_backed(e) && host_prot(e) == p) e += HPG;
-        sceKernelMprotect((void *)(uintptr_t)h, e - h, p | GPU_RW);
+        int p = host_prot(h) | gpu_of(h);
+        while (e < a + n && is_backed(e) && (host_prot(e) | gpu_of(e)) == p) e += HPG;
+        sceKernelMprotect((void *)(uintptr_t)h, e - h, p);
         h = e - HPG;
     }
 }
@@ -117,24 +125,117 @@ static int back(uint64_t a, uint64_t n) {
             continue;
         }
         uint64_t v = u;
-        while (v < a + n && is_allowed(v) && !is_backed(v)) v += UNIT;
+        while (v < a + n && is_allowed(v) && !is_backed(v) && gpu_of(v) == gpu_of(u)) v += UNIT;
         int64_t phys = 0;
         void *at = (void *)(uintptr_t)u;
-        if (sceKernelAllocateDirectMemory(0, dmem_end, v - u, UNIT, PS5_KERNEL_DIRECT_TYPE_CPU, &phys) ||
-            sceKernelMapDirectMemory(&at, v - u, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE | GPU_RW,
-                                     PS5_KERNEL_MAP_FIXED, phys, UNIT)) {
+        // A map can be refused (ENOMEM) for some physical ranges while others still map (run 15: 4.3 GiB free):
+        // the next tries search above the refused range, keeping it allocated meanwhile so it is not found again.
+        int ra = 0, rm = 0, tries = 0;
+        int64_t from = 0, refused[4];
+        int nref = 0;
+        for (; tries < 4; tries++) {
+            ra = sceKernelAllocateDirectMemory(from, dmem_end, v - u, UNIT, PS5_KERNEL_DIRECT_TYPE_CPU, &phys);
+            if (ra) break;
+            rm = sceKernelMapDirectMemory(&at, v - u, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE | gpu_of(u),
+                                          PS5_KERNEL_MAP_FIXED, phys, UNIT);
+            if (!rm) break;
+            refused[nref++] = phys;
+            from = phys + (int64_t)(v - u);
+            at = (void *)(uintptr_t)u;
+        }
+        static int said;
+        if ((ra || rm || nref) && said++ < 12) {
+            char line[240];
+            int k = snprintf(line, sizeof line, "platform: backing %#llx+%#llx: allocate %#x, map %#x after %d tries; refused at",
+                             (unsigned long long)u, (unsigned long long)(v - u), ra, rm, tries);
+            for (int i = 0; i < nref; i++) k += snprintf(line + k, sizeof line - (size_t)k, " %#llx", (unsigned long long)refused[i]);
+            ps5_log(line);
+        }
+        for (int i = 0; i < nref; i++) sceKernelReleaseDirectMemory(refused[i], v - u);
+        if ((ra || rm) && v - u > UNIT) {   // refused as one piece: one unit at a time
+            v = u + UNIT;
+            at = (void *)(uintptr_t)u;
+            ra = sceKernelAllocateDirectMemory(0, dmem_end, UNIT, UNIT, PS5_KERNEL_DIRECT_TYPE_CPU, &phys);
+            rm = ra ? 0 : sceKernelMapDirectMemory(&at, UNIT, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE | gpu_of(u),
+                                                   PS5_KERNEL_MAP_FIXED, phys, UNIT);
+            if (!ra && rm) sceKernelReleaseDirectMemory(phys, UNIT);
+            if (said < 14) {
+                char line[120];
+                snprintf(line, sizeof line, "platform: one unit at %#llx instead: allocate %#x, map %#x", (unsigned long long)u, ra, rm);
+                ps5_log(line);
+                said++;
+            }
+        }
+        if (ra || rm) {
             ok = 0;
             break;
         }
         memset(at, 0, v - u);
-        for (uint64_t w = u; w < v; w += UNIT) unit_set(gm(w)->backed, w);
+        for (uint64_t w = u; w < v; w += UNIT) unit_set(gm(w)->backed, w), *unit_phys(w) = (uint32_t)((phys + (int64_t)(w - u)) >> 16);
         __atomic_add_fetch(&backed_bytes, (int64_t)(v - u), __ATOMIC_RELAXED);
         apply_prot(u, v - u);
         u = v;
     }
     unlock_back();
-    if (!ok) ps5_log("platform: out of direct memory");
+    int64_t now = __atomic_load_n(&backed_bytes, __ATOMIC_RELAXED);
+    static int64_t said_at;
+    if (!ok || now >> 29 != said_at >> 29) {   // at the failure, and every 512 MiB backed
+        said_at = now;
+        int64_t st = 0;
+        size_t avail = 0, flex = 0;
+        sceKernelAvailableDirectMemorySize(0, dmem_end, UNIT, &st, &avail);
+        sceKernelAvailableFlexibleMemorySize(&flex);
+        char line[200];
+        snprintf(line, sizeof line, "platform: %s%lld MiB backed by us, %llu MiB given back so far; direct memory: largest free "
+                 "block %zu MiB; flexible free %zu MiB", ok ? "" : "out of direct memory: ", (long long)(now >> 20),
+                 (unsigned long long)(released_bytes >> 20), avail >> 20, flex >> 20);
+        ps5_log(line);
+    }
     return ok;
+}
+
+// Gives back the backing of the units wholly inside [a, a + n) (64 KiB aligned) that are backed and not pinned: the
+// mapping becomes a reservation again (a fixed reservation over it) and the direct memory is released, so a later
+// touch backs the unit afresh with zeroes. vm_lock held; the pages are already reserved in pstate.
+static void release(uint64_t a, uint64_t n) {
+    lock_back();
+    for (uint64_t u = a; u < a + n;) {
+        GibMap *g = gm(u);
+        if (!g || !unit_bit(g->backed, u) || unit_bit(g->pinned, u)) {
+            u += UNIT;
+            continue;
+        }
+        uint64_t v = u + UNIT;   // a run whose direct memory is contiguous too
+        while (v < a + n && gm(v) && unit_bit(gm(v)->backed, v) && !unit_bit(gm(v)->pinned, v) &&
+               *unit_phys(v) == *unit_phys(u) + (uint32_t)((v - u) >> 16))
+            v += UNIT;
+        void *at = (void *)(uintptr_t)u;
+        if (sceKernelReserveVirtualRange(&at, v - u, PS5_KERNEL_MAP_FIXED, UNIT) || at != (void *)(uintptr_t)u) {
+            static int said;
+            if (!said++) ps5_log("platform: a decommitted range could not be given back (kept, zeroed)");
+            memset((void *)(uintptr_t)u, 0, v - u);
+        } else {
+            sceKernelReleaseDirectMemory((int64_t)*unit_phys(u) << 16, v - u);
+            for (uint64_t w = u; w < v; w += UNIT) unit_clear(gm(w)->backed, w);
+            __atomic_sub_fetch(&backed_bytes, (int64_t)(v - u), __ATOMIC_RELAXED);
+            released_bytes += v - u;
+        }
+        u = v;
+    }
+    unlock_back();
+}
+
+// The GPU will use [p, p + n) (a Vulkan import): backed now and never given back while the process runs.
+void ps5_mem_pin(const void *p, size_t n) {
+    uint64_t a = (uint64_t)(uintptr_t)p, lo = a & ~(UNIT - 1), hi = (a + n + UNIT - 1) & ~(UNIT - 1);
+    plat_mutex_lock(&vm_lock);
+    for (uint64_t u = lo; u < hi; u += UNIT)
+        if (gm(u)) unit_set(gm(u)->pinned, u);
+    lock_back();
+    apply_prot(lo, hi - lo);   // what was backed already gains GPU access
+    unlock_back();
+    plat_mutex_unlock(&vm_lock);
+    ps5_mem_touch(p, n);       // the rest is backed with it
 }
 
 void ps5_mem_touch(const void *p, size_t n) {
@@ -279,16 +380,25 @@ int plat_mem_commit(uint64_t addr, size_t n) {
 int plat_mem_decommit(uint64_t addr, uint64_t n) {
     if (addr + n > PS_LIMIT || !pstate) return 0;
     plat_mutex_lock(&vm_lock);
-    // Zeroed where backed: made writable for the clear first (the host pages around keep their own state after).
-    uint64_t lo = addr & ~(HPG - 1), hi = (addr + n + HPG - 1) & ~(HPG - 1);
-    for (uint64_t h = lo; h < hi; h += HPG)
-        if (is_backed(h)) {
-            sceKernelMprotect((void *)(uintptr_t)h, HPG, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE | GPU_RW);
-            uint64_t a = h > addr ? h : addr, b = h + HPG < addr + n ? h + HPG : addr + n;
-            memset((void *)(uintptr_t)a, 0, b - a);
-        }
     ps_set(addr, n, PS_RESERVED);
-    apply_prot(lo, hi - lo);
+    // Whole units go back to the system; the partial ones at the ends (and pinned ones) are zeroed where backed, in
+    // runs: made writable for the clear, then their pages take their states again.
+    uint64_t ulo = (addr + UNIT - 1) & ~(UNIT - 1), uhi = (addr + n) & ~(UNIT - 1);
+    if (ulo < uhi) release(ulo, uhi - ulo);
+    uint64_t lo = addr & ~(HPG - 1), hi = (addr + n + HPG - 1) & ~(HPG - 1);
+    for (uint64_t h = lo; h < hi;) {
+        if (!is_backed(h)) {
+            h += HPG;
+            continue;
+        }
+        uint64_t e = h + HPG;
+        while (e < hi && is_backed(e)) e += HPG;
+        sceKernelMprotect((void *)(uintptr_t)h, e - h, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE | gpu_of(h));
+        uint64_t a = h > addr ? h : addr, b = e < addr + n ? e : addr + n;
+        memset((void *)(uintptr_t)a, 0, b - a);
+        apply_prot(h, e - h);
+        h = e;
+    }
     plat_mutex_unlock(&vm_lock);
     return 1;
 }
@@ -311,7 +421,7 @@ int plat_mem_protect(uint64_t addr, uint64_t n, int prot) {
         int p = prot == PLAT_PROT_RW ? PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE
               : prot == PLAT_PROT_READ ? PS5_KERNEL_PROT_CPU_READ : 0;
         if (prot == PLAT_PROT_RW) lo = addr & ~(HPG - 1), hi = (addr + n + HPG - 1) & ~(HPG - 1);
-        if (lo < hi) sceKernelMprotect((void *)(uintptr_t)lo, hi - lo, p | GPU_RW);
+        if (lo < hi) sceKernelMprotect((void *)(uintptr_t)lo, hi - lo, p | gpu_of(lo));
     }
     plat_mutex_unlock(&vm_lock);
     return 1;

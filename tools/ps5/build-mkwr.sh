@@ -69,6 +69,7 @@ rm -rf "$app"; mkdir -p "$app/sce_sys" "$app/sce_module"
 cp "$param" "$app/sce_sys/param.json"
 cp "$root/sce_sys/icon0.png" "$app/sce_sys/" 2>/dev/null || true
 cp "$root/runtime/libc.prx" "$app/sce_module/libc.prx"
+cp "$work/llvm-pie.elf" /out/llvm-pie.elf   # symbols for the stack report (MKW_PS5_STACKS)
 "$tool" self --inspect --file "$app/eboot.bin" > /dev/null
 echo "title $title_id: $(stat -c %s "$app/eboot.bin") bytes"
 '

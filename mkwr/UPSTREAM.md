@@ -35,6 +35,6 @@ listed here.
 | `runtime/gfx/vk/device/vk_device.c` | `volkInitializeCustom(vk_icdGetInstanceProcAddr)` before the instance, `volkLoadInstance`/`volkLoadDevice` after | RADV on the PS5 exports only its ICD entry point |
 | `runtime/gfx/vk/device/vk_vma.cpp` | `#undef VOLK_HEADER_VERSION` before VMA's implementation | VMA's volk helper names table members that the destroy-counting macros rename; unused |
 | `runtime/gfx/vk/mem/vk_mem_log.c` | Imports by default on the PS5, as on Windows (no shadow storage) | No write watch on the PS5: shadows would upload whole pools at every submit; the GPU reads guest memory directly (unified memory) |
-| `runtime/gfx/vk/mem/vk_mem_back.c` | `ps5_mem_touch` over a pool before it is imported | Lazy direct memory: the GPU cannot fault pages in |
+| `runtime/gfx/vk/mem/vk_mem_back.c` | `ps5_mem_pin` over a pool before it is imported | Lazy direct memory: the GPU cannot fault pages in, and an imported page must never be given back |
 | `runtime/sdk/fs/romfs.c` | A romfs path ending in `.img` is read as one Switch RomFS image (its tables give the index, each entry its offset) | The console already holds the 22 GB RomFS as `romfs.img` (tools/ps5/upload-romfs.sh); loose files would mean sending it again |
 | `runtime/core/boot/main.c` | `rt_log_raw` writes to the console log on the PS5 | A title's stderr goes nowhere |

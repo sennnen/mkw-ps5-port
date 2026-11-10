@@ -8,25 +8,33 @@ The port is mkw-recomp (MIT, `mkwr/`) with a PS5 platform layer of ours. Our own
 translator (below this section) are superseded and stay only for reference.
 
 What works on the console (PPSA99203, `tools/ps5/build-mkwr.sh` then `run-title.py <out>/PPSA99203 --tag mkw`):
+- **The game renders on the PS5**: the world-map loading screen, correct at 1920x1080
+  (`MKW_SHOTS` frames, `tools/ps5/pull-shots.sh`; presents 100-300, 2026-11-10, run 15).
 - The platform layer, checked piece by piece by `titles/platprobe` (all pass, DECISIONS D-055).
-- The game boots: guest address space at mkw-recomp's addresses, Vulkan 1.4 on RADV, the 4K
-  display swapchain, all three modules loaded, `nnMain`, the RomFS image (205,781 files), the
-  DualSense (with gyro), audio output, the frame loop; 240 s without a crash (run without shaders).
-- All 11,561 shader programs translate to valid SPIR-V on the Mac (spec bug under emulation fixed).
+- Start-up: guest address space, Vulkan 1.4 on RADV, the 4K display swapchain, all modules, `nnMain`,
+  the RomFS image, the DualSense, audio output, all 11,561 shaders as SPIR-V (`game/spirv`).
+- Up to ~0.6x game speed in the loading scene (~35 fps of 60).
 
-Broken / not known yet:
-- Nothing drawn yet in a console run: the first run with the shaders installed is the next step
-  (`tools/ps5/upload-spirv.sh` sends them to `game/spirv`).
-- Speed unknown: the run without shaders spent its frames looking up missing shader files.
-- Flexible memory (the C heap) is ~270 MiB used early; host tables that grow must use
-  `plat_mem_alloc`. Direct memory left for the game and RADV: to watch.
-- Video (VP9 through libvpx, generic C) and Opus are linked but not yet exercised.
+Broken:
+- **Memory wall**: after ~200-300 presents `sceKernelMapDirectMemory` refuses every further mapping
+  (ENOMEM) once ~8-9 GiB of direct memory is allocated (ours ~3.3 GiB, the rest RADV), with 3-4 GiB
+  still free; then a fault and the end. A plain title maps all 12 GiB in any pattern (platprobe:
+  pieces of 64 KiB or 16 MiB, 131,072 unmergeable mappings, two views of each, GPU-visible, with the
+  game's reservations): the limit comes from something the running game adds (RADV?). Not found yet.
+- Native mesh shaders hang the GPU (as in the old runtime, D-045): `MKW_MESH_COMPUTE=1` in env.txt.
+- A start-up hang at the save mount was seen in two runs of ~ten (a guest thread holding a core
+  inside a system call); not seen since the futex guard; watch.
+
+Run settings live in `game/env.txt` on the console (one KEY=value a line): now `MKW_SHOTS=100-40000:100`,
+`MKW_SHOTS_DIR=/app0/game/shots`, `MKW_SHOTS_FULL=1`, `MKW_PS5_STACKS=120` (every thread's position, resolve
+with llvm-symbolizer on `$MKW_WORK_DIR/mkwr/ps5-title/llvm-pie.elf` at address - 0x400000),
+`MKW_MESH_COMPUTE=1`, `MKW_VRAM_HEADROOM=0`, `MKW_SPARSE_MIB=256`.
 
 Next three steps:
-1. Run with the shaders and `game/env.txt` (`MKW_SHOTS=w20-400:20`, `MKW_SHOTS_DIR=/app0/game/shots`,
-   `MKW_SHOTS_FULL=1`), pull `game/shots/*.png` and look at the frames.
-2. Fix what stops the picture or the game (logs in klog and `game/logs/mkw.log`).
-3. Measure the frame time and memory; then the PS5-native side (PS5_NATIVE.md) on this base.
+1. The memory wall: find what refuses the mappings (count RADV's allocations and mappings; test a
+   Vulkan device plus our mappings in platprobe), then cut memory (texture sizes, VMA blocks).
+2. Leave the loading screen: input (the DualSense) and the title screen; screenshots there.
+3. Speed (frame time) and PS5_NATIVE.md on this base.
 
 ## Before: our own lifter and runtime (superseded by the section above)
 

@@ -82,6 +82,26 @@ static void memory(void) {
     int64_t got = f ? plat_file_pread(f, (void *)(uintptr_t)dst, 16, 0) : -9;
     check(got == 16 && !memcmp((void *)(uintptr_t)dst, "0123456789abcdef", 16), "pread into lazy guest memory");
     if (f) plat_file_close(f);
+    {   // giving memory back: 32 MiB touched, decommitted, the direct memory free again, recommitted pages zero
+        uint64_t r = base + (32 << 20);
+        int64_t st = 0; size_t av0 = 0, av1 = 0, av2 = 0;
+        plat_mem_commit(r, 32 << 20);
+        for (uint64_t a = r; a < r + (32 << 20); a += 4096) *(volatile uint8_t *)(uintptr_t)a = 1;
+        sceKernelAvailableDirectMemorySize(0, sceKernelGetDirectMemorySize(), 0x10000, &st, &av0);
+        int64_t b0 = ps5_mem_backed();
+        plat_mem_decommit(r, 32 << 20);
+        sceKernelAvailableDirectMemorySize(0, sceKernelGetDirectMemorySize(), 0x10000, &st, &av1);
+        int64_t b1 = ps5_mem_backed();
+        plat_mem_commit(r, 32 << 20);
+        int zero = 1;
+        for (uint64_t a = r; a < r + (32 << 20); a += 4096) zero &= *(volatile uint8_t *)(uintptr_t)a == 0;
+        *(volatile uint8_t *)(uintptr_t)(r + 5) = 3;
+        sceKernelAvailableDirectMemorySize(0, sceKernelGetDirectMemorySize(), 0x10000, &st, &av2);
+        say("give back: backed %lld -> %lld MiB; largest free direct block %zu -> %zu -> %zu MiB", (long long)(b0 >> 20),
+            (long long)(b1 >> 20), av0 >> 20, av1 >> 20, av2 >> 20);
+        check(b0 - b1 >= (32 << 20) && zero && *(volatile uint8_t *)(uintptr_t)(r + 5) == 3,
+              "decommit gives 32 MiB back; recommitted pages read zero and back again on touch");
+    }
     say("flexible memory: available %lld MiB", (long long)({ size_t a = 0; sceKernelAvailableFlexibleMemorySize(&a); a; }) >> 20);
 }
 
@@ -191,8 +211,59 @@ static void dirs(void) {
     }
 }
 
+// How many direct-memory mappings a title may hold, and how many bytes: 64 KiB pieces into one 8 GiB reservation
+// until refused, then (after giving them back) 64 MiB pieces.
+#include <sys/resource.h>
+static void map_limits(void) {
+    struct rlimit rl;
+    if (!getrlimit(RLIMIT_AS, &rl)) say("rlimit AS cur %#llx max %#llx", (unsigned long long)rl.rlim_cur, (unsigned long long)rl.rlim_max);
+    if (!getrlimit(RLIMIT_DATA, &rl)) say("rlimit DATA cur %#llx max %#llx", (unsigned long long)rl.rlim_cur, (unsigned long long)rl.rlim_max);
+    // The game's address space: 64 GiB + 14 GiB reservations and 300 stacks of 256 MiB
+    int nres = 0;
+    for (int i = 0; i < 300; i++) {
+        void *p = NULL;
+        if (!sceKernelReserveVirtualRange(&p, 256ull << 20, 0, 0x10000)) nres++;
+    }
+    void *big = (void *)(uintptr_t)0x5000000000ull, *big2 = (void *)(uintptr_t)0x6000000000ull;
+    int rb = sceKernelReserveVirtualRange(&big, 64ull << 30, 0, 0x10000), rb2 = sceKernelReserveVirtualRange(&big2, 14ull << 30, 0, 0x10000);
+    say("reserved %d stacks of 256 MiB, 64 GiB (%#x), 14 GiB (%#x)", nres, rb, rb2);
+    for (int pass = 0; pass < 1; pass++) {
+        uint64_t piece = 16ull << 20, size = 12ull << 30;
+        void *alias = (void *)(uintptr_t)0x4000000000ull;   // a second view of each piece (as a GPU mapping would be)
+        if (sceKernelReserveVirtualRange(&alias, size, 0, 0x10000)) { say("map limits: no alias reservation"); return; }
+        void *base = (void *)(uintptr_t)0x3000000000ull;
+        if (sceKernelReserveVirtualRange(&base, size, 0, 0x10000)) { say("map limits: no reservation"); return; }
+        uint64_t n = 0; int ra = 0, rm = 0;
+        int64_t first = -1;
+        for (; (n + 1) * piece <= size; n++) {
+            int64_t phys = 0;
+            ra = sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), piece, 0x10000, PS5_KERNEL_DIRECT_TYPE_CPU, &phys);
+            if (ra) break;
+            void *at = (char *)base + n * piece;
+            int gpu = n * piece < (6ull << 30) ? PS5_KERNEL_PROT_GPU_READ | PS5_KERNEL_PROT_GPU_WRITE : 0;
+            rm = sceKernelMapDirectMemory(&at, piece, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE | gpu,
+                                          PS5_KERNEL_MAP_FIXED, phys, 0x10000);
+            if (rm) say("map limits: refused (%#x) at %llu MiB, %s", rm, (unsigned long long)(n * piece >> 20), gpu ? "GPU" : "CPU only");
+            if (0) {
+                void *at2 = (char *)alias + n * piece;
+                rm = sceKernelMapDirectMemory(&at2, piece, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE,
+                                              PS5_KERNEL_MAP_FIXED, phys, 0x10000);
+                if (rm) { say("map limits: second view refused (%#x) at %llu MiB allocated, %llu MiB mapped", rm,
+                              (unsigned long long)((n + 1) * piece >> 20), (unsigned long long)((2 * n + 1) * piece >> 20)); break; }
+            }
+            if (rm) { sceKernelReleaseDirectMemory(phys, piece); break; }
+            if (first < 0) first = phys;
+        }
+        say("map limits: %llu pieces of %llu KiB mapped (%llu MiB) before allocate %#x / map %#x", (unsigned long long)n,
+            (unsigned long long)(piece >> 10), (unsigned long long)(n * piece >> 20), ra, rm);
+        sceKernelMunmap(base, size);   // gives the mappings back; the direct memory stays allocated (probe only)
+    }
+}
+
 int main(void) {
     dirs();
+    map_limits();
+    plat_exit(0);
     say("start: direct memory %lld MiB", (long long)(sceKernelGetDirectMemorySize() >> 20));
     memory();
     threads();
