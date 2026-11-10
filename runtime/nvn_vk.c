@@ -611,6 +611,9 @@ typedef struct Seg { uint64_t magic, id; Op *ops; uint32_t n, cap; } Seg;
 static Seg *ring[RING];
 static uint64_t seg_next = 1;
 static pthread_mutex_t seg_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_rwlock_t seg_use = PTHREAD_RWLOCK_INITIALIZER;  /* held for reading by every submit */
+static Seg *seg_dead;  /* recycled segments waiting to be freed, linked through magic (seg_lock) */
+static void seg_reap(void);
 
 typedef struct { Seg *cur; uint32_t last_n; } Rec;  /* per command buffer, kept in its object (nvn.c allocates NVNVK_REC_SIZE) */
 static Seg *seg_new(void) {
@@ -635,14 +638,28 @@ static uint64_t seg_publish(Seg *s) {
     unsigned slot = (unsigned)(s->id % RING);
     Seg *old = ring[slot];
     ring[slot] = s;
+    /* A recycled segment may still be read by a submit on another thread (prepare / replay walk
+     * it): it is freed only when no submit is in progress (seg_use; a use-after-free in prepare
+     * crashed the PS5 every few runs). */
+    if (old) { old->magic = (uint64_t)(uintptr_t)seg_dead; seg_dead = old; }
     pthread_mutex_unlock(&seg_lock);
-    if (old) {
-        for (uint32_t i = 0; i < old->n; i++)
-            if (old->ops[i].type == OP_UBO_UPDATE || old->ops[i].type == OP_PUSH) free(old->ops[i].update.data);
-        free(old->ops);
-        free(old);
-    }
+    seg_reap();
     return (s->id << 13) | slot;
+}
+/* Frees the recycled segments if no submit is reading segments now. */
+static void seg_reap(void) {
+    Seg *dead = 0;
+    pthread_mutex_lock(&seg_lock);
+    if (seg_dead && pthread_rwlock_trywrlock(&seg_use) == 0) { dead = seg_dead; seg_dead = 0; pthread_rwlock_unlock(&seg_use); }
+    pthread_mutex_unlock(&seg_lock);
+    while (dead) {
+        Seg *next = (Seg *)(uintptr_t)dead->magic;
+        for (uint32_t i = 0; i < dead->n; i++)
+            if (dead->ops[i].type == OP_UBO_UPDATE || dead->ops[i].type == OP_PUSH) free(dead->ops[i].update.data);
+        free(dead->ops);
+        free(dead);
+        dead = next;
+    }
 }
 static Seg *seg_get(uint64_t h) {
     Seg *s = ring[h & (RING - 1)];
@@ -4373,7 +4390,14 @@ void nvnvk_finish(void) {
     vk_unlock();
 }
 
+static void submit_inner(CpuState *c, uint32_t n, const uint64_t *handles);
 void nvnvk_submit(CpuState *c, uint32_t n, const uint64_t *handles) {
+    pthread_rwlock_rdlock(&seg_use);
+    submit_inner(c, n, handles);
+    pthread_rwlock_unlock(&seg_use);
+    seg_reap();
+}
+static void submit_inner(CpuState *c, uint32_t n, const uint64_t *handles) {
     if (!vk_init()) return;
     uint64_t t_submit = host_ticks_ns();
     __atomic_add_fetch(&submits, 1, __ATOMIC_RELAXED);

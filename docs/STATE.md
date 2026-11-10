@@ -678,6 +678,29 @@ main (the worktree branches are merged and can be deleted).
   only been exercised by the self-test of the tile addressing); most programs bind the arrays
   through 2D bindings and so sample layer 0 (translator question, see D-051).
 
+### Research of the other MKW ports; bank 24 and conditional rendering; the black scene (2026-11-10, D-053)
+
+- Read the other Mario Kart World ports (REFERENCES.md): **mkw-recomp** (MIT, same 1.0.0 binary,
+  NVN2 over Vulkan, reaches races on RADV), **kartnative** (MIT, Mac, whole cups at 60 fps),
+  MKW-THWOMP (1.8.0), eden-nx2 (the emulator that first ran MKW, 149 documented blockers).
+- D-053: PushGraphicsConstants fills constant banks 24-31 (agl's SMAA programs read zeros before);
+  conditional rendering and ReportCounter in replay order (the console skips ~40% of the game's
+  conditional clears now). Console runs reach present 2,281 in 335 s without failures.
+- Fixed: the intermittent PS5 crash on the render thread (thread 0x40008, a fault at 0x20xxxxxxxx):
+  a use-after-free of recorded command buffers (a recycled ring slot freed while a submit on another
+  thread walked it); frees now wait until no submit reads (`seg_use`).
+- `game/env.txt` on the console: KEY=value lines set as environment variables at boot.
+- **Still black behind the logo on the console.** Render-target dumps of frame 1201
+  (`game/framedumptargets.txt`): the scene targets (1024x576 and 2048x1152) hold only their clear
+  values although tens of thousands of draws are attributed to them; with `MKW_DRAW_DEBUG=2` (solid
+  magenta, full viewport, every test off) the 1024x576 target still holds its clear colour while the
+  presented image turns magenta. So the scene's draws either land outside the screen (vertex stage)
+  or go into other images than the ones tracked as those targets. The user saw broken but visible
+  3D on the console in earlier sessions: this is a regression of ours, not yet bisected.
+- Mesh draws: eight mesh programs still hang the PS5's GPU (skipped by `game/skipmesh.txt`); the
+  hang depends on which earlier mesh draws ran, not on the program body (cut at instruction 0 it
+  still hangs).
+
 ## Next three steps
 
 1. The world behind the title: merge and test on the console D-045 (mesh-shader draws) and D-051

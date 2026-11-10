@@ -148,6 +148,28 @@ int boot_main(const char *dir, unsigned seconds) {
     /* Profiler: MKW_PROFILE=1, or a file "profile.txt" next to the exefs (how the PS5 title is told). */
     {
         char flag[512];
+        /* env.txt (the PS5 has no environment): KEY=value lines, set before anything reads them;
+         * a variable already set wins. For diagnostics without a rebuild. */
+        snprintf(flag, sizeof flag, "%s/../env.txt", dir);
+        {
+            size_t n;
+            char *e = host_read_file(flag, &n);
+            for (size_t i = 0; e && i < n;) {
+                size_t j = i;
+                while (j < n && e[j] != '\n' && e[j] != '\r') j++;
+                char line[256];
+                size_t len = j - i < sizeof line - 1 ? j - i : sizeof line - 1;
+                memcpy(line, e + i, len);
+                line[len] = 0;
+                char *eq = strchr(line, '=');
+                if (eq && line[0] != '#') {
+                    *eq = 0;
+                    if (!getenv(line)) { setenv(line, eq + 1, 1); rt_log("env.txt: %s=%s", line, eq + 1); }
+                }
+                i = j + 1;
+            }
+            free(e);
+        }
         snprintf(flag, sizeof flag, "%s/../profile.txt", dir);
         char probe;
         rt_profile = (getenv("MKW_PROFILE") && *getenv("MKW_PROFILE") == '1') || host_read_at(flag, 0, &probe, 1) >= 0;
@@ -162,7 +184,7 @@ int boot_main(const char *dir, unsigned seconds) {
             static char fd[512];
             snprintf(fd, sizeof fd, "%s/../frames", dir);
             setenv("MKW_FRAME_DUMP", fd, 1);
-            setenv("MKW_FRAME_DUMP_EVERY", "600", 1);
+            setenv("MKW_FRAME_DUMP_EVERY", "600", 0);  /* env.txt may choose another */
             rt_log("frames: dumping every 600th presented frame to %s", fd);
             /* framedumptargets.txt: every render target drawn into as well (large: a few frames only). */
             snprintf(flag, sizeof flag, "%s/../framedumptargets.txt", dir);
