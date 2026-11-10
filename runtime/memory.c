@@ -97,12 +97,17 @@ void mem_query(uint64_t addr, MemRegion *out) {
     rt_fatal("memory map: no region holds 0x%llx", (unsigned long long)addr);
 }
 
+int rt_eager_heap;
 uint64_t mem_heap_set(uint64_t size) {
     host_map_lock();
     if (size > rt_layout.heap_size) rt_fatal("heap of %llu MiB requested; region is %llu MiB",
                                              (unsigned long long)(size >> 20), (unsigned long long)(rt_layout.heap_size >> 20));
     if (size > heap_size_now) {
-        if (host_commit((void *)(uintptr_t)(rt_layout.heap + heap_size_now), size - heap_size_now))
+        /* The game asks for all the memory it may ever use (7.4 GiB) and touches about half of it
+         * by the title screen: on the PS5, where committed memory is taken from the same 12 GiB as
+         * the GPU's, the heap is committed as it is touched (D-050). */
+        void *at = (void *)(uintptr_t)(rt_layout.heap + heap_size_now);
+        if (rt_eager_heap ? host_commit(at, size - heap_size_now) : host_commit_lazy(at, size - heap_size_now))
             rt_fatal("host commit for the heap failed");
         mem_set(rt_layout.heap + heap_size_now, size - heap_size_now, MS_NORMAL, MP_R | MP_W);
     } else if (size < heap_size_now) {

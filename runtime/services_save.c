@@ -73,6 +73,7 @@ static void save_file(CpuState *c, IpcCtx *x) {
         if (size > b.size) size = b.size;
         int fd = open(f->path, O_RDONLY);
         if (fd < 0) { x->result = errno_result(); return; }
+        host_touch((void *)(uintptr_t)b.addr, size);  /* the kernel writes here (D-050) */
         ssize_t r = pread(fd, (void *)(uintptr_t)b.addr, size, (off_t)off);
         close(fd);
         ipc_out_u64(x, r > 0 ? (uint64_t)r : 0);
