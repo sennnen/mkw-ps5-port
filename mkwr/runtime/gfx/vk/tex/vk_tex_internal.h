@@ -30,6 +30,9 @@ typedef struct Tex {
     int uploaded, released;
     uint32_t n_up;                // uploads of this entry (vk_texture_debug)
     int last_ch;                  // last vk_mem_changed result of make_fresh: 1 written, 0 clean, -1 not tracked
+    uint64_t hash;                // MKW_TEX_HASH (PS5, D-054): XXH3 of the storage at the last upload, when hashed
+    uint32_t hash_n;              // untracked checks since the last hash (MKW_TEX_HASH=n > 1)
+    uint8_t hashed;
     struct Tex *next_at;          // other entries at the same storage address
     uint8_t gpu_dirty;            // mirrored, and the GPU wrote the image after the last write-back to the storage
     uint32_t gpu_gen;             // page generation when the GPU write that set gpu_dirty was recorded

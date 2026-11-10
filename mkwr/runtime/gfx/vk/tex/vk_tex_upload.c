@@ -376,20 +376,82 @@ int storage_rewritten(const Tex *e, uint32_t since, uint32_t *now) {
     return vk_mem_changed(lo, hi - lo, since, now);
 }
 
+// PS5 (D-054): no write watch, so every check of mirrored storage answers "not tracked" (-1), and each one uploaded
+// the texture again: every bound texture at every submit, its ASTC decoded again each time (run 21: about 20 000
+// regions and 750 M texels a frame during the world load, 0.09x). MKW_TEX_HASH=n (1 on the PS5, 0 elsewhere): an
+// untracked check hashes the storage (XXH3) and uploads only when it differs from the hash taken before the last
+// upload. n > 1 hashes at every n-th check only (the others count as unchanged, so a CPU write can show n submits late;
+// WriteTexels still hashes at once). 0: upload at every untracked check, as before.
+static int hash_every(void) {
+    static int n = -1;
+    if (n < 0) {
+        const char *s = cfg_get("MKW_TEX_HASH");
+#ifdef __PROSPERO__
+        n = s && *s ? atoi(s) : 1;
+#else
+        n = s && *s ? atoi(s) : 0;
+#endif
+        if (n < 0) n = 0;
+        if (n) rt_log("vk: MKW_TEX_HASH=%d: untracked texture storage hashed at every %d. check, uploaded only when changed", n, n);
+    }
+    return n;
+}
+
+static struct { uint64_t checks, lazy, same, uploads, bytes, ns, log_ns; } H;   // texture lock
+
+static void hash_log(void) {
+    uint64_t now = plat_now_ns();
+    if (now - H.log_ns < 5000000000ull) return;
+    if (H.log_ns)
+        rt_log("vk: texture hash: %llu untracked checks, %llu unchanged (%llu not hashed), %llu uploaded; %.0f MiB "
+               "hashed in %.1f ms", (unsigned long long)H.checks, (unsigned long long)(H.same + H.lazy),
+               (unsigned long long)H.lazy, (unsigned long long)H.uploads, H.bytes / 1048576.0, H.ns / 1e6);
+    uint64_t t = now;
+    memset(&H, 0, sizeof H);
+    H.log_ns = t;
+}
+
+// Uploads e when it has never been or when ch (the write watch: 1 written, 0 clean, -1 not tracked) says so; with
+// MKW_TEX_HASH an untracked answer goes through the storage hash first.
+static void refresh(Tex *e, int ch) {
+    int n = ch < 0 && e->t.mem ? hash_every() : 0;
+    if (!n) {
+        if (ch || !e->uploaded) upload(e);
+        return;
+    }
+    int known = e->uploaded && e->hashed;
+    H.checks++;
+    if (known && n > 1 && !e->wt_n && ++e->hash_n % (uint32_t)n) {
+        H.lazy++;
+        hash_log();
+        return;
+    }
+    uint64_t t0 = plat_now_ns(), h = vk_texpre_hash(e->t.mem, e->t.L.size);   // before the upload reads the storage
+    H.bytes += e->t.L.size, H.ns += plat_now_ns() - t0;
+    e->hash_n = 0;
+    if (known && h == e->hash) {
+        H.same++;
+    } else {
+        H.uploads++;
+        upload(e);
+        e->hash = h, e->hashed = 1;
+    }
+    hash_log();
+}
+
 // A mirrored texture is uploaded on first use and again when its storage pages carry a newer write generation.
 void make_fresh(Tex *e) {
     if (!e->pub.mirrored || e->pub.gpu_owned) return;
     uint64_t size = e->t.L.size;
     if (!e->uploaded) {
-        vk_mem_changed(e->pub.addr, size, 0, &e->wgen);   // resets the write bits before the storage is read
-        upload(e);
+        refresh(e, vk_mem_changed(e->pub.addr, size, 0, &e->wgen));   // resets the write bits before the storage is read
         return;
     }
     uint32_t now;
     int ch = vk_mem_changed(e->pub.addr, size, e->wgen, &now);
     e->wgen = now;
     e->last_ch = ch;
-    if (ch) upload(e);   // 1 written, -1 not tracked: both upload again
+    refresh(e, ch);   // 1 written, -1 not tracked: both upload again (untracked: unless the hash is the same)
 }
 
 // make_fresh for draw bindings: the page check answers from this submission's write-watch snapshot (vk_memory.c
@@ -401,8 +463,7 @@ void make_fresh_snap(Tex *e) {
     n_checks++;
     int ch = vk_mem_changed_snap(e->pub.addr, e->t.L.size, e->uploaded ? e->wgen : 0, submit_epoch, &now);
     e->wgen = now;
-    if (!e->uploaded) { upload(e); return; }
+    if (!e->uploaded) { refresh(e, ch); return; }
     e->last_ch = ch;
-    if (ch) upload(e);
+    refresh(e, ch);
 }
-
