@@ -29,7 +29,7 @@
     X(CmdSetBlendConstants) X(CmdSetStencilReference) X(CmdSetStencilCompareMask) X(CmdSetStencilWriteMask) \
     X(CmdCopyBufferToImage2) X(CmdClearAttachments) X(DestroyImageView) X(GetMemoryHostPointerPropertiesEXT) X(CmdUpdateBuffer) \
     X(CmdDrawIndexedIndirect) X(CmdDrawIndirect) X(CmdDrawIndexedIndirectCount) X(CreateComputePipelines)              \
-    X(CmdDispatch) X(CmdDispatchIndirect) X(CmdCopyBuffer) X(CreatePipelineCache) X(GetPipelineCacheData) \
+    X(CmdDispatch) X(CmdDispatchIndirect) X(CmdCopyBuffer) X(CreatePipelineCache) X(GetPipelineCacheData) X(GetPhysicalDeviceSparseImageFormatProperties) \
     X(CmdDrawMeshTasksEXT) X(DestroyShaderModule) X(ResetCommandPool)
 
 #define X(n) extern PFN_vk##n vk##n;

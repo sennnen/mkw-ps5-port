@@ -251,6 +251,15 @@ no deferred binds, no `Downsample`/`Resolve`, no `CopyTextureToBuffer`.
   is our own finding from the archive and the control section's +0x64 / +0x68. Its remark that
   indirect mesh draws read a {count, first} record is noted for when the game uses them. All of
   it UNVERIFIED on hardware; nothing was copied, built or run.
+  For sparse textures (D-051) the clone was searched for "sparse", "virtual" and "MapVirtual":
+  its `NVNmappingRequest` is the 40-byte layout we already used (pool, physical offset, virtual
+  offset, size, storage class), its pool flag values are PHYSICAL 0x100 and VIRTUAL 0x200 (ours
+  logged 0x18c and 0x2a1, consistent), and it keeps virtual pools as a 64 KiB page table; it
+  declares `NVNtextureSparseTileLayout` as an opaque type and has nothing on sparse tiles or on
+  filling sparse textures by copies. Its note that textures the CPU writes without a flush need
+  write detection is why `nvn_sparse.c` sweeps mapped pages. The tile layout, the mapping pattern
+  and the copy-based streaming in D-051 are from our title's SDK code and calls. Nothing copied,
+  built or run.
 - **NX2navi**, read for the renderer speed work (D-043): docs/architecture.md only (facts and
   ideas; no code or comments copied). Learnt, all
   UNVERIFIED for this game: that title rewrites per-object uniform blocks soon after submitting

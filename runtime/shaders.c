@@ -74,6 +74,8 @@ const NvshCacheReflect *shader_get(int index, const uint32_t **words, uint32_t *
     return &l->refl;
 }
 
+uint64_t shader_hash(int index) { return index >= 0 && (uint32_t)index < nents ? ents[index].hash : 0; }
+
 /* MKW_SHADER_CAPTURE=<corpus dir> (Mac diagnostics): programs the game sets that are not in the
  * cache are written there as <hash>.prog with a line in index.tsv, the `nvsh extract` format, so
  * `nvsh cache` can translate them offline. Game-derived: the directory is outside the repository. */

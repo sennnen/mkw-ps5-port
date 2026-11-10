@@ -106,6 +106,15 @@ enum { NVTEX_TARGET_1D = 0, NVTEX_TARGET_2D, NVTEX_TARGET_3D, NVTEX_TARGET_1D_AR
  * size-minimising flags (bits 9 and 13 of the builder flags); see TEXTURES.md. */
 void nvtex_desc_pick_block_dims(nvtex_desc *d, uint32_t target);
 
+/* Sparse textures (NVN texture flag 0x20). The SDK's tile choice (sdk+0x59c2e0, used by
+ * nvnTextureBuilderGetSparseTileLayout and, through sdk+0x59c154, by the layout code): a tile is
+ * one block of 64 KiB, its GOB dimensions chosen from the bytes per element; the tiled levels are
+ * those at least one tile wide, high and deep; the rest (the mip tail) follows with shrinking
+ * blocks. Sets d's block dimensions and returns the number of tiled levels; 0 (d untouched) when
+ * the texture has none (too small, 1D or buffer targets, 12-byte elements): the caller then uses
+ * its packaged layout or nvtex_desc_pick_block_dims. Tile sizes are in texels. */
+typedef struct { uint32_t tiled_levels, tile_w, tile_h, tile_d; } nvtex_sparse_layout;
+uint32_t nvtex_desc_pick_sparse(nvtex_desc *d, uint32_t target, nvtex_sparse_layout *out);
 /* 0 on success, -1 for an invalid description (unknown format, zero sizes, level out of range). */
 int nvtex_level_info(const nvtex_desc *d, uint32_t level, nvtex_level *out);
 uint64_t nvtex_layer_size(const nvtex_desc *d);   /* all levels of one layer */

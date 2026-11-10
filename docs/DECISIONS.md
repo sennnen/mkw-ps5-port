@@ -1065,6 +1065,100 @@ ASTC without alpha) if the freed memory is still not enough.
 EFAULT cases not covered would show as short reads or failed calls with guest buffers: none seen
 in the first run (see STATE.md for the measured numbers).
 
+## D-051 (2026-11-10) Sparse textures: ordinary images from the first mip level that fits, filled by the game's own copies
+
+**What the game does** (all from its own calls, logged by `runtime/nvn_sparse.c`; Mac runs to the
+title screen; the Switch 2 itself was not measured):
+
+- *Which textures.* 30 live textures carry flag 0x20 at the title screen, about 150 more are
+  made and finalized on the way (512x512 R8 / R16 / RG16 / RGTC1 with packaged layouts 0x304 and
+  0x403): four `RGBA_ASTC_8x8_SRGB` and two `BPTC_UFLOAT` 8192x8192 arrays of 68 layers and 12
+  levels (two sets of ASTC, BC6H, ASTC), `RGBA8SN` arrays of 2 layers (one 6144x6144, five
+  3072x3072, four 1536x1536), `DEPTH16` arrays 512x512 x 101 and 256x256 x 401, four `RG16` and two
+  `R16` 8192x8192, four `R8` 16384x16384, two `R8SN` 512x512. 21.6 GiB of virtual range in all.
+- *Tile layout.* `nvnTextureGetSparseTileLayout` (about 110 calls a run) answers four ints: tiled levels,
+  tile width, height and depth in texels, i.e. NVN 1's NVNtextureSparseTileLayout. A tile is one
+  64 KiB block of the block-linear layout; the rule (sdk+0x59c2e0) is in docs/TEXTURES.md and
+  `nvtex_desc_pick_sparse`. For every sparse texture the game made, our model gives the SDK's
+  four values and the SDK's storage size (`model agrees` in the log; ASTC 8x8 512x512 with 5 tiled
+  levels, BC6H 256x256 with 6, RGBA8 / RG16 128x128, R16 / D16 256x128, R8 256x256, BC4 512x256).
+- *Pools and requests.* The textures sit in virtual pools (flags 0x2a1); `nvnMemoryPoolMapVirtual`
+  (9,184 map and 81 unmap requests in 200 s) maps 64 KiB pages of physical pools (flags 0x18c:
+  CPU-mapped, no direct GPU use). The 40-byte request is NVN 1's (pool, physical offset, virtual
+  offset, size, then an int that is 256 in the requests logged, meaning UNVERIFIED): read that
+  way, the pages mapped per level are exact tile counts of the model (256, 64 and 16 tiles a layer
+  for levels 0 to 2 of the ASTC arrays, 1,024 / 256 / 64 for BC6H, and so on).
+- *What is mapped.* At start-up: both depth arrays whole, layer 0 of every RGBA8SN array, levels
+  3 and up (1024x1024 down) of all 68 layers of the six big arrays, and all levels of 5 layers of
+  the second set; loading the title scene adds levels 0 to 2 of 4 layers of the first set and
+  windows of the RG16 / R16 / R8 textures (64 tiles a level at most). At the title screen 34,075
+  of 345,556 pages are mapped: 2.1 GiB of 21.6 GiB; per texture 7.4 to 9 % of the big arrays,
+  3.5 % of RG16 8192x8192, 1.6 % of R8 16384x16384, 50 % of the RGBA8SN arrays, all of the depth
+  arrays.
+- *Where the texels come from.* **Not through the mapped pages.** Every mapped page read as zeros
+  whenever it was looked at (when mapped, and again every few frames for 200 s), and none of the
+  123,255 `nvnMemoryPoolFlushMappedRange` calls touched one. The data arrives on the GPU:
+  `nvnCommandBufferCopyTextureToTexture`, 2,301 calls into the six big arrays before the title
+  screen, one per mip level (the destination view's level) and layer (the region's z), from
+  ordinary textures: first every level of a blank 8192x8192 texture into the layers, then each
+  streamed texture's levels into the top-left corner of the matching levels (regions like 180x511
+  into level 3). The depth arrays and the 6144x6144 RGBA8SN array are render targets. Nothing
+  wrote the RG16 / R16 / R8 textures before the title screen (no copy, never a render target, no
+  storage image binding reached): their pages hold zeros there.
+- *How they are sampled.* The world's fragment programs (e.g. d6a0d46973020959) take the level of
+  detail from `TMML` queries on 2D textures and sample the arrays with an explicit LOD and an
+  integer layer; there is no indirection texture, a layer is one streamed texture. Most programs
+  bind the arrays through 2D bindings (the translator's reflection): those sample layer 0 (see
+  "open").
+
+**Decision.** A sparse texture gets an ordinary Vulkan image that starts at the first mip level
+whose whole chain fits a budget (128 MB an image, 1,536 MB for all; `MKW_SPARSE_BUDGET` /
+`game/sparse.txt`), whole when it fits (as before D-051). The game's copies are replayed with
+their level and layer, copies into left-out levels are dropped, and views and samplers are shifted
+by the levels left out (explicit LODs through the sampler's bias). The page table is still
+followed per texture (which tiles are mapped, and a look at the mapped pages: if the CPU ever
+writes texels there, the tile or mip tail is uploaded, after a map, a flush or a slow sweep), but
+up to the title screen that path uploads nothing. `MKW_NO_SPARSE=1` / `game/nosparse.txt`
+restores the old behaviour (sparse textures over 128 MB are not made).
+
+Why not the alternatives: (a) host sparse images: MoltenVK has none; the PS5's driver reports
+sparse binding and 2D/3D residency (docs/hardware/vulkan-capdump.md), but whether binding works
+there is UNVERIFIED and cannot be tried without the console, so nothing depends on it; `vk.c`
+logs the features and the block sizes of the formats concerned for the next step. It would keep
+full resolution near the camera at the memory of what is mapped (about 2.9 GB for the six
+arrays at the title screen, 1.9 GB of it ASTC re-encoded as BC3) instead of 1/4 to 1/8 of the
+resolution in 0.55 GB. (b) An atlas of mapped tiles needs an
+indirection the game's shaders do not have. (c), chosen, degrades evenly and never allocates more
+than the budget.
+
+With frames in flight (D-043): the transparent-black fill of a new compressed image and any tile
+upload are recorded into the current frame behind the image's creation, each from an upload
+buffer of its own that is released when that frame completes (`vk_defer`; the GPU is waited for
+when more than 64 MB of them are outstanding); the copies are part of the replay as before; the
+images and their views, layer views included, are released by nvn_vk.c when their frame
+completes. Nothing in the sparse path waits for the GPU otherwise.
+
+Also changed, because the copies need it: `CopyTextureToTexture` honours the views' levels and
+the regions' z as the layer for every texture (it copied level 0, layer 0 only), rounds
+compressed regions to blocks, and texture views with a layer range get their own image views
+(any number per image).
+
+Result (Mac, 200 s runs to the title screen and beyond, 2,041 presents): the six arrays have
+images (ASTC from level 2, 2048x2048, BC6H from level 3: 91 MB each; with ASTC as BC3, the PS5's
+path, all from level 3: 91 MB each); 2,238 of the 2,301 copies are replayed, 63 belong to
+left-out levels; the 512-texel level read back from the GPU shows the streamed texture atlases;
+530,522 draws sample a sparse image; 71,923 draws still sample the stand-in, all of them the
+RG16 8192x8192 textures whose console content at that point is zeros as far as the calls show.
+Before (same build, `MKW_NO_SPARSE=1`): see STATE.md.
+
+Open / UNVERIFIED: everything on the PS5 (the path is the same code; RADV's handling of
+partial-block copy regions; memory); what later scenes do (CPU-written tiles, unmapping at scale,
+the RG16 / R16 / R8 clip maps and the 6144x6144 RGBA8SN target, which need the texture whole:
+341 to 384 MB each, so they keep the stand-in and their draws are skipped); programs that sample
+the arrays through 2D bindings read layer 0 (translator: is the array bit of those TEX
+instructions missed?); implicit-LOD samples of an image without its top levels come out sharper
+than asked.
+
 ## D-052 (2026-11-10) Where the PS5's time goes: the sync lock; the pool list gets its own lock
 
 First console numbers with D-043's counters, title screen: 120 presents took 57 s; 43.9 s of that

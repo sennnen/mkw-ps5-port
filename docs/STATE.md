@@ -1,6 +1,6 @@
 # State
 
-Last updated: 2026-11-10 (renderer speed: frames in flight, D-043; sound, D-047). Read this and DECISIONS.md first.
+Last updated: 2026-11-10 (sparse textures, D-051; renderer speed: frames in flight, D-043; sound, D-047). Read this and DECISIONS.md first.
 
 ## Phase 0: exit criteria met (2026-11-07)
 
@@ -639,11 +639,54 @@ main (the worktree branches are merged and can be deleted).
   still compile on the replay thread (9-12 s of a 150 s Mac run). Barrier masks are still
   ALL_COMMANDS. Syncs are per frame, not per submit.
 
+### Sparse textures (2026-11-10, D-051): the world arrays have images; not yet run on the console
+
+- **What the game does** (D-051 has the evidence): 30 sparse textures at the title screen, 21.6 GiB
+  of virtual range, 2.1 GiB of it mapped; the six big arrays (ASTC 8x8 and BC6H, 8192x8192 x 68
+  layers) are **filled by `CopyTextureToTexture`, one copy per mip level and layer**, not through
+  the mapped pages, which stay zero. The SDK's tile layout is modelled exactly
+  (`nvtex_desc_pick_sparse`, self-test).
+- **What works** (Mac): each array gets an ordinary image from the first mip level that fits 128 MB
+  (ASTC: level 2, 2048x2048; BC6H: level 3; with `MKW_ASTC_TO_BC3=1`, the PS5's path, all from
+  level 3, 1024x1024: 91 MB each), the copies are replayed with their level and layer
+  (2,238 of 2,301; the rest belong to left-out levels), views and samplers are shifted by the
+  levels left out. Stand-in draws at present 1201: **158,880 -> 36,903** (51,872 with ASTC as
+  BC3); on sparse textures at present 1321: 143,890 -> 22,911. Images hold 1,677 MB instead of
+  1,085 MB at present 1201 (2,147 MB with ASTC as BC3). Runs of 200 s reach 2,041 presents; no
+  crash, stall or GPU error in the runs of this session. `MKW_SPARSE_DUMP=<dir>` reads the arrays
+  back from the GPU: the streamed texture atlases are there.
+- **What the Mac cannot show**: the PS5 itself (RADV, BC3 for ASTC, its memory), and the world on
+  screen: the presented image is still the logo over black on the Mac (the 3D buffers are not
+  composited, as before).
+- **Still the stand-in** (all that is left on sparse textures, 71,923 draws in 200 s): the four
+  RG16 8192x8192 textures. Nothing writes them before the title screen (no copy, not a render
+  target, no storage image), so the console reads zeros there too as far as the calls show, and so
+  does the stand-in. They, the R16 / R8 clip maps and the 6144x6144 RGBA8SN render target need
+  the whole texture (341 to 384 MB each) once something draws into them: not made, draws into
+  them skipped (`nvn-sparse: ... no image: ...` says why per texture).
+- **To test on the console**: nothing to upload beyond the title. Read `vk: sparse (not used): ...`
+  (what the driver offers, for a later sparse-image path), `nvn-sparse: on; budget ...`,
+  `nvn-sparse: image for texture ...` (six lines with 8192x8192 x68, "from level 3", 91 MB), and
+  every 600 presents `nvn-sparse: present N: ... copies: 2301 into sparse textures (.. done ..)`
+  and `stand-ins: ...`. `nvn-vk: copy between VkFormat ...: not done` or a GPU loss right after
+  the first `image for texture` lines would point at the copies. Switches: `game/nosparse.txt`
+  (as before D-051), `game/sparse.txt` with `<MB in all> <MB per image> <ms per frame>`
+  (defaults 1536 128 8; e.g. `1024 96` if memory is short, `2048 400` shows the arrays from
+  level 2), `MKW_SPARSE_LOG=1` on the Mac for the per-texture table.
+- **UNVERIFIED**: everything on the PS5; partial-block copy regions on RADV; that later scenes keep
+  to copies (if the CPU ever writes tiles, the upload path in `nvn_sparse.c` takes over: it has
+  only been exercised by the self-test of the tile addressing); most programs bind the arrays
+  through 2D bindings and so sample layer 0 (translator question, see D-051).
+
 ## Next three steps
 
 1. The world behind the title: merge and test on the console D-045 (mesh-shader draws) and D-051
    (sparse textures), then find what still keeps the 3D buffers out of the presented image
    (`MKW_FRAME_DUMP_TARGETS`), and add depth clamp / polygon offset clamp / rasterizer discard.
+   For D-051 the section "Sparse textures" above says what to read in the log; if the console
+   has the memory, its follow-up is host sparse images (the `vk: sparse (not used)` lines say
+   whether the driver offers them), which would give the arrays their full resolution and the
+   clip-map textures an image at all.
    For D-045 the section "Mesh-shader draws" above has what to upload, what to read in the log
    and the switches; once it works, fold the mesh path's copies of do_draw's descriptor and
    dynamic-state code into shared helpers.

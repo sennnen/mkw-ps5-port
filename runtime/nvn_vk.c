@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "nvn_sparse.h"
 #include "mesh_link.h"
 #include "nvn_vinput.h"
 #include "nvn_vk.h"
@@ -48,6 +49,10 @@ typedef struct {
     uint64_t drawn, skipped[8];     /* diagnostics: draws into it as colour target 0, by skip reason */
     uint32_t skip;                  /* top mip levels left out (CPU-decoded textures over 4096 texels) */
     uint64_t bytes;                 /* device memory held */
+    /* Views of a layer range (NVNtextureView layers: the game samples single layers of its sparse
+     * world arrays as 2D textures, D-051), and views beyond the 8 above. */
+    struct XView { int type; uint32_t sw, lv, ly; VkImageView v; } *xv;
+    uint32_t nxv, capxv;
 } TexImage;
 static TexImage *texs;
 static uint64_t image_bytes, image_count;  /* live device memory in images (diagnostics) */
@@ -321,6 +326,7 @@ static TexImage *tex_image(CpuState *c, uint64_t tex, int source) {
             }
             vk_unlock();
         }
+        if (source && (found->info.flags & 0x20)) nvnsp_sync(tex);  /* sparse textures (D-051): tiles mapped or written since */
         return found;
     }
     /* Textures whose image could not be made are not tried again (each try costs allocations). */
@@ -356,6 +362,16 @@ static TexImage *tex_image(CpuState *c, uint64_t tex, int source) {
         ff = features(vkfmt);
     }
     t.vkfmt = vkfmt;
+    /* Sparse textures (D-051, nvn_sparse.c): the image starts at the first mip level whose chain
+     * fits the budget; the mapped tiles are uploaded into it by nvnsp_sync. */
+    uint32_t sp_skip = 0;
+    int sparse = (ti.flags & 0x20) && nvnsp_plan(tex, t.conv, source, &sp_skip) == 0;
+    for (uint32_t s = 0; sparse && s < sp_skip && t.levels > 1; s++) {
+        t.skip++;
+        t.levels--;
+        t.w = t.w > 1 ? t.w / 2 : 1;
+        t.h = t.h > 1 ? t.h / 2 : 1;
+    }
     /* CPU-decoded ASTC (the PS5) over 4096 texels: start at the first mip level that fits, so one
      * texture cannot take 256 MB (8192x8192 RGBA8); without such levels the texture is not uploaded. */
     while (t.conv == NVTEX_CONV_ASTC_RGBA8 && (t.w > 4096 || t.h > 4096) && t.levels > 1) {
@@ -395,7 +411,8 @@ static TexImage *tex_image(CpuState *c, uint64_t tex, int source) {
      * console) over 128 MB, are not made: the stand-in is sampled instead. Allocating them whole
      * exhausted the PS5's memory (a 6 GB sparse array). Smaller sparse textures are made whole:
      * among them the title scene's 512x512x101 depth array and 512x512 terrain textures. */
-    if (((ti.flags & 0x20) && mr.size > (128ull << 20)) || mr.size > (256ull << 20)) {
+    /* A sparse texture that nvn_sparse.c planned (D-051) is within its budget, whatever that is set to. */
+    if (!sparse && (((ti.flags & 0x20) && mr.size > (128ull << 20)) || mr.size > (256ull << 20))) {
         static int logged;
         if (logged++ < 12) rt_log("nvn-vk: texture 0x%llx not made (%s, %llu MB: %s %ux%u, %u layers)", (unsigned long long)tex,
                                   (ti.flags & 0x20) ? "sparse" : "too large", (unsigned long long)(mr.size >> 20), fi ? fi->name : "?", t.w, t.h, t.layers);
@@ -432,6 +449,7 @@ static TexImage *tex_image(CpuState *c, uint64_t tex, int source) {
         vkCmdClearDepthStencilImage(cb, t.img, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &all);
     }
     if (source) t.uploaded = upload(&t) == 0;
+    if (ti.flags & 0x20) t.uploaded = 1;  /* sparse: no memory of its own to upload from; tiles come through nvnsp_sync (D-051) */
     vk_unlock();
     pthread_mutex_lock(&tex_lock);
     int oi = tidx_find(tex);  /* another thread made it meanwhile */
@@ -444,11 +462,13 @@ static TexImage *tex_image(CpuState *c, uint64_t tex, int source) {
         vk_unlock();
         return other;
     }
+    NvnspImage spim = {.img = t.img, .skip = t.skip, .levels = t.levels, .layers = t.layers, .conv = t.conv, .bytes = t.bytes};
     for (int i = 0; i < ntex; i++)  /* a slot freed by nvnvk_texture_finalized */
         if (!texs[i].tex && !texs[i].img) {
             texs[i] = t;
             tidx_add(tex, i);
             pthread_mutex_unlock(&tex_lock);
+            if (sparse) { nvnsp_image_made(tex, &spim); if (source) nvnsp_sync(tex); }  /* D-051 */
             return &texs[i];
         }
     if (ntex == captex) {
@@ -462,6 +482,7 @@ static TexImage *tex_image(CpuState *c, uint64_t tex, int source) {
     tidx_add(tex, ntex);
     TexImage *r = &texs[ntex++];
     pthread_mutex_unlock(&tex_lock);
+    if (sparse) { nvnsp_image_made(tex, &spim); if (source) nvnsp_sync(tex); }  /* D-051 */
     rt_log("nvn-vk: image for texture 0x%llx: %s %ux%ux%u, %u levels, %u layers, target %u, VkFormat %u, swizzle %u %u %u %u, flags 0x%x%s",
            (unsigned long long)tex, fi ? fi->name : "?", t.w, t.h, t.depth, t.levels, t.layers, ti.target, vkfmt, ti.swizzle[0], ti.swizzle[1],
            ti.swizzle[2], ti.swizzle[3], ti.flags, t.uploaded ? ", contents uploaded" : "");
@@ -491,6 +512,8 @@ void nvnvk_texture_finalized(uint64_t tex) {
         if (t->tex != tex) continue;
         /* Frames in flight may still use them: destroyed when the current frame completes (D-043). */
         for (int k = 0; k < 8; k++) vk_defer(VK_DEAD_VIEW, (uint64_t)t->views[k]);
+        for (uint32_t k = 0; k < t->nxv; k++) vk_defer(VK_DEAD_VIEW, (uint64_t)t->xv[k].v);
+        free(t->xv);
         vk_defer(VK_DEAD_VIEW, (uint64_t)t->rt_view);
         for (int k = 0; k < 3; k++) vk_defer(VK_DEAD_VIEW, (uint64_t)t->sviews[k]);
         vk_defer(VK_DEAD_IMAGE, (uint64_t)t->img);
@@ -557,7 +580,7 @@ typedef struct {
         struct { uint64_t color[8], depth; uint32_t n; } targets;
         struct { uint32_t index, mask; float rgba[4]; } clear;
         struct { float depth; uint32_t dmask, stencil, smask; } clear_ds;
-        struct { uint64_t src, dst; int32_t sr[6], dr[6]; } copy;
+        struct { uint64_t src, dst; int32_t sr[6], dr[6]; uint32_t slevel, dlevel; } copy;
         struct { uint64_t handle; } call;
         struct { uint64_t prog; uint32_t stages; } program;
         struct { uint32_t n; uint32_t w[16]; } vattrib;
@@ -677,10 +700,12 @@ void nvnvk_clear_ds(void *rec, float depth, uint32_t dmask, uint32_t stencil, ui
     Op *op = seg_push(cur(rec), OP_CLEAR_DS);
     op->clear_ds.depth = depth; op->clear_ds.dmask = dmask; op->clear_ds.stencil = stencil; op->clear_ds.smask = smask;
 }
-void nvnvk_copy(void *rec, uint64_t src, const int32_t *sr, uint64_t dst, const int32_t *dr) {
+void nvnvk_copy(void *rec, uint64_t src, const int32_t *sr, uint32_t slevel, uint64_t dst, const int32_t *dr, uint32_t dlevel) {
     Op *op = seg_push(cur(rec), OP_COPY);
     op->copy.src = src;
     op->copy.dst = dst;
+    op->copy.slevel = slevel;
+    op->copy.dlevel = dlevel;
     memcpy(op->copy.sr, sr, 24);
     memcpy(op->copy.dr, dr, 24);
 }
@@ -1951,10 +1976,25 @@ static VkImageView image_view_v(TexImage *t, VkImageViewType type, const uint32_
     uint64_t vw = view ? (uint64_t)view[0] | (uint64_t)view[1] << 32 : 0;
     uint32_t vsw = view && (vw >> 59 & 1) ? view[3] : 0;
     uint32_t base_level = view && (vw >> 56 & 1) ? (uint32_t)(vw >> 32 & 0xff) : 0, nlev = view && (vw >> 56 & 1) ? (uint32_t)(vw >> 40 & 0xff) : 0;
+    if (t->skip && (t->info.flags & 0x20) && nlev) {  /* D-051: the view's levels are the texture's; the image starts at level skip */
+        uint32_t end = base_level + nlev > t->skip ? base_level + nlev - t->skip : 1;
+        base_level = base_level > t->skip ? base_level - t->skip : 0;
+        nlev = end > base_level ? end - base_level : 1;
+    }
     if (base_level >= t->levels) base_level = 0;
     if (!nlev || base_level + nlev > t->levels) nlev = t->levels - base_level;
-    for (int i = 0; i < 8; i++)
+    /* The view's layers (word 0: first layer in bits 0-15, count in 16-31, set when bit 57 is). */
+    int single = type == VK_IMAGE_VIEW_TYPE_2D || type == VK_IMAGE_VIEW_TYPE_3D || type == VK_IMAGE_VIEW_TYPE_1D;
+    uint32_t base_layer = view && (vw >> 57 & 1) ? view[0] & 0xffff : 0, nlay = view && (vw >> 57 & 1) ? view[0] >> 16 : 0;
+    if (base_layer >= t->layers) base_layer = 0;
+    if (single) nlay = 1;
+    else if (type == VK_IMAGE_VIEW_TYPE_CUBE) nlay = 6;
+    else if (!nlay || base_layer + nlay > t->layers) nlay = t->layers - base_layer;
+    uint32_t ly = base_layer ? base_layer | nlay << 16 : 0;  /* 0: from the first layer, as before */
+    for (int i = 0; i < 8 && !ly; i++)
         if (t->views[i] && t->view_types[i] == (int)type && t->view_sw[i] == vsw && t->view_lv[i] == (base_level | nlev << 8)) return t->views[i];
+    for (uint32_t i = 0; i < t->nxv; i++)
+        if (t->xv[i].type == (int)type && t->xv[i].sw == vsw && t->xv[i].lv == (base_level | nlev << 8) && t->xv[i].ly == ly) return t->xv[i].v;
     /* View types the image allows (no 2D views of 3D images: not created 2D_ARRAY_COMPATIBLE). */
     int is3 = t->depth > 1 || is_3d(t->info.target), is1 = is_1d(t->info.target);
     int want3 = type == VK_IMAGE_VIEW_TYPE_3D, want1 = type == VK_IMAGE_VIEW_TYPE_1D || type == VK_IMAGE_VIEW_TYPE_1D_ARRAY;
@@ -1974,15 +2014,21 @@ static VkImageView image_view_v(TexImage *t, VkImageViewType type, const uint32_
     VkImageViewCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = t->img, .viewType = type,
                                 .format = (VkFormat)t->vkfmt, .components = cm,
                                 .subresourceRange = {t->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : t->aspect, base_level,
-                                                     nlev, 0,
-                                                     type == VK_IMAGE_VIEW_TYPE_2D || type == VK_IMAGE_VIEW_TYPE_3D || type == VK_IMAGE_VIEW_TYPE_1D ? 1
-                                                     : type == VK_IMAGE_VIEW_TYPE_CUBE ? 6 : t->layers}};
-    if (type == VK_IMAGE_VIEW_TYPE_CUBE && t->layers < 6) return VK_NULL_HANDLE;
+                                                     nlev, base_layer, ly ? nlay : single ? 1 : type == VK_IMAGE_VIEW_TYPE_CUBE ? 6 : t->layers}};
+    if (type == VK_IMAGE_VIEW_TYPE_CUBE && base_layer + 6 > t->layers) return VK_NULL_HANDLE;
     if (type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY && (t->layers % 6 || !vk.features.imageCubeArray)) return VK_NULL_HANDLE;
     VkImageView v = VK_NULL_HANDLE;
     if (vkCreateImageView(vk.dev, &ci, NULL, &v)) return VK_NULL_HANDLE;
-    for (int i = 0; i < 8; i++)
-        if (!t->views[i]) { t->views[i] = v; t->view_types[i] = (int)type; t->view_sw[i] = vsw; t->view_lv[i] = base_level | nlev << 8; break; }
+    for (int i = 0; i < 8 && !ly; i++)
+        if (!t->views[i]) { t->views[i] = v; t->view_types[i] = (int)type; t->view_sw[i] = vsw; t->view_lv[i] = base_level | nlev << 8; return v; }
+    if (t->nxv == t->capxv) {
+        uint32_t cap = t->capxv ? t->capxv * 2 : 16;
+        struct XView *nx = realloc(t->xv, cap * sizeof *nx);
+        if (!nx) return v;
+        t->xv = nx;
+        t->capxv = cap;
+    }
+    t->xv[t->nxv++] = (struct XView){(int)type, vsw, base_level | nlev << 8, ly, v};
     return v;
 }
 /* A render target's view: level 0, layer 0. */
@@ -2038,7 +2084,8 @@ static void end_rendering(VkCommandBuffer cb, State *st) {
 /* Colour targets: 2D (or array, layer 0) colour images; rendering into slices of 3D images needs
  * 2D views of 3D images, which Metal (the Mac) does not allow: not drawn yet. */
 static int target_ok(const TexImage *t) {
-    return t && (features(t->vkfmt) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) && t->aspect == VK_IMAGE_ASPECT_COLOR_BIT && t->depth == 1 &&
+    if (t && t->skip && (t->info.flags & 0x20)) return 0;  /* sparse textures (D-051): an image without its top levels is not drawn into */
+    return t &&(features(t->vkfmt) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) && t->aspect == VK_IMAGE_ASPECT_COLOR_BIT && t->depth == 1 &&
            !is_3d(t->info.target);
 }
 static int begin_rendering(VkCommandBuffer cb, State *st) {
@@ -2340,6 +2387,7 @@ static void do_draw(CpuState *c, VkCommandBuffer cb, State *st, const NvnvkDraw 
                     PoolEnt pe2;
                     if (pool_get(0, st->texpool, (uint32_t)(handle & 0xfffff), &pe2) && pe2.obj) {
                         si_noimage++;
+                        nvnsp_sampled(pe2.obj, shader_hash(s ? fs : vs), s, (int)vt, 0, tview);  /* sparse textures (D-051) */
                         static int nlog;
                         if (nlog++ < 12) {
                             TexInfo ti2 = tex_info(c, pe2.obj);
@@ -2362,6 +2410,11 @@ static void do_draw(CpuState *c, VkCommandBuffer cb, State *st, const NvnvkDraw 
             PoolEnt se;
             static const uint32_t def_sampler[6] = {0, 0x447a0000u /* 1000.0 */, 0, 0x3f800000u, 0x08110111u, 0};
             const uint32_t *sw = pool_get(1, st->smppool, (uint32_t)(handle >> 20) & 0xfff, &se) ? se.w : def_sampler;
+            uint32_t sw_skip[6];
+            if (t && (t->info.flags & 0x20)) {  /* sparse textures (D-051): LOD values count from the image's first level */
+                nvnsp_sampled(t->tex, shader_hash(s ? fs : vs), s, (int)vt, sw, tview);
+                if (t->skip) sw = nvnsp_sampler(sw, t->skip, sw_skip);
+            }
             ii[nwr] = (VkDescriptorImageInfo){sampler_for(sw), v, VK_IMAGE_LAYOUT_GENERAL};
             wr[nwr] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = base + tx->binding,
                                              .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii[nwr]};
@@ -3389,6 +3442,10 @@ static VkPipeline compute_pipeline(int cs, const State *st, DLayout *L) {
 static VkImageView storage_view(TexImage *t, VkImageViewType type) {
     int k = type == VK_IMAGE_VIEW_TYPE_3D ? 2 : type == VK_IMAGE_VIEW_TYPE_2D_ARRAY ? 1 : 0;
     if (t->sviews[k]) return t->sviews[k];
+    if (t->info.flags & 0x20) {  /* sparse textures (D-051): an image without its top levels is not written to */
+        nvnsp_used(t->tex, 2);
+        if (t->skip) return VK_NULL_HANDLE;
+    }
     if (!(features(t->vkfmt) & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) || t->aspect != VK_IMAGE_ASPECT_COLOR_BIT) return VK_NULL_HANDLE;
     int is3 = t->depth > 1 || is_3d(t->info.target);
     if (is3 != (k == 2)) return VK_NULL_HANDLE;
@@ -3553,6 +3610,8 @@ static void do_dispatch(CpuState *c, VkCommandBuffer cb, State *st, const Op *op
         PoolEnt se;
         static const uint32_t def_sampler[6] = {0, 0x447a0000u, 0, 0x3f800000u, 0x08110111u, 0};
         const uint32_t *sw = pool_get(1, st->smppool, (uint32_t)(handle >> 20) & 0xfff, &se) ? se.w : def_sampler;
+        uint32_t sw_skip[6];
+        if (t && t->skip && (t->info.flags & 0x20)) sw = nvnsp_sampler(sw, t->skip, sw_skip);  /* sparse textures (D-051) */
         ii[nwr] = (VkDescriptorImageInfo){sampler_for(sw), v, VK_IMAGE_LAYOUT_GENERAL};
         wr[nwr] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = tx->binding,
                                          .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii[nwr]};
@@ -3749,17 +3808,48 @@ static void replay(CpuState *c, VkCommandBuffer cb, Seg *s, State *st, int depth
             if (tracing()) rt_log("trace: copy %llx -> %llx", (unsigned long long)(op->copy.src & 0xffffff), (unsigned long long)(op->copy.dst & 0xffffff));
             TexImage *a = tex_find(op->copy.src), *b = tex_find(op->copy.dst);
             if (!a || !b || a == b) break;
-            const int32_t *sr = op->copy.sr, *dr = op->copy.dr;  /* x, y, z, w, h, d */
+            int32_t sr[6], dr[6];  /* x, y, z, w, h, d */
+            memcpy(sr, op->copy.sr, sizeof sr);
+            memcpy(dr, op->copy.dr, sizeof dr);
             if (sr[3] <= 0 || sr[4] <= 0 || dr[3] <= 0 || dr[4] <= 0) break;
-            if (sr[0] < 0 || sr[1] < 0 || dr[0] < 0 || dr[1] < 0 || sr[0] + sr[3] > (int32_t)a->w || sr[1] + sr[4] > (int32_t)a->h ||
-                dr[0] + dr[3] > (int32_t)b->w || dr[1] + dr[4] > (int32_t)b->h || a->aspect != b->aspect)
+            /* The mip level (D-051: the game fills its sparse world textures with one copy per level and
+             * layer) in the image, which may leave out top levels: copies of those levels are dropped. */
+            if (op->copy.slevel < a->skip || op->copy.dlevel < b->skip || op->copy.slevel - a->skip >= a->levels ||
+                op->copy.dlevel - b->skip >= b->levels) {
+                nvnsp_copy_done(op->copy.dst, 0);
+                break;
+            }
+            uint32_t sl = op->copy.slevel - a->skip, dl = op->copy.dlevel - b->skip;
+            uint32_t sa = a->layers > 1 && sr[2] > 0 ? (uint32_t)sr[2] : 0, da = b->layers > 1 && dr[2] > 0 ? (uint32_t)dr[2] : 0;
+            int32_t aw = (int32_t)(a->w >> sl ? a->w >> sl : 1), ah = (int32_t)(a->h >> sl ? a->h >> sl : 1);
+            int32_t bw = (int32_t)(b->w >> dl ? b->w >> dl : 1), bh = (int32_t)(b->h >> dl ? b->h >> dl : 1);
+            if (sr[0] < 0 || sr[1] < 0 || dr[0] < 0 || dr[1] < 0 || sr[0] + sr[3] > aw || sr[1] + sr[4] > ah ||
+                dr[0] + dr[3] > bw || dr[1] + dr[4] > bh || a->aspect != b->aspect || sa >= a->layers || da >= b->layers)
                 break;
             end_rendering(cb, st);
             if (a->vkfmt == b->vkfmt && sr[3] == dr[3] && sr[4] == dr[4]) {
-                VkImageCopy cp = {.srcSubresource = {a->aspect, 0, 0, 1}, .srcOffset = {sr[0], sr[1], 0},
-                                  .dstSubresource = {b->aspect, 0, 0, 1}, .dstOffset = {dr[0], dr[1], 0},
-                                  .extent = {(uint32_t)sr[3], (uint32_t)sr[4], 1}};
+                /* Compressed images copy whole blocks: the region grows to block edges (or the level's). */
+                const nvtex_format_info *cfi = nvtex_info(a->format);
+                int32_t kw = 1, kh = 1;
+                if (cfi && (cfi->flags & NVTEX_F_COMPRESSED)) { kw = a->conv == NVTEX_CONV_ASTC_RGBA8 ? 4 : cfi->block_w; kh = a->conv == NVTEX_CONV_ASTC_RGBA8 ? 4 : cfi->block_h; }
+                if (sr[0] % kw || dr[0] % kw || sr[1] % kh || dr[1] % kh) break;
+                int32_t cw = (sr[3] + kw - 1) / kw * kw, chh = (sr[4] + kh - 1) / kh * kh;
+                if (sr[0] + cw > aw) cw = aw - sr[0];
+                if (dr[0] + cw > bw) cw = bw - dr[0];
+                if (sr[1] + chh > ah) chh = ah - sr[1];
+                if (dr[1] + chh > bh) chh = bh - dr[1];
+                /* A partial block is copied where it is the last of the source or destination level
+                 * (the game copies small textures into corners of larger levels; UNVERIFIED on the PS5's driver). */
+                if ((cw % kw && sr[0] + cw != aw && dr[0] + cw != bw) || (chh % kh && sr[1] + chh != ah && dr[1] + chh != bh)) break;
+                VkImageCopy cp = {.srcSubresource = {a->aspect, sl, sa, 1}, .srcOffset = {sr[0], sr[1], 0},
+                                  .dstSubresource = {b->aspect, dl, da, 1}, .dstOffset = {dr[0], dr[1], 0},
+                                  .extent = {(uint32_t)cw, (uint32_t)chh, 1}};
                 vkCmdCopyImage(cb, a->img, VK_IMAGE_LAYOUT_GENERAL, b->img, VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
+                nvnsp_copy_done(op->copy.dst, 1);
+            } else if (sl || dl || sa || da) {
+                static int logged;
+                if (logged++ < 8) rt_log("nvn-vk: copy between VkFormat %u and %u, levels %u -> %u, layers %u -> %u: not done", a->vkfmt, b->vkfmt, sl, dl, sa, da);
+                break;
             } else if ((features(a->vkfmt) & VK_FORMAT_FEATURE_BLIT_SRC_BIT) && (features(b->vkfmt) & VK_FORMAT_FEATURE_BLIT_DST_BIT) &&
                        nvtex_info(a->format) && nvtex_info(b->format) &&
                        ((nvtex_info(a->format)->flags ^ nvtex_info(b->format)->flags) & NVTEX_F_INTEGER) == 0) {
@@ -3899,7 +3989,11 @@ static void prepare(CpuState *c, Seg *s, State *st, int depth) {
             for (uint32_t j = 0; j < op->targets.n; j++) tex_image(c, op->targets.color[j], 0);
             if (op->targets.depth) tex_image(c, op->targets.depth, 0);
             break;
-        case OP_COPY: tex_image(c, op->copy.src, 1); tex_image(c, op->copy.dst, 0); break;
+        case OP_COPY:
+            tex_image(c, op->copy.src, 1);
+            nvnsp_copy_dst(op->copy.dst);  /* a sparse texture filled by copies may leave out top levels (D-051) */
+            tex_image(c, op->copy.dst, 0);
+            break;
         case OP_POOL: if (op->pool.kind) st->smppool = op->pool.pool; else st->texpool = op->pool.pool; break;
         /* Bindings are tracked as replay will see them; textures are made (and uploaded) only for
          * draws that will execute, for the slots their shaders really sample: binding alone is not
@@ -4441,6 +4535,7 @@ void nvnvk_present(CpuState *c, uint64_t tex) {
         rt_log("nvn-vk: texture stand-ins: %llu no handle bound, %llu handle not in the pool, %llu image not made, %llu no view", (unsigned long long)si_nohandle,
                (unsigned long long)si_nopool, (unsigned long long)si_noimage, (unsigned long long)si_noview);
     if (presents % 600 == 1) rt_log("nvn-vk: %llu images hold %llu MB of device memory", (unsigned long long)image_count, (unsigned long long)(image_bytes >> 20));
+    nvnsp_present(presents);  /* sparse textures (D-051): upload time budget, report */
     if (presents % 120 == 1) {
         /* Where the CPU's time went (D-043). "Waiting for the GPU" is every wait: syncs, a frame slot
          * coming free, CPU reads of GPU-written memory, pool finalizes, frame dumps. */

@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "nvn_sparse.h"
 #include "nvn_vk.h"
 #include "rt.h"
 
@@ -232,12 +233,27 @@ uint64_t nvn_gpu_resolve(uint64_t gpu, uint64_t size) {
     pthread_mutex_unlock(&vmap_lock);
     return r;
 }
+/* Sparse textures (nvn_sparse.c, D-051) are told of every change, in order: vmap_notify_lock is
+ * held around a change of the table and its notification, and around the replay of the table for
+ * a texture made after its pages were mapped. */
+static pthread_mutex_t vmap_notify_lock = PTHREAD_MUTEX_INITIALIZER;
+static void vmap_replay(uint64_t gpu, uint64_t size) {
+    pthread_mutex_lock(&vmap_notify_lock);
+    for (uint64_t a = gpu & ~(VPAGE - 1); a < gpu + size; a += VPAGE) {
+        pthread_mutex_lock(&vmap_lock);
+        uint64_t p = vmap_n ? vmap_get(a / VPAGE) : 0;
+        pthread_mutex_unlock(&vmap_lock);
+        if (p) nvnsp_mapped(a, VPAGE, p);
+    }
+    pthread_mutex_unlock(&vmap_notify_lock);
+}
 static void pool_map_virtual(CpuState *c) {  /* (virtual pool, int count, const NVNmappingRequest*) -> bool */
     const Pool *v = gptr(c->x[0]);
     const uint8_t *rq = gptr(c->x[2]);
     int n = (int)c->x[1];
     static int logged;
     if (v->tag != POOL_TAG || !rq) { ret(c, 0); return; }
+    pthread_mutex_lock(&vmap_notify_lock);
     pthread_mutex_lock(&vmap_lock);
     for (int i = 0; i < n; i++) {
         uint64_t pp, size;
@@ -258,7 +274,32 @@ static void pool_map_virtual(CpuState *c) {  /* (virtual pool, int count, const 
             vmap_set((v->gpu + (uint64_t)voff) / VPAGE + k, ph ? ph->gpu + (uint64_t)poff + k * VPAGE : 0);
     }
     pthread_mutex_unlock(&vmap_lock);
+    for (int i = 0; i < n; i++) {  /* sparse textures (D-051): after the table, without its lock */
+        uint64_t pp, size;
+        int64_t poff, voff;
+        int32_t sclass;
+        memcpy(&pp, rq + 40 * i, 8);
+        memcpy(&poff, rq + 40 * i + 8, 8);
+        memcpy(&voff, rq + 40 * i + 16, 8);
+        memcpy(&size, rq + 40 * i + 24, 8);
+        memcpy(&sclass, rq + 40 * i + 32, 4);
+        const Pool *ph = pp ? gptr(pp) : 0;
+        if (ph && ph->tag != POOL_TAG) continue;
+        static int plog;
+        if (ph && plog < 12 && (plog++ < 4 || sclass))
+            rt_log("nvn: MapVirtual physical pool gpu 0x%llx: flags 0x%x, size 0x%llx, storage 0x%llx; virtual pool flags 0x%x size 0x%llx; storage class %d",
+                   (unsigned long long)ph->gpu, ph->flags, (unsigned long long)ph->size, (unsigned long long)ph->storage, v->flags,
+                   (unsigned long long)v->size, sclass);
+        nvnsp_mapped(v->gpu + (uint64_t)voff, (size + VPAGE - 1) & ~(VPAGE - 1), ph ? ph->gpu + (uint64_t)poff : 0);
+    }
+    pthread_mutex_unlock(&vmap_notify_lock);
     ret(c, 1);
+}
+/* nvnMemoryPoolFlushMappedRange(pool, offset, size): the CPU wrote that range (sparse textures
+ * upload the pages again, D-051). Argument order as in NVN 1: UNVERIFIED for NVN 2. */
+static void pool_flush(CpuState *c) {
+    const Pool *p = gptr(c->x[0]);
+    if (p->tag == POOL_TAG) nvnsp_flushed(p->gpu + c->x[1], c->x[2]);
 }
 
 static void pool_finalize(CpuState *c) {
@@ -355,16 +396,37 @@ static void cmd_set_render_targets(CpuState *c) {
     uint64_t col[8] = {0};
     if (n > 8) n = 8;
     if (c->x[2]) memcpy(col, gptr(c->x[2]), n * 8);
+    for (uint32_t i = 0; i < n; i++) if (col[i]) nvnsp_used(col[i], 1);  /* sparse textures drawn into are counted (D-051) */
+    if (c->x[4]) nvnsp_used(c->x[4], 1);
     nvnvk_targets(rec(cmd(c)), n, col, c->x[4]);
 }
 static void cmd_clear_color(CpuState *c) {  /* (cmd, int index, const float* rgba, int mask) */
     nvnvk_clear(rec(cmd(c)), (uint32_t)c->x[1], gptr(c->x[2]), (uint32_t)c->x[3]);
 }
 /* (cmd, src, src view, const NVNcopyRegion* src region, dst, dst view, dst region, int flags);
- * NVNcopyRegion = int x, y, z, width, height, depth. */
+ * NVNcopyRegion = int x, y, z, width, height, depth. The views choose the mip level (and a first
+ * layer, added to z): NVNtextureView word 1 bit 24 = levels set, bits 0-7 the first level; bit 25
+ * = layers set, word 0 bits 0-15 the first layer (the SDK's setters, sdk+0x5c9570 and 0x5c95a0).
+ * The game streams its world textures this way: one copy per level into a layer of a sparse array
+ * (D-051). */
+static void view_level_layer(uint64_t view, uint32_t *level, uint32_t *layer) {
+    uint32_t w[2] = {0, 0};
+    if (view) memcpy(w, gptr(view), 8);
+    *level = w[1] >> 24 & 1 ? w[1] & 0xff : 0;
+    *layer = w[1] >> 25 & 1 ? w[0] & 0xffff : 0;
+}
 static void cmd_copy_texture(CpuState *c) {
     if (!c->x[3] || !c->x[6]) return;
-    nvnvk_copy(rec(cmd(c)), c->x[1], gptr(c->x[3]), c->x[4], gptr(c->x[6]));
+    nvnsp_copy_seen(c->x[1], c->x[2] ? gptr(c->x[2]) : 0, gptr(c->x[3]), c->x[4], c->x[5] ? gptr(c->x[5]) : 0, gptr(c->x[6]), (uint32_t)c->x[7]);
+    int32_t sr[6], dr[6];
+    uint32_t sl, sa, dl, da;
+    memcpy(sr, gptr(c->x[3]), sizeof sr);
+    memcpy(dr, gptr(c->x[6]), sizeof dr);
+    view_level_layer(c->x[2], &sl, &sa);
+    view_level_layer(c->x[5], &dl, &da);
+    sr[2] += (int32_t)sa;
+    dr[2] += (int32_t)da;
+    nvnvk_copy(rec(cmd(c)), c->x[1], sr, sl, c->x[4], dr, dl);
 }
 static void cmd_call_commands(CpuState *c) {  /* (cmd, int n, const NVNcommandHandle*) */
     const uint64_t *h = gptr(c->x[2]);
@@ -735,7 +797,31 @@ static void obj_get_from_builder(CpuState *c) {  /* nvnXGetY -> nvnXBuilderGetY 
     ret(c, builder_get(c, b));
 }
 static void obj_finalize(CpuState *c) { ((Obj *)gptr(c->x[0]))->tag = 0; }
-static void texture_finalize(CpuState *c) { nvnvk_texture_finalized(c->x[0]); obj_finalize(c); }
+static TexInfo texture_info(CpuState *c, uint64_t tex);
+static uint64_t pool_gpu(uint64_t pool_obj, uint64_t off);
+/* nvnTextureInitialize. A sparse texture (builder flag 0x20, +32) is registered with nvn_sparse.c
+ * (D-051) together with the SDK's own tile layout for it and the pages already mapped. */
+static void texture_initialize(CpuState *c) {
+    uint64_t tex = c->x[0];
+    obj_from_builder(c);
+    Obj *o = gptr(tex);
+    uint32_t flags;
+    memcpy(&flags, gptr(o->builder + 32), 4);
+    if (!(flags & 0x20)) return;
+    TexInfo ti = texture_info(c, tex);
+    int32_t lay[4] = {0};
+    SDK(c, "nvnTextureBuilderGetSparseTileLayout", o->builder, (uint64_t)(uintptr_t)lay);
+    uint64_t gpu = pool_gpu(SDK(c, "nvnTextureBuilderGetMemoryPool", o->builder), SDK(c, "nvnTextureBuilderGetMemoryOffset", o->builder));
+    nvnsp_texture_created(tex, &ti, gpu, lay);
+    vmap_replay(gpu, ti.storage_size);
+    c->x[0] = 1;
+}
+static void texture_sparse_layout(CpuState *c) {  /* (texture, NVNtextureSparseTileLayout* out): the SDK's builder getter on the copy */
+    uint64_t tex = c->x[0], out = c->x[1], builder = obj(c)->builder;
+    SDK(c, "nvnTextureBuilderGetSparseTileLayout", builder, out);
+    if (out) nvnsp_layout_asked(tex, gptr(out));
+}
+static void texture_finalize(CpuState *c) { nvnsp_texture_finalized(c->x[0]); nvnvk_texture_finalized(c->x[0]); obj_finalize(c); }
 static void texture_pool_register(CpuState *c) { nvnvk_register_texture(c->x[0], (uint32_t)c->x[1], c->x[2], c->x[3] ? gptr(c->x[3]) : 0); }  /* (pool, id, texture, view) */
 static void sampler_pool_register(CpuState *c) {  /* (pool, id, sampler): the sampler's builder copy (nvn_vk.c) */
     Obj *o = gptr(c->x[2]);
@@ -1121,7 +1207,7 @@ static const NvnNative natives[] = {
     {"nvnMemoryPoolSetDebugLabel", ignored},
     {"nvnMemoryPoolFinalize", pool_finalize},
     {"nvnMemoryPoolMap", pool_map},
-    {"nvnMemoryPoolFlushMappedRange", ignored},
+    {"nvnMemoryPoolFlushMappedRange", pool_flush},
     {"nvnMemoryPoolInvalidateMappedRange", ignored},
     {"nvnMemoryPoolGetBufferAddress", pool_buffer_address},
     {"nvnMemoryPoolMapVirtual", pool_map_virtual},
@@ -1190,7 +1276,8 @@ static const NvnNative natives[] = {
     {"nvnTexturePoolRegisterImage", texture_pool_register},  /* same pool entries as textures (images share the descriptor table) */
     {"nvnSamplerPoolSetDebugLabel", ignored}, {"nvnTexturePoolSetDebugLabel", ignored},
     {"nvnSamplerPoolFinalize", ignored}, {"nvnTexturePoolFinalize", ignored},
-    {"nvnTextureInitialize", obj_from_builder},
+    {"nvnTextureInitialize", texture_initialize},
+    {"nvnTextureGetSparseTileLayout", texture_sparse_layout},
     {"nvnTextureFinalize", texture_finalize},
     {"nvnTextureSetDebugLabel", ignored},
     {"nvnTextureGetTextureAddress", texture_address},

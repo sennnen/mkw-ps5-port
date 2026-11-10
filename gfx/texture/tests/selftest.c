@@ -156,6 +156,75 @@ static void test_layout(void) {
     p.height = 64; p.depth = 16; nvtex_desc_pick_block_dims(&p, NVTEX_TARGET_3D);
     EXPECT(p.block_h_log2 == 0 && p.block_d_log2 == 4, "pick 3D");
 
+    /* Sparse tile choice: the SDK's answers for the game's own sparse textures (logged from
+     * nvnTextureBuilderGetSparseTileLayout and nvnTextureBuilderGetStorageSize, D-051):
+     * format, width, height, layers, levels -> tiled levels, tile width, tile height, block
+     * (w, h) log2, layer stride, storage size. */
+    static const struct { uint32_t fmt, w, h, layers, levels, tiled, tw, th, bw, bh; uint64_t stride, size; } sp[] = {
+        {142, 8192, 8192, 68, 12, 5, 512, 512, 4, 3, 22413312, 1524105216},   /* RGBA_ASTC_8x8_SRGB array */
+        {80, 8192, 8192, 68, 12, 6, 256, 256, 4, 3, 89522176, 6087507968ull}, /* BPTC_UFLOAT array */
+        {38, 6144, 6144, 2, 4, 4, 128, 128, 3, 4, 200540160, 401080320},      /* RGBA8SN array */
+        {50, 512, 512, 101, 4, 2, 256, 128, 3, 4, 720896, 72810496},          /* DEPTH16 array */
+        {50, 256, 256, 401, 3, 1, 256, 128, 3, 4, 196608, 78839808},
+        {18, 8192, 8192, 1, 5, 5, 128, 128, 3, 4, 357564416, 357564416},      /* RG16 */
+        {73, 512, 512, 1, 10, 1, 512, 256, 4, 3, 196608, 177152},             /* RGTC1 (storage: the layout's bytes, not rounded) */
+        {6, 512, 512, 1, 10, 2, 256, 128, 3, 4, 720896, 701440},              /* R16 */
+        {18, 512, 512, 1, 10, 3, 128, 128, 3, 4, 1441792, 1399808},
+    };
+    for (size_t i = 0; i < sizeof sp / sizeof sp[0]; i++) {
+        nvtex_desc q = {.format = sp[i].fmt, .width = sp[i].w, .height = sp[i].h, .depth = 1, .layers = sp[i].layers, .levels = sp[i].levels};
+        nvtex_sparse_layout tl;
+        uint32_t n = nvtex_desc_pick_sparse(&q, sp[i].layers > 1 ? NVTEX_TARGET_2D_ARRAY : NVTEX_TARGET_2D, &tl);
+        EXPECT(n == sp[i].tiled && tl.tiled_levels == n && tl.tile_w == sp[i].tw && tl.tile_h == sp[i].th && tl.tile_d == 1, "sparse %zu: %u tiled, %ux%u",
+               i, n, tl.tile_w, tl.tile_h);
+        EXPECT(q.block_w_log2 == sp[i].bw && q.block_h_log2 == sp[i].bh && q.block_d_log2 == 0, "sparse %zu: block %u %u", i, q.block_w_log2, q.block_h_log2);
+        EXPECT(nvtex_layer_stride(&q) == sp[i].stride, "sparse %zu: stride %llu", i, (unsigned long long)nvtex_layer_stride(&q));
+        uint64_t size = sp[i].layers > 1 ? nvtex_layer_stride(&q) * sp[i].layers : nvtex_layer_size(&q);
+        EXPECT(size == sp[i].size, "sparse %zu: size %llu", i, (unsigned long long)size);
+        nvtex_level lv;  /* every tiled level is whole 64 KiB tiles, and the tail starts on a tile boundary */
+        for (uint32_t L = 0; L < n; L++) EXPECT(nvtex_level_info(&q, L, &lv) == 0 && lv.offset % 65536 == 0 && lv.size % 65536 == 0, "sparse %zu: level %u", i, L);
+    }
+    nvtex_desc nq = {.format = 142, .width = 256, .height = 256, .depth = 1, .layers = 1, .levels = 9, .block_h_log2 = 2};
+    EXPECT(nvtex_desc_pick_sparse(&nq, NVTEX_TARGET_2D, 0) == 0 && nq.block_h_log2 == 2, "sparse: no tiled level leaves the description alone");
+    /* A tile is a 64 KiB page: page k of a tiled level, unswizzled as a one-block texture of the
+     * tile's size, is the rectangle at tile (k % tiles per row, k / tiles per row) of the level
+     * (how runtime/nvn_sparse.c reads tiles). Two layers, a width that is not a whole number of
+     * tiles; formats of 4, 2 and 16 (ASTC 8x8) bytes per element. */
+    static const struct { uint32_t fmt, w, h, levels; } tt[] = {{18, 640, 512, 4}, {6, 512, 384, 3}, {142, 2048, 1536, 4}};
+    for (size_t i = 0; i < sizeof tt / sizeof tt[0]; i++) {
+        nvtex_desc q = {.format = tt[i].fmt, .width = tt[i].w, .height = tt[i].h, .depth = 1, .layers = 2, .levels = tt[i].levels};
+        nvtex_sparse_layout tl;
+        uint32_t n = nvtex_desc_pick_sparse(&q, NVTEX_TARGET_2D_ARRAY, &tl);
+        const nvtex_format_info *f = nvtex_info(q.format);
+        size_t total = (size_t)nvtex_storage_size(&q);
+        uint8_t *store = malloc(total), *lin = malloc(total), *tile = malloc(1u << 20);
+        EXPECT(n >= 2 && store && lin && tile, "sparse tiles %zu: %u tiled levels", i, n);
+        nvtex_desc td = q;
+        td.width = tl.tile_w; td.height = tl.tile_h; td.layers = 1; td.levels = 1;
+        EXPECT(nvtex_storage_size(&td) == 65536, "sparse tiles %zu: a tile is %llu bytes", i, (unsigned long long)nvtex_storage_size(&td));
+        for (uint32_t layer = 0; layer < 2 && n >= 2; layer++)
+            for (uint32_t L = 0; L < n; L++) {
+                nvtex_level lv;
+                nvtex_level_info(&q, L, &lv);
+                for (size_t k = 0; k < (size_t)lv.row_bytes * lv.blocks_y; k++) lin[k] = (uint8_t)rnd();
+                EXPECT(nvtex_swizzle(&q, L, layer, lin, 0, store, total) == 0, "sparse tiles %zu: swizzle", i);
+                uint32_t per_row = lv.gobs_x >> q.block_w_log2, bad = 0, tiles = (uint32_t)(lv.size / 65536);
+                uint32_t tw = tl.tile_w / f->block_w, th = tl.tile_h / f->block_h;  /* a tile in elements */
+                for (uint32_t k = 0; k < tiles; k++) {
+                    const uint8_t *page = store + layer * nvtex_layer_stride(&q) + lv.offset + (size_t)k * 65536;
+                    if (nvtex_unswizzle(&td, 0, 0, page, 65536, tile, 0)) { bad++; continue; }
+                    uint32_t x0 = (k % per_row) * tw, y0 = (k / per_row) * th;
+                    for (uint32_t y = 0; y < th && y0 + y < lv.blocks_y; y++)
+                        for (uint32_t x = 0; x < tw && x0 + x < lv.blocks_x; x++)
+                            if (memcmp(tile + ((size_t)y * tw + x) * f->bytes_per_block, lin + ((size_t)(y0 + y) * lv.blocks_x + x0 + x) * f->bytes_per_block,
+                                       f->bytes_per_block))
+                                bad++;
+                }
+                EXPECT(!bad && tiles >= 1, "sparse tiles %zu: layer %u level %u: %u elements differ", i, layer, L, bad);
+            }
+        free(store); free(lin); free(tile);
+    }
+
     /* Random descriptions: offsets inside a level are distinct and in range; swizzle and
      * unswizzle invert each other; levels and layers do not overlap. */
     static const uint32_t fmts[] = {1, 13, 37, 41, 46, 25, 34, 65, 77, 121, 125, 128, 134, 63, 54};
