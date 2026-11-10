@@ -5,14 +5,16 @@
  * and no memory; nvnMemoryPoolMapVirtual puts 64 KiB pages of physical pools at them. The SDK lays
  * a sparse texture out so that one block of its block-linear layout is exactly one 64 KiB page
  * (gfx/texture nvtex_desc_pick_sparse): a tile. Levels smaller than a tile (the mip tail) share
- * the last page(s) of each layer. The game maps zero-filled pages first and writes the texels
- * into the physical pool afterwards, through the pool's CPU mapping, then calls
- * nvnMemoryPoolFlushMappedRange on what it wrote.
+ * the last page(s) of each layer. The pages the game maps hold zeros and stay that way: it
+ * fills its big arrays on the GPU, with nvnCommandBufferCopyTextureToTexture, one copy per mip
+ * level and layer (replayed by nvn_vk.c), and draws into others.
  *
- * This file keeps, per sparse texture, which of its pages are mapped and where, and copies the
- * mapped tiles that hold data into the texture's Vulkan image (made by nvn_vk.c). The image is
- * an ordinary one (no host has to offer sparse images): it starts at the first mip level whose
- * whole chain fits the memory budget, and tiles of the levels left out are not shown.
+ * This file decides how a sparse texture's Vulkan image is made (nvn_vk.c makes it): an ordinary
+ * image (no host has to offer sparse images) that starts at the first mip level whose whole chain
+ * fits the memory budget; copies into the levels left out are dropped. It also keeps, per texture,
+ * which pages are mapped and where, and looks at them: should the CPU ever write texels into a
+ * mapped page (after a map, a pool flush, or unannounced: a slow sweep), the tile or mip tail is
+ * uploaded into the image. Up to the title screen that never happens.
  *
  * Locks: sp_lock guards everything here; vk_lock may be taken before it, never after; nvn.c calls
  * in without its page-table lock. sync_lock makes nvnsp_sync single-file (its buffers are shared). */
@@ -370,9 +372,9 @@ void nvnsp_sampled(uint64_t tex, uint64_t program_hash, int stage, int view_type
     if (t) {
         if (sampler) t->sampled++; else t->standins++;
         SpUse *u = 0;
-        for (int i = 0; i < nuses && !u; i++)
+        for (int i = 0; sp_verbose() && i < nuses && !u; i++)  /* the per-program table only with MKW_SPARSE_LOG */
             if (uses[i].hash == program_hash && uses[i].format == t->info.format && uses[i].w == t->info.w) u = &uses[i];
-        if (!u && nuses < 256) {
+        if (!u && sp_verbose() && nuses < 256) {
             u = &uses[nuses++];
             *u = (SpUse){.hash = program_hash, .format = t->info.format, .w = t->info.w, .h = t->info.h, .stage = stage, .view = view_type};
         }
