@@ -622,5 +622,5 @@ main (the worktree branches are merged and can be deleted).
 3. Sound on the console (D-047); D-046 on the console (the code is in: rebuild the shader cache
    and the runtime together, upload both, read the `vk: float controls` and `vk: provoking
    vertex` lines, check that the six entries of the title screen run and what the screen after
-   the title does; `MKW_PROVOKING_FIRST` / `MKW_NO_FLOAT_PRESERVE` switch the two new modes off
-   if a picture gets worse); a run longer than 330 s.
+   the title does; `game/provokingfirst.txt` / `game/nofloatpreserve.txt` (`MKW_PROVOKING_FIRST` /
+   `MKW_NO_FLOAT_PRESERVE` on the Mac) switch the two new modes off if a picture gets worse); a run longer than 330 s.

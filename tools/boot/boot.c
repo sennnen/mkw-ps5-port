@@ -216,6 +216,19 @@ int boot_main(const char *dir, unsigned seconds) {
             setenv("MKW_NO_MESH", "1", 1);
             rt_log("mesh-shader draws: off (nomesh.txt)");
         }
+        /* D-046 switches, for telling the two new modes apart on the console: provokingfirst.txt
+         * (MKW_PROVOKING_FIRST: flat inputs from the first vertex, Vulkan's default) and
+         * nofloatpreserve.txt (MKW_NO_FLOAT_PRESERVE: shaders without SignedZeroInfNanPreserve). */
+        snprintf(flag, sizeof flag, "%s/../provokingfirst.txt", dir);
+        if (!getenv("MKW_PROVOKING_FIRST") && host_read_at(flag, 0, &probe, 1) >= 0) {
+            setenv("MKW_PROVOKING_FIRST", "1", 1);
+            rt_log("provoking vertex: first (provokingfirst.txt)");
+        }
+        snprintf(flag, sizeof flag, "%s/../nofloatpreserve.txt", dir);
+        if (!getenv("MKW_NO_FLOAT_PRESERVE") && host_read_at(flag, 0, &probe, 1) >= 0) {
+            setenv("MKW_NO_FLOAT_PRESERVE", "1", 1);
+            rt_log("float controls: removed from shaders (nofloatpreserve.txt)");
+        }
         snprintf(flag, sizeof flag, "%s/../meshlog.txt", dir);  /* the first 20 mesh program combinations described (MKW_MESH_LOG) */
         if (!getenv("MKW_MESH_LOG") && host_read_at(flag, 0, &probe, 1) >= 0) setenv("MKW_MESH_LOG", "20", 1);
         snprintf(flag, sizeof flag, "%s/../skipmesh.txt", dir);
