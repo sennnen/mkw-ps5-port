@@ -1,14 +1,14 @@
 /* SPIR-V edits that link a translated mesh program to its fragment program (D-045).
  *
- * The translator works on one program at a time, but a mesh program's per-primitive values only get
- * a meaning from the fragment program it is drawn with: they are the fragment inputs the mesh's
- * per-vertex outputs do not provide, in attribute order (UNVERIFIED reading of the game's programs,
- * SHADER_ISA.md "Mesh and task programs"). The translator declares NVSH_MESH_PERPRIM placeholder
+ * The translator works on one program at a time and sees only its code, but which values a mesh
+ * program writes per primitive is said by a second header that follows the code (runtime/shaders.h,
+ * SHADER_ISA.md "Mesh and task programs"), and its limits by its control section; the fragment
+ * program it is drawn with must mark the same inputs. The translator declares NVSH_MESH_PERPRIM placeholder
  * outputs (scalar floats decorated PerPrimitiveEXT, Location / Component as placeholders) and the
  * maximum vertex / primitive counts as specialization constants plus OutputVertices /
  * OutputPrimitivesEXT literals; here, per pipeline:
- *   - mesh: the literals become the program's limits, placeholder j moves to (location, component)
- *     j of the link (unused ones to free locations);
+ *   - mesh: the literals become the program's limits, placeholder j moves to the location (generic
+ *     index) and component of per-primitive output j (unused ones to free locations);
  *   - fragment: the linked inputs get PerPrimitiveEXT (plus the MeshShadingEXT capability, the
  *     extension, and SPIR-V 1.4 with every global variable in the entry point's interface);
  *   - bindings move up for stages sharing the descriptor set (as nvn_vk.c's FS_BIND).

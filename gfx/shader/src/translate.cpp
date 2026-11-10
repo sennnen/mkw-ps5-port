@@ -3055,13 +3055,15 @@ uint32_t Tr::emit_mesh_main(uint32_t body_fn, std::vector<uint32_t> &mlocals) {
     op(spv::OpFunctionCall, b.t_void(), {body_fn});
     barrier();
     uint32_t count = op(spv::OpLoad, tU(), {ms_count});
+    uint32_t W = op(spv::OpIMul, tU(), {op(spv::OpIMul, tU(), {spec(0, 32), spec(1, 1)}), spec(2, 1)});
     if (stage == Stage::Task) {
-        count = ext(tU(), spv::UMin, {count, cu(65535)});  // a garbage count must not launch millions of groups
+        // At most one mesh workgroup per task thread: every task of the game counts the threads that
+        // pass its test (POPC of a ballot), and a garbage count must not launch thousands of groups.
+        count = ext(tU(), spv::UMin, {count, W});
         if (ms_payload) b.op_void(spv::OpEmitMeshTasksEXT, {count, cu(1), cu(1), ms_payload});
-        else b.op_void(spv::OpEmitMeshTasksEXT, {count, cu(1), cu(1)});
+        else b.op_void(spv::OpEmitMeshTasksEXT, {count, cu(1), cu(1)});  // a block terminator
         return 0;
     }
-    uint32_t W = op(spv::OpIMul, tU(), {op(spv::OpIMul, tU(), {spec(0, 32), spec(1, 1)}), spec(2, 1)});
     uint32_t V = spec(4, 64), P = spec(5, 64), NP = spec(8, 0), S = spec(7, 64 * 32), SI = spec(9, 3 * 64);
     uint32_t nv = uint32_t(ms_vslots.size());
     uint32_t pc = ext(tU(), spv::UMin, {count, P});
@@ -3564,9 +3566,14 @@ TranslateResult Tr::run() {
         b.decorate(wg, spv::BuiltIn, {spv::WorkgroupSize});
     }
     if (ms) {
-        // Workgroup size: specialization constants 0..2. Mesh: maximum vertices / primitives; these
-        // literals equal specialization constants 4 / 5's defaults and the runtime patches both.
-        b.emit(b.exec, spv::OpExecutionModeId, {fn, spv::ModeLocalSizeId, spec(0, 32), spec(1, 1), spec(2, 1)});
+        // Workgroup size: specialization constants 0..2 through the WorkgroupSize built-in, as for
+        // compute (LocalSizeId would need the maintenance4 feature). Mesh: maximum vertices /
+        // primitives; these literals equal specialization constants 4 / 5's defaults and the runtime
+        // patches both.
+        b.emit(b.exec, spv::OpExecutionMode, {fn, spv::ModeLocalSize, 32, 1, 1});
+        uint32_t wg = b.id();
+        Builder::emit(b.types, spv::OpSpecConstantComposite, {b.t_vec(tU(), 3), wg, spec(0, 32), spec(1, 1), spec(2, 1)});
+        b.decorate(wg, spv::BuiltIn, {spv::WorkgroupSize});
         if (stage == Stage::Mesh) {
             b.emit(b.exec, spv::OpExecutionMode, {fn, spv::ModeOutputVertices, 64});
             b.emit(b.exec, spv::OpExecutionMode, {fn, spv::ModeOutputPrimitivesEXT, 64});

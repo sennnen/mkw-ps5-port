@@ -190,3 +190,16 @@ no deferred binds, no `Downsample`/`Resolve`, no `CopyTextureToBuffer`.
   also limits the guest address space to 2^39 and places its GPU address window at 2^39 and
   above. Consistent with D-048, which was established independently from our own runs and the
   HIPC descriptor layout; UNVERIFIED for the console.
+  For mesh shaders (D-045) its translator notes (`tools/xlate/MeshSpirv.cs`, the mesh parts of
+  `AmpereLowering.cs`) were read after our own reading of the game's programs and agree with it:
+  the two stage-memory instructions (it calls them ISBERD / ISBEWR), the region in bits 75..78
+  with bit 79 the output side (15 vertex outputs, 0 index bytes, 1 primitive count, 7 task
+  payload), 32-vertex blocks with a 32-word line per output component, index bytes from byte 4,
+  the mesh workgroup count at payload byte 4 and the data from byte 16, the control-section fields
+  (+0x58 workgroup size and payload size in 256-byte units, +0x5e task present, +0x5f primitive
+  type, +0x60 vertex and primitive limits), counts that must start at zero and a mesh count
+  clamped to the task's thread count, SPIR-V 1.4 needing every global in the entry point's
+  interface. It does not handle per-primitive attributes; the per-primitive header (SHADER_ISA.md)
+  is our own finding from the archive and the control section's +0x64 / +0x68. Its remark that
+  indirect mesh draws read a {count, first} record is noted for when the game uses them. All of
+  it UNVERIFIED on hardware; nothing was copied, built or run.

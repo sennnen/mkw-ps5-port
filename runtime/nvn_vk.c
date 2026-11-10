@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "mesh_link.h"
 #include "nvn_vk.h"
 #include "nvtex.h"
 #include "shaders.h"
@@ -481,6 +482,7 @@ enum {
     OP_TARGETS, OP_CLEAR, OP_COPY, OP_CALL, OP_CLEAR_DS, OP_PROGRAM, OP_VATTRIB, OP_VSTREAM, OP_VBUF, OP_UBO, OP_TEX,
     OP_STATE, OP_VIEWPORT, OP_SCISSOR, OP_DEPTH_RANGE, OP_POOL, OP_DRAW, OP_UBO_UPDATE, OP_SSBO, OP_DISPATCH, OP_IMAGE,
     OP_BLEND_COLOR, OP_STENCIL,
+    OP_MESH,  /* DrawMeshTasks (D-045): draw.first, draw.count = first workgroup, workgroups */
 };
 typedef struct {
     uint32_t type;
@@ -724,6 +726,17 @@ void nvnvk_dispatch(void *rec, uint32_t x, uint32_t y, uint32_t z, uint64_t indi
     op->dispatch.x = x; op->dispatch.y = y; op->dispatch.z = z; op->dispatch.indirect = indirect;
 }
 
+static uint64_t mesh_draws;  /* DrawMeshTasks calls (also counted in draws) */
+void nvnvk_draw_mesh(void *rec, uint32_t first, uint32_t count) {
+    __atomic_add_fetch(&draws, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&mesh_draws, 1, __ATOMIC_RELAXED);
+    if (!rt_draws) { __atomic_add_fetch(&skip_indirect, 1, __ATOMIC_RELAXED); return; }
+    Op *op = seg_push(cur(rec), OP_MESH);
+    memset(&op->draw, 0, sizeof op->draw);
+    op->draw.first = first;
+    op->draw.count = count;
+}
+
 void nvnvk_draw(void *rec, const NvnvkDraw *d) {
     __atomic_add_fetch(&draws, 1, __ATOMIC_RELAXED);
     if (!rt_draws) { __atomic_add_fetch(&skip_indirect, 1, __ATOMIC_RELAXED); return; }
@@ -781,16 +794,20 @@ static int pool_get(int sampler, uint64_t pool, uint32_t id, PoolEnt *out) {
 }
 
 /* ---- replay state ---- */
-#define NSTAGE 6  /* NVN shader stages (NVN 1 order, UNVERIFIED): vertex, fragment, geometry, tess control, tess eval, compute */
+#define NSTAGE 8  /* NVN shader stages (NVN 1 order, UNVERIFIED): vertex, fragment, geometry, tess control, tess eval, compute; task, mesh (D-045) */
+#define NVN_TASK 6
+#define NVN_MESH 7
 #define NVN_COMPUTE 5
 typedef struct { uint64_t addr, size; } Range;
 typedef struct {
     TexImage *color[8], *depth;
     uint32_t n;
     int rendering;
-    int entry[6];                 /* hardware stage (NVSH_STAGE_*) -> shader cache entry, -1 none */
-    uint64_t bank1[6];            /* hardware stage -> its program's constant bank 1 (CPU address) */
-    uint32_t bank1_size[6];
+    int entry[8];                 /* hardware stage (NVSH_STAGE_*) -> shader cache entry, -1 none */
+    uint64_t bank1[8];            /* hardware stage -> its program's constant bank 1 (CPU address) */
+    uint32_t bank1_size[8];
+    /* The bound task [0] and mesh [1] programs' control-section values (D-045, runtime/shaders.h). */
+    struct { uint32_t local, payload, vertices, primitives; uint8_t topology, has_task, npp, pp[NVSH_MESH_PERPRIM]; } ms[2];
     uint32_t cs_local[3], cs_shared, cs_bank0;  /* the bound compute program's control-section values (D-040) */
     uint8_t cs_nubo, cs_nssbo, cs_ntex, cs_nimg;
     uint32_t nattr, attr[16];
@@ -812,7 +829,7 @@ typedef struct {
 } State;
 static void state_init(State *st) {
     memset(st, 0, sizeof *st);
-    for (int i = 0; i < 6; i++) st->entry[i] = -1;
+    for (int i = 0; i < 8; i++) st->entry[i] = -1;
     for (int t = 0; t < 8; t++) { st->blend[t][0] = 0x110c0000u | (uint32_t)t; st->blend[t][1] = 0x01020102u; }  /* SetDefaults */
     st->color_w = 0x08030000u;
     st->cmask = 0xffffffffu;
@@ -1302,7 +1319,14 @@ static void pipeline_cache_save(void) {
     free(data);
 }
 
-static VkPipeline pipeline_for(const PKey *k, DLayout *L) {
+/* mp: a mesh-shader pipeline (D-045): task / mesh / fragment stages from mesh_stages, no vertex input. */
+typedef struct MeshPipe MeshPipe;
+typedef struct MeshBuild MeshBuild;
+static uint32_t mesh_stages(const MeshPipe *mp, MeshBuild *mb, VkPipelineShaderStageCreateInfo *stages);
+static MeshBuild *mesh_build_new(void);
+static VkPipeline pipeline_make(const PKey *k, DLayout *L, const MeshPipe *mp);
+static VkPipeline pipeline_for(const PKey *k, DLayout *L) { return pipeline_make(k, L, NULL); }
+static VkPipeline pipeline_make(const PKey *k, DLayout *L, const MeshPipe *mp) {
     if (!pipes) pipes = calloc(PIPE_CAP, sizeof *pipes);
     uint32_t h = (uint32_t)(pkey_hash(k) & (PIPE_CAP - 1));
     for (uint32_t n = 0; n < PIPE_CAP; n++, h = (h + 1) & (PIPE_CAP - 1)) {
@@ -1310,14 +1334,17 @@ static VkPipeline pipeline_for(const PKey *k, DLayout *L) {
         if (!memcmp(&pipes[h].k, k, sizeof *k)) return pipes[h].p;
     }
     if (npipes >= PIPE_CAP / 2) return VK_NULL_HANDLE;
-    VkPipelineShaderStageCreateInfo stages[2] = {
-        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = shader_module(k->vs, 0), .pName = "main"},
-        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = shader_module(k->fs, 1), .pName = "main"}};
-    if (!stages[0].module || !stages[1].module) return VK_NULL_HANDLE;
+    VkPipelineShaderStageCreateInfo stages[3] = {
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = mp ? VK_NULL_HANDLE : shader_module(k->vs, 0), .pName = "main"},
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = mp ? VK_NULL_HANDLE : shader_module(k->fs, 1), .pName = "main"}};
+    uint32_t nstages = 2;
+    MeshBuild *mb = mp ? mesh_build_new() : NULL;
+    if (mp) nstages = mb ? mesh_stages(mp, mb, stages) : 0;
+    else if (!stages[0].module || !stages[1].module) return VK_NULL_HANDLE;
     /* 32-lane subgroups for stages whose code uses cross-lane operations (D-041), where allowed. */
     static const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rs32 = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, .requiredSubgroupSize = 32};
-    for (int k2 = 0; k2 < 2; k2++) {
+    for (int k2 = 0; k2 < 2 && !mp; k2++) {
         const NvshCacheReflect *rr = shader_get(k2 ? k->fs : k->vs, 0, 0);
         if (rr && (rr->notes & NVSH_NOTE_SUBGROUP) && vk.subgroup_size != 32) {
             if (!(vk.subgroup32 & stages[k2].stage)) return VK_NULL_HANDLE;  /* see compute_pipeline: not run */
@@ -1400,15 +1427,16 @@ static VkPipeline pipeline_for(const PKey *k, DLayout *L) {
                                         .stencilAttachmentFormat = k->dfmt == VK_FORMAT_D24_UNORM_S8_UINT || k->dfmt == VK_FORMAT_D32_SFLOAT_S8_UINT ||
                                                                            k->dfmt == VK_FORMAT_S8_UINT ? (VkFormat)k->dfmt : VK_FORMAT_UNDEFINED};
     if (k->dfmt == VK_FORMAT_S8_UINT) ri.depthAttachmentFormat = VK_FORMAT_UNDEFINED;
-    VkGraphicsPipelineCreateInfo gp = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &ri, .stageCount = 2,
-                                       .pStages = stages, .pVertexInputState = &vi, .pInputAssemblyState = &ia, .pViewportState = &vps,
+    VkGraphicsPipelineCreateInfo gp = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &ri, .stageCount = nstages,
+                                       .pStages = stages, .pVertexInputState = mp ? NULL : &vi, .pInputAssemblyState = mp ? NULL : &ia, .pViewportState = &vps,
                                        .pRasterizationState = &rs, .pMultisampleState = &ms, .pDepthStencilState = &ds,
                                        .pColorBlendState = &cbs, .pDynamicState = &dy, .layout = L->pl};
     VkPipeline p = VK_NULL_HANDLE;
-    VkResult r = vkCreateGraphicsPipelines(vk.dev, pipeline_cache(), 1, &gp, NULL, &p);
+    VkResult r = nstages ? vkCreateGraphicsPipelines(vk.dev, pipeline_cache(), 1, &gp, NULL, &p) : VK_ERROR_UNKNOWN;
+    free(mb);
     if (r) {
         static int logged;
-        if (logged++ < 8) rt_log("nvn-vk: vkCreateGraphicsPipelines failed (%d) for shaders %d/%d", r, k->vs, k->fs);
+        if (nstages && logged++ < 8) rt_log("nvn-vk: vkCreateGraphicsPipelines failed (%d) for shaders %d/%d%s", r, k->vs, k->fs, mp ? " (mesh)" : "");
         p = VK_NULL_HANDLE;
     }
     pipes[h].k = *k;
@@ -2090,6 +2118,589 @@ static void do_draw(CpuState *c, VkCommandBuffer cb, State *st, const NvnvkDraw 
     if (st->n && st->color[0]) st->color[0]->drawn++;
 }
 
+/* ---- mesh-shader draws (D-045) ----
+ * nvnCommandBufferDrawMeshTasks(first, count) runs `count` workgroups of the bound task stage, each
+ * of which launches mesh workgroups, or of the mesh stage when the program has none. On Vulkan:
+ * VK_EXT_mesh_shader, one graphics pipeline of task (optional), mesh and fragment stages, the
+ * translated modules linked per pipeline (runtime/mesh_link.c): the mesh module's vertex and
+ * primitive limits and its per-primitive outputs come from the program's control section and its
+ * per-primitive header (runtime/shaders.h), and the fragment inputs those outputs feed become
+ * PerPrimitiveEXT. Bindings: the mesh stage's as the vertex stage's, the fragment stage's at
+ * FS_BIND, the task stage's at TS_BIND, from the bindings of NVN stages 7, 1 and 6.
+ * Switches: MKW_NO_MESH (or <game>/nomesh.txt: the extension is not even enabled),
+ * MKW_SKIP_MESH=<mesh cache entry>,... (<game>/skipmesh.txt; -1 = all), MKW_MESH_LOG=<n> (the first
+ * n program combinations drawn described; <game>/meshlog.txt = 20), MKW_MESH_DRYRUN=<dir> (on a device without mesh shaders:
+ * every program combination drawn is linked as it would be and the modules written there for
+ * spirv-val; game-derived files, so a directory outside the repository). Nothing here has run on
+ * a device yet (MoltenVK has no mesh shaders): UNVERIFIED on the PS5. */
+#define TS_BIND 256
+static uint64_t mesh_done, mesh_nodev, mesh_refused, mesh_first, mesh_skiplist;
+static uint64_t mesh_submit0;  /* mesh_done when the current submit began */
+static int last_mesh[3] = {-1, -1, -1};  /* task, mesh, fragment entries of the last mesh draw (diagnostics) */
+
+static int mesh_on(void) { return vk.mesh && vkCmdDrawMeshTasksEXT; }
+static const char *mesh_dry(void) {
+    static const char *dir;
+    static int init;
+    if (!init) { init = 1; dir = getenv("MKW_MESH_DRYRUN"); }
+    return !mesh_on() && dir && *dir ? dir : NULL;
+}
+
+static void mesh_bind(State *st, const ShaderProgram *sp, uint32_t i) {
+    int k = sp->stage[i] == NVSH_STAGE_MESH;
+    st->ms[k].local = sp->local[i][0];
+    st->ms[k].payload = sp->ms_payload[i];
+    st->ms[k].vertices = sp->ms_vertices[i];
+    st->ms[k].primitives = sp->ms_primitives[i];
+    st->ms[k].topology = sp->ms_topology[i];
+    st->ms[k].has_task = sp->ms_has_task[i];
+    st->ms[k].npp = sp->ms_npp[i];
+    memcpy(st->ms[k].pp, sp->ms_pp[i], sizeof st->ms[k].pp);
+}
+
+/* What a mesh pipeline is made from besides the draw state (in its PKey: vs = the mesh entry,
+ * topology = MESH_TOPOLOGY, these words in attr_off / stride). */
+#define MESH_TOPOLOGY 0x4853454du
+struct MeshPipe {
+    int32_t ts, ms, fs;                  /* cache entries; ts -1: no task stage */
+    uint32_t tlocal, mlocal;             /* workgroup sizes */
+    uint32_t payload_words, vertices, primitives;
+    uint32_t nv, npp;                    /* per-vertex output slots (reflection), per-primitive outputs */
+    uint8_t pp[NVSH_MESH_PERPRIM];       /* generic * 4 + component of per-primitive output j */
+};
+struct MeshBuild {  /* what the stage descriptions point at until the pipeline is created */
+    uint32_t tspec[4], mspec[9];
+    VkSpecializationMapEntry tme[4], mme[9];
+    VkSpecializationInfo tsi, msi;
+};
+static MeshBuild *mesh_build_new(void) { return calloc(1, sizeof(MeshBuild)); }
+
+/* Linked modules, by (cache entry, kind: 0 task, 1 mesh, 2 fragment, link parameters). */
+typedef struct { int32_t entry; uint32_t kind; uint64_t key; VkShaderModule m; } MeshMod;
+static MeshMod *mesh_mods;
+static uint32_t nmesh_mods, cap_mesh_mods;
+static VkShaderModule mesh_mod_find(int entry, uint32_t kind, uint64_t key) {
+    for (uint32_t i = 0; i < nmesh_mods; i++)
+        if (mesh_mods[i].entry == entry && mesh_mods[i].kind == kind && mesh_mods[i].key == key) return mesh_mods[i].m;
+    return VK_NULL_HANDLE;
+}
+static VkShaderModule mesh_mod_make(int entry, uint32_t kind, uint64_t key, const uint32_t *w, uint32_t nw) {
+    VkShaderModuleCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = (size_t)nw * 4, .pCode = w};
+    VkShaderModule m = VK_NULL_HANDLE;
+    if (mesh_dry()) {  /* written out instead of given to the device */
+        char path[600];
+        snprintf(path, sizeof path, "%s/%s-%d-%016llx.spv", mesh_dry(), kind == 0 ? "task" : kind == 1 ? "mesh" : "frag", entry, (unsigned long long)key);
+        FILE *f = fopen(path, "wb");
+        if (f) { fwrite(w, 4, nw, f); fclose(f); }
+        m = (VkShaderModule)(uintptr_t)1;
+    } else if (vkCreateShaderModule(vk.dev, &ci, NULL, &m)) return VK_NULL_HANDLE;
+    if (nmesh_mods == cap_mesh_mods) {
+        cap_mesh_mods = cap_mesh_mods ? cap_mesh_mods * 2 : 64;
+        mesh_mods = realloc(mesh_mods, cap_mesh_mods * sizeof *mesh_mods);
+    }
+    mesh_mods[nmesh_mods++] = (MeshMod){entry, kind, key, m};
+    return m;
+}
+
+/* The pipeline's stages (task, mesh, fragment), 0 when they cannot be made. */
+static uint32_t mesh_stages(const MeshPipe *mp, MeshBuild *mb, VkPipelineShaderStageCreateInfo *stages) {
+    static int logged;
+    const uint32_t *wt = NULL, *wm = NULL, *wf = NULL;
+    uint32_t nt = 0, nm = 0, nf = 0;
+    const NvshCacheReflect *rt = mp->ts >= 0 ? shader_get(mp->ts, &wt, &nt) : NULL;
+    const NvshCacheReflect *rm = shader_get(mp->ms, &wm, &nm), *rf = shader_get(mp->fs, &wf, &nf);
+    if (!rm || !wm || !rf || !wf || (mp->ts >= 0 && (!rt || !wt))) return 0;
+    /* Where each per-primitive placeholder of the mesh module goes: output j to its generic's
+     * location and component, the unused ones to locations nothing else uses. */
+    uint8_t loc[MESH_LINK_MAX], comp[MESH_LINK_MAX];
+    uint32_t vertex_locs = 0, prim_locs = 0;
+    for (uint32_t i = 0; i < rm->output_count; i++) vertex_locs |= 1u << (rm->outputs[i].location & 31);
+    for (uint32_t j = 0; j < mp->npp; j++) {
+        loc[j] = mp->pp[j] >> 2;
+        comp[j] = mp->pp[j] & 3;
+        prim_locs |= 1u << loc[j];
+    }
+    if (vertex_locs & prim_locs) {
+        if (logged++ < 8) rt_log("nvn-vk: mesh entry %d: outputs both per vertex and per primitive at one location (0x%x, 0x%x)", mp->ms, vertex_locs, prim_locs);
+        return 0;
+    }
+    uint32_t j = mp->npp;
+    for (int l = 31; l >= 0 && j < MESH_LINK_MAX; l--)
+        if (!((vertex_locs | prim_locs) >> l & 1))
+            for (uint32_t k = 0; k < 4 && j < MESH_LINK_MAX; k++, j++) { loc[j] = (uint8_t)l; comp[j] = (uint8_t)k; }
+    if (j < MESH_LINK_MAX) return 0;
+    uint32_t n = 0;
+    static const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rs32 = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, .requiredSubgroupSize = 32};
+    /* 32-lane subgroups where the code uses cross-lane operations (D-041). A task or mesh workgroup
+     * of at most 32 threads sees the same lanes in a wider subgroup (UNVERIFIED), so it runs there
+     * too; a larger one, or a fragment stage, does not. */
+    const NvshCacheReflect *refl[3] = {rt, rm, rf};
+    const VkShaderStageFlagBits bit[3] = {VK_SHADER_STAGE_TASK_BIT_EXT, VK_SHADER_STAGE_MESH_BIT_EXT, VK_SHADER_STAGE_FRAGMENT_BIT};
+    const uint32_t local[3] = {mp->tlocal, mp->mlocal, ~0u};
+    const void *next[3] = {NULL, NULL, NULL};
+    for (int s = 0; s < 3; s++) {
+        if (!refl[s] || !(refl[s]->notes & NVSH_NOTE_SUBGROUP) || vk.subgroup_size == 32) continue;
+        if (vk.subgroup32 & bit[s]) next[s] = &rs32;
+        else if (local[s] > 32) {
+            if (logged++ < 8) rt_log("nvn-vk: mesh pipeline %d/%d/%d: stage %d uses 32-lane subgroup operations; this device cannot require 32 lanes: not run", mp->ts, mp->ms, mp->fs, s);
+            return 0;
+        }
+    }
+    if (mp->ts >= 0) {
+        VkShaderModule m = mesh_mod_find(mp->ts, 0, 0);
+        if (!m) {
+            uint32_t *code = malloc((size_t)nt * 4);
+            if (!code) return 0;
+            memcpy(code, wt, (size_t)nt * 4);
+            mesh_link_bindings(code, nt, TS_BIND);
+            m = mesh_mod_make(mp->ts, 0, 0, code, nt);
+            free(code);
+        }
+        if (!m) return 0;
+        mb->tspec[0] = mp->tlocal; mb->tspec[1] = 1; mb->tspec[2] = 1; mb->tspec[3] = mp->payload_words;
+        static const uint32_t ids[4] = {0, 1, 2, 6};
+        for (uint32_t i = 0; i < 4; i++) mb->tme[i] = (VkSpecializationMapEntry){ids[i], 4 * i, 4};
+        mb->tsi = (VkSpecializationInfo){4, mb->tme, sizeof mb->tspec, mb->tspec};
+        stages[n++] = (VkPipelineShaderStageCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pNext = next[0],
+                                                        .stage = VK_SHADER_STAGE_TASK_BIT_EXT, .module = m, .pName = "main", .pSpecializationInfo = &mb->tsi};
+    }
+    {
+        uint32_t words[4 + 2 * MESH_LINK_MAX / 4] = {mp->vertices, mp->primitives, mp->npp, 0};
+        memcpy(words + 4, loc, sizeof loc);
+        memcpy(words + 4 + MESH_LINK_MAX / 4, comp, sizeof comp);
+        uint64_t key = nvsh_cache_hash(words, sizeof words);
+        VkShaderModule m = mesh_mod_find(mp->ms, 1, key);
+        if (!m) {
+            uint32_t *code = malloc((size_t)nm * 4);
+            if (!code) return 0;
+            memcpy(code, wm, (size_t)nm * 4);
+            if (mesh_link_mesh(code, nm, mp->vertices, mp->primitives, loc, comp, mp->npp)) m = mesh_mod_make(mp->ms, 1, key, code, nm);
+            else if (logged++ < 8) rt_log("nvn-vk: mesh entry %d: its module is not a translated mesh module", mp->ms);
+            free(code);
+        }
+        if (!m) return 0;
+        /* Specialization constants (gfx/shader/include/nvsh.h): the output memory is the vertex
+         * blocks, then the per-primitive blocks. */
+        uint32_t outmem = (mp->vertices + 31) / 32 * mp->nv * 32 + (mp->primitives + 31) / 32 * mp->npp * 32;
+        const uint32_t v[9] = {mp->mlocal, 1, 1, mp->vertices, mp->primitives, mp->payload_words, outmem ? outmem : 1, mp->npp, 3 * mp->primitives};
+        static const uint32_t ids[9] = {0, 1, 2, 4, 5, 6, 7, 8, 9};
+        for (uint32_t i = 0; i < 9; i++) { mb->mspec[i] = v[i]; mb->mme[i] = (VkSpecializationMapEntry){ids[i], 4 * i, 4}; }
+        mb->msi = (VkSpecializationInfo){9, mb->mme, sizeof mb->mspec, mb->mspec};
+        stages[n++] = (VkPipelineShaderStageCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pNext = next[1],
+                                                        .stage = VK_SHADER_STAGE_MESH_BIT_EXT, .module = m, .pName = "main", .pSpecializationInfo = &mb->msi};
+    }
+    {
+        VkShaderModule m = prim_locs ? mesh_mod_find(mp->fs, 2, prim_locs) : mesh_dry() ? (VkShaderModule)(uintptr_t)1 : shader_module(mp->fs, 1);
+        if (!m && prim_locs) {
+            uint32_t n2 = 0;
+            uint32_t *code = mesh_link_fragment(wf, nf, prim_locs, &n2);
+            if (code) {
+                mesh_link_bindings(code, n2, FS_BIND);
+                m = mesh_mod_make(mp->fs, 2, prim_locs, code, n2);
+                free(code);
+            } else if (logged++ < 8) rt_log("nvn-vk: fragment entry %d: no per-primitive inputs at locations 0x%x to link", mp->fs, prim_locs);
+        }
+        if (!m) return 0;
+        stages[n++] = (VkPipelineShaderStageCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pNext = next[2],
+                                                        .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = m, .pName = "main"};
+    }
+    return n;
+}
+
+/* One descriptor set for the three stages. */
+typedef struct { int ts, ms, fs; DLayout *L; } MeshLayout;
+static MeshLayout *mesh_layouts;
+static uint32_t nmesh_layouts, cap_mesh_layouts;
+static DLayout *mesh_layout(int ts, int ms, int fs) {
+    for (uint32_t i = 0; i < nmesh_layouts; i++)
+        if (mesh_layouts[i].ts == ts && mesh_layouts[i].ms == ms && mesh_layouts[i].fs == fs) return mesh_layouts[i].L;
+    DLayout *L = calloc(1, sizeof *L);
+    if (!L) return 0;
+    L->vs = ms; L->fs = fs;
+    const int ents[3] = {ms, fs, ts};
+    const VkShaderStageFlags flags[3] = {VK_SHADER_STAGE_MESH_BIT_EXT, VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_TASK_BIT_EXT};
+    const uint32_t bases[3] = {0, FS_BIND, TS_BIND};
+    int full = 0;
+    for (int k = 0; k < 3; k++) {
+        const NvshCacheReflect *r = ents[k] >= 0 ? shader_get(ents[k], 0, 0) : NULL;
+        if (!r) continue;
+        for (uint32_t i = 0; i < r->cbuf_count; i++) {
+            if (L->nb == 96) { full = 1; break; }
+            L->b[L->nb++] = (VkDescriptorSetLayoutBinding){bases[k] + r->cbufs[i].binding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, flags[k], NULL};
+        }
+        for (uint32_t i = 0; i < r->texture_count; i++) {
+            if (L->nb == 96) { full = 1; break; }
+            L->b[L->nb++] = (VkDescriptorSetLayoutBinding){bases[k] + r->textures[i].binding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, flags[k], NULL};
+        }
+        for (uint32_t i = 0; i < 32; i++) {
+            if (!(r->ssbo_mask >> i & 1)) continue;
+            if (L->nb == 96) { full = 1; break; }
+            L->b[L->nb++] = (VkDescriptorSetLayoutBinding){bases[k] + 96 + i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, flags[k], NULL};
+        }
+    }
+    VkDescriptorSetLayoutCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = L->nb, .pBindings = L->b};
+    VkPipelineLayoutCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &L->dsl};
+    if (full || vkCreateDescriptorSetLayout(vk.dev, &dci, NULL, &L->dsl) || vkCreatePipelineLayout(vk.dev, &pci, NULL, &L->pl)) { free(L); L = 0; }
+    if (nmesh_layouts == cap_mesh_layouts) {
+        cap_mesh_layouts = cap_mesh_layouts ? cap_mesh_layouts * 2 : 64;
+        mesh_layouts = realloc(mesh_layouts, cap_mesh_layouts * sizeof *mesh_layouts);
+    }
+    mesh_layouts[nmesh_layouts++] = (MeshLayout){ts, ms, fs, L};  /* a failure is remembered too */
+    return L;
+}
+
+/* One stage's descriptor writes, as do_draw makes them for the vertex and fragment stages (a copy,
+ * so that function stays as it is): ns the NVN stage whose bindings it uses, hw its hardware stage,
+ * base its binding offset, table the bank-0 offset of its storage-buffer table (0: bank 0 reads as
+ * zeros, as in do_draw; task and mesh programs get the bound ranges there, 64-bit address then
+ * 32-bit size per slot, as compute programs do). 0 when the staging buffer is full. */
+typedef struct { VkWriteDescriptorSet wr[192]; VkDescriptorBufferInfo bi[192]; VkDescriptorImageInfo ii[192]; uint32_t n; } MeshWrites;
+static int mesh_stage_writes(CpuState *c, State *st, const NvshCacheReflect *r, int entry, int ns, int hw, uint32_t base, uint32_t table,
+                             VkDescriptorSet set, MeshWrites *q) {
+    for (uint32_t i = 0; i < r->cbuf_count && q->n < 192; i++) {
+        const NvshCbuf *cb_ = &r->cbufs[i];
+        uint64_t off = ~0ull, range = cb_->size ? cb_->size : 16;
+        VkBuffer dbuf = stg_buf;
+        if (range > 65536) range = 65536;
+        if (cb_->bank >= 3 && cb_->bank - 3 < 18) {
+            Range u = st->ubo[ns][cb_->bank - 3];
+            VkBuffer pb;
+            uint64_t po, pn = u.size < range ? u.size : range;
+            if (u.addr && pn && pool_range(u.addr, pn, align_ubo(), &pb, &po)) {
+                dbuf = pb;
+                off = po;
+                range = (pn + 15) & ~15ull;
+            } else if (u.addr && u.size) {
+                off = stg_alloc(range, align_ubo());
+                const void *src = nvn_gpu_cpu(u.addr, pn);
+                if (off != ~0ull) { memset(stg_map + off, 0, range); if (src) memcpy(stg_map + off, src, pn); }
+            }
+        } else {
+            off = stg_alloc(range, align_ubo());
+            if (off != ~0ull) {
+                uint8_t *t = stg_map + off;
+                memset(t, 0, range);
+                if (cb_->bank == 1) {
+                    uint64_t n = st->bank1_size[hw] < range ? st->bank1_size[hw] : range;
+                    if (st->bank1[hw] && n) memcpy(t, (const void *)(uintptr_t)st->bank1[hw], n);
+                } else if (cb_->bank == 2) {
+                    for (uint32_t slot = 0; slot < 32 && 32 + 8 * slot + 8 <= range; slot++) memcpy(t + 32 + 8 * slot, &st->tex[ns][slot], 8);
+                } else if (cb_->bank == 0 && table) {
+                    for (uint32_t slot = 0; slot < 16 && table + 16 * slot + 12 <= range; slot++) {
+                        Range sb = st->ssbo[ns][slot];
+                        uint32_t sz = sb.size > 0xffffffffull ? 0xffffffffu : (uint32_t)sb.size;
+                        memcpy(t + table + 16 * slot, &sb.addr, 8);
+                        memcpy(t + table + 16 * slot + 8, &sz, 4);
+                    }
+                }
+            }
+        }
+        if (off == ~0ull) {  /* nothing bound: zeros */
+            off = stg_alloc(range, align_ubo());
+            if (off == ~0ull) return 0;
+            memset(stg_map + off, 0, range);
+        }
+        q->bi[q->n] = (VkDescriptorBufferInfo){dbuf, off, range};
+        q->wr[q->n] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = base + cb_->binding,
+                                             .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &q->bi[q->n]};
+        q->n++;
+    }
+    for (uint32_t i = 0; i < r->texture_count && q->n < 192; i++) {
+        const NvshTexture *tx = &r->textures[i];
+        uint64_t handle = 0;
+        if (tx->handle_bank == 2 && tx->handle_offset >= 32 && (tx->handle_offset - 32) / 8 < 32) handle = st->tex[ns][(tx->handle_offset - 32) / 8];
+        uint32_t tview[4] = {0};
+        TexImage *t = handle_texture_view(c, st, handle, 0, tview);
+        VkImageViewType vt = tx->dim == NVSH_TEX_3D ? VK_IMAGE_VIEW_TYPE_3D
+                             : tx->dim == NVSH_TEX_CUBE ? (tx->flags & NVSH_TEXF_ARRAY ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY : VK_IMAGE_VIEW_TYPE_CUBE)
+                             : tx->dim == NVSH_TEX_1D ? (tx->flags & NVSH_TEXF_ARRAY ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D)
+                             : tx->flags & NVSH_TEXF_ARRAY ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+        VkImageView v = t && !(t->aspect & VK_IMAGE_ASPECT_STENCIL_BIT && !(t->aspect & VK_IMAGE_ASPECT_DEPTH_BIT)) ? image_view_v(t, vt, tview) : VK_NULL_HANDLE;
+        if (!v) {
+            standins++;
+            if (!handle) si_nohandle++;
+            else if (!t) si_noimage++;
+            else si_noview++;
+            VkImageViewType dt = vt == VK_IMAGE_VIEW_TYPE_3D || vt == VK_IMAGE_VIEW_TYPE_1D || vt == VK_IMAGE_VIEW_TYPE_1D_ARRAY ? VK_IMAGE_VIEW_TYPE_2D : vt;
+            v = dummy_ready > 0 ? image_view(&dummy, dt) : VK_NULL_HANDLE;
+            if (!v) return 0;
+        }
+        PoolEnt se;
+        static const uint32_t def_sampler[6] = {0, 0x447a0000u /* 1000.0 */, 0, 0x3f800000u, 0x08110111u, 0};
+        const uint32_t *sw = pool_get(1, st->smppool, (uint32_t)(handle >> 20) & 0xfff, &se) ? se.w : def_sampler;
+        q->ii[q->n] = (VkDescriptorImageInfo){sampler_for(sw), v, VK_IMAGE_LAYOUT_GENERAL};
+        q->wr[q->n] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = base + tx->binding,
+                                             .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &q->ii[q->n]};
+        q->n++;
+    }
+    for (uint32_t i = 0; i < 32 && q->n < 192; i++) {  /* storage buffers (slots 16..: uniform buffers read as storage) */
+        if (!(r->ssbo_mask >> i & 1)) continue;
+        Range sb = i < 16 ? st->ssbo[ns][i] : st->ubo[ns][i - 16];
+        uint64_t sa = (uint64_t)vk.props.limits.minStorageBufferOffsetAlignment;
+        if (sa < 16) sa = 16;
+        uint64_t n = sb.size ? (sb.size > (64ull << 20) ? (64ull << 20) : sb.size) : 0;
+        VkBuffer sbuf = stg_buf;
+        uint64_t off = ~0ull;
+        if (!(sb.addr && n && pool_range(sb.addr, n, sa, &sbuf, &off))) {
+            sbuf = stg_buf;
+            off = sb.addr && n ? stg_copy(sb.addr, n, sa) : ~0ull;  /* reads only: writes are lost */
+            static int logged;
+            if ((r->ssbo_written >> i & 1) && logged++ < 8)
+                rt_log("nvn-vk: mesh pipeline entry %d writes storage buffer %u (0x%llx +0x%llx) that is not in an imported pool", entry, i,
+                       (unsigned long long)sb.addr, (unsigned long long)sb.size);
+        }
+        if (off == ~0ull) {  /* nothing bound: one zero word */
+            n = 16;
+            off = stg_alloc(n, sa);
+            if (off == ~0ull) return 0;
+            memset(stg_map + off, 0, n);
+        }
+        q->bi[q->n] = (VkDescriptorBufferInfo){sbuf, off, (n + 3) & ~3ull};
+        q->wr[q->n] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = base + 96 + i,
+                                             .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &q->bi[q->n]};
+        q->n++;
+    }
+    return 1;
+}
+
+/* The device's limits against what the programs declare; a refusal is logged once per mesh entry. */
+static int mesh_limits_ok(const MeshPipe *mp) {
+    const VkPhysicalDeviceMeshShaderPropertiesEXT *l = &vk.mesh_props;
+    uint64_t payload = (uint64_t)mp->payload_words * 4;
+    uint64_t outmem = (uint64_t)((mp->vertices + 31) / 32 * mp->nv * 32 + (mp->primitives + 31) / 32 * mp->npp * 32);
+    uint64_t shared = (outmem + 3ull * mp->primitives + 1) * 4;  /* the output memory, the index bytes (a word each), the count */
+    const char *why = mp->ts >= 0 && vk.mesh < 2 ? "no task shaders" : !mp->vertices || !mp->primitives ? "no vertex or primitive limit"
+                      : mp->vertices > l->maxMeshOutputVertices ? "vertices" : mp->primitives > l->maxMeshOutputPrimitives ? "primitives"
+                      : mp->mlocal > l->maxMeshWorkGroupInvocations || mp->mlocal > l->maxMeshWorkGroupSize[0] ? "mesh workgroup size"
+                      : shared > l->maxMeshSharedMemorySize ? "mesh shared memory"
+                      : shared + payload > l->maxMeshPayloadAndSharedMemorySize ? "mesh payload and shared memory"
+                      : mp->ts >= 0 && (mp->tlocal > l->maxTaskWorkGroupInvocations || mp->tlocal > l->maxTaskWorkGroupSize[0]) ? "task workgroup size"
+                      : mp->ts >= 0 && (payload > l->maxTaskPayloadSize || payload + 4 > l->maxTaskPayloadAndSharedMemorySize) ? "task payload"
+                      : mp->ts >= 0 && mp->tlocal > l->maxMeshWorkGroupCount[0] ? "mesh workgroups per task" : NULL;
+    if (!why) return 1;
+    static int32_t seen[64];
+    static uint32_t nseen;
+    for (uint32_t i = 0; i < nseen; i++) if (seen[i] == mp->ms) return 0;
+    if (nseen < 64) {
+        seen[nseen++] = mp->ms;
+        rt_log("nvn-vk: mesh entry %d (task %d) is over this device's limits (%s): %u vertices, %u primitives, workgroups %u / %u, %llu bytes shared, %llu payload: not drawn",
+               mp->ms, mp->ts, why, mp->vertices, mp->primitives, mp->tlocal, mp->mlocal, (unsigned long long)shared, (unsigned long long)payload);
+    }
+    return 0;
+}
+
+/* The task (0), mesh (1) and fragment (2) entries and reflections for a mesh draw with the bound
+ * programs; the skip reason (SK_*) or -1 when they can be drawn. */
+static int mesh_shaders(const State *st, int ent[3], const NvshCacheReflect *refl[3]) {
+    ent[0] = st->ms[1].has_task ? st->entry[NVSH_STAGE_TASK] : -1;
+    ent[1] = st->entry[NVSH_STAGE_MESH];
+    ent[2] = st->entry[NVSH_STAGE_FRAGMENT];
+    refl[0] = NULL;
+    if (ent[1] < 0 || ent[2] < 0 || (st->ms[1].has_task && ent[0] < 0)) return SK_NO_SHADER;
+    static const uint32_t want[3] = {NVSH_STAGE_TASK, NVSH_STAGE_MESH, NVSH_STAGE_FRAGMENT};
+    for (int s = 0; s < 3; s++) {
+        if (ent[s] < 0) continue;
+        const uint32_t *w;
+        uint32_t nw;
+        refl[s] = shader_get(ent[s], &w, &nw);
+        if (!refl[s] || !w) { block_count(ent[s]); return SK_UNTRANSLATED; }
+        if (refl[s]->stage != want[s] || (s < 2 && refl[s]->image_count)) return SK_UNTRANSLATED;  /* a cache from before D-045, or images */
+    }
+    return -1;
+}
+
+static void mesh_pipe(const State *st, const int ent[3], const NvshCacheReflect *const refl[3], MeshPipe *mp) {
+    *mp = (MeshPipe){.ts = ent[0], .ms = ent[1], .fs = ent[2], .tlocal = ent[0] >= 0 ? st->ms[0].local : 0, .mlocal = st->ms[1].local,
+                     .vertices = st->ms[1].vertices, .primitives = st->ms[1].primitives, .nv = refl[1]->mesh_info & 0xff, .npp = st->ms[1].npp};
+    /* Task and mesh declare the same payload: the larger of the two areas, in words. */
+    uint32_t pay = st->ms[1].payload;
+    if (ent[0] >= 0 && st->ms[0].payload > pay) pay = st->ms[0].payload;
+    mp->payload_words = pay >= 4 ? pay / 4 : 1;
+    memcpy(mp->pp, st->ms[1].pp, sizeof mp->pp);
+}
+
+/* MKW_MESH_DRYRUN: each program combination once, linked as for a pipeline. */
+static void mesh_dry_run(const State *st) {
+    int ent[3];
+    const NvshCacheReflect *refl[3];
+    int why = mesh_shaders(st, ent, refl);
+    static int seen[256][3], nseen;
+    for (int i = 0; i < nseen; i++) if (seen[i][0] == ent[0] && seen[i][1] == ent[1] && seen[i][2] == ent[2]) return;
+    if (nseen == 256) return;
+    memcpy(seen[nseen++], ent, sizeof ent);
+    if (why >= 0) { rt_log("mesh dry run: task %d mesh %d fs %d: %s", ent[0], ent[1], ent[2], why == SK_NO_SHADER ? "no shader" : "untranslated"); return; }
+    MeshPipe mp;
+    mesh_pipe(st, ent, refl, &mp);
+    MeshBuild *mb = mesh_build_new();
+    VkPipelineShaderStageCreateInfo stages[3];
+    uint32_t n = mb && st->ms[1].topology == 3 && mp.npp <= NVSH_MESH_PERPRIM ? mesh_stages(&mp, mb, stages) : 0;
+    char pp[80] = "";
+    for (uint32_t j = 0, o = 0; j < mp.npp && j < NVSH_MESH_PERPRIM && o + 6 < sizeof pp; j++) o += (uint32_t)snprintf(pp + o, sizeof pp - o, " %u.%u", mp.pp[j] >> 2, mp.pp[j] & 3);
+    rt_log("mesh dry run: task %d (%u threads) mesh %d (%u threads, %u vertices, %u primitives, %u vertex slots, topology %u) fs %d; payload %u words; "
+           "%u per primitive:%s; %u stages linked; mesh specialization %u %u %u %u %u %u %u %u %u", ent[0], mp.tlocal, ent[1], mp.mlocal, mp.vertices,
+           mp.primitives, mp.nv, st->ms[1].topology, ent[2], mp.payload_words, mp.npp, pp, n, mb ? mb->mspec[0] : 0, mb ? mb->mspec[1] : 0,
+           mb ? mb->mspec[2] : 0, mb ? mb->mspec[3] : 0, mb ? mb->mspec[4] : 0, mb ? mb->mspec[5] : 0, mb ? mb->mspec[6] : 0, mb ? mb->mspec[7] : 0,
+           mb ? mb->mspec[8] : 0);
+    free(mb);
+}
+
+static void do_mesh_draw(CpuState *c, VkCommandBuffer cb, State *st, uint32_t first, uint32_t count) {
+    if (!mesh_on()) {
+        mesh_nodev++;
+        skip_indirect++;
+        if (mesh_dry()) mesh_dry_run(st);
+        return;
+    }
+    int ent[3];
+    const NvshCacheReflect *refl[3];
+    int why = mesh_shaders(st, ent, refl);
+    if (why == SK_NO_SHADER) { skip(st, SK_NO_SHADER, &skip_no_shader); return; }
+    if (why >= 0) { skip(st, SK_UNTRANSLATED, &skip_untranslated); return; }
+    static int skip_list[64], nskip = -1;
+    if (nskip < 0) {
+        nskip = 0;
+        for (const char *e = getenv("MKW_SKIP_MESH"); e && *e && nskip < 64;) {
+            skip_list[nskip++] = atoi(e);
+            e = strchr(e, ',');
+            if (e) e++;
+        }
+    }
+    for (int k = 0; k < nskip; k++) if (skip_list[k] == ent[1] || skip_list[k] == -1) { mesh_skiplist++; skip(st, SK_MODE, &skip_mode); return; }
+    MeshPipe mp;
+    mesh_pipe(st, ent, refl, &mp);
+    /* Triangles only (every mesh of the game); a per-primitive header we cannot use; workgroups
+     * numbered from `first` (Vulkan numbers them from 0): refused. */
+    if (st->ms[1].topology != 3 || mp.npp > NVSH_MESH_PERPRIM || first) {
+        static int logged;
+        if (logged++ < 8) rt_log("nvn-vk: mesh draw refused: mesh entry %d topology %u, %u per-primitive outputs, first %u", ent[1], st->ms[1].topology, mp.npp, first);
+        if (first) mesh_first++;
+        mesh_refused++;
+        skip(st, SK_MODE, &skip_mode);
+        return;
+    }
+    if (!count) return;
+    if (count > (ent[0] >= 0 ? vk.mesh_props.maxTaskWorkGroupCount[0] : vk.mesh_props.maxMeshWorkGroupCount[0]) || !mesh_limits_ok(&mp)) {
+        mesh_refused++;
+        skip(st, SK_MODE, &skip_mode);
+        return;
+    }
+    if (!st->n && !st->depth) { skip(st, SK_TARGET, &skip_target); return; }
+    PKey k;
+    memset(&k, 0, sizeof k);
+    k.vs = ent[1]; k.fs = ent[2]; k.topology = MESH_TOPOLOGY; k.nattr = (uint32_t)(ent[0] + 1);
+    k.attr_off[0] = mp.tlocal; k.attr_off[1] = mp.mlocal; k.attr_off[2] = mp.payload_words; k.attr_off[3] = mp.vertices;
+    k.attr_off[4] = mp.primitives; k.attr_off[5] = mp.npp;
+    memcpy(k.stride, mp.pp, sizeof mp.pp);
+    memcpy(k.blend, st->blend, sizeof k.blend);
+    k.color_w = st->color_w; k.cmask = st->cmask; k.depth0 = st->depth0; k.depth1 = st->depth1; k.poly = st->poly;
+    uint32_t tw = 0, th = 0;
+    k.ncolor = st->n;
+    for (uint32_t i = 0; i < st->n; i++) {
+        k.cfmt[i] = target_ok(st->color[i]) ? st->color[i]->vkfmt : 0;
+        if (st->color[i] && !tw) { tw = st->color[i]->w; th = st->color[i]->h; }
+        if (st->color[i] && st->color[i]->info.samples > 1) k.samples = st->color[i]->info.samples;
+    }
+    if (st->depth) {
+        k.dfmt = st->depth->vkfmt;
+        if (!tw) { tw = st->depth->w; th = st->depth->h; }
+    }
+    DLayout *L = mesh_layout(ent[0], ent[1], ent[2]);
+    if (!L) { skip(st, SK_UNTRANSLATED, &skip_untranslated); return; }
+    VkPipeline p = pipeline_make(&k, L, &mp);
+    if (!p || p == (VkPipeline)(uintptr_t)1) { skip(st, SK_PIPELINE, &skip_untranslated); return; }
+    VkDescriptorSet set = alloc_set(L->dsl);
+    if (!set) { skip(st, SK_DATA, &skip_data); return; }
+    static MeshWrites q;  /* replay runs under vk_lock */
+    q.n = 0;
+    if ((ent[0] >= 0 && !mesh_stage_writes(c, st, refl[0], ent[0], NVN_TASK, NVSH_STAGE_TASK, TS_BIND, 0x670, set, &q)) ||
+        !mesh_stage_writes(c, st, refl[1], ent[1], NVN_MESH, NVSH_STAGE_MESH, 0, 0x770, set, &q) ||
+        !mesh_stage_writes(c, st, refl[2], ent[2], 1, NVSH_STAGE_FRAGMENT, FS_BIND, 0, set, &q)) {
+        skip(st, SK_DATA, &skip_data);
+        return;
+    }
+    if (!begin_rendering(cb, st)) { skip(st, SK_TARGET, &skip_target); return; }
+    static int mlog = -1;
+    if (mlog < 0) mlog = getenv("MKW_MESH_LOG") ? atoi(getenv("MKW_MESH_LOG")) : 0;
+    static int mlogged[64][3], nmlogged;
+    int mnew = mlog > 0 && nmlogged < 64;
+    for (int i = 0; mnew && i < nmlogged; i++) mnew = memcmp(mlogged[i], ent, sizeof ent) != 0;
+    if (mnew) {
+        memcpy(mlogged[nmlogged++], ent, sizeof ent);
+        mlog--;
+        char pp[80] = "";
+        for (uint32_t j = 0, o = 0; j < mp.npp && o + 6 < sizeof pp; j++) o += (uint32_t)snprintf(pp + o, sizeof pp - o, " %u.%u", mp.pp[j] >> 2, mp.pp[j] & 3);
+        rt_log("mesh log: %u workgroups; task %d (%u threads) mesh %d (%u threads, %u vertices, %u primitives, %u vertex slots) fs %d; payload %u words; per primitive:%s; target %ux%u fmt %u",
+               count, ent[0], mp.tlocal, ent[1], mp.mlocal, mp.vertices, mp.primitives, mp.nv, ent[2], mp.payload_words, pp, tw, th, k.cfmt[0]);
+        for (int s = 0; s < 2; s++)
+            for (uint32_t i = 0; i < 16; i++) {
+                Range sb = st->ssbo[s ? NVN_MESH : NVN_TASK][i];
+                if (sb.addr) rt_log("  %s storage buffer %u: 0x%llx +0x%llx", s ? "mesh" : "task", i, (unsigned long long)sb.addr, (unsigned long long)sb.size);
+            }
+    }
+    last_mesh[0] = ent[0]; last_mesh[1] = ent[1]; last_mesh[2] = ent[2];
+    vkUpdateDescriptorSets(vk.dev, q.n, q.wr, 0, NULL);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, L->pl, 0, 1, &set, 0, NULL);
+    /* Viewport, scissor and the other dynamic state: as do_draw. */
+    float vx = st->have_vp ? st->vp[0] : 0, vy = st->have_vp ? st->vp[1] : 0;
+    float vw = st->have_vp ? st->vp[2] : (float)tw, vh = st->have_vp ? st->vp[3] : (float)th;
+    if (dbg_on() >= 2) { vx = 0; vy = 0; vw = (float)tw; vh = (float)th; }
+    VkViewport vp = origin_mode == 1 ? (VkViewport){vx, vy + vh, vw, -vh, st->dn, st->df} : (VkViewport){vx, vy, vw, vh, st->dn, st->df};
+    if (vp.minDepth < 0) vp.minDepth = 0;
+    if (vp.maxDepth > 1) vp.maxDepth = 1;
+    vkCmdSetViewport(cb, 0, 1, &vp);
+    VkRect2D sc = {{0, 0}, {tw, th}};
+    if (st->have_sc && dbg_on() < 2) {
+        int32_t x = st->sc[0] < 0 ? 0 : st->sc[0], y = st->sc[1] < 0 ? 0 : st->sc[1];
+        int32_t w2 = st->sc[2], h2 = st->sc[3];
+        if (x + w2 > (int32_t)tw) w2 = (int32_t)tw - x;
+        if (y + h2 > (int32_t)th) h2 = (int32_t)th - y;
+        sc = (VkRect2D){{x, y}, {w2 > 0 ? (uint32_t)w2 : 0, h2 > 0 ? (uint32_t)h2 : 0}};
+    }
+    vkCmdSetScissor(cb, 0, 1, &sc);
+    vkCmdSetBlendConstants(cb, st->blend_color);
+    for (int f = 0; f < 2; f++) {
+        VkStencilFaceFlags face = f ? VK_STENCIL_FACE_BACK_BIT : VK_STENCIL_FACE_FRONT_BIT;
+        vkCmdSetStencilReference(cb, face, st->stencil[0][f]);
+        vkCmdSetStencilCompareMask(cb, face, st->stencil[1][f]);
+        vkCmdSetStencilWriteMask(cb, face, st->stencil[2][f]);
+    }
+    vkCmdDrawMeshTasksEXT(cb, count, 1, 1);
+    draws_done++;
+    mesh_done++;
+    if (st->n && st->color[0]) st->color[0]->drawn++;
+}
+
+static int tracing(void);
+static const char *trace_why(uint64_t done0, uint64_t ns0, uint64_t un0, uint64_t md0, uint64_t tg0, uint64_t dt0);
+static void mesh_replay(CpuState *c, VkCommandBuffer cb, State *st, const Op *op) {
+    uint64_t d0 = draws_done, a = skip_no_shader, b2 = skip_untranslated, m = skip_mode, tg = skip_target, dt = skip_data;
+    if (!stg_full) do_mesh_draw(c, cb, st, op->draw.first, op->draw.count);
+    else skip_data++;
+    if (tracing())
+        rt_log("trace: mesh draw -> %llx(%ux%u f%u)%s n%u task %d mesh %d fs %d %s count %u", st->n && st->color[0] ? (unsigned long long)(st->color[0]->tex & 0xffffff) : 0ull,
+               st->n && st->color[0] ? st->color[0]->w : 0, st->n && st->color[0] ? st->color[0]->h : 0, st->n && st->color[0] ? st->color[0]->format : 0,
+               st->depth ? " +depth" : "", st->n, st->entry[NVSH_STAGE_TASK], st->entry[NVSH_STAGE_MESH], st->entry[NVSH_STAGE_FRAGMENT],
+               !mesh_on() ? "SKIP no mesh shaders" : trace_why(d0, a, b2, m, tg, dt), op->draw.count);
+}
+
+/* Before the command buffer opens: the images the draw's shaders sample (see prepare). */
+static void mesh_prepare(CpuState *c, State *st) {
+    if (!mesh_on()) return;
+    int ent[3];
+    const NvshCacheReflect *refl[3];
+    if (mesh_shaders(st, ent, refl) >= 0) return;
+    static const int ns[3] = {NVN_TASK, NVN_MESH, 1};
+    for (int s = 0; s < 3; s++)
+        for (uint32_t i = 0; refl[s] && ent[s] >= 0 && i < refl[s]->texture_count; i++) {
+            const NvshTexture *tx = &refl[s]->textures[i];
+            if (tx->handle_bank != 2 || tx->handle_offset < 32 || (tx->handle_offset - 32) / 8 >= 32) continue;
+            uint64_t h = st->tex[ns[s]][(tx->handle_offset - 32) / 8];
+            if (h) handle_texture(c, st, h, 1);
+        }
+}
+
 /* ---- compute (D-040) ----
  * A compute program reads its resources from a table in driver bank 0 that NVN lays out per program
  * (sizes in its control section): a 16-byte header (group counts x, y, z at +4, +8, +12:
@@ -2479,13 +3090,13 @@ static void trace_textures(CpuState *c, const State *st, const NvshCacheReflect 
 static uint64_t last_texpool, last_smppool;
 
 static void bind_program(State *st, uint64_t prog, uint32_t stages) {
-    static const uint32_t bit_of_hw[6] = {1, 8, 16, 4, 2, 0x20};  /* NVSH_STAGE_* -> NVN stage bit (compute 0x20) */
-    for (int hw = 0; hw < 6; hw++)
+    static const uint32_t bit_of_hw[8] = {1, 8, 16, 4, 2, 0x20, 0x40, 0x80};  /* NVSH_STAGE_* -> NVN stage bit (compute 0x20, task 0x40, mesh 0x80) */
+    for (int hw = 0; hw < 8; hw++)
         if (stages & bit_of_hw[hw]) { st->entry[hw] = -1; st->bank1[hw] = 0; st->bank1_size[hw] = 0; }
     ShaderProgram sp;
     if (!shader_program_get(prog, &sp)) return;
     for (uint32_t i = 0; i < sp.count; i++)
-        if (sp.stage[i] >= 0 && sp.stage[i] < 6 && (stages & bit_of_hw[sp.stage[i]])) {
+        if (sp.stage[i] >= 0 && sp.stage[i] < 8 && (stages & bit_of_hw[sp.stage[i]])) {
             st->entry[sp.stage[i]] = sp.entry[i];
             st->bank1[sp.stage[i]] = sp.bank1[i];
             st->bank1_size[sp.stage[i]] = sp.bank1_size[i];
@@ -2495,6 +3106,7 @@ static void bind_program(State *st, uint64_t prog, uint32_t stages) {
                 st->cs_bank0 = sp.bank0_size[i];
                 st->cs_nubo = sp.nubo[i]; st->cs_nssbo = sp.nssbo[i]; st->cs_ntex = sp.ntex[i]; st->cs_nimg = sp.nimg[i];
             }
+            if (sp.stage[i] == NVSH_STAGE_TASK || sp.stage[i] == NVSH_STAGE_MESH) mesh_bind(st, &sp, i);
         }
 }
 
@@ -2650,6 +3262,7 @@ static void replay(CpuState *c, VkCommandBuffer cb, Seg *s, State *st, int depth
             stg_clear_tab();  /* copies of this range made earlier in the submit are stale now */
             break;
         }
+        case OP_MESH: mesh_replay(c, cb, st, op); break;
         case OP_DRAW:
             if (tracing()) {
                 uint64_t d0 = draws_done, a = skip_no_shader, b2 = skip_untranslated, m = skip_mode, tg = skip_target, dt = skip_data;
@@ -2719,6 +3332,7 @@ static void prepare(CpuState *c, Seg *s, State *st, int depth) {
                 }
             break;
         }
+        case OP_MESH: mesh_prepare(c, st); break;
         case OP_CALL: if (depth < 8) prepare(c, seg_get(op->call.handle), st, depth + 1); break;
         }
     }
@@ -2769,6 +3383,7 @@ void nvnvk_submit(CpuState *c, uint32_t n, const uint64_t *handles) {
     cs_trace_n = 0;
     upd_trace_n = 0;
     cs_missed_n = 0;
+    mesh_submit0 = mesh_done;
     State st;
     state_init(&st);
     st.texpool = last_texpool;
@@ -2791,6 +3406,8 @@ void nvnvk_submit(CpuState *c, uint32_t n, const uint64_t *handles) {
         }
         rt_log("nvn-vk: the GPU failed in submit %llu; its last compute entries:%s; last draws (vs/fs) %d/%d", (unsigned long long)submits, b,
                last_draw_vs, last_draw_fs);
+        rt_log("nvn-vk: mesh draws in that submit: %llu; the last one's task/mesh/fs entries %d/%d/%d", (unsigned long long)(mesh_done - mesh_submit0),
+               last_mesh[0], last_mesh[1], last_mesh[2]);
         /* The last dispatch of each entry, newest first. */
         uint32_t first = cs_trace_n > 512 ? cs_trace_n - 512 : 0, shown = 0;
         for (uint32_t k = cs_trace_n; k > first && shown < 48; k--) {
@@ -3000,6 +3617,11 @@ void nvnvk_present(CpuState *c, uint64_t tex) {
                (unsigned long long)draws_done, (unsigned long long)skip_no_shader, (unsigned long long)skip_untranslated,
                (unsigned long long)skip_mode, (unsigned long long)skip_target, (unsigned long long)skip_data,
                (unsigned long long)skip_indirect, (unsigned long long)dispatches, (unsigned long long)standins, (unsigned long long)indirect_done);
+    if (presents % 120 == 1 && mesh_draws)
+        rt_log("nvn-vk: mesh draws: %llu recorded, %llu executed; not run: %llu no mesh shaders on this device, %llu refused (limits, topology, "
+               "%llu of them a first workgroup other than 0), %llu skip list; %s", (unsigned long long)mesh_draws, (unsigned long long)mesh_done,
+               (unsigned long long)mesh_nodev, (unsigned long long)mesh_refused, (unsigned long long)mesh_first, (unsigned long long)mesh_skiplist,
+               !rt_draws ? "draws are off" : "the rest are in the draw skip counts");
     if (presents % 600 == 1)
         rt_log("nvn-vk: texture stand-ins: %llu no handle bound, %llu handle not in the pool, %llu image not made, %llu no view", (unsigned long long)si_nohandle,
                (unsigned long long)si_nopool, (unsigned long long)si_noimage, (unsigned long long)si_noview);

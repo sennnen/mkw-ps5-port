@@ -327,27 +327,27 @@ static void cmd_call_commands(CpuState *c) {  /* (cmd, int n, const NVNcommandHa
     const uint64_t *h = gptr(c->x[2]);
     for (uint64_t i = 0; i < c->x[1] && i < 64; i++) nvnvk_call(rec(cmd(c)), h[i]);
 }
-static long mprobe_left;
+static long mprobe_left;  /* MKW_MESH_PROBE (diagnostics, below) */
 static struct MLast { uint64_t cmd, prog; uint32_t mask; } mlast[256];
-static void mprobe_bind(uint64_t prog, uint32_t mask);
+static void mprobe_draw(CpuState *c);
 static void cmd_draw(CpuState *c) { (void)c; nvnvk_count_draw(); }
-static void mesh_probe_draw(CpuState *c, const char *what) {
-    nvnvk_count_draw();
-    if (mprobe_left > 0) {
-        static int n;
-        int k = (int)((c->x[0] >> 4) % 256);
-        if (n++ < 30) rt_log("mesh probe: %s(0x%llx, 0x%llx, 0x%llx, 0x%llx, 0x%llx) program 0x%llx mask 0x%x", what, (unsigned long long)c->x[1],
-                             (unsigned long long)c->x[2], (unsigned long long)c->x[3], (unsigned long long)c->x[4], (unsigned long long)c->x[5],
-                             (unsigned long long)(mlast[k].cmd == c->x[0] ? mlast[k].prog : 0), mlast[k].mask);
-        if (mlast[k].cmd == c->x[0]) mprobe_bind(mlast[k].prog, 0xc0);
-    }
+/* Mesh-shader draws (D-045). DrawMeshTasks(cmd, first, count): the only one the game calls up to its
+ * title screen (first 0, count 1 in every call seen). The indirect and 3D variants are counted, not
+ * drawn, and logged once each so that a scene that uses them shows up. */
+static void cmd_draw_mesh(CpuState *c) {
+    if (mprobe_left > 0) mprobe_draw(c);
+    nvnvk_draw_mesh(rec(cmd(c)), (uint32_t)c->x[1], (uint32_t)c->x[2]);
 }
-static void mp0(CpuState *c) { mesh_probe_draw(c, "DrawMeshTasks"); }
-static void mp1(CpuState *c) { mesh_probe_draw(c, "DrawMeshTasksIndirect"); }
-static void mp2(CpuState *c) { mesh_probe_draw(c, "MultiDrawMeshTasksIndirect"); }
-static void mp3(CpuState *c) { mesh_probe_draw(c, "MultiDrawMeshTasksIndirectCount"); }
-static void mp4(CpuState *c) { mesh_probe_draw(c, "DrawMeshTasks3D"); }
-static void mp5(CpuState *c) { mesh_probe_draw(c, "DrawMeshTasks3DIndirect"); }
+static void mesh_other(CpuState *c, const char *what, int *logged) {
+    if (!(*logged)++) rt_log("nvn: %s(0x%llx, 0x%llx, 0x%llx, 0x%llx) is not drawn yet (D-045)", what, (unsigned long long)c->x[1], (unsigned long long)c->x[2],
+                             (unsigned long long)c->x[3], (unsigned long long)c->x[4]);
+    nvnvk_count_draw();
+}
+static void cmd_mesh_indirect(CpuState *c) { static int l; mesh_other(c, "nvnCommandBufferDrawMeshTasksIndirect", &l); }
+static void cmd_mesh_multi(CpuState *c) { static int l; mesh_other(c, "nvnCommandBufferMultiDrawMeshTasksIndirect", &l); }
+static void cmd_mesh_multi_count(CpuState *c) { static int l; mesh_other(c, "nvnCommandBufferMultiDrawMeshTasksIndirectCount", &l); }
+static void cmd_mesh_3d(CpuState *c) { static int l; mesh_other(c, "nvnCommandBufferDrawMeshTasks3D", &l); }
+static void cmd_mesh_3d_indirect(CpuState *c) { static int l; mesh_other(c, "nvnCommandBufferDrawMeshTasks3DIndirect", &l); }
 
 /* ---- draw state and draws (recorded for nvn_vk.c; argument orders are NVN 1's C API, and the
  * values the game passes are range-checked below as a sanity check of that assumption) ---- */
@@ -451,6 +451,14 @@ static void mprobe_bind(uint64_t prog, uint32_t mask) {
             rt_log("  stage %u: program size %zu, hash %016llx", i, size, size ? (unsigned long long)nvsh_cache_hash(code, size) : 0ull);
         }
     }
+}
+
+static void mprobe_draw(CpuState *c) {
+    static int n;
+    int k = (int)((c->x[0] >> 4) % 256);
+    if (n++ < 30) rt_log("mesh probe: DrawMeshTasks(%llu, %llu) program 0x%llx mask 0x%x", (unsigned long long)c->x[1], (unsigned long long)c->x[2],
+                         (unsigned long long)(mlast[k].cmd == c->x[0] ? mlast[k].prog : 0), mlast[k].mask);
+    if (mlast[k].cmd == c->x[0]) mprobe_bind(mlast[k].prog, 0xc0);
 }
 
 static void cmd_bind_program(CpuState *c) {  /* (cmd, program, stage bits) */
@@ -1222,9 +1230,9 @@ static const NvnNative natives[] = {
     {"nvnCommandBufferClearColor", cmd_clear_color},
     {"nvnCommandBufferCopyTextureToTexture", cmd_copy_texture},
     {"nvnCommandBufferCallCommands", cmd_call_commands},
-    {"nvnCommandBufferDrawMeshTasks", mp0}, {"nvnCommandBufferDrawMeshTasksIndirect", mp1},
-    {"nvnCommandBufferMultiDrawMeshTasksIndirect", mp2}, {"nvnCommandBufferMultiDrawMeshTasksIndirectCount", mp3},
-    {"nvnCommandBufferDrawMeshTasks3D", mp4}, {"nvnCommandBufferDrawMeshTasks3DIndirect", mp5},
+    {"nvnCommandBufferDrawMeshTasks", cmd_draw_mesh}, {"nvnCommandBufferDrawMeshTasksIndirect", cmd_mesh_indirect},
+    {"nvnCommandBufferMultiDrawMeshTasksIndirect", cmd_mesh_multi}, {"nvnCommandBufferMultiDrawMeshTasksIndirectCount", cmd_mesh_multi_count},
+    {"nvnCommandBufferDrawMeshTasks3D", cmd_mesh_3d}, {"nvnCommandBufferDrawMeshTasks3DIndirect", cmd_mesh_3d_indirect},
     {0, 0},
 };
 

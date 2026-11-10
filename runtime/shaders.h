@@ -19,14 +19,18 @@ typedef struct {
     uint32_t local[SHADER_MAX_STAGES][3], shared[SHADER_MAX_STAGES];
     uint8_t nubo[SHADER_MAX_STAGES], nssbo[SHADER_MAX_STAGES], ntex[SHADER_MAX_STAGES], nimg[SHADER_MAX_STAGES];
     uint32_t bank0_size[SHADER_MAX_STAGES];
-    /* Task and mesh stages (D-045; their program headers look like vertex, tess-eval or geometry
-     * headers): the NVN control section's byte +0x56 is the stage (6 task, 7 mesh); +0x58 (u16) the
-     * workgroup size (kept in local[i][0]); +0x5b the task payload size in 256-byte units (after the
-     * 16-byte header: a task of the game writes 32 records of 40 bytes with 5 there); mesh: +0x5e set
-     * when a task stage feeds it, +0x5f the output topology (3 in every mesh of the game: triangles),
-     * +0x60 / +0x62 (u16) the maximum vertices / primitives. ms_payload: payload bytes. */
+    /* Task and mesh stages (D-045, SHADER_ISA.md "Mesh and task programs"; their program headers
+     * look like vertex or tess-eval headers), from the NVN control section: byte +0x56 the stage
+     * (6 task, 7 mesh); +0x58 (u16) the workgroup size (kept in local[i][0]); +0x5a (u16) the bytes
+     * of the task payload area, its 16-byte header included (0x100, 0x580 in the game: 256-byte units
+     * in its high byte); mesh: +0x5e set when a task stage feeds it, +0x5f the output topology (3 in
+     * every mesh of the game: triangles), +0x60 / +0x62 (u16) the maximum vertices / primitives,
+     * +0x64 / +0x68 the offset (from the program header) and size (0x80) of a second header whose
+     * output map names the per-primitive outputs. ms_pp: those outputs in map order, generic index
+     * * 4 + component each; ms_npp their number, 0xff when the header is not one we can use. */
     uint32_t ms_payload[SHADER_MAX_STAGES], ms_vertices[SHADER_MAX_STAGES], ms_primitives[SHADER_MAX_STAGES];
-    uint8_t ms_topology[SHADER_MAX_STAGES];
+    uint8_t ms_topology[SHADER_MAX_STAGES], ms_has_task[SHADER_MAX_STAGES], ms_npp[SHADER_MAX_STAGES];
+    uint8_t ms_pp[SHADER_MAX_STAGES][NVSH_MESH_PERPRIM];
 } ShaderProgram;
 
 void shaders_init(const char *exefs_dir);

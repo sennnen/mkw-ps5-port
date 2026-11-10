@@ -21,15 +21,17 @@
  * location = render target. Vertex outputs / fragment inputs: vec4 at location = generic index.
  *
  * Task and mesh programs (D-045, SPIR-V 1.4, VK_EXT_mesh_shader). Specialization constants: 0, 1,
- * 2 workgroup size (LocalSizeId); 4 maximum vertices, 5 maximum primitives (the runtime also
- * patches the OutputVertices / OutputPrimitivesEXT literals to the same values); 6 task payload
- * words; 7 words of the mesh output memory (ceil(V / 32) * mesh_vslots * 32 for vertices, then
- * ceil(P / 32) * per-primitive slots * 32); 8 per-primitive slots in use; 9 primitive index bytes
- * (3 * P). Mesh outputs: Position, vec4 per generic at location = generic index, and
- * NVSH_MESH_PERPRIM scalar float PerPrimitiveEXT outputs (slot j at location
+ * 2 workgroup size (the WorkgroupSize built-in, as for compute); 4 maximum vertices, 5 maximum
+ * primitives (the runtime also patches the OutputVertices / OutputPrimitivesEXT literals to the
+ * same values); 6 task payload words; 7 words of the mesh output memory (ceil(V / 32) * vertex
+ * slots * 32 for vertices, then ceil(P / 32) * per-primitive slots * 32); 8 per-primitive slots in
+ * use; 9 primitive index bytes (3 * P). Mesh outputs: Position, vec4 per generic at location =
+ * generic index, and NVSH_MESH_PERPRIM scalar float PerPrimitiveEXT outputs (slot j at location
  * mesh_pp_base + j / 4, component j % 4) whose Location / Component decorations the runtime
- * rewrites to the fragment inputs they feed. Storage-buffer slot i (bank-0 table at 0x670 + 16 i
- * for task, 0x770 + 16 i for mesh) is binding 96 + i, as for the other graphics stages.
+ * rewrites to the generic components the program's per-primitive header names (the header is not
+ * part of the translated code: runtime/shaders.h, runtime/mesh_link.c). Storage-buffer slot i
+ * (bank-0 table at 0x670 + 16 i for task, 0x770 + 16 i for mesh) is binding 96 + i, as for the
+ * other graphics stages.
  */
 #ifndef NVSH_H
 #define NVSH_H
