@@ -299,6 +299,8 @@ main (the worktree branches are merged and can be deleted).
 - 8.5% of the program stages the game sets are not in the shader cache (extractor misses them).
 - `nvnDeviceGetTimestampInNanoseconds` must return 0 (real values slow the game ~30%).
 - Mesh-shader draws (DrawMeshTasks), indirect draws, compute dispatches: counted, not executed.
+  (Since then: compute D-040, indirect draws D-039, mesh-shader draws D-045, the last not yet run
+  on a GPU.)
 - 3D render targets are not drawn into (no 2D views of 3D images on Metal).
 
 ### First frames (2026-11-09)
@@ -447,11 +449,45 @@ main (the worktree branches are merged and can be deleted).
 - Still dropped NVN calls that may matter (D-049 has the counts): depth clamp, polygon offset
   clamp, rasterizer discard, depth bounds, PushGraphicsConstants.
 
+### Mesh-shader draws (2026-11-10, D-045): written, not yet run on a GPU
+
+- **The path exists end to end**: `nvnCommandBufferDrawMeshTasks` is recorded (`OP_MESH`) and
+  replayed with `vkCmdDrawMeshTasksEXT` on a pipeline of task (optional), mesh and fragment stages;
+  VK_EXT_mesh_shader is enabled when the device has it and its limits are logged
+  (`vk: mesh shaders ...` or `vk: no mesh shaders ...`). Task and mesh programs translate: **24 of
+  24** (3 task and 17 mesh programs of the Drive archive, 4 task programs captured at run time).
+  Corpus: **10,645 of 10,765** programs translate (was 10,621); 10,433 modules are byte-identical
+  to the previous cache, the 24 new ones and 188 compute modules that lost a dead constant were
+  all re-validated with spirv-val.
+- **Verified on the Mac** (no mesh shaders in MoltenVK, so nothing draws there): builds and runs to
+  the title screen with the new cache; `MKW_MESH_DRYRUN=<dir>` links every program combination the
+  game draws exactly as a pipeline would (10 combinations in the first 361 frames: 7 with a task
+  stage, 3 without; up to 13 per-primitive components) and all 20 linked modules pass spirv-val;
+  the per-primitive maps read at run time equal the headers in the archive. The PS5 toolchain
+  compiles the runtime (objects only; no title was built or uploaded).
+- **UNVERIFIED, everything that needs a GPU**: that the PS5's driver offers VK_EXT_mesh_shader with
+  task shaders at all; pipeline creation; the scalar per-primitive outputs linking to vec4
+  fragment inputs; 32-lane subgroups for task and mesh stages; that the output-memory layout and
+  the payload layout are read correctly (they come from the programs' own address arithmetic);
+  winding and culling of the mesh output.
+- **To test on the console**: rebuild the shader cache (`nvsh cache`, or take the one this
+  session built), rebuild the title, upload both. First run: read the `vk: mesh shaders` line and
+  the `nvn-vk: mesh draws:` line (every 120 presents). If the GPU is lost or the picture breaks:
+  `game/nomesh.txt` restores the old behaviour without a rebuild; `game/skipmesh.txt` with mesh
+  cache entries (or -1) narrows it down; `game/meshlog.txt` describes the first 20 program
+  combinations drawn (entries, limits, per-primitive map, bound storage buffers). The entries of a lost submit's
+  last mesh draw are logged with the compute diagnostics of D-049.
+- Not drawn: `first` other than 0, the indirect and 3D variants (the game used neither up to the
+  title screen; logged once if called), points and lines, per-primitive system values.
+
 ## Next three steps
 
 1. The world behind the title: merge and test on the console D-045 (mesh-shader draws) and D-051
    (sparse textures), then find what still keeps the 3D buffers out of the presented image
    (`MKW_FRAME_DUMP_TARGETS`), and add depth clamp / polygon offset clamp / rasterizer discard.
+   For D-045 the section "Mesh-shader draws" above has what to upload, what to read in the log
+   and the switches; once it works, fold the mesh path's copies of do_draw's descriptor and
+   dynamic-state code into shared helpers.
 2. Speed on the PS5: merge D-043 and measure on the console (presents per second, where the time
    goes); get past the title screen with the DualSense (D-044) and see what the next screen needs.
 3. Sound on the console (D-047) and the D-046 correctness items (register zero-initialisation,

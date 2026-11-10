@@ -609,6 +609,67 @@ Decisions:
   sticks on player 1, for automated runs past the title screen. The Mac stays headless (no
   keyboard input).
 
+## D-045 (2026-11-10) Mesh-shader draws: task and mesh programs on VK_EXT_mesh_shader
+
+The game calls DrawMeshTasks 78,545 times before its title screen is up and nothing drew them
+(they fell into a counter). Now the whole path exists; it has not run on a GPU yet, because
+MoltenVK has no mesh shaders and the console was not available to this session.
+
+**What the programs are** (SHADER_ISA.md "Mesh and task programs" has the encodings). Task and
+mesh programs carry vertex- or tess-eval-type headers; the stage, workgroup size, payload size,
+vertex / primitive limits and primitive type are in the NVN control section. They exchange data
+through two instructions (0x123 load, 0x127 store) on a stage memory with regions for vertex and
+per-primitive outputs, primitive index bytes, the primitive count and the task payload. Which
+generic components a mesh writes per primitive is named by a second 0x80-byte header after its
+code, found through the control section. The game uses DrawMeshTasks(first = 0, count = 1) only;
+the indirect and 3D variants are counted and logged, not drawn.
+
+**Translator.** Stages task (6) and mesh (7) join vertex, fragment and compute: 24 of the 24
+programs of the game translate (lax; every reading is UNVERIFIED) and pass spirv-val for Vulkan
+1.3. Modules are SPIR-V 1.4 with SPV_EXT_mesh_shader; the tool validates 1.4 modules for
+Vulkan 1.3 and the rest as before. The cache format is unchanged (version 3): `mesh_info` takes
+a reserved word, zero in older caches, and an older cache simply has no SPIR-V for these programs.
+
+**Decisions.**
+- *The program stays a function; `main` does what Vulkan needs around it.* NVIDIA's code writes
+  outputs into stage memory in any order and the primitive count last; VK_EXT_mesh_shader wants
+  SetMeshOutputsEXT first. So the stage memory is workgroup memory and main copies it out after a
+  barrier. Costs shared memory (24,580 bytes for the largest mesh seen up to the title screen,
+  256 vertices and 192 primitives; the specification's minimum for maxMeshSharedMemorySize is
+  28,672) and a copy; a direct mapping would need the count before the writes.
+- *Per-primitive outputs are linked at run time, not translated.* The header that names them is
+  not part of the code the cache is keyed by, so the translator declares 16 scalar placeholders
+  and runtime/mesh_link.c moves them to their (location, component) per pipeline and marks the
+  fragment inputs PerPrimitiveEXT (a copy of the fragment module, raised to SPIR-V 1.4). The
+  first version of this session guessed them from "fragment inputs the mesh does not write";
+  the header replaced the guess. More than 16 per-primitive components, or system values there,
+  are refused (the game's maximum is 13, generics only).
+- *Counts are clamped.* A task launches at most one mesh workgroup per thread (true of every task
+  of the game: the count is a POPC of a ballot), indices are clamped to the vertex limit, counts
+  to the primitive limit, memory indices to their arrays: a wrong reading must not hang the GPU.
+- *Workgroup size through the WorkgroupSize built-in*, as compute does: LocalSizeId needs the
+  maintenance4 feature, which the runtime does not enable.
+- *32-lane subgroups* are required for task and mesh stages where the device allows it (D-041).
+  Where it does not, a workgroup of at most 32 threads still runs (its lanes are the same in a
+  wider subgroup: UNVERIFIED); larger ones are refused.
+- *One descriptor set for three stages*: mesh bindings as the vertex stage's, fragment + 128,
+  task + 256, read from the bindings of NVN stages 7, 1 and 6. Task and mesh programs get the
+  bound storage-buffer ranges in bank 0 (0x670 / 0x770 + 16 i: address, size), as compute
+  programs do; the fragment stage keeps do_draw's zeros.
+- *nvn_vk.c is shared with other sessions*, so the mesh path is one new section plus small hooks:
+  `pipeline_for` became `pipeline_make(key, layout, mesh)` (the draw-state half is shared, the
+  stages differ) and the descriptor writes are a copy of do_draw's rather than a refactoring of it.
+  Folding the two together is worth doing once the path is known to work.
+- *Switches for the console*: `nomesh.txt` / MKW_NO_MESH (extension not enabled: exactly the old
+  behaviour), `skipmesh.txt` / MKW_SKIP_MESH (mesh cache entries, -1 all), MKW_MESH_LOG,
+  MKW_MESH_PROBE, and on a device without mesh shaders MKW_MESH_DRYRUN, which links every program
+  combination as a pipeline would and writes the modules out for spirv-val.
+
+**Not done.** `first` other than 0 (refused, counted); indirect and 3D mesh draws; points and
+lines; per-primitive system values (layer, viewport, culling); storage-buffer writes from task
+and mesh stages are not followed by a memory barrier before later reads (inside a render pass);
+rasterizer discard is still dropped for all draws (D-049).
+
 ## D-048 (2026-11-09) Guest memory ends below 2^39 (the intermittent RomFS start-up crash)
 
 About one Mac run in 4-10 stopped early with `romfs: short read ... into 0xd87a3d40` (EFAULT): the

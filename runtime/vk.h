@@ -29,7 +29,8 @@
     X(CmdSetBlendConstants) X(CmdSetStencilReference) X(CmdSetStencilCompareMask) X(CmdSetStencilWriteMask) \
     X(CmdCopyBufferToImage2) X(CmdClearAttachments) X(DestroyImageView) X(GetMemoryHostPointerPropertiesEXT) X(CmdUpdateBuffer) \
     X(CmdDrawIndexedIndirect) X(CmdDrawIndirect) X(CmdDrawIndexedIndirectCount) X(CreateComputePipelines)              \
-    X(CmdDispatch) X(CmdDispatchIndirect) X(CmdCopyBuffer) X(CreatePipelineCache) X(GetPipelineCacheData)
+    X(CmdDispatch) X(CmdDispatchIndirect) X(CmdCopyBuffer) X(CreatePipelineCache) X(GetPipelineCacheData) \
+    X(CmdDrawMeshTasksEXT) X(DestroyShaderModule)
 
 #define X(n) extern PFN_vk##n vk##n;
 VK_FNS(X)
@@ -60,6 +61,8 @@ typedef struct {
     int draw_indirect_count;            /* Vulkan 1.2 drawIndirectCount enabled */
     int subgroup32;                     /* stages (VkShaderStageFlags) that can require 32-lane subgroups (D-041), 0 none */
     uint32_t subgroup_size;             /* the default subgroup size */
+    int mesh;                           /* VK_EXT_mesh_shader (D-045): 1 mesh shaders, 2 also task shaders; 0 none */
+    VkPhysicalDeviceMeshShaderPropertiesEXT mesh_props;
     int lost;                           /* first submit error (VkResult), 0 none */
     uint64_t host_align;                /* its minImportedHostPointerAlignment */
 } Vk;

@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <initializer_list>
 #include <map>
 
@@ -428,6 +429,27 @@ private:
     void h_f2fp();
     uint32_t lane_id();
     uint32_t texture_var(unsigned bank, unsigned offset, unsigned dim, unsigned flags, uint32_t &si_type);
+
+    // ---- task and mesh programs (D-045) ----
+    bool meshlike() const { return stage == Stage::Mesh || stage == Stage::Task; }
+    bool cslike() const { return stage == Stage::Compute || meshlike(); }
+    uint32_t ms_spec[10] = {0};
+    uint32_t spec(unsigned id, uint32_t def);
+    uint32_t wg_array(uint32_t elem, uint32_t len, uint32_t sc, const char *name);
+    uint32_t wg_scalar(const char *name);
+    void store_checked(uint32_t var, uint32_t sc, uint32_t index, uint32_t len, uint32_t value);
+    uint32_t ms_isbe = 0, ms_idx = 0, ms_count = 0, ms_payload = 0, ms_tri = 0, v_lidx = 0;
+    uint32_t ms_pp[NVSH_MESH_PERPRIM] = {0};
+    unsigned ms_pp_base = 0;
+    struct MSlot { uint32_t var; unsigned comp; };
+    std::vector<MSlot> ms_vslots;  // per-vertex output slots in address order (position, generics)
+    bool declare_mesh_interface();
+    uint32_t ms_wgid();
+    uint32_t ms_payload_word(uint32_t word);  // value of payload word `word` (clamped)
+    void h_mesh_load();
+    void h_mesh_store();
+    void ms_loop(uint32_t var, uint32_t start, uint32_t end, uint32_t step, const std::function<void(uint32_t)> &body);
+    uint32_t emit_mesh_main(uint32_t body_fn, std::vector<uint32_t> &mlocals);
 };
 
 uint32_t Tr::lut3(uint32_t lut, uint32_t a, uint32_t bb, uint32_t c) {
@@ -1913,6 +1935,10 @@ uint32_t Tr::ssbo(unsigned slot) {
 int Tr::table_slot(unsigned bk, unsigned off, unsigned size) const {
     if (bk != 0 || size != 5) return -1;
     if (stage == Stage::Compute) return off >= 0x10 && off < 0x10 + 16 * 32 && (off - 0x10) % 16 == 0 ? int((off - 0x10) / 16) : -1;
+    if (meshlike()) {  // D-045: task table at 0x670, mesh table at 0x770 (UNVERIFIED, see SHADER_ISA.md)
+        unsigned t0 = stage == Stage::Task ? 0x670 : 0x770;
+        return off >= t0 && off < t0 + 16 * 16 && (off - t0) % 16 == 0 ? int((off - t0) / 16) : -1;
+    }
     if (off >= 0x510 && off < 0x510 + 16 * 16 && (off - 0x510) % 16 == 0) return int((off - 0x510) / 16);
     if (off >= 0x100 && off < 0x100 + 16 * 16 && (off - 0x100) % 16 == 0) return 16 + int((off - 0x100) / 16);
     return -1;
@@ -1921,6 +1947,7 @@ int Tr::table_slot(unsigned bk, unsigned off, unsigned size) const {
 // Bank-0 offset of the table entry for slot `slot` (inverse of table_slot).
 unsigned Tr::table_off(unsigned slot) const {
     if (stage == Stage::Compute) return 0x10 + 16 * slot;
+    if (meshlike()) return (stage == Stage::Task ? 0x670 : 0x770) + 16 * slot;
     return slot < 16 ? 0x510 + 16 * slot : 0x100 + 16 * (slot - 16);
 }
 
@@ -2045,10 +2072,10 @@ void Tr::h_s2r() {
     guess("S2R system registers");
     unsigned rd = unsigned(F(16, 8)), sr = unsigned(F(72, 8));
     uint32_t uv3 = b.t_vec(tU(), 3);
-    if (stage == Stage::Compute && sr >= 0x21 && sr <= 0x23) {
+    if (cslike() && sr >= 0x21 && sr <= 0x23) {
         if (!v_lid) v_lid = builtin(spv::Input, uv3, spv::LocalInvocationId, "local_id");
         setR(rd, op(spv::OpCompositeExtract, tU(), {op(spv::OpLoad, uv3, {v_lid}), sr - 0x21}));
-    } else if (stage == Stage::Compute && sr >= 0x25 && sr <= 0x27) {
+    } else if (cslike() && sr >= 0x25 && sr <= 0x27) {
         if (!v_wgid) v_wgid = builtin(spv::Input, uv3, spv::WorkgroupId, "workgroup_id");
         setR(rd, op(spv::OpCompositeExtract, tU(), {op(spv::OpLoad, uv3, {v_wgid}), sr - 0x25}));
     } else if (sr == 0x00) {
@@ -2253,7 +2280,7 @@ void Tr::h_suld_sust(bool load) {
 
 // BAR.SYNC 0 (all fields zero in the game): a workgroup execution and memory barrier.
 void Tr::h_bar() {
-    if (stage != Stage::Compute) { unsup("BAR outside compute shaders"); return; }
+    if (!cslike()) { unsup("BAR outside compute, task and mesh shaders"); return; }
     if (in->form() != 5) { unsup("BAR form"); return; }
     guess("BAR as a workgroup barrier");
     b.op_void(spv::OpControlBarrier, {cu(spv::ScopeWorkgroup), cu(spv::ScopeWorkgroup),
@@ -2266,7 +2293,7 @@ void Tr::h_membar() {
     guess("MEMBAR as a device memory barrier");
     F(76, 4);
     uint32_t sem = spv::SemAcquireRelease | spv::SemUniformMemory | spv::SemImageMemory;
-    if (stage == Stage::Compute) sem |= spv::SemWorkgroupMemory;
+    if (cslike()) sem |= spv::SemWorkgroupMemory;
     b.op_void(spv::OpMemoryBarrier, {cu(spv::ScopeDevice), cu(sem)});
 }
 
@@ -2526,7 +2553,7 @@ void Tr::h_s2ur() {
     if (in->form() != 4) { unsup("S2UR form"); return; }
     guess("S2UR system registers");
     unsigned rd = unsigned(F(16, 6)), sr = unsigned(F(72, 8));
-    if (stage != Stage::Compute || sr < 0x25 || sr > 0x27) {
+    if (!cslike() || sr < 0x25 || sr > 0x27) {
         char m[48];
         std::snprintf(m, sizeof m, "S2UR system register 0x%02x", sr);
         unsup(m);
@@ -2770,6 +2797,325 @@ void Tr::h_ubrev_uflo(bool flo) {
     setUR(rd, flo_value(v, false, sh));
 }
 
+// ---------------------------------------------------------------------------------------------
+// Task and mesh programs (D-045; SHADER_ISA.md "Mesh and task programs"; all UNVERIFIED readings
+// of the game's code). The hardware model, as the game's programs use it:
+//   - op 0x127 (form 4) stores a register to the mesh pipeline's on-chip memory at [Ra + imm]
+//     (bytes), op 0x123 (form 4) loads from it; bits 72..79 name the space.
+//   - mesh, space 0xf8: the output memory. Per-vertex outputs in blocks of 32 vertices: vertex v,
+//     output slot s (the enabled output-map components in address order: position, generics) at
+//     byte (v / 32) * slots * 128 + s * 128 + (v % 32) * 4. Per-primitive values follow the
+//     ceil(max vertices / 32) vertex blocks in the same layout, their slots being the fragment
+//     inputs the vertices do not provide (linked by the runtime).
+//   - mesh, space 0x80: primitive index bytes, primitive p's corner k at byte 4 + 3 p + k;
+//     space 0x88 byte 3: the primitive count.
+//   - task, space 0xb8: byte 4 the number of mesh workgroups to launch, the payload from byte 16.
+//     A mesh launched by a task reads that memory with space 0x38: byte 0 its index in the launch,
+//     the payload from byte 16.
+//   - space 0x78 (loads), byte 0: the workgroup's own id (task, or mesh without a task).
+// SPIR-V (VK_EXT_mesh_shader): the program becomes a function; `main` clears the count, calls it,
+// waits at a workgroup barrier and then emits mesh tasks (task), or sets the output counts and
+// copies the output memory, kept in workgroup arrays, to the mesh outputs (mesh): NVIDIA's shaders
+// write the primitive count last, VK_EXT_mesh_shader wants it before any output write.
+
+uint32_t Tr::spec(unsigned id, uint32_t def) {
+    if (!ms_spec[id]) {
+        ms_spec[id] = b.id();
+        Builder::emit(b.types, spv::OpSpecConstant, {tU(), ms_spec[id], def});
+        b.decorate(ms_spec[id], spv::SpecId, {id});
+    }
+    return ms_spec[id];
+}
+
+uint32_t Tr::wg_array(uint32_t elem, uint32_t len, uint32_t sc, const char *name) {
+    uint32_t arr = b.id(), var = b.id();
+    Builder::emit(b.types, spv::OpTypeArray, {arr, elem, len});
+    Builder::emit(b.vars, spv::OpVariable, {b.t_ptr(sc, arr), var, sc});
+    if (opt.debug_names) b.name(var, name);
+    iface.push_back(var);  // SPIR-V 1.4: every global the entry point uses
+    return var;
+}
+
+uint32_t Tr::wg_scalar(const char *name) {
+    uint32_t var = b.id();
+    Builder::emit(b.vars, spv::OpVariable, {b.t_ptr(spv::Workgroup, tU()), var, spv::Workgroup});
+    if (opt.debug_names) b.name(var, name);
+    iface.push_back(var);
+    return var;
+}
+
+// var[index] = value when index < len (workgroup arrays have no robustness).
+void Tr::store_checked(uint32_t var, uint32_t sc, uint32_t index, uint32_t len, uint32_t value) {
+    uint32_t c = op(spv::OpULessThan, tB(), {index, len});
+    uint32_t l_then = b.id(), l_after = b.id();
+    b.op_void(spv::OpSelectionMerge, {l_after, 0});
+    b.op_void(spv::OpBranchConditional, {c, l_then, l_after});
+    b.label(l_then);
+    b.op_void(spv::OpStore, {op(spv::OpAccessChain, b.t_ptr(sc, tU()), {var, index}), value});
+    b.op_void(spv::OpBranch, {l_after});
+    b.label(l_after);
+}
+
+uint32_t Tr::ms_wgid() {
+    uint32_t uv3 = b.t_vec(tU(), 3);
+    if (!v_wgid) v_wgid = builtin(spv::Input, uv3, spv::WorkgroupId, "workgroup_id");
+    return op(spv::OpCompositeExtract, tU(), {op(spv::OpLoad, uv3, {v_wgid}), 0});
+}
+
+uint32_t Tr::ms_payload_word(uint32_t word) {
+    uint32_t n = spec(6, 64);
+    uint32_t w = ext(tU(), spv::UMin, {word, op(spv::OpISub, tU(), {n, cu(1)})});
+    return op(spv::OpLoad, tU(), {op(spv::OpAccessChain, b.t_ptr(spv::TaskPayloadWorkgroupEXT, tU()), {ms_payload, w})});
+}
+
+bool Tr::declare_mesh_interface() {
+    const Sph &h = prog.sph;
+    auto header_fail = [&](const std::string &m) {
+        res.error = m;
+        res.error_index = -1;
+        global_fail = true;
+        return false;
+    };
+    // Which memory the program uses beyond its own counters (a pre-scan: the declarations come first).
+    bool payload = false;
+    for (const Insn &x : prog.code) {
+        unsigned o = x.op(), sp = unsigned(x.bits(72, 8)), ra = x.ra();
+        int32_t imm = int32_t(uint32_t(x.bits(40, 24)) << 8) >> 8;
+        if (o == 0x123 && sp == 0x38 && !(ra == RZ && imm == 0)) payload = true;
+        if (o == 0x127 && sp == 0xb8 && !(ra == RZ && imm == 4)) payload = true;
+    }
+    // Input map: only the bit at 0x2fc is set in the game's task and mesh headers (meaning unknown).
+    for (unsigned addr = 0; addr < 0x400; addr += 4)
+        if (h.vtg_input(addr) && addr != 0x2fc) return header_fail("task/mesh header input map bit " + std::to_string(addr));
+    v_lidx = builtin(spv::Input, tU(), spv::LocalInvocationIndex, "local_index");
+    spec(0, 32); spec(1, 1); spec(2, 1);
+    if (payload) {
+        ms_payload = wg_array(tU(), spec(6, 64), spv::TaskPayloadWorkgroupEXT, "payload");
+        res.mesh_info |= 1u << 8;
+    }
+    if (stage == Stage::Task) {
+        for (unsigned addr = 0; addr < 0x400; addr += 4)
+            if (h.vtg_output(addr)) return header_fail("task header with outputs");
+        ms_count = wg_scalar("task_count");
+        return true;
+    }
+    // Mesh: per-vertex outputs from the output map (position and generic vectors only).
+    uint32_t V = spec(4, 64), P = spec(5, 64);
+    uint32_t arr_v4 = b.id(), arr_u3 = b.id(), arr_f = b.id();
+    Builder::emit(b.types, spv::OpTypeArray, {arr_v4, tV4F(), V});
+    Builder::emit(b.types, spv::OpTypeArray, {arr_u3, b.t_vec(tU(), 3), P});
+    Builder::emit(b.types, spv::OpTypeArray, {arr_f, tF(), P});
+    for (unsigned addr = 0; addr < 0x400; addr += 4) {
+        if (!h.vtg_output(addr)) continue;
+        if (addr >= 0x70 && addr < 0x80) {
+            if (!v_pos) {
+                v_pos = global(spv::Output, arr_v4, "position");
+                b.decorate(v_pos, spv::BuiltIn, {spv::Position});
+                res.builtin_outputs |= NVSH_BUILTIN_POSITION;
+            }
+            ms_vslots.push_back({v_pos, (addr - 0x70) / 4});
+        } else if (addr >= 0x80 && addr < 0x280) {
+            unsigned g = (addr - 0x80) / 16;
+            if (!out_generic.count(g)) {
+                uint32_t v = global(spv::Output, arr_v4, "out" + std::to_string(g));
+                b.decorate(v, spv::Location, {g});
+                out_generic[g] = v;
+                res.outputs.push_back({g, 0, 0});
+            }
+            res.outputs.back().mask |= 1u << ((addr - 0x80) / 4 % 4);
+            ms_vslots.push_back({out_generic[g], (addr - 0x80) / 4 % 4});
+        } else {
+            char m[64];
+            std::snprintf(m, sizeof m, "mesh output at 0x%x", addr);
+            return header_fail(m);
+        }
+    }
+    if (ms_vslots.empty() || ms_vslots.size() > 128) return header_fail("mesh without outputs");
+    res.mesh_info |= unsigned(ms_vslots.size());
+    ms_tri = global(spv::Output, arr_u3, "indices");
+    b.decorate(ms_tri, spv::BuiltIn, {spv::PrimitiveTriangleIndicesEXT});
+    // Per-primitive slots: placeholders after the last generic output (the runtime moves them).
+    ms_pp_base = out_generic.empty() ? 0 : out_generic.rbegin()->first + 1;
+    if (ms_pp_base + NVSH_MESH_PERPRIM / 4 > 32) return header_fail("no room for per-primitive outputs");
+    res.mesh_info |= ms_pp_base << 16;
+    for (unsigned j = 0; j < NVSH_MESH_PERPRIM; j++) {
+        ms_pp[j] = global(spv::Output, arr_f, "perprim" + std::to_string(j));
+        b.decorate(ms_pp[j], spv::Location, {ms_pp_base + j / 4});
+        b.decorate(ms_pp[j], spv::Component, {j % 4});
+        b.decorate(ms_pp[j], spv::PerPrimitiveEXT);
+    }
+    ms_isbe = wg_array(tU(), spec(7, 64 * 32), spv::Workgroup, "outmem");
+    ms_idx = wg_array(tU(), spec(9, 3 * 64), spv::Workgroup, "index_bytes");
+    ms_count = wg_scalar("prim_count");
+    spec(8, 0);
+    return true;
+}
+
+// Op 0x123 (form 4): Rd 16..23 = [Ra 24..31 + imm 40..63], space 72..79 (bits 32..39 and 64..71 zero).
+void Tr::h_mesh_load() {
+    if (!meshlike()) { unsup("op 0x123 outside task and mesh programs"); return; }
+    if (in->form() != 4) { unsup("op 0x123 form"); return; }
+    guess("mesh/task memory load (op 0x123)");
+    unsigned rd = unsigned(F(16, 8)), ra = unsigned(F(24, 8)), sp = unsigned(F(72, 8));
+    require(32, 8, 0, "op 0x123 bits 32..39");
+    require(64, 8, 0, "op 0x123 bits 64..71");
+    int32_t imm = int32_t(uint32_t(F(40, 24)) << 8) >> 8;
+    if (sp == 0x78) {
+        if (ra != RZ || imm != 0) { unsup("op 0x123 space 0x78 beyond byte 0"); return; }
+        setR(rd, ms_wgid());
+    } else if (sp == 0x38 && stage == Stage::Mesh) {
+        if (ra == RZ && imm == 0) { setR(rd, ms_wgid()); return; }
+        if (!ms_payload) { unsup("payload without declaration"); return; }
+        if (ra == RZ) {
+            if (imm < 16 || imm % 4) { unsup("op 0x123 space 0x38 header word"); return; }
+            setR(rd, ms_payload_word(cu(uint32_t(imm - 16) / 4)));
+            return;
+        }
+        uint32_t a = op(spv::OpIAdd, tU(), {R(ra), cu(uint32_t(imm))});
+        uint32_t pw = ms_payload_word(op(spv::OpShiftRightLogical, tU(), {op(spv::OpISub, tU(), {a, cu(16)}), cu(2)}));
+        uint32_t hdr = sel(tU(), op(spv::OpIEqual, tB(), {a, cu(0)}), ms_wgid(), cu(0));
+        setR(rd, sel(tU(), op(spv::OpULessThan, tB(), {a, cu(16)}), hdr, pw));
+    } else {
+        char m[48];
+        std::snprintf(m, sizeof m, "op 0x123 space 0x%02x", sp);
+        unsup(m);
+    }
+}
+
+// Op 0x127 (form 4): [Ra 24..31 + imm 40..63] = Rb 32..39, space 72..79 (bits 16..23, 64..71 zero).
+void Tr::h_mesh_store() {
+    if (!meshlike()) { unsup("op 0x127 outside task and mesh programs"); return; }
+    if (in->form() != 4) { unsup("op 0x127 form"); return; }
+    guess("mesh/task memory store (op 0x127)");
+    unsigned ra = unsigned(F(24, 8)), rb = unsigned(F(32, 8)), sp = unsigned(F(72, 8));
+    require(16, 8, 0, "op 0x127 bits 16..23");
+    require(64, 8, 0, "op 0x127 bits 64..71");
+    int32_t imm = int32_t(uint32_t(F(40, 24)) << 8) >> 8;
+    uint32_t v = R(rb);
+    uint32_t a = ra == RZ ? cu(uint32_t(imm)) : op(spv::OpIAdd, tU(), {R(ra), cu(uint32_t(imm))});
+    if (stage == Stage::Mesh && sp == 0xf8) {
+        store_checked(ms_isbe, spv::Workgroup, op(spv::OpShiftRightLogical, tU(), {a, cu(2)}), spec(7, 64 * 32), v);
+    } else if (stage == Stage::Mesh && sp == 0x80) {
+        store_checked(ms_idx, spv::Workgroup, op(spv::OpISub, tU(), {a, cu(4)}), spec(9, 3 * 64),
+                      op(spv::OpBitwiseAnd, tU(), {v, cu(0xff)}));
+    } else if (stage == Stage::Mesh && sp == 0x88) {
+        if (ra != RZ || imm != 3) { unsup("op 0x127 space 0x88 other than byte 3"); return; }
+        b.op_void(spv::OpStore, {ms_count, v});  // clamped to the primitive limit in main
+    } else if (stage == Stage::Task && sp == 0xb8) {
+        if (ra == RZ && imm == 4) { b.op_void(spv::OpStore, {ms_count, v}); return; }
+        if (ra == RZ && (imm < 16 || imm % 4)) { unsup("op 0x127 space 0xb8 header word"); return; }
+        if (!ms_payload) { unsup("payload without declaration"); return; }
+        // Payload word (a - 16) / 4; addresses below 16 (the header) are not written.
+        uint32_t w = op(spv::OpShiftRightLogical, tU(), {op(spv::OpISub, tU(), {a, cu(16)}), cu(2)});
+        uint32_t ok = op(spv::OpUGreaterThanEqual, tB(), {a, cu(16)});
+        store_checked(ms_payload, spv::TaskPayloadWorkgroupEXT, sel(tU(), ok, w, cu(0xffffffffu)), spec(6, 64), v);
+    } else {
+        char m[48];
+        std::snprintf(m, sizeof m, "op 0x127 space 0x%02x", sp);
+        unsup(m);
+    }
+}
+
+// for (var = start; var < end; var += step) body(var), in the current function (structured loop).
+void Tr::ms_loop(uint32_t var, uint32_t start, uint32_t end, uint32_t step, const std::function<void(uint32_t)> &body) {
+    b.op_void(spv::OpStore, {var, start});
+    uint32_t l_head = b.id(), l_body = b.id(), l_cont = b.id(), l_merge = b.id();
+    b.op_void(spv::OpBranch, {l_head});
+    b.label(l_head);
+    uint32_t i = op(spv::OpLoad, tU(), {var});
+    uint32_t c = op(spv::OpULessThan, tB(), {i, end});
+    b.op_void(spv::OpLoopMerge, {l_merge, l_cont, 0});
+    b.op_void(spv::OpBranchConditional, {c, l_body, l_merge});
+    b.label(l_body);
+    body(i);
+    b.op_void(spv::OpBranch, {l_cont});
+    b.label(l_cont);
+    b.op_void(spv::OpStore, {var, op(spv::OpIAdd, tU(), {op(spv::OpLoad, tU(), {var}), step})});
+    b.op_void(spv::OpBranch, {l_head});
+    b.label(l_merge);
+}
+
+// The body of `main` of a task or mesh module, emitted into b.body (empty on entry). Function
+// variables it needs are added to mlocals.
+uint32_t Tr::emit_mesh_main(uint32_t body_fn, std::vector<uint32_t> &mlocals) {
+    uint32_t barrier_sem = cu(spv::SemAcquireRelease | spv::SemWorkgroupMemory);
+    auto barrier = [&] { b.op_void(spv::OpControlBarrier, {cu(spv::ScopeWorkgroup), cu(spv::ScopeWorkgroup), barrier_sem}); };
+    uint32_t lidx = op(spv::OpLoad, tU(), {v_lidx});
+    {   // invocation 0 clears the count; the program writes it at its end (or never: nothing emitted)
+        uint32_t first = op(spv::OpIEqual, tB(), {lidx, cu(0)});
+        uint32_t l_then = b.id(), l_after = b.id();
+        b.op_void(spv::OpSelectionMerge, {l_after, 0});
+        b.op_void(spv::OpBranchConditional, {first, l_then, l_after});
+        b.label(l_then);
+        b.op_void(spv::OpStore, {ms_count, cu(0)});
+        b.op_void(spv::OpBranch, {l_after});
+        b.label(l_after);
+    }
+    barrier();
+    op(spv::OpFunctionCall, b.t_void(), {body_fn});
+    barrier();
+    uint32_t count = op(spv::OpLoad, tU(), {ms_count});
+    uint32_t W = op(spv::OpIMul, tU(), {op(spv::OpIMul, tU(), {spec(0, 32), spec(1, 1)}), spec(2, 1)});
+    if (stage == Stage::Task) {
+        // At most one mesh workgroup per task thread: every task of the game counts the threads that
+        // pass its test (POPC of a ballot), and a garbage count must not launch thousands of groups.
+        count = ext(tU(), spv::UMin, {count, W});
+        if (ms_payload) b.op_void(spv::OpEmitMeshTasksEXT, {count, cu(1), cu(1), ms_payload});
+        else b.op_void(spv::OpEmitMeshTasksEXT, {count, cu(1), cu(1)});  // a block terminator
+        return 0;
+    }
+    uint32_t V = spec(4, 64), P = spec(5, 64), NP = spec(8, 0), S = spec(7, 64 * 32), SI = spec(9, 3 * 64);
+    uint32_t nv = uint32_t(ms_vslots.size());
+    uint32_t pc = ext(tU(), spv::UMin, {count, P});
+    b.op_void(spv::OpSetMeshOutputsEXT, {V, pc});
+    uint32_t smax = op(spv::OpISub, tU(), {S, cu(1)});
+    auto mem = [&](uint32_t word) {
+        uint32_t w = ext(tU(), spv::UMin, {word, smax});
+        return op(spv::OpLoad, tU(), {op(spv::OpAccessChain, b.t_ptr(spv::Workgroup, tU()), {ms_isbe, w})});
+    };
+    uint32_t iv = b.id(), ip = b.id();
+    Builder::emit(mlocals, spv::OpVariable, {b.t_ptr(spv::Function, tU()), iv, spv::Function, cu(0)});
+    Builder::emit(mlocals, spv::OpVariable, {b.t_ptr(spv::Function, tU()), ip, spv::Function, cu(0)});
+    ms_loop(iv, lidx, V, W, [&](uint32_t v) {
+        uint32_t base = op(spv::OpIAdd, tU(), {op(spv::OpIMul, tU(), {op(spv::OpShiftRightLogical, tU(), {v, cu(5)}), cu(nv * 32)}),
+                                               op(spv::OpBitwiseAnd, tU(), {v, cu(31)})});
+        for (uint32_t s = 0; s < nv; s++) {
+            uint32_t val = asF(mem(op(spv::OpIAdd, tU(), {base, cu(s * 32)})));
+            uint32_t p = op(spv::OpAccessChain, b.t_ptr(spv::Output, tF()), {ms_vslots[s].var, v, cu(ms_vslots[s].comp)});
+            b.op_void(spv::OpStore, {p, val});
+        }
+    });
+    // Per-primitive values start after the vertex blocks: ceil(V / 32) blocks of nv slots.
+    uint32_t pbase = op(spv::OpIMul, tU(), {op(spv::OpShiftRightLogical, tU(), {op(spv::OpIAdd, tU(), {V, cu(31)}), cu(5)}), cu(nv * 32)});
+    uint32_t pstride = op(spv::OpIMul, tU(), {NP, cu(32)});
+    uint32_t vmax = op(spv::OpISub, tU(), {V, cu(1)}), simax = op(spv::OpISub, tU(), {SI, cu(1)});
+    ms_loop(ip, lidx, pc, W, [&](uint32_t p) {
+        uint32_t c[3];
+        for (unsigned k = 0; k < 3; k++) {
+            uint32_t at = ext(tU(), spv::UMin, {op(spv::OpIAdd, tU(), {op(spv::OpIMul, tU(), {p, cu(3)}), cu(k)}), simax});
+            uint32_t ix = op(spv::OpLoad, tU(), {op(spv::OpAccessChain, b.t_ptr(spv::Workgroup, tU()), {ms_idx, at})});
+            c[k] = ext(tU(), spv::UMin, {ix, vmax});
+        }
+        uint32_t uv3 = b.t_vec(tU(), 3);
+        b.op_void(spv::OpStore, {op(spv::OpAccessChain, b.t_ptr(spv::Output, uv3), {ms_tri, p}), op(spv::OpCompositeConstruct, uv3, {c[0], c[1], c[2]})});
+        uint32_t blk = op(spv::OpIMul, tU(), {op(spv::OpShiftRightLogical, tU(), {p, cu(5)}), pstride});
+        uint32_t pb = op(spv::OpIAdd, tU(), {pbase, op(spv::OpIAdd, tU(), {blk, op(spv::OpBitwiseAnd, tU(), {p, cu(31)})})});
+        for (unsigned j = 0; j < NVSH_MESH_PERPRIM; j++) {
+            uint32_t used = op(spv::OpULessThan, tB(), {cu(j), NP});
+            uint32_t l_then = b.id(), l_after = b.id();
+            b.op_void(spv::OpSelectionMerge, {l_after, 0});
+            b.op_void(spv::OpBranchConditional, {used, l_then, l_after});
+            b.label(l_then);
+            uint32_t val = asF(mem(op(spv::OpIAdd, tU(), {pb, cu(j * 32)})));
+            b.op_void(spv::OpStore, {op(spv::OpAccessChain, b.t_ptr(spv::Output, tF()), {ms_pp[j], p}), val});
+            b.op_void(spv::OpBranch, {l_after});
+            b.label(l_after);
+        }
+    });
+    b.op_void(spv::OpReturn, {});
+    return 0;
+}
+
 void Tr::handle() {
     unsigned o = in->op();
     switch (o) {
@@ -2840,12 +3186,22 @@ void Tr::handle() {
         if (in->form() != 4) { unsup("BREAK form"); break; }
         F(16, 2); F(87, 3);
         break;
+    case 0x123: h_mesh_load(); break;
+    case 0x127: h_mesh_store(); break;
     case 0x1a1: h_match(); break;
     case 0x189: h_shfl(); break;
     case 0x006: h_vote(false); break;
     case 0x086: h_vote(true); break;
     case 0x0bd: h_ubrev_uflo(true); break;
     case 0x0be: h_ubrev_uflo(false); break;
+    case 0x0bf:  // UPOPC URd, URb (D-045): population count of a uniform register; the 2 in the game
+                 // (one mesh program) count a VOTEU ballot, then scale the count by a record size
+        if (in->form() != 1) { unsup("UPOPC form"); break; }
+        guess("UPOPC (op 0x0bf)");
+        require(91, 1, 1, "uniform op without bit 91");
+        require(24, 8, 0, "UPOPC bits 24..31");
+        setUR(unsigned(F(16, 6)), op(spv::OpBitCount, tU(), {slot32(true)}));
+        break;
     case 0x1c3: h_s2ur(); break;
     case 0x0bb: h_uldc_indexed(); break;
     case 0x1c4: h_redux(); break;
@@ -3065,7 +3421,7 @@ void Tr::emit_code() {
     // Vertex-stage outputs start as (0, 0, 0, 1), as on NVIDIA hardware: shaders often write only
     // some components (a full-screen pass writes position x and y only and relies on w = 1).
     // UNVERIFIED as a rule; observed in the game's full-screen vertex shader (SHADER_ISA.md).
-    if (stage != Stage::Fragment) {
+    if (stage == Stage::Vertex) {
         uint32_t init = op(spv::OpCompositeConstruct, tV4F(), {cf(0), cf(0), cf(0), cf(1)});
         if (v_pos) b.op_void(spv::OpStore, {v_pos, init});
         for (unsigned g = 0; g < 32; g++)
@@ -3132,23 +3488,30 @@ void Tr::emit_code() {
 }
 
 TranslateResult Tr::run() {
-    stage = prog.sph.stage();
+    stage = program_stage(prog);
     size_t n = prog.code.size();
     if (opt.collect) {
         res.status.assign(n, InsnStatus::Ok);
         res.reason.assign(n, "");
     }
-    if (prog.compute) stage = Stage::Compute;
-    if (stage != Stage::Vertex && stage != Stage::Fragment && stage != Stage::Compute) {
+    bool ms = meshlike();
+    if (ms && opt.spirv_version < 0x00010400) opt.spirv_version = 0x00010400;  // SPV_EXT_mesh_shader needs 1.4
+    if (stage != Stage::Vertex && stage != Stage::Fragment && stage != Stage::Compute && !ms) {
         res.error = std::string(stage_name(stage)) + " shaders not supported yet";
         if (opt.collect) res.status.assign(n, InsnStatus::Unsupported);
         return res;
     }
     b.capability(spv::CapShader);
+    if (ms) {
+        b.capability(spv::CapMeshShadingEXT);
+        b.extension("SPV_EXT_mesh_shader");
+    }
     glsl = b.id();
     b.emit(b.imports, spv::OpExtInstImport, b.cat({glsl}, Builder::str("GLSL.std.450")));
     b.emit(b.imports, spv::OpMemoryModel, {0, 1}); // Logical, GLSL450
-    if (stage != Stage::Compute && !declare_interface() && !opt.collect) return res;
+    if (ms) {
+        if (!declare_mesh_interface() && !opt.collect) return res;
+    } else if (stage != Stage::Compute && !declare_interface() && !opt.collect) return res;
     analyse_cfg();
     scan_ssbo_bases();
     scan_reg_consts();
@@ -3167,8 +3530,27 @@ TranslateResult Tr::run() {
     func.insert(func.end(), b.body.begin(), b.body.end());
     Builder::emit(func, spv::OpFunctionEnd, {});
     b.body = std::move(func);
+    if (ms) {
+        // The program is a function that `main` calls between its set-up and its outputs (D-045).
+        std::vector<uint32_t> program = std::move(b.body), mlocals;
+        b.body.clear();
+        if (opt.debug_names) b.name(fn, "program");
+        uint32_t body_fn = fn;
+        fn = b.id();
+        uint32_t mlabel = b.id();
+        emit_mesh_main(body_fn, mlocals);
+        std::vector<uint32_t> mainf;
+        Builder::emit(mainf, spv::OpFunction, {b.t_void(), fn, 0, b.t_fn(b.t_void())});
+        Builder::emit(mainf, spv::OpLabel, {mlabel});
+        mainf.insert(mainf.end(), mlocals.begin(), mlocals.end());
+        mainf.insert(mainf.end(), b.body.begin(), b.body.end());
+        Builder::emit(mainf, spv::OpFunctionEnd, {});
+        program.insert(program.end(), mainf.begin(), mainf.end());
+        b.body = std::move(program);
+    }
 
-    uint32_t model = stage == Stage::Vertex ? spv::Vertex : stage == Stage::Compute ? spv::GLCompute : spv::Fragment;
+    uint32_t model = stage == Stage::Vertex ? spv::Vertex : stage == Stage::Compute ? spv::GLCompute
+                   : stage == Stage::Task ? spv::TaskEXT : stage == Stage::Mesh ? spv::MeshEXT : spv::Fragment;
     b.emit(b.entry, spv::OpEntryPoint, b.cat(b.cat({model, fn}, Builder::str("main")), iface));
     if (stage == Stage::Compute) {
         // Workgroup size: specialization constants 0, 1, 2 (default 1), the WorkgroupSize built-in.
@@ -3182,6 +3564,21 @@ TranslateResult Tr::run() {
         uint32_t wg = b.id();
         Builder::emit(b.types, spv::OpSpecConstantComposite, {b.t_vec(tU(), 3), wg, sz[0], sz[1], sz[2]});
         b.decorate(wg, spv::BuiltIn, {spv::WorkgroupSize});
+    }
+    if (ms) {
+        // Workgroup size: specialization constants 0..2 through the WorkgroupSize built-in, as for
+        // compute (LocalSizeId would need the maintenance4 feature). Mesh: maximum vertices /
+        // primitives; these literals equal specialization constants 4 / 5's defaults and the runtime
+        // patches both.
+        b.emit(b.exec, spv::OpExecutionMode, {fn, spv::ModeLocalSize, 32, 1, 1});
+        uint32_t wg = b.id();
+        Builder::emit(b.types, spv::OpSpecConstantComposite, {b.t_vec(tU(), 3), wg, spec(0, 32), spec(1, 1), spec(2, 1)});
+        b.decorate(wg, spv::BuiltIn, {spv::WorkgroupSize});
+        if (stage == Stage::Mesh) {
+            b.emit(b.exec, spv::OpExecutionMode, {fn, spv::ModeOutputVertices, 64});
+            b.emit(b.exec, spv::OpExecutionMode, {fn, spv::ModeOutputPrimitivesEXT, 64});
+            b.emit(b.exec, spv::OpExecutionMode, {fn, spv::ModeOutputTrianglesEXT});
+        }
     }
     if (stage == Stage::Fragment) {
         b.emit(b.exec, spv::OpExecutionMode, {fn, 7}); // OriginUpperLeft
@@ -3227,14 +3624,16 @@ extern "C" uint32_t nvsh_translate(const NvshInput *in, NvshOutput *out) {
         return out->status = NVSH_BAD_INPUT;
     }
     static const nvsh::Stage stages[] = {nvsh::Stage::Vertex, nvsh::Stage::TessControl, nvsh::Stage::TessEval,
-                                         nvsh::Stage::Geometry, nvsh::Stage::Fragment, nvsh::Stage::Compute};
-    nvsh::Stage s = compute ? nvsh::Stage::Compute : p.sph.stage();
+                                         nvsh::Stage::Geometry, nvsh::Stage::Fragment, nvsh::Stage::Compute,
+                                         nvsh::Stage::Task, nvsh::Stage::Mesh};
+    nvsh::Stage s = nvsh::program_stage(p);
     out->stage = s == nvsh::Stage::Vertex ? NVSH_STAGE_VERTEX : s == nvsh::Stage::TessControl ? NVSH_STAGE_TESS_CONTROL
                : s == nvsh::Stage::TessEval ? NVSH_STAGE_TESS_EVAL : s == nvsh::Stage::Geometry ? NVSH_STAGE_GEOMETRY
-               : s == nvsh::Stage::Compute ? NVSH_STAGE_COMPUTE : NVSH_STAGE_FRAGMENT;
+               : s == nvsh::Stage::Compute ? NVSH_STAGE_COMPUTE : s == nvsh::Stage::Task ? NVSH_STAGE_TASK
+               : s == nvsh::Stage::Mesh ? NVSH_STAGE_MESH : NVSH_STAGE_FRAGMENT;
     out->code_bytes = p.code_offset() + p.code.size() * 16;
     out->code_hash = nvsh::program_hash(p, static_cast<const uint8_t *>(in->code));
-    if (in->stage != NVSH_STAGE_ANY && (in->stage > NVSH_STAGE_COMPUTE || stages[in->stage] != s)) {
+    if (in->stage != NVSH_STAGE_ANY && (in->stage > NVSH_STAGE_MESH || stages[in->stage] != s)) {
         msg("stage mismatch with the program header");
         return out->status = NVSH_BAD_INPUT;
     }
@@ -3269,6 +3668,7 @@ extern "C" uint32_t nvsh_translate(const NvshInput *in, NvshOutput *out) {
             out->textures[out->texture_count++] = {t.binding, t.handle_bank, t.handle_offset, t.dim, t.flags};
     out->ssbo_mask = r.ssbo_mask;
     out->ssbo_written = r.ssbo_written;
+    out->mesh_info = r.mesh_info;
     for (auto &t : r.images)
         if (out->image_count < NVSH_MAX_IMAGES)
             out->images[out->image_count++] = {t.binding, t.handle_bank, t.handle_offset, t.dim, t.flags};
