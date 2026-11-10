@@ -746,3 +746,30 @@ PushGraphicsConstants 942. No deferred binds, Downsample, Resolve or texture-to-
 - Still dropped, in the order they are likely to matter: depth clamp and polygon offset clamp
   (pipeline state), rasterizer discard, depth bounds, PushGraphicsConstants (meaning unknown),
   multisample state, point size, line width.
+
+## D-050 (2026-11-09) The PS5 commits the game's heap on first touch
+
+With the GPU loss gone (D-049) the PS5 ran its 330 s, and the log showed the next limit:
+`vkAllocateMemory` failed once ~2,020 images held ~2,065 MB, after which 745,853 draws sampled
+the stand-in texture because their image "was not made". The PS5 gives one title 12,224 MiB of
+direct memory for everything (HARDWARE.md). The game calls `svcSetHeapSize(0x1dae00000)`
+(7,598 MiB) at start and the runtime committed and zeroed all of it at once; with modules, lifted
+code, thread stacks and staging that left about 2 GiB for the GPU. On the Mac, where the kernel
+hands pages out on first touch, the whole process (heap, modules, runtime) had touched about
+4.3 GiB when it reached the title screen without draws (`vmmap --summary`: dirty + swapped).
+
+Decision: on the PS5 the heap is registered as a lazy range (`host_commit_lazy`): direct memory is
+allocated and mapped 2 MiB at a time by the fault handler when our own code first touches a page
+(`on_crash` -> `lazy_fault`; a real fault is still reported: a second fault at the same address
+with the memory present is not retried). The kernel does not fault on our behalf, it returns
+EFAULT, and the GPU needs real pages, so memory is made real before it is handed over
+(`host_touch`): file reads into guest buffers (`host_read_at`, the save-data read) and pool
+imports (`vpool_import`). Other hosts keep their behaviour (`host_commit_lazy` = `host_commit`).
+`MKW_EAGER_HEAP=1` or `game/eagerheap.txt` restores the old behaviour. The log says how much heap
+has been touched every 512 MiB.
+
+Not done: the alias region (MapPhysicalMemory) and code/data regions are still committed at once;
+a texture memory budget (drop the top mip of large sampled textures when memory is short, BC1 for
+ASTC without alpha) if the freed memory is still not enough.
+EFAULT cases not covered would show as short reads or failed calls with guest buffers: none seen
+in the first run (see STATE.md for the measured numbers).

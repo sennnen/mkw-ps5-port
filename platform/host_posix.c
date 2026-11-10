@@ -58,6 +58,10 @@ int host_commit(void *addr, size_t size) {
     return mprotect((void *)lo, hi - lo, PROT_READ | PROT_WRITE);
 }
 
+/* The kernel already gives pages out on first touch. */
+int host_commit_lazy(void *addr, size_t size) { return host_commit(addr, size); }
+void host_touch(void *addr, size_t size) { (void)addr; (void)size; }
+
 uint64_t host_ticks_ns(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);

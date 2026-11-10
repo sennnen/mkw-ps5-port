@@ -417,6 +417,38 @@ main (the worktree branches are merged and can be deleted).
   2^39; the PS5 drops its 0x8000000000 hint (PS5 behaviour UNVERIFIED, rebuild needed to pick it up).
 - No lifted code changes; the runtime/platform change needs a relink on the Mac and a PS5 rebuild.
 
+### PS5: GPU loss fixed, heap on first touch, what the dark world is (2026-11-09/10, D-049, D-050)
+
+- **The GPU loss on the PS5 is fixed** (D-049): it was the runtime's memory-pool list (4,096 slots,
+  never given back), not a shader. After it filled, buffers in new pools were read from another
+  pool and a compute shader looped on those bytes. With the fix the console ran the whole 330 s
+  twice: 1,561 presents, 6,500 submits, 1,047,289 draws and ~120k dispatches executed, no failure.
+  Not yet run for longer than 330 s.
+- **The heap is committed on first touch on the PS5** (D-050): the game sets a 7,598 MiB heap and
+  had touched 2,560 MiB of it by present ~720. Before, all of it was committed at once and image
+  allocations failed at ~2 GB ("no memory for ..."); with the change there were no allocation
+  failures in the run (1,208 images, 1,521 MB at the end). `game/eagerheap.txt` switches it off.
+- **Stencil reference/masks and blend colour** are recorded and replayed (D-049); conditional
+  rendering is counted and always draws in this title so far.
+- **Controllers on the console** (D-044, first console run): the DualSense is opened and read
+  (`pad: player 1 read ...`), vibration calls reach `scePadSetVibration`, the system language is
+  read. Not yet checked: that button presses get the game past the title screen.
+- **svcCancelSynchronization** (0x19) is implemented; the game called it for the first time once a
+  controller was connected (PS5 run pending at the time of writing).
+- **What the PS5 shows**: frame 601 captured from the console is the MARIO KART WORLD logo on
+  black. Behind it, missing: (1) mesh-shader draws (78,545 DrawMeshTasks in a Mac run to the title
+  screen; counted, not drawn: D-045 in progress); (2) the world's sparse textures (4096x4096x68
+  ASTC arrays and others, flag 0x20, mapped page by page with MapVirtual: not made, every draw
+  that samples one uses the stand-in: 165,857 such draws by present 720; D-051 in progress).
+- Speed on the PS5: ~4.7 presents per second on the title screen (1,561 in 330 s). D-043 in
+  progress (asynchronous submits, descriptor set cache).
+- In progress in helper worktrees (branches `worktree-agent-*`): D-043 speed, D-045 mesh shaders,
+  D-046 remaining shader blockers and correctness items from the other NVN 2 port's notes
+  (REFERENCES.md), D-047 audio, D-051 sparse textures. Merged: D-044 controllers, D-048 start-up
+  crash.
+- Still dropped NVN calls that may matter (D-049 has the counts): depth clamp, polygon offset
+  clamp, rasterizer discard, depth bounds, PushGraphicsConstants.
+
 ### Mesh-shader draws (2026-11-10, D-045): written, not yet run on a GPU
 
 - **The path exists end to end**: `nvnCommandBufferDrawMeshTasks` is recorded (`OP_MESH`) and
@@ -450,14 +482,13 @@ main (the worktree branches are merged and can be deleted).
 
 ## Next three steps
 
-1. Composite the world into the title screen: find why the 3D buffers do not reach the presented
-   image (rank the passes between the world buffers and the final 2048x1152 target with
-   `MKW_FRAME_DUMP_TARGETS`); runtime: subgroup size 32 for `NVSH_NOTE_SUBGROUP` programs and
-   `fragmentStoresAndAtomics`, then rebuild the shader cache (D-041); PS5 GPU memory budget for
-   render targets (free or alias, report the total).
-2. Input: DualSense as Pro Controller(s) through hid (PS5_NATIVE.md step 2), so the title screen
-   can be passed; system language and the PS5 user name at the same time.
-3. Speed with draws on: pipeline cache on disk (compile stalls), per-draw descriptor and staging
-   costs. Mesh shaders (D-045) are written: **run them on the console** (section "Mesh-shader
-   draws" above), fix what the first run shows, then fold the mesh path's copies of do_draw's
-   descriptor and dynamic-state code back into shared helpers.
+1. The world behind the title: merge and test on the console D-045 (mesh-shader draws) and D-051
+   (sparse textures), then find what still keeps the 3D buffers out of the presented image
+   (`MKW_FRAME_DUMP_TARGETS`), and add depth clamp / polygon offset clamp / rasterizer discard.
+   For D-045 the section "Mesh-shader draws" above has what to upload, what to read in the log
+   and the switches; once it works, fold the mesh path's copies of do_draw's descriptor and
+   dynamic-state code into shared helpers.
+2. Speed on the PS5: merge D-043 and measure on the console (presents per second, where the time
+   goes); get past the title screen with the DualSense (D-044) and see what the next screen needs.
+3. Sound on the console (D-047) and the D-046 correctness items (register zero-initialisation,
+   NaN preservation on AMD, unwritten outputs, provoking vertex); a run longer than 330 s.

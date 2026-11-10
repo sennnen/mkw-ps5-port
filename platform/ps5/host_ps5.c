@@ -102,6 +102,72 @@ int host_commit(void *addr, size_t size) {
     return r;
 }
 
+/* Lazy commit (D-050): a range registered here gets its direct memory when it is first touched.
+ * A touch from our own code faults (SIGSEGV/SIGBUS on the reserved range) and on_crash commits
+ * the 2 MiB around the address; memory handed to the kernel (file reads) or to the GPU (pool
+ * imports) must be made real first with host_touch, because the kernel reports EFAULT instead of
+ * faulting. One contiguous range (the heap, which only grows at its end); anything else is
+ * committed at once. Behaviour of faults on a reserved range: UNVERIFIED until run on the console
+ * (game/eagerheap.txt switches this off). */
+#define LAZY_CHUNK 0x200000ull
+static uint64_t lazy_lo, lazy_hi, lazy_bytes;
+int host_commit_lazy(void *addr, size_t size) {
+    uint64_t a = (uint64_t)(uintptr_t)addr;
+    if (a < res_base || a + size > res_base + res_size || (a | size) & (UNIT - 1)) return host_commit(addr, size);
+    pthread_mutex_lock(&commit_lock);
+    int ok = 1;
+    if (!lazy_hi) { lazy_lo = a; lazy_hi = a + size; }
+    else if (a == lazy_hi) lazy_hi = a + size;
+    else ok = 0;
+    pthread_mutex_unlock(&commit_lock);
+    if (!ok) return host_commit(addr, size);
+    char line[160];
+    snprintf(line, sizeof line, "host: %llu MiB at 0x%llx committed on first touch", (unsigned long long)(size >> 20), (unsigned long long)a);
+    host_log(line);
+    return 0;
+}
+/* Commit what [a, a + size) covers of the lazy range. Returns 1 when everything it covers is real. */
+static int lazy_commit(uint64_t a, uint64_t size) {
+    uint64_t lo = a < lazy_lo ? lazy_lo : a, hi = a + size > lazy_hi ? lazy_hi : a + size;
+    if (lo >= hi) return 1;
+    lo &= ~(UNIT - 1);
+    hi = (hi + UNIT - 1) & ~(UNIT - 1);
+    uint64_t before = 0, after = 0;
+    for (uint64_t u = (lo - res_base) / UNIT; u < (hi - res_base) / UNIT; u++) before += unit_done(u);
+    if (host_commit((void *)(uintptr_t)lo, hi - lo)) return 0;
+    after = (hi - lo) / UNIT;
+    uint64_t was = __atomic_fetch_add(&lazy_bytes, (after - before) * UNIT, __ATOMIC_RELAXED), now = was + (after - before) * UNIT;
+    if (now >> 29 != was >> 29) {  /* every 512 MiB */
+        char line[160];
+        snprintf(line, sizeof line, "host: heap memory touched so far: %llu MiB of %llu", (unsigned long long)(now >> 20),
+                 (unsigned long long)((lazy_hi - lazy_lo) >> 20));
+        host_log(line);
+    }
+    return 1;
+}
+void host_touch(void *addr, size_t size) {
+    if (lazy_hi && size) lazy_commit((uint64_t)(uintptr_t)addr, size);
+}
+/* A fault at `a`: 1 when it was a first touch of lazy memory and the access can be retried. A
+ * second fault at the same address by the same thread with the memory already real is a true
+ * fault (another thread may have committed it between the fault and the first look). */
+static int lazy_fault(uint64_t a) {
+    static __thread uint64_t seen_real;
+    if (a < lazy_lo || a >= lazy_hi) return 0;
+    if (unit_done((a - res_base) / UNIT)) {
+        if (seen_real == a) return 0;
+        seen_real = a;
+        return 1;
+    }
+    seen_real = 0;
+    uint64_t lo = a & ~(LAZY_CHUNK - 1);
+    if (!lazy_commit(lo, LAZY_CHUNK)) {
+        host_log("host: no direct memory left for the heap");
+        return 0;
+    }
+    return 1;
+}
+
 uint64_t host_ticks_ns(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -147,6 +213,7 @@ static struct { char path[1024]; int fd, busy; uint64_t used; } fd_cache[64];
 static uint64_t fd_clock;
 static pthread_mutex_t fd_lock = PTHREAD_MUTEX_INITIALIZER;
 long host_read_at(const char *path, uint64_t off, void *buf, size_t n) {
+    host_touch(buf, n);  /* the kernel writes here: EFAULT on memory not yet committed */
     /* A slot is never closed while a read through it is in progress (busy count). */
     pthread_mutex_lock(&fd_lock);
     int slot = -1, victim = -1;
@@ -481,6 +548,7 @@ int host_user_name(char *out, size_t size) {
 
 static void on_crash(int sig, siginfo_t *si, void *uc) {
     (void)uc;
+    if ((sig == SIGSEGV || sig == SIGBUS) && lazy_fault((uint64_t)(uintptr_t)si->si_addr)) return;
     rt_crash(sig, (uint64_t)(uintptr_t)si->si_addr);
     _exit(128 + sig);
 }
