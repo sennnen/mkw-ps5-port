@@ -522,7 +522,8 @@ main (the worktree branches are merged and can be deleted).
   bytes in storage-buffer slots 13 to 16 and 22. None writes counters or indirect draw records.
 - **Integer vertex attributes**: per pipeline the runtime retypes the vertex module's inputs fed
   by integer formats to uvec4 / ivec4 (`nvsh_vinput.h`, `runtime/nvn_vinput.c`), so the shader
-  gets the raw words the code expects. MACRESULT
+  gets the raw words the code expects. Mac, first 601 presents: 216 refused pipelines (197 for
+  an input without an attribute, 19 for the type mismatch) -> 0; no MoltenVK error left.
 - **Float rules** (every translated module changes, rebuild the cache): the
   `SignedZeroInfNanPreserve` execution mode on every module (stripped by the runtime where the
   device lacks it; MoltenVK and, UNVERIFIED, RADV have it), FSEL on raw words, NaN-ignoring

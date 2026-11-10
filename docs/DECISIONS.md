@@ -704,7 +704,8 @@ driver tolerates, so this matters on the PS5 as well as for MoltenVK's refusal.
 **Inputs without a vertex attribute become the constant (0, 0, 0, 1), in the same variant.** The
 larger class of refused pipelines on the Mac was not the type mismatch but "Vertex attribute ...
 is missing from the vertex descriptor": the program reads a generic input at a location where
-the NVN state enables no attribute (MACLINE). In Vulkan such a read is undefined (RADV gives
+the NVN state enables no attribute (197 pipelines refused that way in the first 601 presents
+of a Mac run, against 19 for the type mismatch). In Vulkan such a read is undefined (RADV gives
 whatever the driver leaves there); on the console it is taken to be the disabled-attribute
 constant (0, 0, 0, 1) (UNVERIFIED: the convention NVN shares with OpenGL, and the same default
 the other port reports for unwritten outputs). The variant turns those inputs into Private
@@ -742,6 +743,21 @@ corpus** (their findings are UNVERIFIED for this title; each line says what was 
 The shader cache format stays version 3; the cache must be rebuilt (`nvsh cache`) for any of the
 translator changes, and every already translated program's module changes (execution mode,
 FSEL, saturate, output initialisers).
+
+Result on the Mac (MoltenVK, draws on, own cache, `MVK_CONFIG_LOG_LEVEL=1`; the run before is
+main at 11f4b91 with its cache): refused graphics pipelines in the first 601 presents 216 (197
+missing attribute, 19 type mismatch) -> 0, MoltenVK errors 281 (150 s, 721 presents) -> 0 (320 s,
+601 presents: more draws execute, so frames take longer), draws skipped as untranslated at
+present 601 42,106 -> 0, compute dispatches skipped as untranslated 253 -> 0. The loading
+screen's still frames (presents 1, 121, 241) differ from before in about 1,600 of 3.7 million
+pixels by at most 2 / 255, the same pixels in every run; with `MKW_NO_FLOAT_PRESERVE=1` they are
+identical to before, so that difference is the float-controls mode alone (Metal compiles those
+shaders without fast math) and every other change leaves the loading screen bit for bit. Later
+frames differ between any two runs because the map scrolls with wall-clock time. At present 601
+(black before) a sun flare is now drawn in the top right corner; whether it belongs there is not
+known. MoltenVK
+reports the float-controls property and has no VK_EXT_provoking_vertex, so the provoking-vertex
+path is untested; nothing here has run on the PS5.
 ## D-047 (2026-11-10) Sound: a native audio renderer under the SDK's nn::audio, mixed on a host thread
 
 What the game uses (logged runs to the title screen; every structure in docs/AUDIO.md): one

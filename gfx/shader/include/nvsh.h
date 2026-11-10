@@ -18,7 +18,9 @@
  *   - compute: workgroup size = specialization constants 0, 1, 2; shared memory length in 32-bit
  *     words = specialization constant 3.
  * Vertex inputs: vec4 float at location = generic attribute index; the runtime retypes those fed
- * by integer formats to uvec4 / ivec4 with nvsh_vinput.h (D-046). Fragment outputs: vec4 at
+ * by integer formats to uvec4 / ivec4, and makes those without an attribute the constant
+ * (0, 0, 0, 1), with nvsh_vinput.h (D-046). Every module declares SignedZeroInfNanPreserve for
+ * 32-bit floats; nvsh_float_controls.h removes it for devices without it. Fragment outputs: vec4 at
  * location = render target. Vertex outputs / fragment inputs: vec4 at location = generic index.
  *
  * Task and mesh programs (D-045, SPIR-V 1.4, VK_EXT_mesh_shader). Specialization constants: 0, 1,
