@@ -523,6 +523,37 @@ main (the worktree branches are merged and can be deleted).
 - Not drawn: `first` other than 0, the indirect and 3D variants (the game used neither up to the
   title screen; logged once if called), points and lines, per-primitive system values.
 
+### Mesh-shader draws on the console: the title scene's hang (2026-11-10, D-045 continued)
+
+- **Seen on the console** (lead's runs): mesh and task shaders exist, three program combinations
+  draw; the eight mesh entries the title scene adds (2594, 8714, 1965, 142, 8279, 3468, 7825,
+  8409) stop the GPU for seconds, then the device is lost. The kernel's dump at the hang says
+  where: geometry engine, shader exporter and primitive assembly busy; scan converter and
+  compute idle. So a graphics job stuck in its geometry stage, not a long shader: none of the
+  shaders of these draws has a loop except our own two bounded copy loops.
+- **What these draws are**: quads (wave particles) splatted into the five layers of 128x128
+  arrays, one pass per layer. Traced on the Mac (`MKW_FRAME_TRACE`, which now lists what every
+  mesh draw is given): 934 records in 30 workgroups (mesh 3468), 170 in 6 task workgroups (the
+  five task-fed variants), 8 and 2 records in one workgroup (7825, 8409). The record counts match
+  the workgroup counts the game passes, so the buffers and counts are read correctly.
+- **Likely cause, UNVERIFIED until the console confirms**: mesh workgroups that output **no
+  primitive**. Mesh 3468's test on the dumped buffers of a Mac frame (`MKW_MESH_DUMP`, evaluated
+  by hand from its code): of its 30 workgroups 30, 30, 21, 21 and 11 have no passing thread in
+  layers 0 to 4. AMD's first NGG hardware is known to hang when a geometry-stage shader exports
+  no primitive, and the PS5's GPU is of that generation (DECISIONS.md D-045, second part).
+- **Fix**: an empty workgroup now outputs one degenerate triangle (translator, mesh `main`).
+  17 mesh modules change, nothing else (compared entry by entry, all re-validated). **The shader
+  cache must be rebuilt and uploaded.**
+- **Console run wanted** (one run decides): new cache, title rebuilt from this branch, no
+  `skipmesh.txt`, `game/meshlog.txt`, `game/gpumarks.txt` containing 3. If the title scene runs:
+  confirmed; then drop gpumarks (slow). If it still hangs, the D-043 report names the mesh draw
+  the GPU was in and this branch adds what that draw was given (uniform words, storage buffers)
+  under it: send that part of the log.
+- **Not a hang, but wrong pictures: render-target views are dropped.** The five wave passes, the
+  three-layer shadow maps and the cube arrays all render into layer 0, and a clear of one layer
+  clears every layer, because nvnCommandBufferSetRenderTargets' view arguments are not recorded.
+  Not changed here; it is the next thing these passes need.
+
 ### Renderer speed: frames in flight (2026-11-10, D-043)
 
 - **Works (Mac):** submits are no longer waited for. Work is recorded into a frame, each NVN
