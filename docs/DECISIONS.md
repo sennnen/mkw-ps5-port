@@ -609,6 +609,60 @@ Decisions:
   sticks on player 1, for automated runs past the title screen. The Mac stays headless (no
   keyboard input).
 
+## D-047 (2026-11-10) Sound: a native audio renderer under the SDK's nn::audio, mixed on a host thread
+
+What the game uses (logged runs to the title screen; every structure in docs/AUDIO.md): one
+`IAudioRenderer` (48 kHz, 240-sample frames, 96 voices, 11 submixes, 16 effects, 96 splitters,
+revision `REV?`), no audout. Voices are mono 48 kHz, DSP ADPCM for effects and for streamed music
+(one 14,336-sample block per wave buffer) and PCM16 for four voices the game feeds continuously;
+everything is routed through splitters into six-buffer submixes; two aux effects hand submixes to
+the game's own processing and back; one I3DL2 reverb; one capture effect; one six-input device
+sink. On the console the audio server turns that description into DSP commands every 5 ms. The
+SDK's client code (which builds the description) stays, as with every other service (D-023).
+
+Decisions:
+- **The server side is native code** (`runtime/audio_renderer.c`): RequestUpdate only copies the
+  parameters into the renderer's own state and returns the voice feedback (played samples, consumed
+  wave buffers), pool and effect states and the frame count. **One host thread renders** a
+  240-sample frame at a time: per voice decode (PCM16, DSP ADPCM with per-buffer contexts and
+  loops; PCM8/32/float written but not exercised), four-point cubic sample-rate conversion, the
+  two voice biquads, then into its splitter destinations (or its mix) with volumes ramped across
+  the frame; mixes deepest-first, effects, then into their destinations; the final mix through the
+  device sink to stereo. The renderer's system event is signalled after each frame, as the console
+  does, so the game's sound thread runs at the device's pace. Game threads never mix.
+- **Floats on the 16-bit scale** throughout (aux buffers exchange s32 on that scale with the game).
+- **Aux and capture effects are real** (rings in the game's memory, with the DSP-side counters the
+  SDK's own `WriteAuxBufferDsp` / `ReadAuxBufferDsp` keep), because the game's processing sits in
+  the signal path of two submixes. **I3DL2 reverb, reverb, delay, limiter, compressor pass
+  through** for now; the reverb submix only gets a few percent of each voice. Not done either:
+  depop, voice drop, circular-buffer sinks.
+- **The game is told the output is stereo** (as before). It still puts some sound in the rear
+  buffers of the final mix, so six sink inputs are folded down with the Switch 1 default
+  coefficients (UNVERIFIED for Switch 2).
+- **Host output** (`host_audio_open` / `host_audio_output`, rt.h): the host says how many frames
+  one call takes and blocks until the device took them; that paces the mixer. PS5: one
+  `sceAudioOut` main port, 48 kHz 16-bit stereo, 256-frame grains (PS4 signatures and constants,
+  the SDK has stubs but no headers: UNVERIFIED, every first call logged, and a guard keeps the
+  mixer at real time if the calls fail or do not block). Mac: no device; the thread paces itself
+  by the clock and `MKW_AUDIO_WAV=<file>` records the mix (CoreAudio playback was left out: the
+  WAV is the evidence, and a headless run should not make noise). `MKW_NO_AUDIO=1` or
+  `game/noaudio.txt` keeps the device closed without a rebuild; the renderer still runs, because
+  the game waits on its voices' progress.
+- **Known ground truth for later exactness**: the game's SDK contains the console's DSP code
+  itself (`nn::audio::dsp::CommandListProcessor` and 150 more symbols: data sources, resampler,
+  biquads, mix ramps, depop, every effect, the 6-to-2 down-mix, the true-peak limiter). The
+  biquad's sign convention and the aux ring counters were taken from there; the resampler tables,
+  reverbs and down-mix coefficients can be.
+
+Result (Mac, no draws, 2026-11-10; details and method in docs/AUDIO.md, "Evidence"): the WAV of a
+105-second run holds about 25 s of pitched material while the game loads, a short
+loud vocal-like cue, then continuous music from two stream voices to the end. Judged from
+spectrograms (partials, note onsets), spectral flatness (0.01-0.10; white noise 0.56), tuning (45%
+of the strongest spectral peaks within 10 cents of equal temperament; noise 20%) and the absence
+of seams at the 240-sample frame and 14,336-sample block boundaries; nobody has listened to it on
+speakers yet. Levels are what the data says: the music peaks at -20 dBFS (UNVERIFIED that the
+console is that quiet). The mixer costs 1-3.5% of one Mac core. Nothing has run on the PS5.
+
 ## D-048 (2026-11-09) Guest memory ends below 2^39 (the intermittent RomFS start-up crash)
 
 About one Mac run in 4-10 stopped early with `romfs: short read ... into 0xd87a3d40` (EFAULT): the

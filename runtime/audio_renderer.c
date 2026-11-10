@@ -70,10 +70,11 @@ typedef struct {
     WaveBuf wb[4];
     /* DSP state */
     uint8_t valid[4], begun, stopped, paused;
+    uint8_t ran_dry;   /* played to the end of its last queued buffer (an underrun if more arrive) */
     uint32_t wb_index, consumed, pos;
     int32_t loops;
     uint64_t played, frac;
-    float s0[MAXCH], s1[MAXCH], bqs[MAXCH][2][4];
+    float hist[MAXCH][4], bqs[MAXCH][2][4];   /* resampler history (oldest first), biquad state */
     int16_t yn1, yn2;
     uint8_t ps;   /* ADPCM predictor/scale of the current frame */
 } Voice;
@@ -115,8 +116,9 @@ struct AudioRenderer {
     float block[MAXCH][FRAME * MAXSTEP + 2];
     float vbuf[MAXCH][FRAME];
     /* statistics for the periodic log */
-    uint32_t stat_voices, stat_starved;
+    uint32_t stat_voices, stat_underruns;
     uint64_t stat_ns;
+    float stat_ch[MIXCH];         /* peak of each final-mix buffer */
 };
 
 /* MKW_AUDIO_DEBUG bits (diagnostics): 1 aux effects pass through instead of returning the game's
@@ -147,14 +149,14 @@ static void voice_reset(Voice *v) {
     v->begun = 0;
     v->stopped = 1;
     v->paused = 0;
+    v->ran_dry = 0;
     v->wb_index = 0;
     v->consumed = 0;
     v->pos = 0;
     v->loops = 0;
     v->played = 0;
     v->frac = 0;
-    memset(v->s0, 0, sizeof v->s0);
-    memset(v->s1, 0, sizeof v->s1);
+    memset(v->hist, 0, sizeof v->hist);
     memset(v->bqs, 0, sizeof v->bqs);
     v->yn1 = v->yn2 = 0;
 }
@@ -168,9 +170,9 @@ static void voice_stop(Voice *v) {
     v->loops = 0;
     v->played = 0;
     v->frac = 0;
-    memset(v->s0, 0, sizeof v->s0);
-    memset(v->s1, 0, sizeof v->s1);
+    memset(v->hist, 0, sizeof v->hist);
     v->stopped = 1;
+    v->ran_dry = 0;
 }
 
 static void update_voice(AudioRenderer *r, Voice *v, const uint8_t *p) {
@@ -222,6 +224,8 @@ static void update_voice(AudioRenderer *r, Voice *v, const uint8_t *p) {
         w->loop_first = ld32(q + 0x30);
         w->loop_last = ld32(q + 0x34);
         v->valid[i] = w->addr != 0 && w->size != 0;
+        /* A buffer arriving after the voice played its queue out: the game did not keep up. */
+        if (v->valid[i] && v->ran_dry) { v->ran_dry = 0; r->stat_underruns++; }
     }
     /* Flush: the client gives up its queued buffers from its own head index. */
     uint32_t flush = p[0x171], head = ld32(p + 0x58) & 3;
@@ -528,6 +532,28 @@ static uint32_t decode(Voice *v, const WaveBuf *w, uint32_t n, float out[MAXCH][
     }
 }
 
+/* MKW_AUDIO_VOICES=<dir> (diagnostics): every voice's decoded source samples (channel 0, 16-bit, at
+ * the voice's own rate) appended to <dir>/v<voice>-f<format>-<rate>.raw. */
+static const char *voice_dump_dir(void) {
+    static const char *dir;
+    static int looked;
+    if (!looked) { dir = getenv("MKW_AUDIO_VOICES"); looked = 1; }
+    return dir;
+}
+
+static void voice_dump(AudioRenderer *r, Voice *v, uint32_t at, uint32_t n) {
+    char path[512];
+    snprintf(path, sizeof path, "%s/v%02d-f%u-%u.raw", voice_dump_dir(), (int)(v - r->voices), v->fmt, v->rate);
+    FILE *f = fopen(path, "ab");
+    if (!f) return;
+    for (uint32_t i = 0; i < n; i++) {
+        float x = r->block[0][at + i];
+        int16_t s = (int16_t)(x < -32768.0f ? -32768 : x > 32767.0f ? 32767 : x);
+        fwrite(&s, 2, 1, f);
+    }
+    fclose(f);
+}
+
 /* Pull n source samples of every channel from the voice's wave buffers into r->block[c][1..n]
  * (index 0 holds nothing; the resampler keeps its own history). Missing samples are silence. */
 static void pull(AudioRenderer *r, Voice *v, uint32_t n) {
@@ -542,13 +568,14 @@ static void pull(AudioRenderer *r, Voice *v, uint32_t n) {
         uint32_t take = end - v->pos;
         if (take > n - got) take = n - got;
         uint32_t done = decode(v, w, take, r->block, 1 + got);
+        if (done && voice_dump_dir()) voice_dump(r, v, 1 + got, done);
         v->pos += done;
         v->played += done;
         got += done;
         if (done < take || v->pos >= end) wb_finish(v);
     }
     if (got < n) {
-        r->stat_starved++;
+        v->ran_dry = 1;
         for (uint32_t c = 0; c < v->channels; c++) memset(r->block[c] + 1 + got, 0, (n - got) * sizeof(float));
     }
 }
@@ -584,25 +611,35 @@ static void render_voice(AudioRenderer *r, Voice *v) {
     uint32_t n = (uint32_t)((v->frac + step * FRAME) >> 32);
     if (n > FRAME * MAXSTEP) n = FRAME * MAXSTEP;
     pull(r, v, n);
-    /* Linear interpolation between the last two pulled samples. */
+    /* Sample-rate conversion: a four-point cubic (Catmull-Rom) through the last four source samples,
+     * evaluated between the middle two. At a ratio of exactly 1 it returns the samples themselves.
+     * (The console's DSP uses windowed-sinc tables chosen by the voice's quality setting; UNVERIFIED
+     * how close this is for large pitch ratios, where neither low-passes much.) */
     for (uint32_t c = 0; c < v->channels; c++) {
-        float s0 = v->s0[c], s1 = v->s1[c];
+        float h0 = v->hist[c][0], h1 = v->hist[c][1], h2 = v->hist[c][2], h3 = v->hist[c][3];
         const float *b = r->block[c] + 1;
         uint64_t frac = v->frac;
         uint32_t k = 0;
         float *o = r->vbuf[c];
-        for (int i = 0; i < FRAME; i++) {
-            o[i] = s0 + (s1 - s0) * (float)(frac & 0xffffffffu) * (1.0f / 4294967296.0f);
-            frac += step;
-            while (frac >= (1ull << 32)) {
-                s0 = s1;
-                s1 = k < n ? b[k] : 0.0f;
-                k++;
-                frac -= 1ull << 32;
+        if (step == 1ull << 32 && frac == 0 && n == FRAME) {
+            o[0] = h1; o[1] = h2; o[2] = h3;
+            memcpy(o + 3, b, (FRAME - 3) * sizeof(float));
+            h0 = b[FRAME - 4]; h1 = b[FRAME - 3]; h2 = b[FRAME - 2]; h3 = b[FRAME - 1];
+        } else {
+            for (int i = 0; i < FRAME; i++) {
+                float t = (float)(uint32_t)frac * (1.0f / 4294967296.0f);
+                float c1 = 0.5f * (h2 - h0), c2 = h0 - 2.5f * h1 + 2.0f * h2 - 0.5f * h3, c3 = 0.5f * (h3 - h0) + 1.5f * (h1 - h2);
+                o[i] = ((c3 * t + c2) * t + c1) * t + h1;
+                frac += step;
+                while (frac >= (1ull << 32)) {
+                    h0 = h1; h1 = h2; h2 = h3;
+                    h3 = k < n ? b[k] : 0.0f;
+                    k++;
+                    frac -= 1ull << 32;
+                }
             }
         }
-        v->s0[c] = s0;
-        v->s1[c] = s1;
+        v->hist[c][0] = h0; v->hist[c][1] = h1; v->hist[c][2] = h2; v->hist[c][3] = h3;
         if (c + 1 == v->channels) v->frac = frac;
         for (int q = 0; q < 2; q++) if (v->bq[q].on) biquad(&v->bq[q], v->bqs[c][q], o, FRAME);
     }
@@ -772,6 +809,9 @@ static void render_frame(AudioRenderer *r, float *out) {
     }
     Mix *f = &r->mixes[0];
     if (!f->used) return;
+    if (debug_bits() & 8)
+        for (uint32_t c = 0; c < f->buffers; c++)
+            for (int i = 0; i < FRAME; i++) if (fabsf(f->buf[c][i]) > r->stat_ch[c]) r->stat_ch[c] = fabsf(f->buf[c][i]);
     float g0 = f->prev_volume, g1 = f->volume, dg = (g1 - g0) / FRAME;
     f->prev_volume = g1;
     for (uint32_t s = 0; s < r->nsinks; s++) {
@@ -879,6 +919,12 @@ static void log_voices(AudioRenderer *r) {
                v->wb_index, v->valid[0], v->valid[1], v->valid[2], v->valid[3], v->pos, w->start, w->end, w->loop, w->loop_count, v->consumed,
                (unsigned long long)v->played, dst);
     }
+    char ch[200];
+    int nc = 0;
+    ch[0] = 0;
+    for (uint32_t c = 0; c < r->mixes[0].buffers && nc < 180; c++) nc += snprintf(ch + nc, sizeof ch - nc, " %.0f", r->stat_ch[c]);
+    rt_log("aud: final mix buffer peaks:%s", ch);
+    memset(r->stat_ch, 0, sizeof r->stat_ch);
     for (uint32_t i = 0; i < r->nmixes; i++) {
         Mix *m = &r->mixes[i];
         if (m->used) rt_log("aud: mix %u volume %.3f buffers %u dest %d splitter %d depth %d", i, m->volume, m->buffers, m->dest_mix, (int)m->dest_splitter, m->depth);
@@ -889,8 +935,13 @@ static void log_voices(AudioRenderer *r) {
 static void *audio_thread(void *arg) {
     (void)arg;
     host_thread_started();
-    unsigned grain = host_audio_open();   /* frames per host_audio_output call; 0: no device */
-    rt_log("aud: mixer thread started, %s", grain ? "system audio output" : "no audio device (clock-paced)");
+    /* MKW_NO_AUDIO=1 (PS5: a file noaudio.txt next to the exefs, see boot.c): the system audio
+     * output is not opened. The renderer still runs, paced by the clock, because the game waits on
+     * its voices' progress. */
+    int off = getenv("MKW_NO_AUDIO") && *getenv("MKW_NO_AUDIO") == '1';
+    unsigned grain = off ? 0 : host_audio_open();   /* frames per host_audio_output call; 0: no device */
+    rt_log("aud: mixer thread started, %s", grain ? "system audio output" : off ? "audio output off (MKW_NO_AUDIO / noaudio.txt), clock-paced"
+                                                                                 : "no audio device (clock-paced)");
     Wav wav = {0};
     const char *path = getenv("MKW_AUDIO_WAV");
     if (path && *path) {
@@ -922,17 +973,17 @@ static void *audio_thread(void *arg) {
         if (wav.f && frames - flushed >= 200) { wav_header(&wav); fflush(wav.f); flushed = frames; }
         uint64_t now = host_ticks_ns();
         if (now - last_log >= 10000000000ull) {
-            uint32_t voices = 0, starved = 0;
+            uint32_t voices = 0, underruns = 0;
             uint64_t ns = 0;
             pthread_mutex_lock(&list_lock);
             for (int i = 0; i < nrenderers; i++) {
-                voices += renderers[i]->stat_voices; starved += renderers[i]->stat_starved; ns += renderers[i]->stat_ns;
-                renderers[i]->stat_voices = renderers[i]->stat_starved = 0;
+                voices += renderers[i]->stat_voices; underruns += renderers[i]->stat_underruns; ns += renderers[i]->stat_ns;
+                renderers[i]->stat_voices = renderers[i]->stat_underruns = 0;
                 renderers[i]->stat_ns = 0;
             }
             pthread_mutex_unlock(&list_lock);
-            rt_log("aud: %llu frames, %.1f voices per frame, %u starved voice frames, peak %.0f, mixing %.2f%% of a core in the last 10 s",
-                   (unsigned long long)frames, (double)voices / 2000.0, starved, peak, (double)ns / 1e8);
+            rt_log("aud: %llu frames, %.1f voices per frame, %u voice underruns, peak %.0f, mixing %.2f%% of a core in the last 10 s",
+                   (unsigned long long)frames, (double)voices / 2000.0, underruns, peak, (double)ns / 1e8);
             if (debug_bits() & 8) for (int i = 0; i < nrenderers; i++) log_voices(renderers[i]);
             peak = 0;
             last_log = now;

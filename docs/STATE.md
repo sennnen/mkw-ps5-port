@@ -1,6 +1,6 @@
 # State
 
-Last updated: 2026-11-09 (translator: atomics, subgroup operations, D-041). Read this and DECISIONS.md first.
+Last updated: 2026-11-10 (sound, D-047). Read this and DECISIONS.md first.
 
 ## Phase 0: exit criteria met (2026-11-07)
 
@@ -414,6 +414,27 @@ main (the worktree branches are merged and can be deleted).
   process restarts itself and logs `host: no free ... restarting`); mem_init refuses a range above
   2^39; the PS5 drops its 0x8000000000 hint (PS5 behaviour UNVERIFIED, rebuild needed to pick it up).
 - No lifted code changes; the runtime/platform change needs a relink on the Mac and a PS5 rebuild.
+
+### Sound (2026-11-10, D-047)
+
+- **The game's audio is rendered natively** (`runtime/audio_renderer.c`, structures and evidence in
+  docs/AUDIO.md): RequestUpdate feeds a renderer that a host thread runs at 48 kHz (voices: PCM16
+  and DSP ADPCM with loops and per-buffer contexts, pitch, volume ramps, voice biquads; splitters;
+  submixes; aux and capture effects through the game's own buffers; the device sink folded to
+  stereo), with the voice feedback the game's streams need. Before, the service was a clock and
+  nothing else.
+- **Mac**: `MKW_AUDIO_WAV=<file>` records the mix (no device is opened). A run to the title screen
+  without draws gives loading sounds, a vocal cue and then continuous music; judged by analysis
+  (music-like spectrum, in tune, no seams), **not yet listened to**. 1-3.5% of one core.
+- **PS5** (`host_audio_open` / `host_audio_output` in platform/ps5/host_ps5.c, **not yet run on
+  the console**): one `sceAudioOut` main port, 48 kHz 16-bit stereo, 256-frame grains, the mixer
+  thread raised to priority 256. PS4-style prototypes: UNVERIFIED. The log lines starting
+  `audio out:` show every first call's result and whether 1000 grains take 5.3 s.
+  `game/noaudio.txt` (`MKW_NO_AUDIO=1`) keeps the device closed without a rebuild.
+- **Missing**: I3DL2 reverb (passes through), other DSP effects, depop, surround output, Opus
+  (`hwopus`: opening a decoder is still fatal; not reached by the title screen), volume level
+  checked against a console. Next for sound: listen on the console; a reverb from the SDK's own
+  DSP code; a host Opus decoder when the game first opens one.
 
 ## Next three steps
 

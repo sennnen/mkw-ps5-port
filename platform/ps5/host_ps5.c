@@ -479,40 +479,71 @@ int host_user_name(char *out, size_t size) {
 
 /* ---- crashes, diagnostics ---- */
 
-/* Audio (D-047): one main-port output of the system audio, 48 kHz 16-bit stereo, 256-frame grains
- * (sceAudioOutOutput blocks until the previous grain has been taken, which paces the mixer).
- * Signatures and constants as in the PS4/PS5 SDKs and public homebrew (UNVERIFIED on this console):
- * port type 0 = main, format 1 = S16 stereo; user: the initial user, else 255 (the system user).
- * /app0/game/noaudio.txt turns the output off (the mixer then paces itself). */
-int sceUserServiceInitialize(const void *params);
-int sceUserServiceGetInitialUser(int *user);
+/* Audio (D-047): one port of the system audio output (libSceAudioOut), 48 kHz, 16-bit stereo,
+ * 256-frame grains. sceAudioOutOutput blocks until the previous grain has been taken, which paces
+ * the mixer (runtime/audio_renderer.c). The payload SDK has the library's stubs but no headers:
+ * signatures and constants are the PS4 ones as public homebrew uses them (port type 0 = main,
+ * format 1 = S16 stereo, grain sizes multiples of 256, user 255 = the system user, which the main
+ * port is opened with). All of it UNVERIFIED on this console, so every first call is logged.
+ * Turned off without a rebuild by game/noaudio.txt (MKW_NO_AUDIO, checked by the mixer). */
 int sceAudioOutInit(void);
-int sceAudioOutOpen(int user, int type, int index, unsigned len, unsigned freq, unsigned param);
-int sceAudioOutOutput(int handle, const void *ptr);
+int sceAudioOutOpen(int32_t user_id, int32_t type, int32_t index, uint32_t len, uint32_t freq, uint32_t param);
+int sceAudioOutOutput(int32_t handle, const void *ptr);
+int scePthreadGetprio(pthread_t thread, int *prio);
+int scePthreadSetprio(pthread_t thread, int prio);
+#define AUDIO_GRAIN 256u
+#define AUDIO_GRAIN_NS (AUDIO_GRAIN * 1000000000ull / 48000)
 static int audio_handle = -1;
+
 unsigned host_audio_open(void) {
-    if (access("/app0/game/noaudio.txt", F_OK) == 0) { rt_log("host: audio output off (noaudio.txt)"); return 0; }
-    int r = sceUserServiceInitialize(0);
-    int user = -1;
+    int u = sceUserServiceInitialize(NULL);   /* the pads may have done it already (an error code then) */
+    int32_t user = -1;
     int g = sceUserServiceGetInitialUser(&user);
     int i = sceAudioOutInit();
-    rt_log("host: sceUserServiceInitialize 0x%x, initial user %d (0x%x), sceAudioOutInit 0x%x", r, user, g, i);
-    int h = g == 0 ? sceAudioOutOpen(user, 0, 0, 256, 48000, 1) : -1;
-    if (h < 0) {
-        rt_log("host: sceAudioOutOpen for the initial user: 0x%x; trying the system user", h);
-        h = sceAudioOutOpen(255, 0, 0, 256, 48000, 1);
+    rt_log("audio out: sceUserServiceInitialize 0x%x, initial user 0x%x (0x%x), sceAudioOutInit 0x%x", u, user, g, i);
+    int h = sceAudioOutOpen(255, 0, 0, AUDIO_GRAIN, 48000, 1);
+    rt_log("audio out: sceAudioOutOpen(system user, main port, %u frames, 48000 Hz, 16-bit stereo) -> 0x%x", AUDIO_GRAIN, h);
+    if (h < 0 && g == 0) {
+        h = sceAudioOutOpen(user, 0, 0, AUDIO_GRAIN, 48000, 1);
+        rt_log("audio out: sceAudioOutOpen(initial user 0x%x, ...) -> 0x%x", user, h);
     }
-    rt_log("host: sceAudioOutOpen -> 0x%x", h);
-    if (h < 0) return 0;
+    if (h < 0) { rt_log("audio out: no port: the game runs without sound"); return 0; }
     audio_handle = h;
-    return 256;
+    /* This is the mixer's thread: the game keeps every core busy, so it runs above the game's
+     * threads. PS4 scale (256 highest .. 767 lowest, 700 default; UNVERIFIED here): only applied
+     * when the current value reads as being on that scale. */
+    int prio = -1;
+    int gp = scePthreadGetprio(pthread_self(), &prio);
+    int sp = gp == 0 && prio > 256 && prio <= 767 ? scePthreadSetprio(pthread_self(), 256) : -1;
+    rt_log("audio out: mixer thread priority %d (0x%x)%s", prio, gp, sp == 0 ? ", raised to 256" : ", left alone");
+    return AUDIO_GRAIN;
 }
+
+/* One grain to the device. The first calls and every 1000 grains' timing are logged: 1000 grains
+ * are 5333 ms of sound, and take that long when the device paces the calls. If the calls fail or
+ * return early (more than 200 ms ahead of the clock within such a window), this sleeps instead,
+ * so that the mixer never runs faster than real time. */
 void host_audio_output(const int16_t *frames) {
-    static int errors;
-    int r = audio_handle >= 0 ? sceAudioOutOutput(audio_handle, frames) : -1;
-    if (r < 0) {
-        if (errors++ < 5) rt_log("host: sceAudioOutOutput -> 0x%x", r);
-        host_sleep_ns(256ull * 1000000000ull / 48000);   /* keep the 48 kHz pace without the device */
+    static uint64_t calls, errors, window_start, window_calls, reports;
+    uint64_t t0 = host_ticks_ns();
+    if (!window_calls) window_start = t0;
+    int r = sceAudioOutOutput(audio_handle, frames);
+    uint64_t t1 = host_ticks_ns();
+    calls++;
+    window_calls++;
+    if (calls <= 3) rt_log("audio out: sceAudioOutOutput call %llu -> 0x%x after %.2f ms", (unsigned long long)calls, r, (double)(t1 - t0) / 1e6);
+    if (r < 0 && errors++ < 5) rt_log("audio out: sceAudioOutOutput -> 0x%x (call %llu)", r, (unsigned long long)calls);
+    uint64_t due = window_start + window_calls * AUDIO_GRAIN_NS;
+    if (due > t1 + 200000000ull || (r < 0 && due > t1)) {
+        static int said;
+        if (r >= 0 && !said++) rt_log("audio out: the device takes grains faster than real time; pacing by the clock");
+        host_sleep_ns(due - t1 - (r < 0 ? 0 : 200000000ull));
+    }
+    if (window_calls == 1000) {
+        if (reports++ < 3)
+            rt_log("audio out: 1000 grains in %.0f ms (5333 ms of sound), %llu errors so far", (double)(host_ticks_ns() - window_start) / 1e6,
+                   (unsigned long long)errors);
+        window_calls = 0;
     }
 }
 

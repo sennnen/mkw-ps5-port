@@ -36,6 +36,18 @@ Phases: **now** = small and useful as soon as frames show; **soon** = needed to 
 | (none) DualSense light bar | Player colour (player 1 blue, 2 red, ...) like PS5 games; optionally item / position effects | later |
 | (none) DualSense speaker | Item-box and hit sounds through the pad speaker | maybe |
 
+## Sound
+
+| Switch 2 | PS5 | Phase |
+|---|---|---|
+| Audio renderer (`nn::audio`: voices, submixes, effects, device sink; the console's audio server and DSP mix it) | Our own mixer on a host thread (D-047, docs/AUDIO.md) into one `sceAudioOut` main port, 48 kHz 16-bit stereo | **written (D-047)**: music and effects reach a WAV on the Mac; the PS5 port is opened with PS4-style calls (UNVERIFIED), not yet run on the console. `game/noaudio.txt` turns it off |
+| Output device and channel count (`IAudioDevice`: the game is told "TV, stereo") | The PS5's output configuration: tell the game 5.1 when the console outputs surround, and open an 8-channel port (the game mixes six channels itself) | later |
+| Output volume (`SetAudioDeviceOutputVolume`), headphone / TV switching events | Accepted and ignored: the PS5 owns volume and routing | - |
+| Effects on the DSP (I3DL2 reverb, reverb, delay, limiter, compressor) | Native versions; the console's own DSP code is in the game's SDK as a reference | soon (reverb), later (rest) |
+| Opus streams (`hwopus`, the hardware decoder service) | A software Opus decoder on the host (libopus is BSD-3-Clause; a new dependency to approve) | soon: opening a decoder is fatal today; the title screen does not reach it |
+| (none) 3D audio | The PS5's Tempest 3D audio from the game's own surround mix (`sceAudioOut2` ports) | maybe |
+| (none) DualSense speaker and haptics from audio | see Controllers | later |
+
 ## System user interface
 
 | Switch 2 | PS5 | Phase |
