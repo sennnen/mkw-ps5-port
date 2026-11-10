@@ -567,6 +567,92 @@ handler was kept). Corpus readings, all UNVERIFIED (SHADER_ISA.md, "batch of 202
 Result with D-041 (lax, frozen corpus of 10,765 programs): 10,238 (D-041 alone) / 10,448 (this
 batch alone) -> 10,621 merged, all modules spirv-val valid, no program lost.
 
+## D-043 (2026-11-10) Renderer speed: frames in flight, cached descriptors, fewer barriers
+
+Every NVN queue submit used to be replayed into one Vulkan command buffer and waited for
+(`vk_submit_wait`), and every image creation and texture upload made a submit of its own and
+waited too: the CPU and the GPU never ran at the same time. Now (runtime/vk.c, runtime/nvn_vk.c):
+
+- **Frames in flight.** Work is recorded into the current frame's command buffers; each NVN
+  submit is handed to the GPU at once without a wait (`vk_kick`), and the frame ends at present
+  (`vk_frame_end`, with a fence on its last command buffer; a queue runs its submissions in
+  order, so that fence covers the kicked ones). A frame's slot (command pool, fence, staging
+  buffer, descriptor pools, acquire semaphore) is reused only after its fence has signalled.
+  Vulkan objects released meanwhile (texture images and views at nvnTextureFinalize, upload
+  buffers) are destroyed when the frame that was open at their release is known complete
+  (`vk_defer`). Image creation, clears and uploads are recorded into the frame ahead of the draws
+  that use them, with a barrier first so a re-upload comes after earlier frames' reads.
+  `MKW_FRAMES_IN_FLIGHT` (`game/frames.txt` holding the number; default 3 on the Mac, 2 on the
+  PS5; **1 = wait at every submit, the behaviour before D-043**). The PS5 present acquires with a
+  per-frame semaphore, signals a per-swapchain-image one and is no longer waited for
+  (UNVERIFIED on the console).
+- **Where the CPU must see GPU results, it waits.** nvnQueueFenceSync records the frame that
+  completes the work so far, nvnSyncWait waits for that frame (ending it first if it is still
+  being recorded; the game is still told "already signalled", whatever the timeout), and
+  nvnQueueFinish waits for everything: the game's own pacing protects its buffers as on the
+  console. Replay's own CPU reads of guest memory (staging copies of ranges that cannot be bound
+  in place, the indirect-count fallback) wait for the queue when they overlap a range that GPU
+  work submitted earlier writes (compute and fragment stores, UpdateUniformBuffer: a set of
+  address intervals kept by replay). A CPU write into an imported pool during replay
+  (UpdateUniformBuffer that cannot be done on the GPU) waits first. Frame dumps wait.
+- **Finalized resources, in one place.** nvnMemoryPoolFinalize (`nvnvk_pool_destroyed`) waits for
+  the last frame that bound the pool's buffer (each pool remembers it; the frame being recorded
+  is ended first) before the buffer is destroyed, because the game may reuse the memory and
+  nvn.c stops translating the pool's addresses at once (D-049). Pools not bound lately, or never
+  imported, cost nothing. Textures need no wait: their Vulkan objects are destroyed when the
+  frame completes, and their texels were copied at upload. NVN buffers have no Vulkan object of
+  their own.
+- **Uniform buffers are copied at replay** (a snapshot per submit, as the GPU saw them when every
+  submit waited), except ranges that pending GPU work writes, which are bound in place in GPU
+  order (D-039). Reason: our GPU may run later relative to the game than the console's, and
+  another NVN 2 title rewrites uniform blocks right after its submit (REFERENCES.md; UNVERIFIED
+  for this game). Vertex, index, storage and indirect data stay bound in place: there the game's
+  syncs are relied on. `MKW_UBO_IN_PLACE=1` (`game/uboinplace.txt`) binds uniform ranges in place
+  too (D-039 alone).
+- **GPU failure reports name the submit that failed.** A failure now shows up later, at a wait
+  or a submit that has nothing to do with the failing work, so the CPU cannot know by itself which
+  submit it was. The GPU therefore marks its own progress in a small host-visible buffer
+  (`vkCmdUpdateBuffer` of a few words): each submit's number when its commands start and again
+  when they have finished (after a full barrier, so everything before the mark is complete when
+  it is written), and the number of each dispatch before it starts. Each submit's summary (the
+  last dispatch of each compute entry with what it was given, D-049; entries not run; last draw;
+  mesh draws with their entries, D-045) is kept until its frame is known complete. When the
+  device is first reported lost, the report reads the marks: the submit that started and did not
+  finish is named and its summary printed, with the last dispatch the GPU started in it. If the
+  marks show no submit running, or there are none, the submits still in flight are printed,
+  oldest first. `MKW_GPU_MARKS` / `game/gpumarks.txt`: 0 none, 1 submits (the Mac's default: each
+  mark is a blit pass there), 2 and dispatches (default elsewhere), 3 and every mesh draw, which
+  ends and reopens rendering around each one (diagnostics only, slow: a mark cannot be written
+  inside rendering). UNVERIFIED on the PS5: that RADV's command processor writes a mark only
+  after the barrier before it has waited for the earlier work (it is what its barrier flushes are
+  for), and that the buffer still reads after a loss. On the Mac the report was produced with
+  `MKW_FAKE_GPU_LOSS` only, which reads the marks of a healthy GPU in mid-frame.
+- **Mesh draws (D-045)** take their uniform buffers as other draws do, note the storage buffers
+  they write, and reset the cache of what the command buffer has bound (the mesh path binds for
+  itself).
+- **Upload memory.** Upload buffers used to be freed at once; now they live until their frame
+  completes, so the GPU is waited for whenever more than 128 MB of them are outstanding (the PS5
+  is short of memory, D-037).
+- **Per-draw work**: descriptor sets are cached by content per frame (layout and every
+  descriptor's handles, offsets and ranges, compared in full), and the small constant blocks that
+  made every draw's descriptors unique (bank 1 constants, the bank 2 texture-handle table, zero
+  banks) are shared within a submit, so equal draws bind one set; binds and dynamic state equal to
+  what the command buffer has bound are not recorded again; the pipeline lookup checks the last
+  key first and hashes 32-bit words; layouts, samplers and texture images are found by hash, the
+  pool of an address by bisection (linear searches before); format features are asked once; the
+  staging dedup table starts a new generation per submit instead of a 400 KB memset.
+- **Barriers**: a full memory barrier right after another (nothing recorded between) is left out
+  (consecutive dispatches had two), and the end of rendering, clears and copies use one global
+  memory barrier instead of one image barrier per target (images stay in GENERAL). Stage and
+  access masks stay ALL_COMMANDS / MEMORY: narrower masks need resource tracking (open).
+
+The log says where the time goes every 120 presents ("CPU over the last N presents": wall time,
+recording, vkQueueSubmit, pipeline compiles, waits for the GPU, acquire and present) and every
+600 what waited (syncs, CPU reads, pool finalizes, upload bursts). Measurements: docs/PERF.md.
+Revisit: if the console shows the game waiting on the frame being recorded in the main loop,
+overlap needs finer syncs (per submit rather than per frame); narrower barriers; pipelines
+compiled off the replay thread (the Mac's remaining stalls).
+
 ## D-044 (2026-11-09) Controllers: every PS5 pad is a Pro Controller at the nn::hid function level
 
 What the game uses (main's imports and a logged run): `SetSupportedNpadIdType` with ids 0-7 and
@@ -693,7 +779,10 @@ our reading (record counts match the workgroup counts the game passes: 30 = ceil
 **The likely cause** (UNVERIFIED until a console run confirms it): a mesh workgroup that outputs
 **no primitive**. The task-less quad meshes test every record against the layer's rectangle and
 their threads leave when it is outside; a workgroup none of whose 32 records is inside writes no
-primitive count (evaluated on a Mac frame's buffers: see STATE.md). The loading scene's meshes
+primitive count. Evaluated by hand on a Mac frame's dumped buffers for mesh 3468 (its test read
+from its code; the comparison directions taken as a square-overlaps-rectangle test): of 30
+workgroups 30, 30, 21, 21 and 11 are empty in layers 0 to 4, whose rectangles come out as 512,
+1024, 2048, 4096 and 8192 units wide. The loading scene's meshes
 are launched by tasks for things already found visible, or draw every record, so they (almost)
 never come out empty. AMD's first NGG hardware hangs when a geometry-stage shader exports no
 primitive; Mesa works around it on that hardware only ("GPU hang with 100% culling on GFX10": it
@@ -704,15 +793,17 @@ presents it as a later one, for which the remedy is off (REFERENCES.md).
 outputs one degenerate triangle (indices 0, 0, 0, vertex 0 at (0, 0, 0, 1)), written by thread 0.
 It costs nothing visible. The shader cache has to be rebuilt.
 
-**Diagnostics added.** The GPU-failure report is now printed wherever the loss is noticed (in
-the three bisect runs it was noticed in a present, so nothing was printed) and describes the
-submit before as well: the PS5's driver reported the loss one wait late (the reported submit
-had no mesh draw; the one before ended with the last mesh draw named). It lists the last mesh
-draw of every program combination with what it was given (uniform buffers' first words, storage
-buffers), which `meshlog.txt` also prints for the first draw of each combination and
-`MKW_FRAME_TRACE` for every mesh draw of a frame, executed or not (with the draw state, and
-`MKW_MESH_DUMP=<dir>` writes the buffers out). `MKW_FRAME_TRACE_N` traces several frames; the
-trace lists the vertex, task and mesh stages' textures too.
+**Diagnostics added.** What every mesh draw is given (the first words of the uniform buffers its
+task and mesh programs read, their storage buffers) is captured when the draw is replayed, as
+D-049 does for dispatches: `meshlog.txt` prints it for the first draw of each program
+combination, `MKW_FRAME_TRACE` for every mesh draw of a frame, executed or not, with the draw
+state (`MKW_MESH_DUMP=<dir>` writes the buffers out; `MKW_FRAME_TRACE_N` traces several frames;
+the trace lists the vertex, task and mesh stages' textures too), and D-043's failure report
+prints it for the last mesh draw of each combination of a reported submit and for the draw its
+marks name. (A first version of this branch had its own failure report for losses noticed
+outside a submit's wait; D-043's report, merged since, covers that and replaced it.) The one
+attributed failure of the first console runs named a submit without mesh draws, the one after
+the wave draws: the loss was reported one wait late.
 
 **Found on the way, not changed.** (1) The game passes DrawMeshTasks workgroup counts above 1
 (6 and 30 here); `first` is still always 0. (2) **Render-target views are dropped**:

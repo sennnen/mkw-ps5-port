@@ -228,3 +228,19 @@ no deferred binds, no `Downsample`/`Resolve`, no `CopyTextureToBuffer`.
   is our own finding from the archive and the control section's +0x64 / +0x68. Its remark that
   indirect mesh draws read a {count, first} record is noted for when the game uses them. All of
   it UNVERIFIED on hardware; nothing was copied, built or run.
+- **NX2navi**, read for the renderer speed work (D-043): docs/architecture.md only (facts and
+  ideas; no code or comments copied). Learnt, all
+  UNVERIFIED for this game: that title rewrites per-object uniform blocks soon after submitting
+  the frame that reads them, so a replay that lets the GPU run later than the submit must
+  snapshot CPU-written uniform ranges at replay time (D-043 copies uniform buffers unless GPU work
+  still pending writes them); they replay on the submitting thread and hand the `vkCmd*` calls to
+  a recorder thread; pipelines are built ahead or on background threads, and a draw whose
+  pipeline is not ready is skipped when its targets were drawn the frame before (not done here:
+  the Mac's remaining stalls are pipeline compiles, docs/PERF.md).
+- **Mesa (MIT), recalled, not consulted or copied for this**: its NGG lowering for AMD hardware
+  (`ac_nir_lower_ngg*`) carries a remedy for "a GPU hang with 100% culling on GFX10": when a
+  geometry-stage shader would export no primitive it exports one degenerate triangle on vertex 0,
+  and it sets the vertex count to 0 with a primitive count of 0; the remedy is applied to the
+  first NGG generation only. Used as the lead for D-045's empty-workgroup fix (our own code in the
+  translated mesh `main`). Recollection of the source, to be checked against it; that the PS5's
+  GPU behaves like that generation is UNVERIFIED.

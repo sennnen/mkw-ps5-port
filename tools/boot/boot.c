@@ -25,6 +25,7 @@ static void *watchdog(void *p) {
         rt_log("watchdog %u s: %llu SVCs, %llu IPC requests, RomFS %llu reads / %llu MB; main thread near %s", t,
                (unsigned long long)rt_stat_svcs, (unsigned long long)rt_stat_ipc, (unsigned long long)rt_stat_romfs_reads,
                (unsigned long long)(rt_stat_romfs_bytes >> 20), m && m->c ? module_symbolize(m->c->x[30]) : "?");
+        if (rt_profile && t % 60 == 0) sched_profile_report();  /* cumulative; a run may end before the last report */
         char top[256] = "";
         for (int k = 0, n = 0; k < 256; k++)
             if (rt_stat_svc_by_number[k] > 100) n += snprintf(top + n, sizeof top - (size_t)n, " 0x%02x:%llu", k, (unsigned long long)rt_stat_svc_by_number[k]);
@@ -160,6 +161,9 @@ int boot_main(const char *dir, unsigned seconds) {
             setenv("MKW_FRAME_DUMP", fd, 1);
             setenv("MKW_FRAME_DUMP_EVERY", "600", 1);
             rt_log("frames: dumping every 600th presented frame to %s", fd);
+            /* framedumptargets.txt: every render target drawn into as well (large: a few frames only). */
+            snprintf(flag, sizeof flag, "%s/../framedumptargets.txt", dir);
+            if (host_read_at(flag, 0, &probe, 1) >= 0) setenv("MKW_FRAME_DUMP_TARGETS", "1", 1);
         }
         /* skipcs.txt (diagnostics on the PS5): compute cache entries not to run, as MKW_SKIP_CS. */
         snprintf(flag, sizeof flag, "%s/../skipcs.txt", dir);
@@ -172,6 +176,37 @@ int boot_main(const char *dir, unsigned seconds) {
                 setenv("MKW_SKIP_CS", sk, 1);
                 rt_log("compute entries skipped: %s", sk);
             }
+        }
+        /* Renderer speed switches (D-043). frames.txt: frames in flight, as MKW_FRAMES_IN_FLIGHT (1 waits
+         * for the GPU at every submit: the renderer before D-043, and exact GPU-failure reports).
+         * uboinplace.txt: uniform buffers bound where the game wrote them instead of copied when the
+         * submit is replayed, as MKW_UBO_IN_PLACE=1. */
+        snprintf(flag, sizeof flag, "%s/../frames.txt", dir);
+        if (!getenv("MKW_FRAMES_IN_FLIGHT")) {
+            static char fr[8];
+            long n = host_read_at(flag, 0, fr, sizeof fr - 1);
+            if (n > 0 && fr[0] >= '1' && fr[0] <= '9') {
+                fr[1] = 0;
+                setenv("MKW_FRAMES_IN_FLIGHT", fr, 1);
+                rt_log("frames in flight: %s (frames.txt)", fr);
+            }
+        }
+        /* gpumarks.txt: how finely the GPU marks its progress for the failure report, as MKW_GPU_MARKS
+         * (0 none, 1 submits, 2 and dispatches, 3 and mesh draws: slow). */
+        snprintf(flag, sizeof flag, "%s/../gpumarks.txt", dir);
+        if (!getenv("MKW_GPU_MARKS")) {
+            static char gm[8];
+            long n = host_read_at(flag, 0, gm, sizeof gm - 1);
+            if (n > 0 && gm[0] >= '0' && gm[0] <= '3') {
+                gm[1] = 0;
+                setenv("MKW_GPU_MARKS", gm, 1);
+                rt_log("GPU progress marks: level %s (gpumarks.txt)", gm);
+            }
+        }
+        snprintf(flag, sizeof flag, "%s/../uboinplace.txt", dir);
+        if (!getenv("MKW_UBO_IN_PLACE") && host_read_at(flag, 0, &probe, 1) >= 0) {
+            setenv("MKW_UBO_IN_PLACE", "1", 1);
+            rt_log("uniform buffers bound in place (uboinplace.txt)");
         }
         /* nomesh.txt: mesh-shader draws off, VK_EXT_mesh_shader not enabled (MKW_NO_MESH, D-045);
          * meshlog.txt: MKW_MESH_LOG=20; skipmesh.txt: mesh cache entries not to draw (MKW_SKIP_MESH;

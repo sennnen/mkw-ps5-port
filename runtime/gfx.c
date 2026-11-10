@@ -55,6 +55,12 @@ static void nv_memory_info(CpuState *c) {
     static int logged;
     if (!logged++) rt_log("gfx: nv::GetGraphicsMemoryInfo: %llu MiB free reported", (unsigned long long)(m[0] >> 20));
 }
+/* nn::codec::video::Initialize / Finalize: the SDK's versions open the video codec service (its
+ * IPC shim crashed on a null session here). The game calls Initialize on the title screen after
+ * nv::InitCheck; what it does with video afterwards is not known yet (these are the only two
+ * functions of nn::codec::video it imports). Answered as success (w0 = 0; return type UNVERIFIED). */
+static void codec_video_initialize(CpuState *c) { rt_log("gfx: nn::codec::video::Initialize (accepted, no decoder yet)"); c->x[0] = 0; }
+static void codec_video_finalize(CpuState *c) { rt_log("gfx: nn::codec::video::Finalize"); c->x[0] = 0; }
 
 /* ---- nn::vi:: (results are nn::Result in w0) ---- */
 static void vi_initialize(CpuState *c) { c->x[0] = 0; }
@@ -109,6 +115,8 @@ void gfx_install(void) {
     native_override("sdk", "_ZN2nv28SetGraphicsDevtoolsAllocatorEPFPvmmS0_EPFvS0_S0_EPFS0_S0_mS0_ES0_", nv_set_devtools_allocator);
     native_override("sdk", "_ZN2nv18InitializeGraphicsEPvm", nv_initialize);
     native_override("sdk", "_ZN2nv9InitCheckEv", nv_init_check);
+    native_override("sdk", "_ZN2nn5codec5video10InitializeEv", codec_video_initialize);
+    native_override("sdk", "_ZN2nn5codec5video8FinalizeEv", codec_video_finalize);
     native_override("sdk", "_ZN2nv21GetGraphicsMemoryInfoEPNS_10MemoryInfoE", nv_memory_info);
     native_override("sdk", "_ZN2nn2vi10InitializeEv", vi_initialize);
     native_override("sdk", "_ZN2nn2vi18OpenDefaultDisplayEPPNS0_7DisplayE", vi_open_default_display);
