@@ -841,7 +841,11 @@ identical to before, so that difference is the float-controls mode alone (Metal 
 shaders without fast math) and every other change leaves the loading screen bit for bit. Later
 frames differ between any two runs because the map scrolls with wall-clock time. At present 601
 (black before) a sun flare is now drawn in the top right corner; whether it belongs there is not
-known. MoltenVK
+known. Again after the merge with D-043 (frames in flight), 300 s each: main at 1e64d34 with its
+cache 3,481 presents, 8,192 pipelines, 723 refused, 437,622 draws and 3,152 dispatches skipped as
+untranslated; this branch with its own cache 1,681 presents, 3,328 pipelines, none refused, no
+MoltenVK error, nothing skipped as untranslated (every draw now executes, so the Mac needs about
+twice the time per present). MoltenVK
 reports the float-controls property and has no VK_EXT_provoking_vertex, so the provoking-vertex
 path is untested; nothing here has run on the PS5.
 ## D-047 (2026-11-10) Sound: a native audio renderer under the SDK's nn::audio, mixed on a host thread
