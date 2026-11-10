@@ -12,7 +12,7 @@
     X(GetPhysicalDeviceMemoryProperties) X(GetPhysicalDeviceFormatProperties)                             \
     X(EnumerateDeviceExtensionProperties) X(CreateDevice) X(GetDeviceQueue)                               \
     X(CreateCommandPool) X(AllocateCommandBuffers) X(ResetCommandBuffer) X(BeginCommandBuffer)            \
-    X(EndCommandBuffer) X(QueueSubmit) X(QueueWaitIdle) X(CreateFence) X(WaitForFences) X(ResetFences)    \
+    X(EndCommandBuffer) X(QueueSubmit) X(QueueWaitIdle) X(CreateFence) X(WaitForFences) X(GetFenceStatus) X(ResetFences)    \
     X(CreateSemaphore) X(CmdPipelineBarrier) X(CmdClearColorImage) X(CmdClearDepthStencilImage)           \
     X(CmdBlitImage) X(CmdCopyImage) X(CmdCopyBufferToImage) X(CmdCopyImageToBuffer)                       \
     X(CreateImage) X(DestroyImage) X(GetImageMemoryRequirements) X(AllocateMemory) X(FreeMemory)          \
@@ -96,6 +96,7 @@ void vk_queue_idle(void);               /* wait for everything submitted (the op
 void vk_defer(int kind, uint64_t handle);  /* destroy once the GPU no longer uses it */
 void vk_set_frame_hook(void (*hook)(int slot));  /* called when a slot opens for a new frame */
 int vk_frames_in_flight(void);
+extern volatile uint64_t vk_submit_since;  /* when the vkQueueSubmit now running was entered (0: none) */
 extern uint64_t vk_wait_ns;             /* CPU time spent waiting for the GPU (diagnostics) */
 extern uint64_t vk_queue_ns;            /* in vkQueueSubmit of frame work */
 extern uint64_t vk_flip_ns;             /* acquiring swapchain images and queueing presents */

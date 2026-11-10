@@ -55,6 +55,7 @@ void nvnvk_ssbo(void *rec, uint32_t stage, uint32_t index, uint64_t addr, uint64
 void nvnvk_state(void *rec, uint32_t kind, uint32_t w0, uint32_t w1);
 void nvnvk_viewport(void *rec, uint32_t index, const float *xywh);
 void nvnvk_scissor(void *rec, uint32_t index, const int32_t *xywh);
+void nvnvk_hang_check(void);  /* watchdog: report a submit stuck in the driver (the GPU hung in earlier work) */
 void nvnvk_depth_range(void *rec, float n, float f);
 void nvnvk_blend_color(void *rec, const float *rgba);
 void nvnvk_stencil(void *rec, uint32_t kind, uint32_t faces, uint32_t value);  /* kind: 0 reference, 1 compare mask, 2 write mask */

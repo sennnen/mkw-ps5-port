@@ -27,6 +27,8 @@ static void *watchdog(void *p) {
                (unsigned long long)rt_stat_svcs, (unsigned long long)rt_stat_ipc, (unsigned long long)rt_stat_romfs_reads,
                (unsigned long long)(rt_stat_romfs_bytes >> 20), m && m->c ? module_symbolize(m->c->x[30]) : "?");
         if (rt_profile && t % 60 == 0) sched_profile_report();  /* cumulative; a run may end before the last report */
+        nvnvk_hang_check();
+        if (t >= 40) sched_sample_running();  /* where each thread holding a core is (a thread stuck in a driver call shows here) */
         char top[256] = "";
         for (int k = 0, n = 0; k < 256; k++)
             if (rt_stat_svc_by_number[k] > 100) n += snprintf(top + n, sizeof top - (size_t)n, " 0x%02x:%llu", k, (unsigned long long)rt_stat_svc_by_number[k]);

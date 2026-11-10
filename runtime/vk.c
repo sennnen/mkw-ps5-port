@@ -161,6 +161,7 @@ static void destroy_dead(VkFrame *f) {
     f->ndead = 0;
 }
 /* Wait for a submitted frame's fence (vk_lock held). */
+volatile uint64_t vk_submit_since;  /* when the vkQueueSubmit now running was entered, 0 outside one */
 uint64_t vk_wait_ns;   /* time the CPU spent waiting for the GPU (diagnostics) */
 uint64_t vk_queue_ns;  /* in vkQueueSubmit of frame work (MoltenVK encodes there) */
 uint64_t vk_flip_ns;   /* acquiring a swapchain image and queueing its present */
@@ -168,13 +169,26 @@ static void frame_wait(VkFrame *f) {
     if (!f->pending) return;
     uint64_t t0 = host_ticks_ns();
     /* A frame the GPU does not finish in 10 s is a hang (seen on the PS5: the console kills its
-     * system UI after 1 s of it and may never signal the fence): reported as a lost device, so
-     * the failure report with the GPU's progress marks is printed instead of waiting for ever. */
-    VkResult r = VK_TIMEOUT;
-    for (int s = 0; s < 10 && r == VK_TIMEOUT; s++) r = vkWaitForFences(vk.dev, 1, &f->fence, VK_TRUE, 1000000000ull);
-    if (r == VK_TIMEOUT) {
-        rt_log("vk: the GPU did not finish a frame within 10 s: treated as a lost device");
-        r = VK_ERROR_DEVICE_LOST;
+     * system UI after 1 s of it and never signals the fence). The fence is polled: the PS5
+     * driver's vkWaitForFences does not come back at its timeout while the GPU is stuck (the
+     * render thread spun in it for good). The hang is reported as a lost device, so the failure
+     * report with the GPU's progress marks is printed. */
+    VkResult r;
+    for (unsigned n = 0;; n++) {
+        r = vkGetFenceStatus(vk.dev, f->fence);
+        if (r != VK_NOT_READY) break;
+        if (n < 2000) {
+#if defined(__x86_64__)
+            __builtin_ia32_pause();
+#endif
+            continue;
+        }
+        if (host_ticks_ns() - t0 > 10000000000ull) {
+            rt_log("vk: the GPU did not finish a frame within 10 s: treated as a lost device");
+            r = VK_ERROR_DEVICE_LOST;
+            break;
+        }
+        host_sleep_ns(n < 4000 ? 20000 : 200000);
     }
     vk_wait_ns += host_ticks_ns() - t0;
     lost(r, "vkWaitForFences");
@@ -223,7 +237,9 @@ static VkResult submit(VkCommandBuffer cb, VkSemaphore wait, VkPipelineStageFlag
                        .pWaitDstStageMask = &stage, .commandBufferCount = cb ? 1 : 0, .pCommandBuffers = &cb,
                        .signalSemaphoreCount = signal ? 1 : 0, .pSignalSemaphores = &signal};
     uint64_t t0 = host_ticks_ns();
+    vk_submit_since = t0;  /* the PS5 driver's submit spins for ever when the GPU is stuck in earlier work (nvnvk_hang_check) */
     VkResult r = vkQueueSubmit(vk.queue, 1, &si, fence);
+    vk_submit_since = 0;
     vk_queue_ns += host_ticks_ns() - t0;
     lost(r, "vkQueueSubmit");
     return r;

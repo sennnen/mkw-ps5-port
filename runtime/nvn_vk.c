@@ -4177,6 +4177,18 @@ static void loss_report(void) {  /* after anything that can find the device lost
     }
     if (!shown) rt_log("nvn-vk: the GPU failed with no submit of this backend in flight (frames up to %llu had completed)", (unsigned long long)done);
 }
+/* From the watchdog thread, without locks: a submit that has been inside the driver for 10 s means
+ * the GPU is stuck in work submitted earlier (PS5: radv_ps5_submit spins, the console has killed
+ * its system UI by then). The render thread will not come back, so the report is printed from
+ * here, from the progress marks the GPU wrote. */
+void nvnvk_hang_check(void) {
+    uint64_t since = vk_submit_since;
+    if (!since || loss_reported || host_ticks_ns() - since < 10000000000ull) return;
+    rt_log("nvn-vk: a submit has been inside the driver for %llu s: the GPU is stuck in earlier work; the report follows",
+           (unsigned long long)((host_ticks_ns() - since) / 1000000000ull));
+    if (!vk.lost) vk.lost = -4;
+    loss_report();
+}
 
 /* ---- frames in flight (D-043, runtime/vk.c) ----
  * A frame's slot opens when its previous use has completed: its staging buffer and descriptor
