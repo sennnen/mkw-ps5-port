@@ -2511,6 +2511,66 @@ static int mesh_shaders(const State *st, int ent[3], const NvshCacheReflect *ref
     return -1;
 }
 
+/* What a mesh draw is given, as the CPU sees it when the draw is replayed (diagnostics, as CsTrace
+ * for dispatches): the uniform buffers its task and mesh programs read (first 8 words) and their
+ * storage buffers (first 4 words). A count or a bound read from one of these decides what the
+ * programs do. */
+typedef struct {
+    int ent[3];
+    uint32_t first, count, tlocal, mlocal, vertices, primitives, npp;
+    uint32_t nb;
+    struct { uint8_t stage, ssbo, index, have, upd; uint64_t addr; uint32_t size, w[8]; } b[16];
+} MeshTrace;
+static MeshTrace mesh_trace[64];
+static uint32_t mesh_trace_n;
+static void mesh_capture(MeshTrace *q, const State *st, const int ent[3], const NvshCacheReflect *const refl[3], uint32_t first, uint32_t count) {
+    memset(q, 0, sizeof *q);
+    memcpy(q->ent, ent, sizeof q->ent);
+    q->first = first; q->count = count;
+    q->tlocal = ent[0] >= 0 ? st->ms[0].local : 0; q->mlocal = st->ms[1].local;
+    q->vertices = st->ms[1].vertices; q->primitives = st->ms[1].primitives; q->npp = st->ms[1].npp;
+    for (int s = 0; s < 2; s++) {
+        const NvshCacheReflect *r = refl[s];
+        int ns = s ? NVN_MESH : NVN_TASK;
+        for (uint32_t i = 0; r && i < r->cbuf_count + 32 && q->nb < 16; i++) {
+            int ssbo = i >= r->cbuf_count;
+            uint32_t index;
+            Range u;
+            if (!ssbo) {
+                if (r->cbufs[i].bank < 3 || r->cbufs[i].bank - 3 >= 18) continue;
+                index = r->cbufs[i].bank - 3;
+                u = st->ubo[ns][index];
+            } else {
+                index = i - r->cbuf_count;
+                if (!(r->ssbo_mask >> index & 1)) continue;
+                u = index < 16 ? st->ssbo[ns][index] : st->ubo[ns][index - 16];
+            }
+            uint32_t k = q->nb++, nw = ssbo ? 4 : 8;
+            q->b[k].stage = (uint8_t)s; q->b[k].ssbo = (uint8_t)ssbo; q->b[k].index = (uint8_t)index;
+            q->b[k].addr = u.addr; q->b[k].size = u.size > 0xffffffffull ? 0xffffffffu : (uint32_t)u.size;
+            const void *src = u.addr && u.size >= 4 * nw ? nvn_gpu_cpu(u.addr, 4 * nw) : NULL;
+            if (src) { memcpy(q->b[k].w, src, 4 * nw); q->b[k].have = 1; }
+            for (uint32_t j = upd_trace_n > 256 ? upd_trace_n - 256 : 0; !ssbo && j < upd_trace_n; j++)
+                if (upd_trace[j % 256].addr == u.addr && upd_trace[j % 256].size >= 16) { memcpy(q->b[k].w, upd_trace[j % 256].w, 16); q->b[k].have = q->b[k].upd = 1; }
+        }
+    }
+}
+static void mesh_trace_log(const MeshTrace *q, const char *what) {
+    rt_log("  mesh %s: task %d (%u threads) mesh %d (%u threads, %u vertices, %u primitives, %u per primitive) fs %d: %u workgroups from %u", what, q->ent[0],
+           q->tlocal, q->ent[1], q->mlocal, q->vertices, q->primitives, q->npp, q->ent[2], q->count, q->first);
+    for (uint32_t k = 0; k < q->nb; k++) {
+        char where[160] = "";
+        if (q->b[k].addr) nvn_gpu_describe(q->b[k].addr, where, sizeof where);
+        if (q->b[k].ssbo)
+            rt_log("    %s storage %u 0x%llx +0x%x: %08x %08x %08x %08x%s (%s)", q->b[k].stage ? "mesh" : "task", q->b[k].index, (unsigned long long)q->b[k].addr,
+                   q->b[k].size, q->b[k].w[0], q->b[k].w[1], q->b[k].w[2], q->b[k].w[3], q->b[k].have ? "" : " (unreadable)", where);
+        else
+            rt_log("    %s ubo %u 0x%llx +0x%x%s: %08x %08x %08x %08x %08x %08x %08x %08x%s (%s)", q->b[k].stage ? "mesh" : "task", q->b[k].index,
+                   (unsigned long long)q->b[k].addr, q->b[k].size, q->b[k].upd ? " (first 4 words updated in this submit)" : "", q->b[k].w[0], q->b[k].w[1],
+                   q->b[k].w[2], q->b[k].w[3], q->b[k].w[4], q->b[k].w[5], q->b[k].w[6], q->b[k].w[7], q->b[k].have ? "" : " (unreadable)", where);
+    }
+}
+
 static void mesh_pipe(const State *st, const int ent[3], const NvshCacheReflect *const refl[3], MeshPipe *mp) {
     *mp = (MeshPipe){.ts = ent[0], .ms = ent[1], .fs = ent[2], .tlocal = ent[0] >= 0 ? st->ms[0].local : 0, .mlocal = st->ms[1].local,
                      .vertices = st->ms[1].vertices, .primitives = st->ms[1].primitives, .nv = refl[1]->mesh_info & 0xff, .npp = st->ms[1].npp};
@@ -2633,12 +2693,11 @@ static void do_mesh_draw(CpuState *c, VkCommandBuffer cb, State *st, uint32_t fi
         for (uint32_t j = 0, o = 0; j < mp.npp && o + 6 < sizeof pp; j++) o += (uint32_t)snprintf(pp + o, sizeof pp - o, " %u.%u", mp.pp[j] >> 2, mp.pp[j] & 3);
         rt_log("mesh log: %u workgroups; task %d (%u threads) mesh %d (%u threads, %u vertices, %u primitives, %u vertex slots) fs %d; payload %u words; per primitive:%s; target %ux%u fmt %u",
                count, ent[0], mp.tlocal, ent[1], mp.mlocal, mp.vertices, mp.primitives, mp.nv, ent[2], mp.payload_words, pp, tw, th, k.cfmt[0]);
-        for (int s = 0; s < 2; s++)
-            for (uint32_t i = 0; i < 16; i++) {
-                Range sb = st->ssbo[s ? NVN_MESH : NVN_TASK][i];
-                if (sb.addr) rt_log("  %s storage buffer %u: 0x%llx +0x%llx", s ? "mesh" : "task", i, (unsigned long long)sb.addr, (unsigned long long)sb.size);
-            }
+        MeshTrace mq;
+        mesh_capture(&mq, st, ent, refl, first, count);
+        mesh_trace_log(&mq, "log");
     }
+    mesh_capture(&mesh_trace[mesh_trace_n++ % 64], st, ent, refl, first, count);
     last_mesh[0] = ent[0]; last_mesh[1] = ent[1]; last_mesh[2] = ent[2];
     vkUpdateDescriptorSets(vk.dev, q.n, q.wr, 0, NULL);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
@@ -2675,15 +2734,48 @@ static void do_mesh_draw(CpuState *c, VkCommandBuffer cb, State *st, uint32_t fi
 
 static int tracing(void);
 static const char *trace_why(uint64_t done0, uint64_t ns0, uint64_t un0, uint64_t md0, uint64_t tg0, uint64_t dt0);
+static void trace_textures(CpuState *c, const State *st, const NvshCacheReflect *r, int ns, int compute, char *b, size_t n);
 static void mesh_replay(CpuState *c, VkCommandBuffer cb, State *st, const Op *op) {
     uint64_t d0 = draws_done, a = skip_no_shader, b2 = skip_untranslated, m = skip_mode, tg = skip_target, dt = skip_data;
     if (!stg_full) do_mesh_draw(c, cb, st, op->draw.first, op->draw.count);
     else skip_data++;
-    if (tracing())
-        rt_log("trace: mesh draw -> %llx(%ux%u f%u)%s n%u task %d mesh %d fs %d %s count %u", st->n && st->color[0] ? (unsigned long long)(st->color[0]->tex & 0xffffff) : 0ull,
+    if (tracing()) {
+        char tb[700] = "";
+        static const int hw[3] = {NVSH_STAGE_TASK, NVSH_STAGE_MESH, NVSH_STAGE_FRAGMENT}, ns[3] = {NVN_TASK, NVN_MESH, 1};
+        for (int s = 0; s < 3; s++) {  /* textures of the task, mesh and fragment stages, " |" between */
+            const NvshCacheReflect *r = st->entry[hw[s]] >= 0 ? shader_get(st->entry[hw[s]], 0, 0) : 0;
+            trace_textures(c, st, r, ns[s], 0, tb, sizeof tb);
+            if (s < 2 && strlen(tb) + 3 < sizeof tb) strcat(tb, " |");
+        }
+        rt_log("trace: mesh draw -> %llx(%ux%u f%u)%s n%u task %d mesh %d fs %d %s count %u:%s", st->n && st->color[0] ? (unsigned long long)(st->color[0]->tex & 0xffffff) : 0ull,
                st->n && st->color[0] ? st->color[0]->w : 0, st->n && st->color[0] ? st->color[0]->h : 0, st->n && st->color[0] ? st->color[0]->format : 0,
                st->depth ? " +depth" : "", st->n, st->entry[NVSH_STAGE_TASK], st->entry[NVSH_STAGE_MESH], st->entry[NVSH_STAGE_FRAGMENT],
-               !mesh_on() ? "SKIP no mesh shaders" : trace_why(d0, a, b2, m, tg, dt), op->draw.count);
+               !mesh_on() ? "SKIP no mesh shaders" : trace_why(d0, a, b2, m, tg, dt), op->draw.count, tb);
+        int ent[3];
+        const NvshCacheReflect *refl[3];
+        if (mesh_shaders(st, ent, refl) < 0) {
+            MeshTrace mq;
+            mesh_capture(&mq, st, ent, refl, op->draw.first, op->draw.count);
+            mesh_trace_log(&mq, "trace");
+            /* MKW_MESH_DUMP=<dir> (diagnostics): the traced draws' buffers, whole, as
+             * <n>-<task|mesh>-<ubo|ssbo><index>.bin, for evaluating a program's tests by hand. Game
+             * data: a directory outside the repository. */
+            static const char *dump;
+            static int dump_init, dump_n;
+            if (!dump_init) { dump_init = 1; dump = getenv("MKW_MESH_DUMP"); }
+            for (uint32_t k = 0; dump && *dump && k < mq.nb; k++) {
+                const void *src = mq.b[k].addr && mq.b[k].size && mq.b[k].size <= (16u << 20) ? nvn_gpu_cpu(mq.b[k].addr, mq.b[k].size) : NULL;
+                char path[600];
+                snprintf(path, sizeof path, "%s/%04d-%d-%s-%s%u.bin", dump, dump_n, mq.ent[1], mq.b[k].stage ? "mesh" : "task", mq.b[k].ssbo ? "ssbo" : "ubo", mq.b[k].index);
+                FILE *f = src ? fopen(path, "wb") : NULL;
+                if (f) { fwrite(src, 1, mq.b[k].size, f); fclose(f); }
+            }
+            dump_n++;
+        }
+        rt_log("trace:   state: poly 0x%x depth 0x%x 0x%x blend 0x%x 0x%x colour 0x%x mask 0x%x; viewport %g %g %g %g (%d) scissor %d %d %d %d (%d) depth range %g..%g; layers %u",
+               st->poly, st->depth0, st->depth1, st->blend[0][0], st->blend[0][1], st->color_w, st->cmask, st->vp[0], st->vp[1], st->vp[2], st->vp[3], st->have_vp,
+               st->sc[0], st->sc[1], st->sc[2], st->sc[3], st->have_sc, st->dn, st->df, st->n && st->color[0] ? st->color[0]->layers : 0);
+    }
 }
 
 /* Before the command buffer opens: the images the draw's shaders sample (see prepare). */
@@ -3066,8 +3158,12 @@ static void do_dispatch(CpuState *c, VkCommandBuffer cb, State *st, const Op *op
  * whether it executed (or the skip counter that moved). */
 static long frame_trace = -2;
 static int tracing(void) {
-    if (frame_trace == -2) frame_trace = getenv("MKW_FRAME_TRACE") ? atol(getenv("MKW_FRAME_TRACE")) : -1;
-    return frame_trace >= 0 && presents == (uint64_t)frame_trace;
+    static long frames = 1;  /* MKW_FRAME_TRACE_N: that many presents from there */
+    if (frame_trace == -2) {
+        frame_trace = getenv("MKW_FRAME_TRACE") ? atol(getenv("MKW_FRAME_TRACE")) : -1;
+        if (getenv("MKW_FRAME_TRACE_N") && atol(getenv("MKW_FRAME_TRACE_N")) > 0) frames = atol(getenv("MKW_FRAME_TRACE_N"));
+    }
+    return frame_trace >= 0 && presents >= (uint64_t)frame_trace && presents < (uint64_t)(frame_trace + frames);
 }
 static uint64_t trace_sum(void) { return draws_done + skip_no_shader + skip_untranslated + skip_mode + skip_target + skip_data; }
 static const char *trace_why(uint64_t done0, uint64_t ns0, uint64_t un0, uint64_t md0, uint64_t tg0, uint64_t dt0) {
@@ -3271,6 +3367,11 @@ static void replay(CpuState *c, VkCommandBuffer cb, Seg *s, State *st, int depth
                 else skip_data++;
                 char tb[700] = "";
                 const NvshCacheReflect *rf = st->entry[NVSH_STAGE_FRAGMENT] >= 0 ? shader_get(st->entry[NVSH_STAGE_FRAGMENT], 0, 0) : 0;
+                const NvshCacheReflect *rvx = st->entry[NVSH_STAGE_VERTEX] >= 0 ? shader_get(st->entry[NVSH_STAGE_VERTEX], 0, 0) : 0;
+                if (rvx && rvx->texture_count) {  /* the vertex stage's textures first, then " |" */
+                    trace_textures(c, st, rvx, 0, 0, tb, sizeof tb);
+                    if (strlen(tb) + 3 < sizeof tb) strcat(tb, " |");
+                }
                 trace_textures(c, st, rf, 1, 0, tb, sizeof tb);
                 rt_log("trace: draw -> %llx(%ux%u f%u)%s n%u vs %d fs %d%s %s count %u inst %u:%s", st->n && st->color[0] ? (unsigned long long)(st->color[0]->tex & 0xffffff) : 0ull,
                        st->n && st->color[0] ? st->color[0]->w : 0, st->n && st->color[0] ? st->color[0]->h : 0, st->n && st->color[0] ? st->color[0]->format : 0,
@@ -3339,6 +3440,59 @@ static void prepare(CpuState *c, Seg *s, State *st, int depth) {
     }
 }
 
+/* The first GPU failure: what the submits around it ran (diagnostics). */
+static MeshTrace prev_mesh_trace[64];
+static uint32_t prev_mesh_trace_n, prev_recent_n;
+static int32_t prev_recent_cs[1024];
+static int gpu_reported;
+static void gpu_failure_report(const char *when) {
+    gpu_reported = 1;
+    char b[4000] = "";
+    for (uint32_t k = 0, o = 0; k < recent_n && o + 24 < sizeof b; k++) {
+        int dup = 0;
+        for (uint32_t j = 0; j < k; j++) dup |= recent_cs[j] == recent_cs[k];
+        if (!dup) o += (uint32_t)snprintf(b + o, sizeof b - o, " %d", recent_cs[k] - 1);
+    }
+    rt_log("nvn-vk: the GPU failed, noticed %s (submit %llu); that submit's last compute entries:%s; last draws (vs/fs) %d/%d", when,
+           (unsigned long long)submits, b, last_draw_vs, last_draw_fs);
+    /* The driver can report a loss one wait late (seen on the PS5: the wait of the submit that hung
+     * returned, the next wait failed), so the submit before is described too. Mesh draws: the last
+     * one of each program combination with what it was given. */
+    rt_log("nvn-vk: mesh draws in that submit: %llu, in the one before: %u; the last one's task/mesh/fs entries %d/%d/%d",
+           (unsigned long long)(mesh_done - mesh_submit0), prev_mesh_trace_n, last_mesh[0], last_mesh[1], last_mesh[2]);
+    for (int pass = 0; pass < 2; pass++) {
+        const MeshTrace *t = pass ? prev_mesh_trace : mesh_trace;
+        uint32_t n = pass ? prev_mesh_trace_n : mesh_trace_n, lo = n > 64 ? n - 64 : 0;
+        for (uint32_t k = n; k > lo; k--) {
+            const MeshTrace *q = &t[(k - 1) % 64];
+            int dup = 0;
+            for (uint32_t j = n; j > k; j--) dup |= !memcmp(t[(j - 1) % 64].ent, q->ent, sizeof q->ent);
+            if (!dup) mesh_trace_log(q, pass ? "draw of the submit before" : "draw");
+        }
+    }
+    if (prev_recent_n) {
+        char pb[1000] = "";
+        for (uint32_t k = 0, o = 0; k < prev_recent_n && o + 24 < sizeof pb; k++) {
+            int dup = 0;
+            for (uint32_t j = 0; j < k; j++) dup |= prev_recent_cs[j] == prev_recent_cs[k];
+            if (!dup) o += (uint32_t)snprintf(pb + o, sizeof pb - o, " %d", prev_recent_cs[k] - 1);
+        }
+        rt_log("nvn-vk: compute entries of the submit before:%s", pb);
+    }
+    /* The last dispatch of each entry, newest first. */
+    uint32_t first = cs_trace_n > 512 ? cs_trace_n - 512 : 0, shown = 0;
+    for (uint32_t k = cs_trace_n; k > first && shown < 48; k--) {
+        const CsTrace *q = &cs_trace[(k - 1) % 512];
+        int dup = 0;
+        for (uint32_t j = cs_trace_n; j > k; j--) dup |= cs_trace[(j - 1) % 512].cs == q->cs;
+        if (dup) continue;
+        shown++;
+        cs_trace_log(q, k - 1);
+    }
+    for (uint32_t k = 0; k < cs_missed_n; k++)
+        rt_log("  cs %d not run (%s)", cs_missed[k].cs, cs_missed[k].why == 0 ? "skip list" : cs_missed[k].why == 1 ? "untranslated" : cs_missed[k].why == 2 ? "pipeline" : "data");
+}
+
 void nvnvk_submit(CpuState *c, uint32_t n, const uint64_t *handles) {
     if (!vk_init()) return;
     __atomic_add_fetch(&submits, 1, __ATOMIC_RELAXED);
@@ -3378,7 +3532,15 @@ void nvnvk_submit(CpuState *c, uint32_t n, const uint64_t *handles) {
     if (!stg_reset()) { vk_unlock(); return; }
     stg_clear_tab();
     dpools_reset();
+    /* A loss noticed outside a submit's wait (a present or an upload): the traces still describe
+     * the last submit. */
+    if (vk.lost && !gpu_reported) gpu_failure_report("after the last submit, in a present or an upload");
     VkCommandBuffer cb = vk_begin();
+    memcpy(prev_mesh_trace, mesh_trace, sizeof prev_mesh_trace);
+    prev_mesh_trace_n = mesh_trace_n;
+    mesh_trace_n = 0;
+    memcpy(prev_recent_cs, recent_cs, sizeof prev_recent_cs);
+    prev_recent_n = recent_n;
     memset(recent_cs, 0, sizeof recent_cs);
     recent_n = 0;
     cs_trace_n = 0;
@@ -3396,32 +3558,8 @@ void nvnvk_submit(CpuState *c, uint32_t n, const uint64_t *handles) {
         replay(c, cb, s, &st, 0);
     }
     end_rendering(cb, &st);
-    int lost0 = vk.lost;
     vk_submit_wait(cb, VK_NULL_HANDLE, VK_NULL_HANDLE);
-    if (vk.lost && !lost0) {  /* the first failing submit: what it ran last (diagnostics) */
-        char b[4000] = "";
-        for (uint32_t k = 0, o = 0; k < recent_n && o + 24 < sizeof b; k++) {
-            int dup = 0;
-            for (uint32_t j = 0; j < k; j++) dup |= recent_cs[j] == recent_cs[k];
-            if (!dup) o += (uint32_t)snprintf(b + o, sizeof b - o, " %d", recent_cs[k] - 1);
-        }
-        rt_log("nvn-vk: the GPU failed in submit %llu; its last compute entries:%s; last draws (vs/fs) %d/%d", (unsigned long long)submits, b,
-               last_draw_vs, last_draw_fs);
-        rt_log("nvn-vk: mesh draws in that submit: %llu; the last one's task/mesh/fs entries %d/%d/%d", (unsigned long long)(mesh_done - mesh_submit0),
-               last_mesh[0], last_mesh[1], last_mesh[2]);
-        /* The last dispatch of each entry, newest first. */
-        uint32_t first = cs_trace_n > 512 ? cs_trace_n - 512 : 0, shown = 0;
-        for (uint32_t k = cs_trace_n; k > first && shown < 48; k--) {
-            const CsTrace *q = &cs_trace[(k - 1) % 512];
-            int dup = 0;
-            for (uint32_t j = cs_trace_n; j > k; j--) dup |= cs_trace[(j - 1) % 512].cs == q->cs;
-            if (dup) continue;
-            shown++;
-            cs_trace_log(q, k - 1);
-        }
-        for (uint32_t k = 0; k < cs_missed_n; k++)
-            rt_log("  cs %d not run (%s)", cs_missed[k].cs, cs_missed[k].why == 0 ? "skip list" : cs_missed[k].why == 1 ? "untranslated" : cs_missed[k].why == 2 ? "pipeline" : "data");
-    }
+    if (vk.lost && !gpu_reported) gpu_failure_report("in this submit's wait");
     vk_unlock();
 }
 

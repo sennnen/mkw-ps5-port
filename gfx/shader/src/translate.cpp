@@ -3067,7 +3067,14 @@ uint32_t Tr::emit_mesh_main(uint32_t body_fn, std::vector<uint32_t> &mlocals) {
     uint32_t V = spec(4, 64), P = spec(5, 64), NP = spec(8, 0), S = spec(7, 64 * 32), SI = spec(9, 3 * 64);
     uint32_t nv = uint32_t(ms_vslots.size());
     uint32_t pc = ext(tU(), spv::UMin, {count, P});
-    b.op_void(spv::OpSetMeshOutputsEXT, {V, pc});
+    // Never zero primitives. A workgroup of the game's quad meshes whose threads all leave early
+    // (nothing of theirs in view) writes no count; with a primitive count of 0 the PS5's GPU stopped
+    // in its geometry stage (geometry engine, shader exporter and primitive assembly busy, the scan
+    // converter idle) until the system reset it. AMD's first NGG hardware is known to hang when a
+    // shader exports no primitive, and Mesa's remedy there is the one used here: one degenerate
+    // triangle on vertex 0. (D-045, console findings; UNVERIFIED that this is the PS5's reason.)
+    uint32_t none = op(spv::OpIEqual, tB(), {pc, cu(0)});
+    b.op_void(spv::OpSetMeshOutputsEXT, {V, sel(tU(), none, cu(1), pc)});
     uint32_t smax = op(spv::OpISub, tU(), {S, cu(1)});
     auto mem = [&](uint32_t word) {
         uint32_t w = ext(tU(), spv::UMin, {word, smax});
@@ -3112,6 +3119,20 @@ uint32_t Tr::emit_mesh_main(uint32_t body_fn, std::vector<uint32_t> &mlocals) {
             b.label(l_after);
         }
     });
+    {   // the degenerate triangle of an empty workgroup: thread 0 writes it after its vertex copies
+        uint32_t mine = op(spv::OpLogicalAnd, tB(), {none, op(spv::OpIEqual, tB(), {lidx, cu(0)})});
+        uint32_t l_then = b.id(), l_after = b.id();
+        b.op_void(spv::OpSelectionMerge, {l_after, 0});
+        b.op_void(spv::OpBranchConditional, {mine, l_then, l_after});
+        b.label(l_then);
+        uint32_t uv3 = b.t_vec(tU(), 3);
+        b.op_void(spv::OpStore, {op(spv::OpAccessChain, b.t_ptr(spv::Output, uv3), {ms_tri, cu(0)}), op(spv::OpCompositeConstruct, uv3, {cu(0), cu(0), cu(0)})});
+        if (v_pos)
+            b.op_void(spv::OpStore, {op(spv::OpAccessChain, b.t_ptr(spv::Output, tV4F()), {v_pos, cu(0)}),
+                                     op(spv::OpCompositeConstruct, tV4F(), {cf(0), cf(0), cf(0), cf(1)})});
+        b.op_void(spv::OpBranch, {l_after});
+        b.label(l_after);
+    }
     b.op_void(spv::OpReturn, {});
     return 0;
 }

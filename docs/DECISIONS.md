@@ -670,6 +670,60 @@ lines; per-primitive system values (layer, viewport, culling); storage-buffer wr
 and mesh stages are not followed by a memory barrier before later reads (inside a render pass);
 rasterizer discard is still dropped for all draws (D-049).
 
+### D-045, after the first console runs (2026-11-10): empty mesh workgroups
+
+**What the console showed.** The device has mesh and task shaders (256 vertices, 256 primitives,
+28,672 bytes shared, 16,384 payload) and the three program combinations of the loading scene draw
+(8,871 mesh draws without a failure). When the title scene starts, the GPU stops for seconds
+("Killing Shell UI since HP3D has timed out") and the next wait returns device-lost. Skipping the
+eight mesh entries the title scene adds (skipmesh.txt) avoids it; skipping any proper subset the
+lead tried does not, so at least two of them stop the GPU independently.
+
+**What stops.** The kernel's dump at the hang (in the console log, before the kill) lists the
+geometry engine, the shader exporter, primitive assembly and the graphics command processor as
+busy, the scan converter and the compute command processor as idle. So it is the geometry stage
+of a graphics job: not a compute dispatch, not a task shader (they run as compute), not fragment
+load. The mesh modules of these draws have no loop except the two bounded copy loops of our own
+`main` (checked in the linked modules), their task and fragment modules none: no shader of ours
+can run long. The draws are quads splatted into the five layers of 128x128 arrays (wave
+particles, 934, 170, 8 and 2 records in a traced Mac frame); their inputs are consistent with
+our reading (record counts match the workgroup counts the game passes: 30 = ceil(934 / 32),
+6 = ceil(170 / 32)).
+
+**The likely cause** (UNVERIFIED until a console run confirms it): a mesh workgroup that outputs
+**no primitive**. The task-less quad meshes test every record against the layer's rectangle and
+their threads leave when it is outside; a workgroup none of whose 32 records is inside writes no
+primitive count (evaluated on a Mac frame's buffers: see STATE.md). The loading scene's meshes
+are launched by tasks for things already found visible, or draw every record, so they (almost)
+never come out empty. AMD's first NGG hardware hangs when a geometry-stage shader exports no
+primitive; Mesa works around it on that hardware only ("GPU hang with 100% culling on GFX10": it
+always exports one degenerate triangle), and the PS5's GPU is of that generation while its driver
+presents it as a later one, for which the remedy is off (REFERENCES.md).
+
+**The fix.** The translated mesh `main` never sets a primitive count of 0: an empty workgroup
+outputs one degenerate triangle (indices 0, 0, 0, vertex 0 at (0, 0, 0, 1)), written by thread 0.
+It costs nothing visible. The shader cache has to be rebuilt.
+
+**Diagnostics added.** The GPU-failure report is now printed wherever the loss is noticed (in
+the three bisect runs it was noticed in a present, so nothing was printed) and describes the
+submit before as well: the PS5's driver reported the loss one wait late (the reported submit
+had no mesh draw; the one before ended with the last mesh draw named). It lists the last mesh
+draw of every program combination with what it was given (uniform buffers' first words, storage
+buffers), which `meshlog.txt` also prints for the first draw of each combination and
+`MKW_FRAME_TRACE` for every mesh draw of a frame, executed or not (with the draw state, and
+`MKW_MESH_DUMP=<dir>` writes the buffers out). `MKW_FRAME_TRACE_N` traces several frames; the
+trace lists the vertex, task and mesh stages' textures too.
+
+**Found on the way, not changed.** (1) The game passes DrawMeshTasks workgroup counts above 1
+(6 and 30 here); `first` is still always 0. (2) **Render-target views are dropped**:
+nvnCommandBufferSetRenderTargets' view arguments (layer of an array or cube) are not recorded, so
+the five wave passes, and every other pass that renders into a layer (three-layer shadow maps,
+cube arrays), all draw into layer 0, and a clear of one layer clears them all. Wrong pictures,
+not a hang; it needs its own change in nvn.c / nvn_vk.c (target layer in OP_TARGETS, a view per
+layer, clears of one layer). (3) The depth-stencil state word of the five task-fed wave draws
+reads as 0x75b64548 on the Mac (tests off, so harmless here): that state object is probably not
+the layout BindDepthStencilState assumes.
+
 ## D-047 (2026-11-10) Sound: a native audio renderer under the SDK's nn::audio, mixed on a host thread
 
 What the game uses (logged runs to the title screen; every structure in docs/AUDIO.md): one
