@@ -187,6 +187,18 @@ int boot_main(const char *dir, unsigned seconds) {
                 rt_log("frames in flight: %s (frames.txt)", fr);
             }
         }
+        /* gpumarks.txt: how finely the GPU marks its progress for the failure report, as MKW_GPU_MARKS
+         * (0 none, 1 submits, 2 and dispatches, 3 and mesh draws: slow). */
+        snprintf(flag, sizeof flag, "%s/../gpumarks.txt", dir);
+        if (!getenv("MKW_GPU_MARKS")) {
+            static char gm[8];
+            long n = host_read_at(flag, 0, gm, sizeof gm - 1);
+            if (n > 0 && gm[0] >= '0' && gm[0] <= '3') {
+                gm[1] = 0;
+                setenv("MKW_GPU_MARKS", gm, 1);
+                rt_log("GPU progress marks: level %s (gpumarks.txt)", gm);
+            }
+        }
         snprintf(flag, sizeof flag, "%s/../uboinplace.txt", dir);
         if (!getenv("MKW_UBO_IN_PLACE") && host_read_at(flag, 0, &probe, 1) >= 0) {
             setenv("MKW_UBO_IN_PLACE", "1", 1);

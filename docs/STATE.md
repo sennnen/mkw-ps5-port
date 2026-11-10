@@ -516,32 +516,43 @@ main (the worktree branches are merged and can be deleted).
   or 2 (PS5) are in flight, each with its own command pool, staging buffer and descriptor pools.
   nvnQueueFenceSync / nvnSyncWait / nvnQueueFinish are real waits now. Descriptor sets are cached
   per frame, redundant binds, dynamic state and barriers are left out, lookups are hashed or
-  bisected. Mac menus: ~21-25 presents/s where main does ~12; the renderer's CPU time per present
-  went from ~57 ms to 12-16 ms; a 150 s run gets to 2,300-3,000 presents instead of 1,300
-  (docs/PERF.md). Loading-screen frames match main's (frame 1 byte for byte).
-- **Switches, no rebuild:** `MKW_FRAMES_IN_FLIGHT=1` or `game/frames.txt` containing `1` = wait at
-  every submit, the old behaviour (first thing to try if the PS5 picture or stability changes);
-  `MKW_UBO_IN_PLACE=1` or `game/uboinplace.txt` = uniform buffers bound in place instead of copied
-  at replay; `MKW_FAKE_GPU_LOSS=<present>` shows the failure report; `MKW_SYNC_LOG=<n>`.
+  bisected. Numbers: docs/PERF.md (Mac menus about twice the presents per second; the renderer's
+  CPU time per present is a quarter of what it was). Frames match: frame 1 byte for byte against
+  main, the title screen byte for byte against the same build waiting at every submit.
+- **Switches, no rebuild** (environment variable or a file in the game folder):
+  `MKW_FRAMES_IN_FLIGHT=1` / `frames.txt` containing `1` = wait at every submit, the old behaviour
+  (first thing to try if the PS5 picture or stability changes); `MKW_UBO_IN_PLACE=1` /
+  `uboinplace.txt` = uniform buffers bound in place instead of copied at replay;
+  `MKW_GPU_MARKS=0..3` / `gpumarks.txt` = how finely the GPU marks its progress for the failure
+  report (below); `MKW_FAKE_GPU_LOSS=<present>` shows that report; `MKW_SYNC_LOG=<n>`.
 - **Finalized resources:** nvnMemoryPoolFinalize waits for the last frame that bound the pool
   (one place, `nvnvk_pool_destroyed`); texture objects are destroyed when their frame completes.
-  In the Mac runs 795 pools were finalized and none had to wait.
-- **GPU failure report:** lists the submits still in flight (the failing one is among them) with
-  the dispatch traces of D-049; with one frame in flight it names the submit, as before. Checked
-  with the fake loss only.
+  In the Mac runs ~800 pools were finalized per run and none had to wait.
+- **GPU failure report names the failing submit:** the GPU writes each submit's number into a
+  small buffer when it starts and when it has finished it (and each dispatch's number before it
+  starts; with `MKW_GPU_MARKS=3` each mesh draw's, slow). The report prints the submit that
+  started and did not finish, with every compute entry's last dispatch, the dispatch the GPU was
+  in, the mesh draws and the entries not run (D-049's trace, kept per submit in flight). Seen
+  working on the Mac with the fake loss only; mesh marks cannot be tried on the Mac (no mesh
+  shaders in MoltenVK).
+- **Mesh draws (D-045, merged in):** adapted to frames in flight (uniform copies, write notes,
+  bound-state cache reset); not executed on the Mac, so UNVERIFIED everywhere.
 - **UNVERIFIED on the PS5 (not built into the title or run there by this change):** everything
   above; in particular the present path (per-frame acquire semaphore, per-image "rendered"
   semaphore, present queued before the blit has run), `vkQueueWaitIdle`, the fence on the frame's
-  last command buffer standing for the kicked ones, memory with two 64 MB staging buffers, and
-  how much faster it is. The runtime compiles with the PS5 compiler and flags
-  (objects in a private directory; `tools/ps5/build-mkw.sh` not run). The first PS5 run's
-  "CPU over the last N presents" lines say where the console's time goes.
-- **Broken / open:** one of seven Mac runs of the new code stopped presenting at 481 presents
-  with the known signature of the draws-on stall (a worker thread, 0x40065, spinning in lifted
-  SDK code at sdk+0x143e20 on core 2 while a ready priority-46 thread pinned there waits; main
-  thread in WaitLightEvent): not shown to be new or old. Pipelines still compile on the replay
-  thread (9-12 s of a 150 s Mac run). Barrier masks are still ALL_COMMANDS. Syncs are per
-  frame, not per submit.
+  last command buffer standing for the kicked ones, the progress marks (written in order by
+  RADV's command processor, readable after a loss), memory with two 64 MB staging buffers, and
+  how much faster it is. The runtime compiles with the PS5 compiler and flags (objects in a
+  private directory; `tools/ps5/build-mkw.sh` not run). The first PS5 run's "CPU over the last N
+  presents" lines say where the console's time goes.
+- **Broken / open:** the draws-on stall (Known problems) still happens on the Mac: 2 of 13 runs
+  of the new code stopped presenting at the end of the loading screen (481 and 721 presents),
+  none of 4 runs of main in the same session. It is the guest scheduler, not the renderer: one to
+  three worker threads spin in the SDK's lock at sdk+0x143e20 (called from main+0x26a060) while
+  the thread that holds it was preempted inside main+0x26a060 and waits for the core one of the
+  spinners occupies; no thread is in the renderer. Faster frames may make it likelier. Pipelines
+  still compile on the replay thread (9-12 s of a 150 s Mac run). Barrier masks are still
+  ALL_COMMANDS. Syncs are per frame, not per submit.
 
 ## Next three steps
 
@@ -551,7 +562,8 @@ main (the worktree branches are merged and can be deleted).
    For D-045 the section "Mesh-shader draws" above has what to upload, what to read in the log
    and the switches; once it works, fold the mesh path's copies of do_draw's descriptor and
    dynamic-state code into shared helpers.
-2. Speed on the PS5: merge D-043 and measure on the console (presents per second, where the time
-   goes); get past the title screen with the DualSense (D-044) and see what the next screen needs.
+2. Speed on the PS5: D-043 is in; build, run and read the "CPU over the last N presents" lines
+   (presents per second, where the time goes; `frames.txt` with 1 is the fallback); get past the
+   title screen with the DualSense (D-044) and see what the next screen needs.
 3. Sound on the console (D-047) and the D-046 correctness items (register zero-initialisation,
    NaN preservation on AMD, unwritten outputs, provoking vertex); a run longer than 330 s.

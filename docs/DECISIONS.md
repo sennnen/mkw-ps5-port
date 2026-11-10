@@ -609,11 +609,27 @@ waited too: the CPU and the GPU never ran at the same time. Now (runtime/vk.c, r
   for this game). Vertex, index, storage and indirect data stay bound in place: there the game's
   syncs are relied on. `MKW_UBO_IN_PLACE=1` (`game/uboinplace.txt`) binds uniform ranges in place
   too (D-039 alone).
-- **GPU failure reports.** A failure now shows up at a later wait, so each submit's summary (the
-  last dispatch of each compute entry with what it was given, entries not run, last draw) is kept
-  until its frame is known complete, and the first report of a lost device prints the submits
-  still in flight, oldest first: the failing one is among them (the GPU runs them in order). With
-  one frame in flight the report names the submit, as before.
+- **GPU failure reports name the submit that failed.** A failure now shows up later, at a wait
+  or a submit that has nothing to do with the failing work, so the CPU cannot know by itself which
+  submit it was. The GPU therefore marks its own progress in a small host-visible buffer
+  (`vkCmdUpdateBuffer` of a few words): each submit's number when its commands start and again
+  when they have finished (after a full barrier, so everything before the mark is complete when
+  it is written), and the number of each dispatch before it starts. Each submit's summary (the
+  last dispatch of each compute entry with what it was given, D-049; entries not run; last draw;
+  mesh draws with their entries, D-045) is kept until its frame is known complete. When the
+  device is first reported lost, the report reads the marks: the submit that started and did not
+  finish is named and its summary printed, with the last dispatch the GPU started in it. If the
+  marks show no submit running, or there are none, the submits still in flight are printed,
+  oldest first. `MKW_GPU_MARKS` / `game/gpumarks.txt`: 0 none, 1 submits (the Mac's default: each
+  mark is a blit pass there), 2 and dispatches (default elsewhere), 3 and every mesh draw, which
+  ends and reopens rendering around each one (diagnostics only, slow: a mark cannot be written
+  inside rendering). UNVERIFIED on the PS5: that RADV's command processor writes a mark only
+  after the barrier before it has waited for the earlier work (it is what its barrier flushes are
+  for), and that the buffer still reads after a loss. On the Mac the report was produced with
+  `MKW_FAKE_GPU_LOSS` only, which reads the marks of a healthy GPU in mid-frame.
+- **Mesh draws (D-045)** take their uniform buffers as other draws do, note the storage buffers
+  they write, and reset the cache of what the command buffer has bound (the mesh path binds for
+  itself).
 - **Upload memory.** Upload buffers used to be freed at once; now they live until their frame
   completes, so the GPU is waited for whenever more than 128 MB of them are outstanding (the PS5
   is short of memory, D-037).

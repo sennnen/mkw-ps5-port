@@ -1113,6 +1113,60 @@ static const char *pool_why(uint64_t gpu, uint64_t size, uint64_t align) {
     return "ok";
 }
 
+/* ---- progress marks: which submit the GPU is in (D-043) ----
+ * Submits are not waited for, so a GPU failure is noticed later, by a wait or a submit that has
+ * nothing to do with the work that failed. To name that work all the same, the GPU itself notes
+ * its progress in a small host-visible buffer (vkCmdUpdateBuffer, a few words): each submit's
+ * number when its commands start and again when they have finished (after a full barrier, so the
+ * work before the mark is complete when the mark is written), and, at level 2, the number of each
+ * dispatch before it starts. After a failure the CPU reads the words: the submit that started and
+ * did not finish is the one that failed (loss_report). Level 3 also marks every mesh draw, which
+ * ends and reopens rendering around each one (diagnostics only: slow).
+ * MKW_GPU_MARKS / game/gpumarks.txt: 0 none, 1 submits, 2 and dispatches (default; 1 on the Mac,
+ * where each mark is a blit pass of its own), 3 and mesh draws. Words: */
+enum { MARK_STARTED, MARK_FINISHED, MARK_DISP_SUBMIT, MARK_DISP, MARK_MESH_SUBMIT, MARK_MESH, MARK_WORDS = 16 };
+static VkBuffer mark_buf;
+static VkDeviceMemory mark_mem;
+static volatile uint32_t *mark_map;
+static int mark_level = -1;
+static uint32_t mark_submit;  /* the number of the submit being replayed, as the marks carry it */
+static void marks_init(void) {  /* vk_lock held */
+    if (mark_level >= 0) return;
+#ifdef __APPLE__
+    mark_level = 1;
+#else
+    mark_level = 2;
+#endif
+    const char *e = getenv("MKW_GPU_MARKS");
+    if (e && *e >= '0' && *e <= '3') mark_level = *e - '0';
+    if (!mark_level) return;
+    VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = MARK_WORDS * 4, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    if (vkCreateBuffer(vk.dev, &bci, NULL, &mark_buf)) { mark_buf = VK_NULL_HANDLE; mark_level = 0; return; }
+    VkMemoryRequirements mr;
+    vkGetBufferMemoryRequirements(vk.dev, mark_buf, &mr);
+    VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size,
+                                .memoryTypeIndex = vk_memory_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
+    void *map = NULL;
+    if (mai.memoryTypeIndex == ~0u || vkAllocateMemory(vk.dev, &mai, NULL, &mark_mem) || vkBindBufferMemory(vk.dev, mark_buf, mark_mem, 0) ||
+        vkMapMemory(vk.dev, mark_mem, 0, VK_WHOLE_SIZE, 0, &map)) {
+        vkDestroyBuffer(vk.dev, mark_buf, NULL);
+        mark_buf = VK_NULL_HANDLE;
+        mark_level = 0;
+        rt_log("nvn-vk: no progress marks (buffer not made): a GPU failure report lists the submits in flight instead of naming one");
+        return;
+    }
+    mark_map = map;
+    memset(map, 0, MARK_WORDS * 4);
+    rt_log("nvn-vk: GPU progress marks at level %d", mark_level);
+}
+/* Record a mark: `n` words from `word` on. Not inside rendering. Nothing else reads the buffer on the
+ * GPU, so no barrier follows and `bar_clean` is left alone. */
+static void mark(VkCommandBuffer cb, uint32_t word, uint32_t a, uint32_t b, uint32_t n) {
+    if (!mark_buf) return;
+    uint32_t v[2] = {a, b};
+    vkCmdUpdateBuffer(cb, mark_buf, word * 4, n * 4, v);
+}
+
 /* Replay orders everything with full barriers (every command's writes before every later access).
  * A barrier right after another, with no command between, adds nothing and is left out (D-043):
  * replay sets `bar_clean` after a barrier and clears it whenever it records a command (rendering
@@ -2542,6 +2596,8 @@ static void do_draw(CpuState *c, VkCommandBuffer cb, State *st, const NvnvkDraw 
 static uint64_t mesh_done, mesh_nodev, mesh_refused, mesh_first, mesh_skiplist;
 static uint64_t mesh_submit0;  /* mesh_done when the current submit began */
 static int last_mesh[3] = {-1, -1, -1};  /* task, mesh, fragment entries of the last mesh draw (diagnostics) */
+#define MESH_TRACE 64
+static int mesh_trace[MESH_TRACE][3];  /* the same for the current submit's first mesh draws (GPU failure report) */
 
 static int mesh_on(void) { return vk.mesh && vkCmdDrawMeshTasksEXT; }
 static const char *mesh_dry(void) {
@@ -3030,6 +3086,11 @@ static void do_mesh_draw(CpuState *c, VkCommandBuffer cb, State *st, uint32_t fi
         skip(st, SK_DATA, &skip_data);
         return;
     }
+    if (mark_level >= 3) {  /* diagnostics: a mark per mesh draw, outside rendering, after the work before it */
+        end_rendering(cb, st);
+        memory_barrier(cb);
+        mark(cb, MARK_MESH_SUBMIT, mark_submit, (uint32_t)(mesh_done - mesh_submit0) + 1, 2);
+    }
     if (!begin_rendering(cb, st)) { skip(st, SK_TARGET, &skip_target); return; }
     static int mlog = -1;
     if (mlog < 0) mlog = getenv("MKW_MESH_LOG") ? atoi(getenv("MKW_MESH_LOG")) : 0;
@@ -3050,6 +3111,7 @@ static void do_mesh_draw(CpuState *c, VkCommandBuffer cb, State *st, uint32_t fi
             }
     }
     last_mesh[0] = ent[0]; last_mesh[1] = ent[1]; last_mesh[2] = ent[2];
+    if (mesh_done - mesh_submit0 < MESH_TRACE) memcpy(mesh_trace[mesh_done - mesh_submit0], ent, sizeof ent);
     vkUpdateDescriptorSets(vk.dev, q.n, q.wr, 0, NULL);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, L->pl, 0, 1, &set, 0, NULL);
@@ -3447,6 +3509,7 @@ static void do_dispatch(CpuState *c, VkCommandBuffer cb, State *st, const Op *op
         bar_clean = 0;
     }
     memory_barrier(cb);  /* left out right after another barrier (consecutive dispatches) */
+    if (mark_level >= 2) mark(cb, MARK_DISP_SUBMIT, mark_submit, cs_trace_n + 1, 2);  /* the work before it is complete: this dispatch starts */
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, L->pl, 0, 1, &set, 0, NULL);
     {
@@ -3759,51 +3822,110 @@ static void prepare(CpuState *c, Seg *s, State *st, int depth) {
 /* ---- what the submits still on the GPU ran (diagnostics for a GPU failure) ----
  * A submit is no longer waited for (D-043), so a failure shows up later, at some wait or submit,
  * when the traces of the submit being replayed describe other work. Each submit's summary (compute
- * entries, the last dispatch of each entry with what it was given, entries not run, last draw) is
- * kept until its frame is known complete; when the device is first reported lost, the submits
- * still in flight are printed, oldest first: the GPU runs them in order, so the failing one is
- * among them. With one frame in flight every submit waits and the report names the submit. */
+ * entries, the last dispatch of each entry with what it was given, entries not run, last draw,
+ * mesh draws) is kept until its frame is known complete. When the device is first reported lost,
+ * the progress marks (above) say which submit the GPU had started and not finished: that one is
+ * reported, with its summary and the last dispatch (and, at mark level 3, mesh draw) it started.
+ * Without marks, or when the marks show no submit running, the submits still in flight are
+ * printed, oldest first: the GPU runs them in order, so the failing one is among them (with one
+ * frame in flight that is the last submit, as before D-043). */
 #define FLIGHT_CAP 32
-#define FLIGHT_CS 48
 typedef struct {
     uint64_t submit, frame, present, mesh;
     int vs, fs, mesh_e[3];
-    uint32_t ncs, ndisp, nmissed;
-    uint32_t index[FLIGHT_CS];
-    CsTrace cs[FLIGHT_CS];  /* the last dispatch of each entry, newest first */
+    uint32_t ndisp, nkept, cap, nmissed;
+    CsTrace *disp;  /* its dispatches (the last 512), in order: dispatch `ndisp - nkept + i` is disp[i] */
     struct { int cs; uint8_t why; } missed[64];
+    int meshes[MESH_TRACE][3];  /* task, mesh, fragment entries of its first mesh draws */
 } Flight;
 static Flight *flight;
 static uint64_t flight_n;
 static int loss_reported;
-static void flight_note(void) {  /* the submit just replayed, about to be kicked (vk_lock held) */
+static void flight_note(uint64_t submit) {  /* the submit just replayed, about to be kicked (vk_lock held) */
     if (!flight) flight = calloc(FLIGHT_CAP, sizeof *flight);
     if (!flight) return;
     Flight *f = &flight[flight_n++ % FLIGHT_CAP];
-    f->submit = submits;
+    f->submit = submit;
     f->frame = vk_frame_next();
     f->present = presents;
     f->vs = last_draw_vs; f->fs = last_draw_fs;
     f->mesh = mesh_done - mesh_submit0;
     memcpy(f->mesh_e, last_mesh, sizeof f->mesh_e);
+    memcpy(f->meshes, mesh_trace, (f->mesh < MESH_TRACE ? f->mesh : MESH_TRACE) * sizeof mesh_trace[0]);
     f->ndisp = cs_trace_n;
-    f->ncs = 0;
-    uint32_t first = cs_trace_n > 512 ? cs_trace_n - 512 : 0;
-    for (uint32_t k = cs_trace_n; k > first && f->ncs < FLIGHT_CS; k--) {
-        const CsTrace *q = &cs_trace[(k - 1) % 512];
-        int dup = 0;
-        for (uint32_t j = 0; j < f->ncs && !dup; j++) dup = f->cs[j].cs == q->cs;
-        if (dup) continue;
-        f->index[f->ncs] = k - 1;
-        f->cs[f->ncs++] = *q;
+    f->nkept = cs_trace_n > 512 ? 512 : cs_trace_n;
+    if (f->nkept > f->cap) {
+        free(f->disp);
+        f->cap = f->nkept < 32 ? 32 : f->nkept;
+        f->disp = malloc(f->cap * sizeof *f->disp);
+        if (!f->disp) f->cap = f->nkept = 0;
     }
+    for (uint32_t i = 0; i < f->nkept; i++) f->disp[i] = cs_trace[(f->ndisp - f->nkept + i) % 512];
     f->nmissed = cs_missed_n;
     memcpy(f->missed, cs_missed, cs_missed_n * sizeof cs_missed[0]);
+}
+static const CsTrace *flight_disp(const Flight *f, uint32_t index) {  /* dispatch `index` of the submit, if kept */
+    return index < f->ndisp && index >= f->ndisp - f->nkept ? &f->disp[index - (f->ndisp - f->nkept)] : 0;
+}
+static void flight_log(const Flight *f, const char *what) {
+    /* The last dispatch of each compute entry, newest first (48 entries at most). */
+    uint32_t idx[48], n = 0;
+    for (uint32_t k = f->nkept; k > 0 && n < 48; k--) {
+        int dup = 0;
+        for (uint32_t j = 0; j < n && !dup; j++) dup = f->disp[idx[j]].cs == f->disp[k - 1].cs;
+        if (!dup) idx[n++] = k - 1;
+    }
+    char b[1024] = "";
+    for (uint32_t k = 0, o = 0; k < n && o + 24 < sizeof b; k++) o += (uint32_t)snprintf(b + o, sizeof b - o, " %d", f->disp[idx[k]].cs);
+    rt_log("nvn-vk: %s submit %llu (frame %llu, after present %llu): %u dispatches; its compute entries, last first:%s; last draw (vs/fs) %d/%d; "
+           "%llu mesh draws, the last one's task/mesh/fs entries %d/%d/%d", what, (unsigned long long)f->submit, (unsigned long long)f->frame,
+           (unsigned long long)f->present, f->ndisp, b, f->vs, f->fs, (unsigned long long)f->mesh, f->mesh_e[0], f->mesh_e[1], f->mesh_e[2]);
+    for (uint32_t k = 0; k < n; k++) cs_trace_log(&f->disp[idx[k]], f->ndisp - f->nkept + idx[k]);
+    for (uint32_t k = 0; k < f->nmissed; k++)
+        rt_log("  cs %d not run (%s)", f->missed[k].cs, f->missed[k].why == 0 ? "skip list" : f->missed[k].why == 1 ? "untranslated" : f->missed[k].why == 2 ? "pipeline" : "data");
 }
 static void loss_report(void) {  /* after anything that can find the device lost (vk_lock held) */
     if (!vk.lost || loss_reported) return;
     loss_reported = 1;
     uint64_t done = vk_frame_done(), first = flight_n > FLIGHT_CAP ? flight_n - FLIGHT_CAP : 0;
+    int named = 0;
+    if (mark_map && flight) {
+        uint32_t started = mark_map[MARK_STARTED], finished = mark_map[MARK_FINISHED];
+        uint32_t dsub = mark_map[MARK_DISP_SUBMIT], disp = mark_map[MARK_DISP], msub = mark_map[MARK_MESH_SUBMIT], mesh = mark_map[MARK_MESH];
+        const Flight *f = 0;
+        for (uint64_t i = first; i < flight_n && !f; i++)
+            if ((uint32_t)flight[i % FLIGHT_CAP].submit == started) f = &flight[i % FLIGHT_CAP];
+        if (started != finished) {
+            named = 1;
+            rt_log("nvn-vk: the GPU failed in submit %u: by the marks the GPU writes, it had started submit %u and the last submit it finished was %u",
+                   started, started, finished);
+            if (f) flight_log(f, "the failing");
+            else rt_log("nvn-vk: no trace is kept for submit %u (more than %d submits were in flight)", started, FLIGHT_CAP);
+            if (mark_level >= 2 && dsub == started && disp) {
+                const CsTrace *q = f ? flight_disp(f, disp - 1) : 0;
+                rt_log("nvn-vk: the last dispatch the GPU started in it was #%u of %u%s", disp - 1, f ? f->ndisp : 0,
+                       disp == (f ? f->ndisp : 0) ? " (its last: draws after it may be what failed)" : "");
+                if (q) cs_trace_log(q, disp - 1);
+            } else if (mark_level >= 2)
+                rt_log("nvn-vk: the GPU had started no dispatch of it: the failure is in what comes before its first dispatch");
+            if (mark_level >= 3 && msub == started && mesh) {
+                if (f && mesh - 1 < MESH_TRACE && mesh - 1 < f->mesh)
+                    rt_log("nvn-vk: the last mesh draw the GPU started in it was #%u of %llu: task/mesh/fs entries %d/%d/%d", mesh - 1, (unsigned long long)f->mesh,
+                           f->meshes[mesh - 1][0], f->meshes[mesh - 1][1], f->meshes[mesh - 1][2]);
+                else rt_log("nvn-vk: the last mesh draw the GPU started in it was #%u", mesh - 1);
+            } else if (f && f->mesh && mark_level < 3)
+                rt_log("nvn-vk: it has %llu mesh draws; MKW_GPU_MARKS=3 (game/gpumarks.txt with 3) marks each one, to name the one that fails (slow)",
+                       (unsigned long long)f->mesh);
+            char others[512] = "";
+            for (uint64_t i = first, o = 0; i < flight_n && o + 24 < sizeof others; i++)
+                if (flight[i % FLIGHT_CAP].frame > done && (uint32_t)flight[i % FLIGHT_CAP].submit != started)
+                    o += (uint64_t)snprintf(others + o, sizeof others - o, " %llu", (unsigned long long)flight[i % FLIGHT_CAP].submit);
+            if (others[0]) rt_log("nvn-vk: other submits not known complete (queued behind it, or finished before it):%s", others);
+        } else
+            rt_log("nvn-vk: the GPU failed with no submit running: by the marks the GPU writes, submit %u had finished and the next had not started "
+                   "(what lies between: image setup and uploads recorded ahead of the next submit, the present blit)", finished);
+    }
+    if (named) return;
     int exact = vk_frames_in_flight() == 1;
     if (exact && flight_n) first = flight_n - 1;  /* every submit waited: the last one failed */
     uint32_t shown = 0;
@@ -3811,17 +3933,8 @@ static void loss_report(void) {  /* after anything that can find the device lost
         const Flight *f = &flight[i % FLIGHT_CAP];
         if (!exact && f->frame <= done) continue;
         if (!shown++ && !exact)
-            rt_log("nvn-vk: the GPU failed while these submits were running or queued (oldest first; frames up to %llu had completed; "
-                   "MKW_FRAMES_IN_FLIGHT=1 or game/frames.txt with 1 waits for every submit and names the one):", (unsigned long long)done);
-        char b[1024] = "";
-        for (uint32_t k = 0, o = 0; k < f->ncs && o + 24 < sizeof b; k++) o += (uint32_t)snprintf(b + o, sizeof b - o, " %d", f->cs[k].cs);
-        rt_log("nvn-vk: %s submit %llu (frame %llu, after present %llu): %u dispatches; its compute entries, last first:%s; last draw (vs/fs) %d/%d; "
-               "%llu mesh draws, the last one's task/mesh/fs entries %d/%d/%d", exact ? "the GPU failed in" : " ", (unsigned long long)f->submit,
-               (unsigned long long)f->frame, (unsigned long long)f->present, f->ndisp, b, f->vs, f->fs, (unsigned long long)f->mesh, f->mesh_e[0],
-               f->mesh_e[1], f->mesh_e[2]);
-        for (uint32_t k = 0; k < f->ncs; k++) cs_trace_log(&f->cs[k], f->index[k]);
-        for (uint32_t k = 0; k < f->nmissed; k++)
-            rt_log("  cs %d not run (%s)", f->missed[k].cs, f->missed[k].why == 0 ? "skip list" : f->missed[k].why == 1 ? "untranslated" : f->missed[k].why == 2 ? "pipeline" : "data");
+            rt_log("nvn-vk: the submits that were running or queued when the GPU failed, oldest first (frames up to %llu had completed):", (unsigned long long)done);
+        flight_log(f, exact ? "the GPU failed in" : " ");
     }
     if (!shown) rt_log("nvn-vk: the GPU failed with no submit of this backend in flight (frames up to %llu had completed)", (unsigned long long)done);
 }
@@ -3940,6 +4053,10 @@ void nvnvk_submit(CpuState *c, uint32_t n, const uint64_t *handles) {
     dummy_init();
     stg_clear_tab();
     VkCommandBuffer cb = vk_cmd();  /* the frame's (D-043): images made by prepare are initialised ahead in it */
+    uint64_t submit_no = submits;
+    marks_init();
+    mark_submit = (uint32_t)submit_no;
+    if (mark_level >= 1) mark(cb, MARK_STARTED, mark_submit, 0, 1);
     bar_clean = 0;
     memset(&gs, 0, sizeof gs);  /* a new command buffer each submit: nothing bound yet */
     cs_trace_n = 0;
@@ -3957,9 +4074,16 @@ void nvnvk_submit(CpuState *c, uint32_t n, const uint64_t *handles) {
         replay(c, cb, s, &st, 0);
     }
     end_rendering(cb, &st);
+    if (mark_level >= 1) {
+        memory_barrier(cb);  /* (unless one was just recorded) everything of this submit is complete ... */
+        mark(cb, MARK_FINISHED, mark_submit, 0, 1);  /* ... when the GPU writes this */
+    }
     gpu_writes_kick();
-    flight_note();
+    flight_note(submit_no);
     vk_kick();  /* not waited for (D-043); with one frame in flight it waits, as before */
+    static long fake_loss = -1;  /* MKW_FAKE_GPU_LOSS=<present>: pretend the device is lost from then on, to see the report (diagnostics) */
+    if (fake_loss < 0) fake_loss = getenv("MKW_FAKE_GPU_LOSS") ? atol(getenv("MKW_FAKE_GPU_LOSS")) : 0;
+    if (fake_loss && presents >= (uint64_t)fake_loss && !vk.lost) vk.lost = -4;
     loss_report();
     uint64_t t_end = host_ticks_ns();
     submit_ns += t_end - t_submit;
@@ -4129,9 +4253,6 @@ void nvnvk_present(CpuState *c, uint64_t tex) {
     frame_dump(t);  /* waits for the GPU when it dumps */
     if (presents % 600 == 0) pipeline_cache_save();
     vk_present_image(t ? t->img : VK_NULL_HANDLE, t ? t->w : 1, t ? t->h : 1, VK_IMAGE_LAYOUT_GENERAL);
-    static long fake_loss = -1;  /* MKW_FAKE_GPU_LOSS=<present>: pretend the device was lost then, to see the report (diagnostics) */
-    if (fake_loss < 0) fake_loss = getenv("MKW_FAKE_GPU_LOSS") ? atol(getenv("MKW_FAKE_GPU_LOSS")) : 0;
-    if (fake_loss && presents == (uint64_t)fake_loss && !vk.lost) vk.lost = -4;
     loss_report();
     vk_unlock();
     if (presents % 600 == 1 && rt_draws) block_report();
