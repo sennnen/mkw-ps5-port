@@ -431,12 +431,24 @@ exceeds the task's workgroup size. Mesh programs read their storage buffers from
 0x770 + 16 i. One more uniform op appears only here: **UPOPC URd, URb (0x0bf, form 1)**, the
 population count of a uniform register (2 samples, counting a VOTEU ballot).
 
+**The quad meshes of the title scene** (53afd80283942739 and its like; from their code and a
+Mac frame's buffers). Thread `workgroup * 32 + lane` leaves when that index is not below a count
+in a uniform buffer (c[5][0], c[5][4] or c[5][0x10]), reads its record from a storage buffer
+(16 or 48 bytes), and leaves again when the record's square does not overlap the rectangle of
+the pass's layer (centre c[3][0x100..0x104], side c[3][16 i + 0xc] * c[3][16 i + 4] with
+i = c[4][0] + c[3][0x108], c[4][0] being the layer 0..4). The threads that stay take a ballot
+and write a quad each (4 vertices, 6 index bytes) at their rank; one lane writes twice the
+ballot's population as the primitive count. A workgroup whose threads all left writes no count:
+**zero primitives is a normal outcome**, and DrawMeshTasks is called with as many workgroups as
+the records need (30 for 934), not 1.
+
 **Translation** (translate.cpp "Task and mesh programs", SPIR-V 1.4, SPV_EXT_mesh_shader). The
 program becomes a function; `main` clears the count, calls it, waits at a workgroup barrier, then
 a task emits `min(count, workgroup size)` mesh tasks with the payload (a `TaskPayloadWorkgroupEXT`
 array of words), and a mesh calls SetMeshOutputsEXT (NVIDIA's programs write the primitive count
-last, Vulkan wants it before any output write) and every thread copies vertices and primitives
-i, i + threads, ... from the output memory, kept in workgroup arrays, to the outputs: Position,
+last, Vulkan wants it before any output write), never with a primitive count of 0 (an empty
+workgroup outputs one degenerate triangle: D-045, the PS5's GPU stopped on empty workgroups), and
+every thread copies vertices and primitives i, i + threads, ... from the output memory, kept in workgroup arrays, to the outputs: Position,
 a vec4 per generic at location = generic index, PrimitiveTriangleIndicesEXT (indices clamped to the
 vertex limit), and 16 scalar float PerPrimitiveEXT placeholders. Sizes are specialization
 constants (nvsh.h); the workgroup size uses the WorkgroupSize built-in as for compute. What the

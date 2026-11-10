@@ -108,7 +108,24 @@ static uint64_t next_gpu = 0x100000000ull;
 typedef struct { uint64_t gpu, size, storage; } PoolEnt;
 static PoolEnt *pools;
 static int npools, pools_cap;
-/* The pool that contains the address, or NULL (host_sync_lock held). */
+/* The list has its own lock, held for a bisection or an append and never across a call. It used
+ * to share the runtime's sync lock, which every thread-synchronisation SVC of the game's ~100
+ * threads takes: on the PS5 a third of all running-thread samples were threads waiting for that
+ * lock in WaitForAddress / SignalToAddress, and the render thread, which looks pools up several
+ * times per draw, queued behind them (~225 us per recorded draw; D-052). */
+static volatile char pools_busy;
+static void pools_lock(void) {
+    for (unsigned n = 0; __atomic_test_and_set(&pools_busy, __ATOMIC_ACQUIRE); n++) {
+#if defined(__x86_64__)
+        __builtin_ia32_pause();
+#elif defined(__aarch64__)
+        __asm__ __volatile__("yield");
+#endif
+        if ((n & 1023) == 1023) host_sleep_ns(1000);  /* the holder lost its CPU: do not burn ours */
+    }
+}
+static void pools_unlock(void) { __atomic_clear(&pools_busy, __ATOMIC_RELEASE); }
+/* The pool that contains the address, or NULL (pools_lock held). */
 static PoolEnt *pool_find(uint64_t gpu) {
     int lo = 0, hi = npools;
     while (lo < hi) {
@@ -126,17 +143,17 @@ static void pool_initialize(CpuState *c) {  /* (pool, builder) -> bool */
     p->storage = SDK(c, "nvnMemoryPoolBuilderGetMemory", b);
     p->size = SDK(c, "nvnMemoryPoolBuilderGetSize", b);
     p->flags = (uint32_t)SDK(c, "nvnMemoryPoolBuilderGetFlags", b) & 0x3fffff;
-    host_sync_lock();
+    pools_lock();
     p->gpu = next_gpu;
     next_gpu += (p->size + 0xffff) & ~0xffffull;
     if (npools == pools_cap) {
         pools_cap = pools_cap ? pools_cap * 2 : 1024;
         pools = realloc(pools, (size_t)pools_cap * sizeof *pools);
-        if (!pools) rt_fatal("nvn: out of memory for the pool list");
+        if (!pools) { pools_unlock(); rt_fatal("nvn: out of memory for the pool list"); }
     }
     pools[npools++] = (PoolEnt){p->gpu, p->size, p->storage};
+    pools_unlock();
     nvnvk_pool_created(p->gpu, p->storage, p->size);
-    host_sync_unlock();
     rt_vlog("nvn: memory pool 0x%llx bytes at 0x%llx, flags 0x%x -> gpu 0x%llx", (unsigned long long)p->size,
            (unsigned long long)p->storage, p->flags, (unsigned long long)p->gpu);
     ret(c, 1);
@@ -248,13 +265,13 @@ static void pool_finalize(CpuState *c) {
     Pool *p = gptr(c->x[0]);
     if (p->tag == POOL_TAG) {
         nvnvk_pool_destroyed(p->gpu);
-        host_sync_lock();
+        pools_lock();
         PoolEnt *e = pool_find(p->gpu);
         if (e && e->gpu == p->gpu) {
             memmove(e, e + 1, (size_t)(pools + npools - (e + 1)) * sizeof *e);
             npools--;
         }
-        host_sync_unlock();
+        pools_unlock();
     }
     p->tag = 0;
 }
@@ -940,10 +957,10 @@ static void window_set_active(CpuState *c) { ((Win *)gptr(c->x[0]))->active = (u
 
 /* GPU address -> CPU pointer through the pool table (0 if not CPU-visible). */
 static void *gpu_cpu_direct(uint64_t gpu, uint64_t size) {
-    host_sync_lock();
+    pools_lock();
     const PoolEnt *e = pool_find(gpu);
     uint64_t a = e && gpu + size <= e->gpu + e->size && e->storage ? e->storage + (gpu - e->gpu) : 0;
-    host_sync_unlock();
+    pools_unlock();
     return a ? gptr(a) : 0;
 }
 static void *gpu_cpu(uint64_t gpu, uint64_t size) {
@@ -955,22 +972,24 @@ static void *gpu_cpu(uint64_t gpu, uint64_t size) {
 void *nvn_gpu_cpu(uint64_t gpu, uint64_t size) { return gpu_cpu(gpu, size); }
 static int in_pool(uint64_t gpu, uint64_t size) {
     int r = 0;
-    host_sync_lock();
+    pools_lock();
     const PoolEnt *e = pool_find(gpu);
     r = e && gpu + size <= e->gpu + e->size;
-    host_sync_unlock();
+    pools_unlock();
     return r;
 }
 /* Diagnostics: which pool a GPU address is in, and whether its virtual page is mapped. */
 void nvn_gpu_describe(uint64_t gpu, char *out, size_t n) {
     snprintf(out, n, "in no pool");
     int mapped = nvn_gpu_resolve(gpu, 1) != 0;  /* takes the locks itself: not under host_sync_lock */
-    host_sync_lock();
+    pools_lock();
     const PoolEnt *e = pool_find(gpu);
-    if (e)
-        snprintf(out, n, "pool %d of %d, gpu 0x%llx size 0x%llx storage 0x%llx, page %s", (int)(e - pools), npools, (unsigned long long)e->gpu,
-                 (unsigned long long)e->size, (unsigned long long)e->storage, mapped ? "mapped" : "not mapped");
-    host_sync_unlock();
+    PoolEnt f = e ? *e : (PoolEnt){0, 0, 0};
+    int index = e ? (int)(e - pools) : -1, count = npools;
+    pools_unlock();
+    if (index >= 0)
+        snprintf(out, n, "pool %d of %d, gpu 0x%llx size 0x%llx storage 0x%llx, page %s", index, count, (unsigned long long)f.gpu,
+                 (unsigned long long)f.size, (unsigned long long)f.storage, mapped ? "mapped" : "not mapped");
 }
 static void *gpu_cpu_or_die(CpuState *c, uint64_t gpu, uint64_t size) {
     void *p = gpu_cpu(gpu, size);
