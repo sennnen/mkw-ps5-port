@@ -38,3 +38,4 @@ listed here.
 | `runtime/gfx/vk/mem/vk_mem_back.c` | `ps5_mem_pin` over a pool before it is imported | Lazy direct memory: the GPU cannot fault pages in, and an imported page must never be given back |
 | `runtime/sdk/fs/romfs.c` | A romfs path ending in `.img` is read as one Switch RomFS image (its tables give the index, each entry its offset) | The console already holds the 22 GB RomFS as `romfs.img` (tools/ps5/upload-romfs.sh); loose files would mean sending it again |
 | `runtime/core/boot/main.c` | `rt_log_raw` writes to the console log on the PS5 | A title's stderr goes nowhere |
+| `runtime/core/boot/boot.c` | A skipped `MKW_SHOTS` frame logs its format once | Shots of a format the writer does not take were skipped silently |

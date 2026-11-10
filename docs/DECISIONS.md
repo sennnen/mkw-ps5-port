@@ -1294,3 +1294,9 @@ How the port of D-054 is put together (file by file in `mkwr/UPSTREAM.md`):
   platprobe) and zeroes partial ones in batches; GPU-imported pools are pinned (`ps5_mem_pin`) and
   only they are mapped for the GPU. A futex-stand-in guard keeps interruptions out of its bucket
   lock. The remaining wall is a mapping refusal (ENOMEM) at ~8-9 GiB allocated: STATE.md.
+- The refusal's cause (runs 17-18): RADV's PS5 winsys maps each unbound piece of a sparse resource
+  to one shared 2 MiB zero block (`radv_ps5_vrange_unbind`, in the PS5_Mesa source of the build
+  container), and the game's sparse textures span >20 GiB of virtual range. A plain title maps all
+  12 GiB in any pattern (platprobe: 64 KiB or 16 MiB pieces, 131,072 unmergeable mappings, two views
+  each, GPU-visible), so the cap is on what those views add. `MKW_SPARSE_IMAGES=0` removes the
+  refusals (run 18: 300 s, no crash; whole images then run the GPU heap out: 45 failed creations).
