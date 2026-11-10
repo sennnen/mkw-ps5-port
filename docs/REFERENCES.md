@@ -228,3 +228,12 @@ no deferred binds, no `Downsample`/`Resolve`, no `CopyTextureToBuffer`.
   is our own finding from the archive and the control section's +0x64 / +0x68. Its remark that
   indirect mesh draws read a {count, first} record is noted for when the game uses them. All of
   it UNVERIFIED on hardware; nothing was copied, built or run.
+- **NX2navi**, read for the renderer speed work (D-043): docs/architecture.md only (facts and
+  ideas; no code or comments copied). Learnt, all
+  UNVERIFIED for this game: that title rewrites per-object uniform blocks soon after submitting
+  the frame that reads them, so a replay that lets the GPU run later than the submit must
+  snapshot CPU-written uniform ranges at replay time (D-043 copies uniform buffers unless GPU work
+  still pending writes them); they replay on the submitting thread and hand the `vkCmd*` calls to
+  a recorder thread; pipelines are built ahead or on background threads, and a draw whose
+  pipeline is not ready is skipped when its targets were drawn the frame before (not done here:
+  the Mac's remaining stalls are pipeline compiles, docs/PERF.md).
