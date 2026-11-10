@@ -449,6 +449,20 @@ main (the worktree branches are merged and can be deleted).
   job that runs for seconds. Suspects: compute entries 9299 / 4584 / 10649, which are dispatched
   but untranslated, may be the ones that write indirect draw arguments. After such an event the
   console's UI restarts and may suspend the next launch once; the launch after that works.
+- **Mesh-shader draws on the console** (D-045 merged, first runs 2026-11-10): the PS5's driver has
+  VK_EXT_mesh_shader with task shaders (256 vertices, 256 primitives, 128 output components, 256
+  invocations, payload 16,384 bytes); pipelines are created and three program combinations draw
+  (task 3042 / mesh 3950, task 7966 / mesh 10414, mesh 5607): 8,871 mesh draws by present 601.
+  Eight mesh programs that draw into the title scene's 128x128 targets (2594, 8714, 1965, 142,
+  8279 with tasks, 6 workgroups; 3468 with 30 workgroups; 7825; 8409) make a GPU job run for
+  seconds: Shell UI killed, device lost. At least two of them do it independently. They are
+  skipped on the console for now (`game/skipmesh.txt`); cause being looked for.
+- **Sound on the console** (D-047 merged): the PS5 audio port opens and takes grains in real time
+  ("1000 grains in 5325 ms"), 7-11 voices mixed, no underruns. Not listened to yet. One run in
+  about four stalls for good at present ~361: the game's sound thread spins walking one of its
+  lists (main+0x129a14), which did not happen before the merge; being looked for.
+- nv::InitCheck / nv::GetGraphicsMemoryInfo are answered natively (the SDK's InitCheck aborted the
+  game once sound and a controller were active).
 - Speed on the PS5: ~5.5 presents per second on the title screen (1,801 in 330 s). D-043 in
   progress (asynchronous submits, descriptor set cache).
 - In progress in helper worktrees (branches `worktree-agent-*`): D-043 speed, D-045 mesh shaders,
