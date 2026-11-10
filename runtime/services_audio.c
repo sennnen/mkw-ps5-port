@@ -49,6 +49,52 @@ static void dump_update(IpcBuffer in) {
     ndump++;
 }
 
+/* The renderer of before D-047, kept as a switch (MKW_NULL_AUDIO=1 or game/nullaudio.txt): pools
+ * are attached, nothing is mixed, voices report no progress. For console runs while the game's
+ * sound thread can still spin on the real renderer's feedback (STATE.md). */
+int rt_null_audio;
+enum { IN_REV = 0, IN_BEHAVIOUR = 1, IN_POOLS = 2, IN_VOICES = 3, IN_VOICE_RES = 4, IN_EFFECTS = 5, IN_MIXES = 6, IN_SINKS = 7,
+       IN_PERF = 8, IN_SPLITTER = 9, IN_TOTAL = 15 };
+
+static uint32_t null_update(Renderer *r, const uint8_t *in, uint64_t in_size, uint8_t *out, uint64_t out_size) {
+    if (in_size < 0x40 || out_size < 0x40) return 0x6c1f;  /* audio module result: invalid size (ours) */
+    const uint32_t *ih = (const uint32_t *)in;
+    uint32_t npools = ih[IN_POOLS] / 0x20, nvoices = r->p.voices, neffects = r->p.effects, nsinks = r->p.sinks;
+    uint32_t sz_behaviour = 0xb0, sz_pools = npools * 0x10, sz_voices = nvoices * 0x10, sz_effects = neffects * 0x90,
+             sz_sinks = nsinks * 0x20, sz_perf = 0x10, sz_render = 0x10;
+    uint32_t total = 0x40 + sz_behaviour + sz_pools + sz_voices + sz_effects + sz_sinks + sz_perf + sz_render;
+    static int logged;
+    if (total != out_size && logged++ < 3)
+        rt_log("aud: RequestUpdate output 0x%llx bytes expected, layout gives 0x%x", (unsigned long long)out_size, total);
+    memset(out, 0, out_size);
+    uint32_t *oh = (uint32_t *)out;
+    oh[0] = ih[IN_REV];
+    oh[1] = sz_behaviour;
+    oh[2] = sz_pools;
+    oh[3] = sz_voices;
+    oh[5] = sz_effects;
+    oh[7] = sz_sinks;
+    oh[8] = sz_perf;
+    oh[10] = sz_render;
+    oh[15] = total;
+    /* Memory pools: answer attach/detach requests. Input entries are 0x20 bytes, state at +16. */
+    const uint8_t *ipool = in + 0x40 + ih[IN_BEHAVIOUR];
+    uint8_t *opool = out + 0x40 + sz_behaviour;
+    static uint32_t seen_states;
+    for (uint32_t i = 0; i < npools && 0x40 + sz_behaviour + (i + 1) * 0x10 <= out_size; i++) {
+        uint32_t st;
+        memcpy(&st, ipool + i * 0x20 + 16, 4);
+        if (st < 32 && !(seen_states & (1u << st))) { seen_states |= 1u << st; rt_log("aud: memory pool state %u seen", st); }
+        uint32_t o = st == 4 ? 5 : st == 2 ? 3 : st;
+        memcpy(opool + i * 0x10, &o, 4);
+    }
+    /* Render info: frames rendered so far. */
+    static uint64_t null_frames;
+    uint64_t frames = ++null_frames;
+    if (total <= out_size) memcpy(out + total - sz_render, &frames, 8);
+    return 0;
+}
+
 static void renderer(CpuState *c, IpcCtx *x) {
     Renderer *r = x->state;
     switch (x->req.cmd) {
@@ -66,6 +112,7 @@ static void renderer(CpuState *c, IpcCtx *x) {
     case 4: {  /* RequestUpdate(A: input parameters; B: output, B: performance) */
         IpcBuffer in = ipc_in_buffer(x, 0), out = ipc_out_buffer(x, 0);
         dump_update(in);
+        if (rt_null_audio) { x->result = null_update(r, (const uint8_t *)(uintptr_t)in.addr, in.size, (uint8_t *)(uintptr_t)out.addr, out.size); return; }
         x->result = audren_update(r->ar, (const uint8_t *)(uintptr_t)in.addr, in.size, (uint8_t *)(uintptr_t)out.addr, out.size);
         return;
     }

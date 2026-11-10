@@ -756,6 +756,65 @@ lines; per-primitive system values (layer, viewport, culling); storage-buffer wr
 and mesh stages are not followed by a memory barrier before later reads (inside a render pass);
 rasterizer discard is still dropped for all draws (D-049).
 
+### D-045, after the first console runs (2026-11-10): empty mesh workgroups
+
+**What the console showed.** The device has mesh and task shaders (256 vertices, 256 primitives,
+28,672 bytes shared, 16,384 payload) and the three program combinations of the loading scene draw
+(8,871 mesh draws without a failure). When the title scene starts, the GPU stops for seconds
+("Killing Shell UI since HP3D has timed out") and the next wait returns device-lost. Skipping the
+eight mesh entries the title scene adds (skipmesh.txt) avoids it; skipping any proper subset the
+lead tried does not, so at least two of them stop the GPU independently.
+
+**What stops.** The kernel's dump at the hang (in the console log, before the kill) lists the
+geometry engine, the shader exporter, primitive assembly and the graphics command processor as
+busy, the scan converter and the compute command processor as idle. So it is the geometry stage
+of a graphics job: not a compute dispatch, not a task shader (they run as compute), not fragment
+load. The mesh modules of these draws have no loop except the two bounded copy loops of our own
+`main` (checked in the linked modules), their task and fragment modules none: no shader of ours
+can run long. The draws are quads splatted into the five layers of 128x128 arrays (wave
+particles, 934, 170, 8 and 2 records in a traced Mac frame); their inputs are consistent with
+our reading (record counts match the workgroup counts the game passes: 30 = ceil(934 / 32),
+6 = ceil(170 / 32)).
+
+**The likely cause** (UNVERIFIED until a console run confirms it): a mesh workgroup that outputs
+**no primitive**. The task-less quad meshes test every record against the layer's rectangle and
+their threads leave when it is outside; a workgroup none of whose 32 records is inside writes no
+primitive count. Evaluated by hand on a Mac frame's dumped buffers for mesh 3468 (its test read
+from its code; the comparison directions taken as a square-overlaps-rectangle test): of 30
+workgroups 30, 30, 21, 21 and 11 are empty in layers 0 to 4, whose rectangles come out as 512,
+1024, 2048, 4096 and 8192 units wide. The loading scene's meshes
+are launched by tasks for things already found visible, or draw every record, so they (almost)
+never come out empty. AMD's first NGG hardware hangs when a geometry-stage shader exports no
+primitive; Mesa works around it on that hardware only ("GPU hang with 100% culling on GFX10": it
+always exports one degenerate triangle), and the PS5's GPU is of that generation while its driver
+presents it as a later one, for which the remedy is off (REFERENCES.md).
+
+**The fix.** The translated mesh `main` never sets a primitive count of 0: an empty workgroup
+outputs one degenerate triangle (indices 0, 0, 0, vertex 0 at (0, 0, 0, 1)), written by thread 0.
+It costs nothing visible. The shader cache has to be rebuilt.
+
+**Diagnostics added.** What every mesh draw is given (the first words of the uniform buffers its
+task and mesh programs read, their storage buffers) is captured when the draw is replayed, as
+D-049 does for dispatches: `meshlog.txt` prints it for the first draw of each program
+combination, `MKW_FRAME_TRACE` for every mesh draw of a frame, executed or not, with the draw
+state (`MKW_MESH_DUMP=<dir>` writes the buffers out; `MKW_FRAME_TRACE_N` traces several frames;
+the trace lists the vertex, task and mesh stages' textures too), and D-043's failure report
+prints it for the last mesh draw of each combination of a reported submit and for the draw its
+marks name. (A first version of this branch had its own failure report for losses noticed
+outside a submit's wait; D-043's report, merged since, covers that and replaced it.) The one
+attributed failure of the first console runs named a submit without mesh draws, the one after
+the wave draws: the loss was reported one wait late.
+
+**Found on the way, not changed.** (1) The game passes DrawMeshTasks workgroup counts above 1
+(6 and 30 here); `first` is still always 0. (2) **Render-target views are dropped**:
+nvnCommandBufferSetRenderTargets' view arguments (layer of an array or cube) are not recorded, so
+the five wave passes, and every other pass that renders into a layer (three-layer shadow maps,
+cube arrays), all draw into layer 0, and a clear of one layer clears them all. Wrong pictures,
+not a hang; it needs its own change in nvn.c / nvn_vk.c (target layer in OP_TARGETS, a view per
+layer, clears of one layer). (3) The depth-stencil state word of the five task-fed wave draws
+reads as 0x75b64548 on the Mac (tests off, so harmless here): that state object is probably not
+the layout BindDepthStencilState assumes.
+
 ## D-047 (2026-11-10) Sound: a native audio renderer under the SDK's nn::audio, mixed on a host thread
 
 What the game uses (logged runs to the title screen; every structure in docs/AUDIO.md): one
@@ -1007,3 +1066,28 @@ the RG16 / R16 / R8 clip maps and the 6144x6144 RGBA8SN target, which need the t
 the arrays through 2D bindings read layer 0 (translator: is the array bit of those TEX
 instructions missed?); implicit-LOD samples of an image without its top levels come out sharper
 than asked.
+
+## D-052 (2026-11-10) Where the PS5's time goes: the sync lock; the pool list gets its own lock
+
+First console numbers with D-043's counters, title screen: 120 presents took 57 s; 43.9 s of that
+inside submits, 31.8 s of it recording (225 us per executed draw or dispatch, 141,151 of them),
+0.2 s in vkQueueSubmit, 11 ms waiting for the GPU. The Mac records a draw in 13-18 us. So the
+console is CPU-bound in our own replay, not GPU-bound.
+
+The sampling profiler (`game/profile.txt`; every 2 ms the host pc of each thread holding a guest
+core; addresses resolved offline against the linked ELF, which is loaded at 0x400000: the report
+prints the address of `sched_profile_report` for that) gave, of 65,873 samples in 180 s: 47% in
+`sync_svc` (36% in two 16-byte buckets that are the call sites of `host_sync_lock` in
+WaitForAddress and SignalToAddress), 8% `host_log`, 4% `host_ticks_ns`, 3% `kobj_svc`, and
+almost nothing in nvn_vk.c or the driver. Read: the game's threads queue for the runtime's one
+sync lock, and the render thread, whose replay took the same lock for every pool lookup
+(`nvn_gpu_cpu`, the 4 GiB rule's two `in_pool` calls: several per draw), spent its recording time
+waiting in that queue, where the sampler does not see it as running.
+
+Decision: the pool list in nvn.c has its own spin lock, held for a bisection or an append and
+never across a call (`pools_lock`). The Vulkan-side pool creation is called outside it.
+
+Open (measured next): how much of the 225 us this removes; the sync lock itself (one pthread
+mutex for every arbitration, address wait, event, scheduler decision of ~100 threads) is the
+next suspect for the game threads' own speed; `host_log` at 8% says logging on the console is
+expensive (klog): periodic diagnostics should stay rare there.

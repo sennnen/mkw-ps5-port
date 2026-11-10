@@ -265,6 +265,10 @@ int boot_main(const char *dir, unsigned seconds) {
                 rt_log("sparse textures: budget %s (sparse.txt)", sb);
             }
         }
+        /* nullaudio.txt: RequestUpdate answered as before D-047 (nothing mixed, no voice progress). */
+        snprintf(flag, sizeof flag, "%s/../nullaudio.txt", dir);
+        rt_null_audio = (getenv("MKW_NULL_AUDIO") && *getenv("MKW_NULL_AUDIO") == '1') || host_read_at(flag, 0, &probe, 1) >= 0;
+        if (rt_null_audio) rt_log("audio: null renderer (nullaudio.txt)");
         /* noaudio.txt: the system audio output stays closed (runtime/audio_renderer.c, D-047). */
         snprintf(flag, sizeof flag, "%s/../noaudio.txt", dir);
         if (!getenv("MKW_NO_AUDIO") && host_read_at(flag, 0, &probe, 1) >= 0) setenv("MKW_NO_AUDIO", "1", 1);

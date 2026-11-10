@@ -246,3 +246,10 @@ no deferred binds, no `Downsample`/`Resolve`, no `CopyTextureToBuffer`.
   a recorder thread; pipelines are built ahead or on background threads, and a draw whose
   pipeline is not ready is skipped when its targets were drawn the frame before (not done here:
   the Mac's remaining stalls are pipeline compiles, docs/PERF.md).
+- **Mesa (MIT), recalled, not consulted or copied for this**: its NGG lowering for AMD hardware
+  (`ac_nir_lower_ngg*`) carries a remedy for "a GPU hang with 100% culling on GFX10": when a
+  geometry-stage shader would export no primitive it exports one degenerate triangle on vertex 0,
+  and it sets the vertex count to 0 with a primitive count of 0; the remedy is applied to the
+  first NGG generation only. Used as the lead for D-045's empty-workgroup fix (our own code in the
+  translated mesh `main`). Recollection of the source, to be checked against it; that the PS5's
+  GPU behaves like that generation is UNVERIFIED.

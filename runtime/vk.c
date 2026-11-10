@@ -167,7 +167,15 @@ uint64_t vk_flip_ns;   /* acquiring a swapchain image and queueing its present *
 static void frame_wait(VkFrame *f) {
     if (!f->pending) return;
     uint64_t t0 = host_ticks_ns();
-    VkResult r = vkWaitForFences(vk.dev, 1, &f->fence, VK_TRUE, UINT64_MAX);
+    /* A frame the GPU does not finish in 10 s is a hang (seen on the PS5: the console kills its
+     * system UI after 1 s of it and may never signal the fence): reported as a lost device, so
+     * the failure report with the GPU's progress marks is printed instead of waiting for ever. */
+    VkResult r = VK_TIMEOUT;
+    for (int s = 0; s < 10 && r == VK_TIMEOUT; s++) r = vkWaitForFences(vk.dev, 1, &f->fence, VK_TRUE, 1000000000ull);
+    if (r == VK_TIMEOUT) {
+        rt_log("vk: the GPU did not finish a frame within 10 s: treated as a lost device");
+        r = VK_ERROR_DEVICE_LOST;
+    }
     vk_wait_ns += host_ticks_ns() - t0;
     lost(r, "vkWaitForFences");
     vkResetFences(vk.dev, 1, &f->fence);
