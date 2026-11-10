@@ -619,5 +619,8 @@ main (the worktree branches are merged and can be deleted).
 2. Speed on the PS5: D-043 is in; build, run and read the "CPU over the last N presents" lines
    (presents per second, where the time goes; `frames.txt` with 1 is the fallback); get past the
    title screen with the DualSense (D-044) and see what the next screen needs.
-3. Sound on the console (D-047) and the D-046 correctness items (register zero-initialisation,
-   NaN preservation on AMD, unwritten outputs, provoking vertex); a run longer than 330 s.
+3. Sound on the console (D-047); D-046 on the console (the code is in: rebuild the shader cache
+   and the runtime together, upload both, read the `vk: float controls` and `vk: provoking
+   vertex` lines, check that the six entries of the title screen run and what the screen after
+   the title does; `MKW_PROVOKING_FIRST` / `MKW_NO_FLOAT_PRESERVE` switch the two new modes off
+   if a picture gets worse); a run longer than 330 s.
