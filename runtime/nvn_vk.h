@@ -60,6 +60,9 @@ void nvnvk_blend_color(void *rec, const float *rgba);
 void nvnvk_stencil(void *rec, uint32_t kind, uint32_t faces, uint32_t value);  /* kind: 0 reference, 1 compare mask, 2 write mask */
 void nvnvk_pool(void *rec, uint32_t kind, uint64_t pool);   /* kind 0 texture pool, 1 sampler pool */
 void nvnvk_draw(void *rec, const NvnvkDraw *d);
+/* nvnCommandBufferDrawMeshTasks(first, count) (D-045): `count` workgroups of the bound task stage, or
+ * of the mesh stage when the program has no task stage, numbered from `first`. */
+void nvnvk_draw_mesh(void *rec, uint32_t first, uint32_t count);
 void nvnvk_ubo_update(void *rec, uint64_t addr, const void *data, uint32_t size);
 void nvnvk_register_texture(uint64_t pool, uint32_t id, uint64_t tex, const void *view);
 /* words: sampler builder +8, +12, +16, +20, +44, +48 */

@@ -22,6 +22,9 @@ _Noreturn void host_exit(int code);
 #define GUEST_ADDR_LIMIT (1ull << 39)
 void *host_reserve(size_t size);                 /* address range below GUEST_ADDR_LIMIT, no access */
 int host_commit(void *addr, size_t size);        /* make [addr, addr+size) readable and writable */
+int host_commit_lazy(void *addr, size_t size);   /* the same, but memory may be taken only when first touched (D-050) */
+void host_touch(void *addr, size_t size);        /* before the kernel or the GPU is handed guest memory: make it real now */
+extern int rt_eager_heap;                        /* commit the whole heap at SetHeapSize (MKW_EAGER_HEAP=1, or game/eagerheap.txt) */
 uint64_t host_ticks_ns(void);                    /* monotonic nanoseconds */
 void *host_read_file(const char *path, size_t *size);
 void host_sync_lock(void);
@@ -56,6 +59,11 @@ int host_language(char code[8]);                 /* the system language as a Swi
 int host_user_name(char *out, size_t size);      /* the launching user's name (UTF-8); 0 if unknown */
 int hid_user_nickname(char out[33]);             /* acc nickname: MKW_USER_NAME, else the host user, else "Player" */
 int hid_language(char code[8]);                  /* MKW_LANGUAGE, else the host's, else "en-GB" */
+/* System audio output (D-047): 48 kHz, interleaved 16-bit stereo. host_audio_open returns the
+ * frames each host_audio_output call takes (it blocks until the device takes them, which paces the
+ * mixer), or 0 when there is no output device (the mixer then paces itself by the clock). */
+unsigned host_audio_open(void);
+void host_audio_output(const int16_t *frames);
 void host_map_lock(void);                        /* recursive; guards the guest memory map */
 void host_map_unlock(void);
 size_t host_thread_stack_size(void);            /* host stack for each guest thread */
@@ -166,6 +174,7 @@ typedef struct GuestThread {
     uint64_t core_ns, core_since;  /* time spent holding a core */
     void *cv;                   /* its own wake-up (host_cond_*), waited on with the sync lock */
     int event_wait;             /* inside svcWaitSynchronization (woken by any event signal) */
+    int sync_cancel;            /* svcCancelSynchronization: the current or next WaitSynchronization is cancelled */
     volatile int sample;        /* diagnostics: record the host pc at the next preemption signal */
     volatile uint64_t sample_pc;
 } GuestThread;

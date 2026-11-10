@@ -341,6 +341,8 @@ int vk_init(void) {
         vk.host_align = hp.minImportedHostPointerAlignment ? hp.minImportedHostPointerAlignment : 4096;
         rt_log("vk: host memory import, alignment %llu", (unsigned long long)vk.host_align);
     }
+    int has_mesh = has_ext(de, nde, "VK_EXT_mesh_shader") && !getenv("MKW_NO_MESH");
+    if (has_mesh) dext[nd++] = "VK_EXT_mesh_shader";
     free(de);
     {   /* Subgroups: the game's cross-lane code assumes NVIDIA's 32-lane warps (D-041). */
         VkPhysicalDeviceVulkan13Properties p13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
@@ -362,7 +364,9 @@ int vk_init(void) {
     VkPhysicalDeviceVulkan13Features f13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
                                             .pNext = vk.depth_clip_control ? (void *)&dcc : vk.portability ? (void *)&port : NULL};
     VkPhysicalDeviceVulkan12Features f12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &f13};
-    VkPhysicalDeviceFeatures2 f2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f12};
+    /* Mesh and task shaders (D-045), first in the chain when the device has the extension. */
+    VkPhysicalDeviceMeshShaderFeaturesEXT msf = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT, .pNext = &f12};
+    VkPhysicalDeviceFeatures2 f2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = has_mesh ? (void *)&msf : (void *)&f12};
     vkGetPhysicalDeviceFeatures2(vk.phys, &f2);
     VkPhysicalDeviceFeatures have = f2.features, want = {0};
     want.independentBlend = have.independentBlend;
@@ -406,10 +410,26 @@ int vk_init(void) {
     VkPhysicalDeviceVulkan12Features f12_on = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &f13_on,
                                                .drawIndirectCount = f12.drawIndirectCount};
     vk.draw_indirect_count = f12.drawIndirectCount;
+    VkPhysicalDeviceMeshShaderFeaturesEXT msf_on = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT, .pNext = &f12_on,
+                                                    .taskShader = msf.taskShader && msf.meshShader, .meshShader = msf.meshShader};
+    if (has_mesh && msf.meshShader) {
+        vk.mesh = msf.taskShader ? 2 : 1;
+        vk.mesh_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT;
+        VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &vk.mesh_props};
+        vkGetPhysicalDeviceProperties2(vk.phys, &p2);
+        vk.mesh_props.pNext = NULL;
+        const VkPhysicalDeviceMeshShaderPropertiesEXT *mp = &vk.mesh_props;
+        rt_log("vk: mesh shaders%s: up to %u vertices, %u primitives, %u output components, %u invocations; shared %u, payload %u, "
+               "payload+shared %u, output memory %u bytes", vk.mesh == 2 ? " and task shaders" : "", mp->maxMeshOutputVertices,
+               mp->maxMeshOutputPrimitives, mp->maxMeshOutputComponents, mp->maxMeshWorkGroupInvocations, mp->maxMeshSharedMemorySize,
+               mp->maxTaskPayloadSize, mp->maxMeshPayloadAndSharedMemorySize, mp->maxMeshOutputMemorySize);
+    } else {
+        rt_log("vk: no mesh shaders (VK_EXT_mesh_shader %s): mesh-shader draws will not execute", has_mesh ? "without the feature" : "absent");
+    }
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = vk.family,
                                    .queueCount = 1, .pQueuePriorities = &prio};
-    VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f12_on, .queueCreateInfoCount = 1,
+    VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = vk.mesh ? (void *)&msf_on : (void *)&f12_on, .queueCreateInfoCount = 1,
                               .pQueueCreateInfos = &qci, .enabledExtensionCount = nd, .ppEnabledExtensionNames = dext,
                               .pEnabledFeatures = &want};
     r = vkCreateDevice(vk.phys, &dci, NULL, &vk.dev);

@@ -102,6 +102,72 @@ int host_commit(void *addr, size_t size) {
     return r;
 }
 
+/* Lazy commit (D-050): a range registered here gets its direct memory when it is first touched.
+ * A touch from our own code faults (SIGSEGV/SIGBUS on the reserved range) and on_crash commits
+ * the 2 MiB around the address; memory handed to the kernel (file reads) or to the GPU (pool
+ * imports) must be made real first with host_touch, because the kernel reports EFAULT instead of
+ * faulting. One contiguous range (the heap, which only grows at its end); anything else is
+ * committed at once. Behaviour of faults on a reserved range: UNVERIFIED until run on the console
+ * (game/eagerheap.txt switches this off). */
+#define LAZY_CHUNK 0x200000ull
+static uint64_t lazy_lo, lazy_hi, lazy_bytes;
+int host_commit_lazy(void *addr, size_t size) {
+    uint64_t a = (uint64_t)(uintptr_t)addr;
+    if (a < res_base || a + size > res_base + res_size || (a | size) & (UNIT - 1)) return host_commit(addr, size);
+    pthread_mutex_lock(&commit_lock);
+    int ok = 1;
+    if (!lazy_hi) { lazy_lo = a; lazy_hi = a + size; }
+    else if (a == lazy_hi) lazy_hi = a + size;
+    else ok = 0;
+    pthread_mutex_unlock(&commit_lock);
+    if (!ok) return host_commit(addr, size);
+    char line[160];
+    snprintf(line, sizeof line, "host: %llu MiB at 0x%llx committed on first touch", (unsigned long long)(size >> 20), (unsigned long long)a);
+    host_log(line);
+    return 0;
+}
+/* Commit what [a, a + size) covers of the lazy range. Returns 1 when everything it covers is real. */
+static int lazy_commit(uint64_t a, uint64_t size) {
+    uint64_t lo = a < lazy_lo ? lazy_lo : a, hi = a + size > lazy_hi ? lazy_hi : a + size;
+    if (lo >= hi) return 1;
+    lo &= ~(UNIT - 1);
+    hi = (hi + UNIT - 1) & ~(UNIT - 1);
+    uint64_t before = 0, after = 0;
+    for (uint64_t u = (lo - res_base) / UNIT; u < (hi - res_base) / UNIT; u++) before += unit_done(u);
+    if (host_commit((void *)(uintptr_t)lo, hi - lo)) return 0;
+    after = (hi - lo) / UNIT;
+    uint64_t was = __atomic_fetch_add(&lazy_bytes, (after - before) * UNIT, __ATOMIC_RELAXED), now = was + (after - before) * UNIT;
+    if (now >> 29 != was >> 29) {  /* every 512 MiB */
+        char line[160];
+        snprintf(line, sizeof line, "host: heap memory touched so far: %llu MiB of %llu", (unsigned long long)(now >> 20),
+                 (unsigned long long)((lazy_hi - lazy_lo) >> 20));
+        host_log(line);
+    }
+    return 1;
+}
+void host_touch(void *addr, size_t size) {
+    if (lazy_hi && size) lazy_commit((uint64_t)(uintptr_t)addr, size);
+}
+/* A fault at `a`: 1 when it was a first touch of lazy memory and the access can be retried. A
+ * second fault at the same address by the same thread with the memory already real is a true
+ * fault (another thread may have committed it between the fault and the first look). */
+static int lazy_fault(uint64_t a) {
+    static __thread uint64_t seen_real;
+    if (a < lazy_lo || a >= lazy_hi) return 0;
+    if (unit_done((a - res_base) / UNIT)) {
+        if (seen_real == a) return 0;
+        seen_real = a;
+        return 1;
+    }
+    seen_real = 0;
+    uint64_t lo = a & ~(LAZY_CHUNK - 1);
+    if (!lazy_commit(lo, LAZY_CHUNK)) {
+        host_log("host: no direct memory left for the heap");
+        return 0;
+    }
+    return 1;
+}
+
 uint64_t host_ticks_ns(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -147,6 +213,7 @@ static struct { char path[1024]; int fd, busy; uint64_t used; } fd_cache[64];
 static uint64_t fd_clock;
 static pthread_mutex_t fd_lock = PTHREAD_MUTEX_INITIALIZER;
 long host_read_at(const char *path, uint64_t off, void *buf, size_t n) {
+    host_touch(buf, n);  /* the kernel writes here: EFAULT on memory not yet committed */
     /* A slot is never closed while a read through it is in progress (busy count). */
     pthread_mutex_lock(&fd_lock);
     int slot = -1, victim = -1;
@@ -479,8 +546,77 @@ int host_user_name(char *out, size_t size) {
 
 /* ---- crashes, diagnostics ---- */
 
+/* Audio (D-047): one port of the system audio output (libSceAudioOut), 48 kHz, 16-bit stereo,
+ * 256-frame grains. sceAudioOutOutput blocks until the previous grain has been taken, which paces
+ * the mixer (runtime/audio_renderer.c). The payload SDK has the library's stubs but no headers:
+ * signatures and constants are the PS4 ones as public homebrew uses them (port type 0 = main,
+ * format 1 = S16 stereo, grain sizes multiples of 256, user 255 = the system user, which the main
+ * port is opened with). All of it UNVERIFIED on this console, so every first call is logged.
+ * Turned off without a rebuild by game/noaudio.txt (MKW_NO_AUDIO, checked by the mixer). */
+int sceAudioOutInit(void);
+int sceAudioOutOpen(int32_t user_id, int32_t type, int32_t index, uint32_t len, uint32_t freq, uint32_t param);
+int sceAudioOutOutput(int32_t handle, const void *ptr);
+int scePthreadGetprio(pthread_t thread, int *prio);
+int scePthreadSetprio(pthread_t thread, int prio);
+#define AUDIO_GRAIN 256u
+#define AUDIO_GRAIN_NS (AUDIO_GRAIN * 1000000000ull / 48000)
+static int audio_handle = -1;
+
+unsigned host_audio_open(void) {
+    int u = sceUserServiceInitialize(NULL);   /* the pads may have done it already (an error code then) */
+    int32_t user = -1;
+    int g = sceUserServiceGetInitialUser(&user);
+    int i = sceAudioOutInit();
+    rt_log("audio out: sceUserServiceInitialize 0x%x, initial user 0x%x (0x%x), sceAudioOutInit 0x%x", u, user, g, i);
+    int h = sceAudioOutOpen(255, 0, 0, AUDIO_GRAIN, 48000, 1);
+    rt_log("audio out: sceAudioOutOpen(system user, main port, %u frames, 48000 Hz, 16-bit stereo) -> 0x%x", AUDIO_GRAIN, h);
+    if (h < 0 && g == 0) {
+        h = sceAudioOutOpen(user, 0, 0, AUDIO_GRAIN, 48000, 1);
+        rt_log("audio out: sceAudioOutOpen(initial user 0x%x, ...) -> 0x%x", user, h);
+    }
+    if (h < 0) { rt_log("audio out: no port: the game runs without sound"); return 0; }
+    audio_handle = h;
+    /* This is the mixer's thread: the game keeps every core busy, so it runs above the game's
+     * threads. PS4 scale (256 highest .. 767 lowest, 700 default; UNVERIFIED here): only applied
+     * when the current value reads as being on that scale. */
+    int prio = -1;
+    int gp = scePthreadGetprio(pthread_self(), &prio);
+    int sp = gp == 0 && prio > 256 && prio <= 767 ? scePthreadSetprio(pthread_self(), 256) : -1;
+    rt_log("audio out: mixer thread priority %d (0x%x)%s", prio, gp, sp == 0 ? ", raised to 256" : ", left alone");
+    return AUDIO_GRAIN;
+}
+
+/* One grain to the device. The first calls and every 1000 grains' timing are logged: 1000 grains
+ * are 5333 ms of sound, and take that long when the device paces the calls. If the calls fail or
+ * return early (more than 200 ms ahead of the clock within such a window), this sleeps instead,
+ * so that the mixer never runs faster than real time. */
+void host_audio_output(const int16_t *frames) {
+    static uint64_t calls, errors, window_start, window_calls, reports;
+    uint64_t t0 = host_ticks_ns();
+    if (!window_calls) window_start = t0;
+    int r = sceAudioOutOutput(audio_handle, frames);
+    uint64_t t1 = host_ticks_ns();
+    calls++;
+    window_calls++;
+    if (calls <= 3) rt_log("audio out: sceAudioOutOutput call %llu -> 0x%x after %.2f ms", (unsigned long long)calls, r, (double)(t1 - t0) / 1e6);
+    if (r < 0 && errors++ < 5) rt_log("audio out: sceAudioOutOutput -> 0x%x (call %llu)", r, (unsigned long long)calls);
+    uint64_t due = window_start + window_calls * AUDIO_GRAIN_NS;
+    if (due > t1 + 200000000ull || (r < 0 && due > t1)) {
+        static int said;
+        if (r >= 0 && !said++) rt_log("audio out: the device takes grains faster than real time; pacing by the clock");
+        host_sleep_ns(due - t1 - (r < 0 ? 0 : 200000000ull));
+    }
+    if (window_calls == 1000) {
+        if (reports++ < 3)
+            rt_log("audio out: 1000 grains in %.0f ms (5333 ms of sound), %llu errors so far", (double)(host_ticks_ns() - window_start) / 1e6,
+                   (unsigned long long)errors);
+        window_calls = 0;
+    }
+}
+
 static void on_crash(int sig, siginfo_t *si, void *uc) {
     (void)uc;
+    if ((sig == SIGSEGV || sig == SIGBUS) && lazy_fault((uint64_t)(uintptr_t)si->si_addr)) return;
     rt_crash(sig, (uint64_t)(uintptr_t)si->si_addr);
     _exit(128 + sig);
 }

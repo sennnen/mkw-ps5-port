@@ -191,6 +191,16 @@ static void wait_sync(CpuState *c) {
                 return;
             }
         if (timeout == 0) break;
+        /* CancelSynchronization: after signalled objects and a zero timeout, as in Horizon's
+         * wait (order UNVERIFIED on Switch 2; Switch 1 behaviour). */
+        if (self->sync_cancel) {
+            self->sync_cancel = 0;
+            sched_acquire_locked(self);
+            host_sync_unlock();
+            c->x[0] = R_CANCELLED;
+            c->x[1] = (uint64_t)-1;
+            return;
+        }
         sched_release_locked(self);  /* blocking: the core goes to another thread */
         if (deadline == ~0ull && thread_running_count() <= 1) {
             host_sync_unlock();
@@ -233,6 +243,19 @@ int kobj_svc(CpuState *c, uint32_t n) {
         return 1;
     }
     case 0x18: wait_sync(c); return 1;
+    case 0x19: {  /* CancelSynchronization(thread handle w0): its WaitSynchronization, now or next, returns "cancelled" */
+        host_sync_lock();
+        GuestThread *t = (uint32_t)c->x[0] == 0xffff8000u ? thread_current() : kobj_thread_locked((uint32_t)c->x[0]);
+        if (t) {
+            t->sync_cancel = 1;
+            if (t->event_wait) host_cond_signal(t->cv);
+        }
+        host_sync_unlock();
+        static int logged;
+        if (logged++ < 4) rt_log("svcCancelSynchronization(0x%x)%s", (uint32_t)c->x[0], t ? "" : ": no such thread");
+        c->x[0] = t ? R_SUCCESS : R_INVALID_HANDLE;
+        return 1;
+    }
     case 0x15: {  /* CreateTransferMemory(addr x1, size x2, perm w3) -> w1 handle */
         host_sync_lock();
         uint32_t h = handle_new(H_TMEM, 0);

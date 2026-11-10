@@ -98,6 +98,31 @@ against the binary or hardware.
   bit order, the 40-byte npad state, the 96-byte SixAxisSensorState field order and units,
   VibrationValue {amplitude/frequency low, high}, the IHidServer SendVibrationValues buffers.
   Prior knowledge, not re-fetched; the sizes were checked against this game's SDK (D-044).
+- Audio out (D-047): the payload SDK's `target/lib/libSceAudioOut.so` stub (`llvm-nm -D`:
+  `sceAudioOutInit`, `sceAudioOutOpen`, `sceAudioOutOutput`, `sceAudioOutClose`,
+  `sceAudioOutSetVolume`, and the PS5's `sceAudioOut2*` family); no headers and no sample uses
+  them. Prototypes and constants (main port type 0, format 1 = 16-bit stereo, grains in multiples
+  of 256 frames, the system user id 255 for the main port, `sceAudioOutOutput` blocking until the
+  previous grain is taken): prior knowledge of the PS4 SDK as documented by public homebrew SDKs
+  (OpenOrbis-style headers and its audio sample), not re-fetched and no code copied. UNVERIFIED on
+  the PS5 until the console's log shows the calls succeeding.
+- Audio renderer (D-047, docs/AUDIO.md). Sources, in order of weight: (1) the parameter blobs
+  this game sends (`MKW_AUDIO_DUMP`), which fix section order, entry sizes and most fields; (2) the
+  game's own SDK code in the dump: the client side (`nn::audio::RequestUpdateAudioRenderer`, the
+  output sizes it checks) and the DSP side, which the SDK also contains
+  (`nn::audio::dsp::ApplyBiquadFilterFloat`, `WriteAuxBufferDsp` / `ReadAuxBufferDsp`,
+  `nn::audio::common::SampleCounter`): read as disassembly for the biquad's sign convention and
+  the aux ring bookkeeping, nothing copied; (3) prior knowledge of the Switch 1 audio renderer as
+  documented by public homebrew (switchbrew's audio services pages, libnx's audren headers) and
+  as open-source emulators describe it: the update blob's header of section sizes, the voice /
+  wave buffer / splitter (`SNDH`/`SNDI`/`SNDD`) / mix / sink field order, memory-pool and effect
+  state numbers, the default 6-to-2 down-mix coefficients. Not re-fetched for this work, no code
+  copied; every field was located in this game's blobs, because the Switch 2 layouts differ (float
+  biquads, larger voice and mix entries, a mix section that lists only changed mixes).
+  (4) Nintendo DSP ADPCM (the GameCube-era format: 8-byte frames of 14 samples, a predictor/scale
+  byte, two-tap prediction with 11 fractional bits): long-standing public knowledge. The first
+  session of this work was interrupted and left code but no notes; its layouts were checked again
+  against the dumps before being documented.
 - **NX2navi** (a static recompilation of another Switch 2 NVN2 title; its additions are "all rights
   reserved": read for facts only, no code or comments copied; user's pointer, 2026-11-09). From
   its `runtime/input.c` / `motion_fusion.c` comments (D-044): the Switch six-axis frame (x right,
@@ -190,6 +215,19 @@ no deferred binds, no `Downsample`/`Resolve`, no `CopyTextureToBuffer`.
   also limits the guest address space to 2^39 and places its GPU address window at 2^39 and
   above. Consistent with D-048, which was established independently from our own runs and the
   HIPC descriptor layout; UNVERIFIED for the console.
+  For mesh shaders (D-045) its translator notes (`tools/xlate/MeshSpirv.cs`, the mesh parts of
+  `AmpereLowering.cs`) were read after our own reading of the game's programs and agree with it:
+  the two stage-memory instructions (it calls them ISBERD / ISBEWR), the region in bits 75..78
+  with bit 79 the output side (15 vertex outputs, 0 index bytes, 1 primitive count, 7 task
+  payload), 32-vertex blocks with a 32-word line per output component, index bytes from byte 4,
+  the mesh workgroup count at payload byte 4 and the data from byte 16, the control-section fields
+  (+0x58 workgroup size and payload size in 256-byte units, +0x5e task present, +0x5f primitive
+  type, +0x60 vertex and primitive limits), counts that must start at zero and a mesh count
+  clamped to the task's thread count, SPIR-V 1.4 needing every global in the entry point's
+  interface. It does not handle per-primitive attributes; the per-primitive header (SHADER_ISA.md)
+  is our own finding from the archive and the control section's +0x64 / +0x68. Its remark that
+  indirect mesh draws read a {count, first} record is noted for when the game uses them. All of
+  it UNVERIFIED on hardware; nothing was copied, built or run.
 - **NX2navi**, read for the renderer speed work (D-043): docs/architecture.md only (facts and
   ideas; no code or comments copied). Learnt, all
   UNVERIFIED for this game: that title rewrites per-object uniform blocks soon after submitting
