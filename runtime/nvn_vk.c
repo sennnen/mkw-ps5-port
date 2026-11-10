@@ -18,6 +18,7 @@
 
 #include "nvn_vinput.h"
 #include "nvn_vk.h"
+#include "nvsh_float_controls.h"
 #include "nvtex.h"
 #include "shaders.h"
 #include "vk.h"
@@ -1170,6 +1171,7 @@ static VkShaderModule shader_module(int entry, int fragment) {
             if (op == 71 && len >= 4 && code[i + 2] == 33) code[i + 3] += FS_BIND;  /* OpDecorate Binding */
             i += len;
         }
+    if (!vk.float_preserve) nw = (uint32_t)nvsh_float_controls_strip(code, nw);  /* D-046 */
     VkShaderModuleCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = nw * 4, .pCode = code};
     VkShaderModule m = VK_NULL_HANDLE;
     if (vkCreateShaderModule(vk.dev, &ci, NULL, &m)) m = VK_NULL_HANDLE;
@@ -1315,11 +1317,12 @@ static VkPipeline pipeline_for(const PKey *k, DLayout *L) {
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = shader_module(k->vs, 0), .pName = "main"},
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = shader_module(k->fs, 1), .pName = "main"}};
     if (!stages[0].module || !stages[1].module) return VK_NULL_HANDLE;
-    {   /* Inputs fed by integer attribute formats: a vertex shader with them retyped (D-046). */
-        uint32_t um = 0, sm = 0;
+    {   /* Inputs fed by integer attribute formats, or by no attribute at all: a vertex shader with
+         * them retyped / made constants (D-046). */
+        uint32_t um = 0, sm = 0, miss = nvn_vinput_missing(k->vs, k->attr);
         for (uint32_t l = 0; l < 16; l++)
             if (k->attr[l]) nvn_vinput_note(l, (k->attr[l] - 1) >> 8, &um, &sm);
-        VkShaderModule vm = um | sm ? nvn_vinput_module(k->vs, um, sm) : VK_NULL_HANDLE;
+        VkShaderModule vm = um | sm | miss ? nvn_vinput_module(k->vs, um, sm, miss) : VK_NULL_HANDLE;
         if (vm) stages[0].module = vm;
     }
     /* 32-lane subgroups for stages whose code uses cross-lane operations (D-041), where allowed. */
@@ -1364,6 +1367,12 @@ static VkPipeline pipeline_for(const PKey *k, DLayout *L) {
                                                  .cullMode = (VkCullModeFlags)cull,  /* NONE 0, FRONT 1, BACK 2, both 3: same bits */
                                                  .frontFace = (k->poly >> 2) & 1 ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE,
                                                  .lineWidth = 1};
+    /* Flat inputs from the primitive's last vertex, as on the console (D-046, UNVERIFIED; 532 of the
+     * game's 7,022 fragment programs have flat inputs). */
+    static const VkPipelineRasterizationProvokingVertexStateCreateInfoEXT pv_last = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT,
+        .provokingVertexMode = VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT};
+    if (vk.provoking_last) rs.pNext = &pv_last;
     VkPipelineMultisampleStateCreateInfo ms = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
                                                .rasterizationSamples = k->samples ? (VkSampleCountFlagBits)k->samples : VK_SAMPLE_COUNT_1_BIT};
     VkStencilOpState front = {stencil_op((k->depth1 >> 4) & 15), stencil_op((k->depth1 >> 12) & 15), stencil_op((k->depth1 >> 8) & 15),
@@ -1389,6 +1398,7 @@ static VkPipeline pipeline_for(const PKey *k, DLayout *L) {
     }
     if (!vk.features.independentBlend)
         for (uint32_t t = 1; t < k->ncolor; t++) cb[t] = cb[0];
+    nvn_vinput_fs_targets(k->fs, k->ncolor, k->cfmt, cb);  /* D-046: what the fragment shader does not write is not written */
     if (dbg_on()) {
         rs.cullMode = VK_CULL_MODE_NONE;
         ds.depthTestEnable = ds.depthWriteEnable = ds.stencilTestEnable = VK_FALSE;
@@ -2377,6 +2387,7 @@ static void do_dispatch(CpuState *c, VkCommandBuffer cb, State *st, const Op *op
         TexImage *t = handle_texture_view(c, st, handle, 0, 0);
         VkImageViewType vt = im->dim == NVSH_TEX_3D ? VK_IMAGE_VIEW_TYPE_3D : im->flags & NVSH_TEXF_ARRAY ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
         VkImageView v = t ? storage_view(t, vt) : VK_NULL_HANDLE;
+        if ((im->flags & NVSH_TEXF_ATOMIC) && t && t->vkfmt != VK_FORMAT_R32_UINT) v = VK_NULL_HANDLE;  /* declared R32ui (D-046) */
         if (!v) {
             static int logged;
             PoolEnt pe;

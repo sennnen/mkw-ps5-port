@@ -22,6 +22,7 @@
 //
 // Outputs derived from game files must stay outside the repository (CLAUDE.md).
 #include "nvsh_cache.h"
+#include "nvsh_float_controls.h"
 #include "nvsh_vinput.h"
 
 #include <algorithm>
@@ -562,9 +563,54 @@ static int cmd_selftest(int argc, char **argv) {
             continue;
         }
         std::printf("ok   %s\n", c.name);
+        // Float controls (D-046): the module without its SignedZeroInfNanPreserve mode (for devices
+        // that lack it) must be three instructions shorter and stay valid.
+        {
+            std::vector<uint32_t> w = r.words;
+            size_t nw = nvsh_float_controls_strip(w.data(), w.size());
+            std::string f2 = out + "/self_" + c.name + "_nofc.spv";
+            if (nw + 2 + 7 + 4 != w.size()) {
+                std::printf("FAIL %s: float controls strip (%zu -> %zu words)\n", c.name, w.size(), nw);
+                failures++;
+                continue;
+            }
+            w.resize(nw);
+            write_words(f2, w);
+            if (run_spirv_val(val, f2, vout) != 0) {
+                std::printf("FAIL %s without float controls: spirv-val:\n%s", c.name, vout.c_str());
+                failures++;
+                continue;
+            }
+            std::printf("ok   %s without float controls\n", c.name);
+        }
         // Integer vertex attributes (D-046): the vertex shader retyped for a uint and a sint
         // format at location 0 must stay valid.
         if (c.stage == Stage::Vertex) {
+            // An input without a vertex attribute (D-046): location 0 as a Private (0, 0, 0, 1).
+            {
+                std::vector<uint32_t> w(r.words.size() + 32);
+                size_t nw = nvsh_vinput_defaults(r.words.data(), r.words.size(), 1, w.data());
+                std::string f2 = out + "/self_" + c.name + "_default.spv";
+                // One word more for the initialiser, four fewer for the decoration, one fewer in the interface.
+                if (nw + 4 != r.words.size()) {
+                    std::printf("FAIL %s: input default (%zu -> %zu words)\n", c.name, r.words.size(), nw);
+                    failures++;
+                    continue;
+                }
+                w.resize(nw);
+                write_words(f2, w);
+                if (run_spirv_val(val, f2, vout) != 0) {
+                    std::printf("FAIL %s with a defaulted input: spirv-val:\n%s", c.name, vout.c_str());
+                    failures++;
+                    continue;
+                }
+                if (nvsh_vinput_defaults(r.words.data(), r.words.size(), 2, w.data()) != r.words.size()) {
+                    std::printf("FAIL %s: input default for an unused location changed the module\n", c.name);
+                    failures++;
+                    continue;
+                }
+                std::printf("ok   %s with a defaulted input\n", c.name);
+            }
             for (int sgn = 0; sgn < 2; sgn++) {
                 std::vector<uint32_t> w = r.words;
                 std::string f2 = out + "/self_" + c.name + (sgn ? "_sint.spv" : "_uint.spv");

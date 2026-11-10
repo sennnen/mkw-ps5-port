@@ -134,12 +134,16 @@ int vk_init(void) {
     vkEnumerateDeviceExtensionProperties(vk.phys, NULL, &nde, NULL);
     VkExtensionProperties *de = calloc(nde + 1, sizeof *de);
     vkEnumerateDeviceExtensionProperties(vk.phys, NULL, &nde, de);
-    const char *dext[12];
+    const char *dext[14];
     uint32_t nd = 0;
     if (vk.display && has_ext(de, nde, "VK_KHR_swapchain")) dext[nd++] = "VK_KHR_swapchain";
     else vk.display = 0;
     if (has_ext(de, nde, "VK_KHR_portability_subset")) { dext[nd++] = "VK_KHR_portability_subset"; vk.portability = 1; }
     if (has_ext(de, nde, "VK_EXT_depth_clip_control")) { dext[nd++] = "VK_EXT_depth_clip_control"; vk.depth_clip_control = 1; }
+    /* D-046: flat-interpolated inputs take the primitive's last vertex on the console (UNVERIFIED:
+     * the other NVN 2 port's finding, and the OpenGL convention NVN follows elsewhere); Vulkan's
+     * default is the first. MKW_PROVOKING_FIRST keeps Vulkan's default (diagnostics). */
+    if (has_ext(de, nde, "VK_EXT_provoking_vertex") && !getenv("MKW_PROVOKING_FIRST")) { dext[nd++] = "VK_EXT_provoking_vertex"; vk.provoking_last = 1; }
     if (has_ext(de, nde, "VK_EXT_external_memory_host") && !getenv("MKW_NO_HOST_IMPORT")) {
         dext[nd++] = "VK_EXT_external_memory_host";
         vk.host_import = 1;
@@ -160,6 +164,16 @@ int vk_init(void) {
         rt_log("vk: subgroup size %u (range %u..%u, required-size stages 0x%x, operations 0x%x in stages 0x%x)", sp.subgroupSize,
                p13.minSubgroupSize, p13.maxSubgroupSize, p13.requiredSubgroupSizeStages, sp.supportedOperations, sp.supportedStages);
     }
+    {   /* Float controls (D-046): translated shaders ask for NaN / infinity / signed zero to be
+         * preserved; where the device cannot promise it the mode is removed from each module
+         * (nvn_vk.c shader_module). MKW_NO_FLOAT_PRESERVE removes it everywhere (diagnostics). */
+        VkPhysicalDeviceVulkan12Properties p12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
+        VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &p12};
+        vkGetPhysicalDeviceProperties2(vk.phys, &p2);
+        vk.float_preserve = p12.shaderSignedZeroInfNanPreserveFloat32 && !getenv("MKW_NO_FLOAT_PRESERVE");
+        rt_log("vk: float controls: signed zero / inf / NaN preserve (float32) %u%s", p12.shaderSignedZeroInfNanPreserveFloat32,
+               vk.float_preserve ? "" : ": mode removed from shaders");
+    }
     /* Features the NVN replay uses (nvn_vk.c), each where the device has it; dynamic rendering is
      * required (Vulkan 1.3). */
     /* VK_KHR_portability_subset (MoltenVK) features, declared here to avoid the beta headers: what
@@ -167,8 +181,10 @@ int vk_init(void) {
     struct { VkStructureType sType; void *pNext; VkBool32 f[15]; } port = {.sType = (VkStructureType)1000163000};
     VkPhysicalDeviceDepthClipControlFeaturesEXT dcc = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT,
                                                        .pNext = vk.portability ? (void *)&port : NULL};
+    VkPhysicalDeviceProvokingVertexFeaturesEXT pvf = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT,
+                                                      .pNext = vk.depth_clip_control ? (void *)&dcc : vk.portability ? (void *)&port : NULL};
     VkPhysicalDeviceVulkan13Features f13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
-                                            .pNext = vk.depth_clip_control ? (void *)&dcc : vk.portability ? (void *)&port : NULL};
+                                            .pNext = vk.provoking_last ? (void *)&pvf : pvf.pNext};
     VkPhysicalDeviceVulkan12Features f12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &f13};
     VkPhysicalDeviceFeatures2 f2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f12};
     vkGetPhysicalDeviceFeatures2(vk.phys, &f2);
@@ -202,8 +218,13 @@ int vk_init(void) {
                                                           .pNext = vk.portability ? (void *)&port : NULL,
                                                           .depthClipControl = dcc.depthClipControl};
     if (!dcc.depthClipControl) vk.depth_clip_control = 0;
+    if (!pvf.provokingVertexLast) vk.provoking_last = 0;
+    VkPhysicalDeviceProvokingVertexFeaturesEXT pvf_on = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT,
+                                                         .pNext = vk.depth_clip_control ? (void *)&dcc_on : vk.portability ? (void *)&port : NULL,
+                                                         .provokingVertexLast = VK_TRUE};
+    rt_log("vk: provoking vertex: %s", vk.provoking_last ? "last (VK_EXT_provoking_vertex)" : "first (no VK_EXT_provoking_vertex: flat inputs may differ from the console)");
     VkPhysicalDeviceVulkan13Features f13_on = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
-                                               .pNext = vk.depth_clip_control ? (void *)&dcc_on : vk.portability ? (void *)&port : NULL,
+                                               .pNext = vk.provoking_last ? (void *)&pvf_on : pvf_on.pNext,
                                                .dynamicRendering = f13.dynamicRendering,
                                                .subgroupSizeControl = f13.subgroupSizeControl,
                                                .robustImageAccess = f13.robustImageAccess,

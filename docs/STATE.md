@@ -415,6 +415,35 @@ main (the worktree branches are merged and can be deleted).
   2^39; the PS5 drops its 0x8000000000 hint (PS5 behaviour UNVERIFIED, rebuild needed to pick it up).
 - No lifted code changes; the runtime/platform change needs a relink on the Mac and a PS5 rebuild.
 
+### Translator, third batch; shader interfaces follow the pipeline (2026-11-10, D-046)
+
+- **10,696 of 10,765 corpus programs translate** in lax mode (was 10,621), all spirv-val valid, no
+  program lost. New: FSWZADD (quad derivatives), ISETP.EX, EXIT with a predicate operand, TLD4
+  per-texel offsets, TLD.MS, TEX packed-half results, IPA form 2, HSETP2, and RET successors from
+  the CALL sites (buffer bases of 7 compute programs). All UNVERIFIED readings (SHADER_ISA.md).
+- **Integer vertex attributes**: per pipeline the runtime retypes the vertex module's inputs fed
+  by integer formats to uvec4 / ivec4 (`nvsh_vinput.h`, `runtime/nvn_vinput.c`), so the shader
+  gets the raw words the code expects. MACRESULT
+- **Float rules** (every translated module changes, rebuild the cache): the
+  `SignedZeroInfNanPreserve` execution mode on every module (stripped by the runtime where the
+  device lacks it; MoltenVK and, UNVERIFIED, RADV have it), FSEL on raw words, NaN-ignoring
+  saturate, zero-initialised local memory, generic vertex outputs starting as (0, 0, 0, 1).
+- **Pipeline state from the shaders**: colour write-mask bits are cleared for targets and
+  components the fragment program's header does not list (1,871 of 7,022 fragment programs);
+  flat inputs (532 fragment programs) take the last vertex where VK_EXT_provoking_vertex exists
+  (not on MoltenVK: untested on the Mac; UNVERIFIED on the PS5's RADV and against the console).
+- Shader cache format unchanged (version 3). The new runtime with an old cache still runs
+  (integer attributes then stay unretyped, with a log line); a new cache needs the new runtime
+  only on a device without the float-controls property.
+- Still refused (69 programs): 30 compute programs with packed-half matrix ops (HMMA 0x23c, LDSM
+  0x83b, HADD2 0x230, 0x240, 0x840, a VOTE predicate result), 12 tess-eval and 11 geometry
+  programs, 10 vertex-stage programs with ops 0x123 / 0x127 (task-shader-like), STG / LDG through
+  untraced pointers (3), ops 0x158 and 0x19f, one misaligned branch.
+- Not handled: float fragment outputs into integer colour targets (the same mismatch as integer
+  attributes; the runtime logs it when a pipeline does it), fragment inputs the vertex shader does
+  not declare at all, multisampled textures behind `NVSH_TEXF_MULTISAMPLE` when the bound texture
+  is not multisampled, compute shared memory read before it is written.
+
 ## Next three steps
 
 1. Composite the world into the title screen: find why the 3D buffers do not reach the presented

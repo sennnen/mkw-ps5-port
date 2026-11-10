@@ -86,6 +86,7 @@ enum {
     NVSH_TEXF_SHADOW = 1u << 1,  /* depth comparison */
     NVSH_TEXF_FETCH = 1u << 2,   /* texel fetch (integer coordinates, no sampler state) */
     NVSH_TEXF_MULTISAMPLE = 1u << 3, /* multisampled image (fetch of one sample, D-046) */
+    NVSH_TEXF_ATOMIC = 1u << 4,  /* storage image used with atomics: declared R32ui, needs an R32_UINT view (D-046) */
 };
 
 #define NVSH_MAX_CBUFS 32

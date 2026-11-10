@@ -609,6 +609,66 @@ Decisions:
   sticks on player 1, for automated runs past the title screen. The Mac stays headless (no
   keyboard input).
 
+## D-046 (2026-11-09) Remaining shader blockers; shader interfaces follow the pipeline state; float rules
+
+Third translator batch, plus the first places where a translated module is adjusted to the
+pipeline it is used in. Corpus readings are UNVERIFIED (SHADER_ISA.md, "batch of D-046").
+
+**Instructions** (lax, corpus of 10,765 programs: 10,621 -> 10,696, all spirv-val valid, no
+program lost): FSWZADD (op 0x022, the quad derivative step), ISETP.EX (high word of a 64-bit
+compare), EXIT with a predicate operand (a second condition), TLD4 per-texel offsets (four gathers
+with constant offsets), TLD.MS (bit 78: one sample of a multisampled texture; new reflection flag
+`NVSH_TEXF_MULTISAMPLE`), TEX bit 79 (results as packed halves), IPA form 2 (attribute address
+plus a uniform register), HSETP2 (op 0x034). The dataflows now take RET's successors to be the
+instructions after the CALLs (the game calls as `MOV Rx, <return address>; CALL`), which let 7
+compute programs trace their storage buffers.
+
+**Integer vertex attributes: the module is retyped per pipeline, by the runtime.** The machine
+code loads attributes as raw words (ALD) and the hardware fills them by the NVN attribute format:
+floats for float, normalized and int-to-float formats, the integer itself for integer formats
+(R8UI ... RGBA32I). The translator cannot know the format, so it keeps declaring `vec4` inputs
+and bitcasting every load; for a pipeline whose attribute formats are integer ones the runtime
+makes a variant of the vertex module with those inputs as `uvec4` / `ivec4`
+(`gfx/shader/include/nvsh_vinput.h`, a fixed-size in-place patch relying on the exact shape the
+translator emits; `runtime/nvn_vinput.c` caches variants by entry and masks). Rejected: giving
+integer formats a float-compatible Vulkan format (the shader would get converted values, not the
+words the code expects: the game's skinning shaders index bone matrices with them); deciding the
+type in the translator from how the program uses the value (the same program is drawn with
+different formats). Float inputs fed by integer formats are undefined in Vulkan whatever the
+driver tolerates, so this matters on the PS5 as well as for MoltenVK's refusal.
+
+**What the other NVN 2 port's notes say about shader maths, checked against this translator and
+corpus** (their findings are UNVERIFIED for this title; each line says what was checked):
+- *Registers and predicates read before a write are 0*: already so (every register, uniform
+  register and predicate is a Function variable with a zero / false initialiser, which covers
+  every path). Local memory (LDL / STL) had no initialiser: now zero. Compute shared memory
+  cannot be initialised in SPIR-V; left.
+- *Integer bit patterns, NaN and infinity through float operations (AMD)*: registers are `uint`
+  and integer instructions never bitcast, so the only integer-through-float path inside a module
+  was FSEL (33,349 in 4,957 programs, 27,663 without any modifier: plain moves), which now selects
+  raw words with sign-bit operations for negate / abs. Across stages, varyings and attributes
+  stay `vec4` (the two stages are translated apart and must agree). Every module now declares
+  `SignedZeroInfNanPreserve` for 32-bit floats; the runtime removes it where the device lacks
+  `shaderSignedZeroInfNanPreserveFloat32` (`nvsh_float_controls.h`; `MKW_NO_FLOAT_PRESERVE`
+  removes it everywhere). FMNMX was already NMin / NMax; saturate (bit 77, 108,753 in 8,343
+  programs) was FClamp, undefined for NaN, and is now NMin(NMax(x, 0), 1).
+- *Fragment outputs the shader never writes keep the target's value*: the translator already
+  declares and stores only the targets and components the program header lists (1,871 of 7,022
+  fragment programs list only some components of a target, 91 skip a target, 45 list none), but
+  the pipeline's write mask came from the NVN state alone, so the rest received undefined data.
+  The runtime now clears the write-mask bits the fragment shader does not write, from the
+  reflection's output masks (no cache format change).
+- *The provoking vertex is the last*: 532 of 7,022 fragment programs have flat inputs (1,485
+  components). The runtime enables VK_EXT_provoking_vertex where the device has it and builds
+  every pipeline with the last-vertex mode (`MKW_PROVOKING_FIRST` keeps Vulkan's default).
+  MoltenVK does not have the extension, so on the Mac nothing changes and this is untested there.
+- *Unwritten vertex outputs read (0, 0, 0, 1)*: generic vertex outputs now start with that
+  value. An input the vertex shader does not declare at all is still undefined (not handled).
+
+The shader cache format stays version 3; the cache must be rebuilt (`nvsh cache`) for any of the
+translator changes, and every already translated program's module changes (execution mode,
+FSEL, saturate, output initialisers).
+
 ## D-048 (2026-11-09) Guest memory ends below 2^39 (the intermittent RomFS start-up crash)
 
 About one Mac run in 4-10 stopped early with `romfs: short read ... into 0xd87a3d40` (EFAULT): the

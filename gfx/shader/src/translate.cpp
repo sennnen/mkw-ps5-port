@@ -100,9 +100,10 @@ private:
     uint32_t v_lid = 0, v_wgid = 0, v_lane = 0, v_ltmask = 0;
     uint32_t shared_var = 0;
     uint32_t shared_ptr(uint32_t word);
-    struct Img { unsigned bank, offset, dim; uint32_t var, type; };
+    struct Img { unsigned bank, offset, dim; uint32_t var, type; bool atomic; };
     std::vector<Img> images;
-    uint32_t image_var(unsigned bank, unsigned offset, unsigned dim, uint32_t &type);
+    uint32_t image_var(unsigned bank, unsigned offset, unsigned dim, uint32_t &type, bool atomic = false);
+    void h_sured();
     struct Tex { unsigned bank, offset, dim, flags; uint32_t var, type, img_type; };
     std::vector<Tex> textures;
     std::map<unsigned, Bank> banks;
@@ -338,9 +339,10 @@ private:
     uint32_t attr_ptr(uint32_t var, unsigned comp, uint32_t sc) {
         return op(spv::OpAccessChain, b.t_ptr(sc, tF()), {var, b.c_int(int(comp))});
     }
-    uint32_t global(uint32_t sc, uint32_t type, const std::string &name) {
+    uint32_t global(uint32_t sc, uint32_t type, const std::string &name, uint32_t init = 0) {
         uint32_t v = b.id();
-        Builder::emit(b.vars, spv::OpVariable, {b.t_ptr(sc, type), v, sc});
+        if (init) Builder::emit(b.vars, spv::OpVariable, {b.t_ptr(sc, type), v, sc, init});
+        else Builder::emit(b.vars, spv::OpVariable, {b.t_ptr(sc, type), v, sc});
         if (opt.debug_names) b.name(v, name);
         if (sc == spv::Input || sc == spv::Output || opt.spirv_version >= 0x00010400) iface.push_back(v);
         return v;
@@ -433,6 +435,15 @@ private:
     void h_ipa_indexed();
     void h_hsetp2();
     uint32_t half_lane(uint32_t packed, unsigned swz, unsigned lane);
+    uint32_t out_default = 0;        // the vec4 (0, 0, 0, 1) vertex outputs start as
+    uint32_t v4_default() {
+        if (!out_default) {
+            uint32_t t = tV4F(), z = cf(0), o = cf(1);
+            out_default = b.id();
+            Builder::emit(b.types, 44, {t, out_default, z, z, z, o});  // OpConstantComposite
+        }
+        return out_default;
+    }
     std::vector<size_t> ret_points;  // instructions RET may return to (find_ret_points)
     bool ret_known = false;
     void find_ret_points();
@@ -538,7 +549,10 @@ bool Tr::declare_interface() {
                 res.inputs.push_back({g, imask, 0});
             }
             if (omask) {
-                uint32_t v = global(spv::Output, tV4F(), "out" + std::to_string(g));
+                // Components the program never stores (on some path, or at all: the header's map is
+                // per component) read as (0, 0, 0, 1) in the next stage instead of being undefined
+                // (D-046; the default is the other NVN 2 port's finding, UNVERIFIED for this title).
+                uint32_t v = global(spv::Output, tV4F(), "out" + std::to_string(g), v4_default());
                 b.decorate(v, spv::Location, {g});
                 out_generic[g] = v;
                 res.outputs.push_back({g, omask, 0});
@@ -546,8 +560,13 @@ bool Tr::declare_interface() {
         }
         // The runtime retypes inputs fed by integer formats to uvec4 / ivec4 (D-046,
         // nvsh_vinput.h): the types it needs must exist in the module.
-        if (!in_generic.empty())
+        if (!in_generic.empty()) {
             for (uint32_t t : {tU(), tI()}) { b.t_ptr(spv::Input, b.t_vec(t, 4)); b.t_ptr(spv::Input, t); }
+            // ...and makes inputs without a vertex attribute Private variables holding (0, 0, 0, 1).
+            b.t_ptr(spv::Private, tV4F());
+            b.t_ptr(spv::Private, tF());
+            v4_default();
+        }
         for (unsigned addr = 0x280; addr < 4 * 240; addr += 4) {
             if (addr == 0x2f8 || addr == 0x2fc) continue;
             if (h.vtg_input(addr)) {
@@ -713,7 +732,9 @@ void Tr::h_fp3() {
     }
     if (Bt(77)) {
         guess("saturate (bit 77)");
-        r = ext(tF(), spv::FClamp, {r, cf(0), cf(1)});
+        // NaN-ignoring (D-046): a NaN saturates to 0, where FClamp would be undefined. UNVERIFIED
+        // that the hardware does the same; it is the rule FMNMX follows.
+        r = ext(tF(), spv::NMin, {ext(tF(), spv::NMax, {r, cf(0)}), cf(1)});
     }
     fp_round_bits(o == 0x020);
     if (!in->bit(80)) guess("bit 80 clear on an FP op");
@@ -803,10 +824,19 @@ void Tr::h_fsel() {
     if (form != 1 && form != 4 && form != 5 && form != 6) { unsup("FSEL form"); return; }
     guess("FSEL");
     unsigned rd = unsigned(F(16, 8));
-    uint32_t a = fmod(Rf(unsigned(F(24, 8))), Bt(72), Bt(73));
-    uint32_t bb = asF(slot32());
-    if (slot32_has_mods()) bb = fmod(bb, Bt(63), Bt(62));
-    setRf(rd, sel(tF(), Pp(), a, bb));
+    // Selected as raw words (D-046): negate and abs only touch the sign bit, so the select needs no
+    // float-typed value, and NaN payloads, infinities and integer patterns (27,663 of the game's
+    // 33,349 FSEL have no modifier at all and are plain moves) pass through bit for bit on every
+    // driver. Same result as the float select for ordinary numbers.
+    auto wmod = [&](uint32_t v, bool neg, bool abs) {
+        if (abs) v = op(spv::OpBitwiseAnd, tU(), {v, cu(0x7fffffffu)});
+        if (neg) v = op(spv::OpBitwiseXor, tU(), {v, cu(0x80000000u)});
+        return v;
+    };
+    uint32_t a = wmod(R(unsigned(F(24, 8))), Bt(72), Bt(73));
+    uint32_t bb = slot32();
+    if (slot32_has_mods()) bb = wmod(bb, Bt(63), Bt(62));
+    setR(rd, sel(tU(), Pp(), a, bb));
 }
 
 void Tr::h_sel(bool uni) {
@@ -1755,7 +1785,7 @@ void Tr::base_step_r(const Insn &x, Base *st) const {
         for (unsigned r = 0; r < 255; r++)
             if (R[r].guard >= 0 && (pm >> (R[r].guard & 7) & 1)) R[r] = Base{-1, 0, false};
     switch (o) {  // no general-register destination
-    case 0x00b: case 0x00c: case 0x01c: case 0x004: case 0x186: case 0x188: case 0x18e: case 0x19b:
+    case 0x00b: case 0x00c: case 0x01c: case 0x004: case 0x186: case 0x188: case 0x18e: case 0x19b: case 0x19f:
     case 0x147: case 0x144: case 0x149: case 0x150: case 0x14d: case 0x15b: case 0x11d: case 0x192:
     case 0x1ab: case 0x118: case 0x145: case 0x141: case 0x11a: case 0x122: case 0x187: case 0x142: case 0x034:
         return;
@@ -2265,25 +2295,27 @@ void Tr::h_stg() {
 }
 
 // Storage images: one per (handle location, dimension), format left to the bound image.
-uint32_t Tr::image_var(unsigned bank, unsigned offset, unsigned dim, uint32_t &type) {
+uint32_t Tr::image_var(unsigned bank, unsigned offset, unsigned dim, uint32_t &type, bool atomic) {
     for (auto &m : images)
-        if (m.bank == bank && m.offset == offset && m.dim == dim) { type = m.type; return m.var; }
+        if (m.bank == bank && m.offset == offset && m.dim == dim && m.atomic == atomic) { type = m.type; return m.var; }
     // dim: 0 1D, 2 1D array, 3 2D, 4 2D array, 5 3D (bits 61..63 of SULD / SUST)
     static const uint32_t sdim[] = {0, 0, 0, 1, 1, 2};
     bool arr = dim == 2 || dim == 4;
     if (dim == 0 || dim == 2) b.capability(44);  // Image1D
-    type = b.type({tF(), sdim[dim], 0, arr ? 1u : 0u, 0, 2, 0}, spv::OpTypeImage);
+    // Atomics need a declared format: an image of 32-bit unsigned words, R32ui (D-046, SURED).
+    if (atomic) type = b.type({tU(), sdim[dim], 0, arr ? 1u : 0u, 0, 2, 33}, spv::OpTypeImage);
+    else type = b.type({tF(), sdim[dim], 0, arr ? 1u : 0u, 0, 2, 0}, spv::OpTypeImage);
     unsigned binding = 160 + unsigned(images.size());
     uint32_t v = global(spv::UniformConstant, type, "img" + std::to_string(images.size()));
     b.decorate(v, spv::DescriptorSet, {0});
     b.decorate(v, spv::Binding, {binding});
-    images.push_back({bank, offset, dim, v, type});
+    images.push_back({bank, offset, dim, v, type, atomic});
     TextureUse u;
     u.binding = binding;
     u.handle_bank = bank;
     u.handle_offset = offset;
     u.dim = dim == 5 ? NVSH_TEX_3D : dim >= 3 ? NVSH_TEX_2D : NVSH_TEX_1D;
-    u.flags = arr ? NVSH_TEXF_ARRAY : 0;
+    u.flags = (arr ? NVSH_TEXF_ARRAY : 0) | (atomic ? NVSH_TEXF_ATOMIC : 0);
     res.images.push_back(u);
     return v;
 }
@@ -2321,6 +2353,38 @@ void Tr::h_suld_sust(bool load) {
         for (unsigned k = 0; k < 4; k++) c4.push_back(mask >> k & 1 ? Rf(rb == RZ ? RZ : rb + src++) : cf(0));
         b.op_void(spv::OpImageWrite, {img, coord, op(spv::OpCompositeConstruct, tV4F(), c4)});
     }
+}
+
+// Op 0x19f (form 2; once in the game, in a 15-instruction compute program the PS5 runs at the
+// title screen): an atomic reduction on a storage image without a result, to SUST what RED is to
+// STG (0x19b + 4; RED = STG + 8). Fields as SUST / RED: bits 16..23 zero (no destination, as RED),
+// coordinates Ra.. 24..31, data Rb 32..39, handle offset 40..53 (x4) and bank 54..58, dimension
+// 61..63, bits 81..83 zero, bit 84 set, operation 87..89 (0 = ADD as RED; the only value). Bits
+// 77..79 = 7 (not understood: a data type?). The program: `v = buffer[tid.y * c + c']; if
+// (float(tid.x) / 64 >= v) { R0 = 1; op 0x19f img[tid.x, tid.y], R0 }` with the coordinates in
+// R4, R5 (dimension 3 = 2D) and the 1 loaded just before. Translated as an atomic add on an
+// R32ui image; UNVERIFIED (the operation and the image's format are by analogy only: with the
+// data 1 an OR, a MAX or an exchange would leave the same value in a cleared image).
+void Tr::h_sured() {
+    if (in->form() != 2) { unsup("op 0x19f form"); return; }
+    guess("op 0x19f as an atomic add on a storage image");
+    unsigned ra = unsigned(F(24, 8)), rb = unsigned(F(32, 8));
+    unsigned hoff = unsigned(F(40, 14)) * 4, hbank = unsigned(F(54, 5)), dim = unsigned(F(61, 3));
+    require(16, 8, 0, "op 0x19f bits 16..23");
+    require(72, 5, 0, "op 0x19f bits 72..76");
+    require(77, 3, 7, "op 0x19f bits 77..79");
+    require(81, 3, 0, "op 0x19f bits 81..83");
+    require(84, 1, 1, "surface bit 84");
+    if (F(87, 3) != 0) { unsup("op 0x19f operation other than 0 (not seen)"); return; }
+    if (dim == 1 || dim > 5) { unsup("surface dimension " + std::to_string(dim)); return; }
+    unsigned nc = dim == 0 ? 1 : dim == 2 || dim == 3 ? 2 : 3;
+    uint32_t type = 0;
+    uint32_t var = image_var(hbank, hoff, dim, type, true);
+    std::vector<uint32_t> cs;
+    for (unsigned k = 0; k < nc; k++) cs.push_back(asI(R(ra == RZ ? RZ : ra + k)));
+    uint32_t coord = nc == 1 ? cs[0] : op(spv::OpCompositeConstruct, b.t_vec(tI(), nc), cs);
+    uint32_t p = op(60, b.t_ptr(11, tU()), {var, coord, cu(0)});  // OpImageTexelPointer, storage class Image
+    op(spv::OpAtomicIAdd, tU(), {p, cu(spv::ScopeDevice), cu(0), R(rb)});
 }
 
 // BAR.SYNC 0 (all fields zero in the game): a workgroup execution and memory barrier.
@@ -2378,7 +2442,7 @@ void Tr::rconst_step(const Insn &x, int64_t *st) const {
     unsigned o = x.op();
     if (x.pred() == PT && x.pred_neg()) return;  // never executes
     switch (o) {  // no general-register result
-    case 0x00b: case 0x00c: case 0x01c: case 0x004: case 0x186: case 0x188: case 0x19b: case 0x18e: case 0x122:
+    case 0x00b: case 0x00c: case 0x01c: case 0x004: case 0x186: case 0x188: case 0x19b: case 0x18e: case 0x122: case 0x19f:
     case 0x118: case 0x11d: case 0x192: case 0x11a: case 0x1ab: case 0x15b: case 0x14d: case 0x147: case 0x149:
     case 0x144: case 0x150: case 0x145: case 0x141: case 0x1c2: case 0x148: case 0x187: case 0x142: case 0x034:
         return;
@@ -2524,7 +2588,11 @@ void Tr::h_ldl_stl(bool load) {
         Builder::emit(b.types, spv::OpTypeArray, {arr, tU(), cu(local_words)});
         Builder::emit(b.types, spv::OpTypePointer, {ptr, spv::Function, arr});
         local_mem = b.id();
-        Builder::emit(locals, spv::OpVariable, {ptr, local_mem, spv::Function});
+        // Zero-initialised (D-046): like the registers, memory read before it is written must not
+        // be undefined (UNVERIFIED that the hardware's local memory starts as zero).
+        uint32_t zero = b.id();
+        Builder::emit(b.types, 46, {arr, zero});  // OpConstantNull
+        Builder::emit(locals, spv::OpVariable, {ptr, local_mem, spv::Function, zero});
         if (opt.debug_names) b.name(local_mem, "local");
     }
     uint32_t byte = cu(uint32_t(imm));
@@ -3032,6 +3100,7 @@ void Tr::handle() {
     case 0x186: h_stg(); break;
     case 0x197: h_suld_sust(true); break;
     case 0x19b: h_suld_sust(false); break;
+    case 0x19f: h_sured(); break;
     case 0x11d: h_bar(); break;
     case 0x192: h_membar(); break;
     case 0x18e: h_atom_global(false); break;
@@ -3393,6 +3462,12 @@ TranslateResult Tr::run() {
     }
     b.capability(spv::CapShader);
     glsl = b.id();
+    // Float controls (D-046): the machine code relies on IEEE results for NaN, infinity and signed
+    // zero (and carries them through float operations); without this mode a driver may assume they
+    // do not occur. Needs shaderSignedZeroInfNanPreserveFloat32: the runtime removes the three
+    // instructions where the device lacks it (nvsh_float_controls.h).
+    b.capability(4466);  // SignedZeroInfNanPreserve
+    b.emit(b.imports, 10, Builder::str("SPV_KHR_float_controls"));  // OpExtension
     b.emit(b.imports, spv::OpExtInstImport, b.cat({glsl}, Builder::str("GLSL.std.450")));
     b.emit(b.imports, spv::OpMemoryModel, {0, 1}); // Logical, GLSL450
     if (stage != Stage::Compute && !declare_interface() && !opt.collect) return res;
@@ -3434,6 +3509,7 @@ TranslateResult Tr::run() {
         b.emit(b.exec, spv::OpExecutionMode, {fn, 7}); // OriginUpperLeft
         if (v_depth) b.emit(b.exec, spv::OpExecutionMode, {fn, 12}); // DepthReplacing
     }
+    b.emit(b.exec, spv::OpExecutionMode, {fn, 4461, 32});  // SignedZeroInfNanPreserve, 32-bit floats
     if (opt.debug_names) b.name(fn, "main");
     res.words = b.finish(opt.spirv_version);
     res.ok = true;

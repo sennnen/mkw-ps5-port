@@ -119,6 +119,10 @@ against the binary or hardware.
   via Microbenchmarking"** (arXiv:1804.06826, 2018; prior knowledge): 128-bit instruction words
   with the control fields (stall, yield, barriers, wait mask, reuse) in the top bits. Confirmed
   for the Switch 2 from the barrier pairing in the reference pair.
+- **SPV_KHR_float_controls** and the Vulkan specification's float-controls properties (Khronos;
+  prior knowledge): the `SignedZeroInfNanPreserve` execution mode (4461) and capability (4466),
+  legal only with `shaderSignedZeroInfNanPreserveFloat32` (D-046). **VK_EXT_provoking_vertex**
+  (Khronos; prior knowledge): the last-vertex mode for flat inputs (D-046).
 - **Volta-family opcode numbering** (prior knowledge from public reverse-engineering write-ups;
   no code read): only working labels for the survey, marked unverified.
 - **NVIDIA PTX ISA manual** (prior knowledge, not re-fetched): the semantics of `shfl.sync`
@@ -189,6 +193,15 @@ What was learnt (their findings for their game, to be checked here before use):
 - *Memory and formats.* Compute shared memory is 48 KiB per block and new memory reads as zero.
   D24 maps to D32F. Depth compare through a sampler with compare off still compares. Textures the
   CPU writes without a flush need write detection.
+
+What was then checked in our translator and corpus (D-046; the hardware claims stay UNVERIFIED):
+registers and predicates already start at 0 (local memory now too); FMNMX was already NMin /
+NMax; FSEL was the one place integer patterns went through a float-typed value (now raw words)
+and every module now declares `SignedZeroInfNanPreserve`; fragment targets and components the
+program header does not list (1,871 of 7,022 fragment programs list part of a target) now have
+their write-mask bits cleared by the runtime; 532 fragment programs have flat inputs, so the
+last-vertex convention is requested through VK_EXT_provoking_vertex where the device has it;
+generic vertex outputs start as (0, 0, 0, 1).
 
 What this title was then measured to do (ours, from the native call counts of a Mac run to the
 title screen): 78,545 `DrawMeshTasks`, 9,526 `SetRenderEnableConditional`, 9,524

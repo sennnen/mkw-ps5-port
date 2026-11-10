@@ -358,17 +358,36 @@ pointer loaded from memory (1); ops 0x158, 0x19f and a misaligned branch (1 prog
 
 ## Translation model (gfx/shader/src/translate.cpp)
 
-- Registers: one Function-storage `uint` variable per register used, starting at 0; floats are
-  bitcasts. Predicates: not yet.
+- Registers: one Function-storage `uint` variable per register used (general, uniform, and one
+  `bool` per predicate of either kind), each with a zero / false initialiser, so a register read
+  before any write is 0 on every path; floats are bitcasts at the instruction that computes with
+  them. Local memory (LDL / STL) is a zero-initialised Function array (D-046). Compute shared
+  memory is a Workgroup variable and is not initialised (SPIR-V cannot; UNVERIFIED whether the
+  game relies on it reading zero).
+- Integer data stays in integer types: MOV / SEL / LOP3 and friends never bitcast, and FSEL
+  selects raw words (negate / abs as sign-bit operations, D-046). Float-typed values carry
+  integer bit patterns only across stage interfaces (`vec4` varyings and attributes loaded with
+  ALD / IPA and bitcast at once) and in real float instructions. Every module declares the
+  `SignedZeroInfNanPreserve` execution mode for 32-bit floats (SPV_KHR_float_controls), so a
+  driver may not assume NaN / infinity / -0 away; the runtime strips it where the device lacks
+  `shaderSignedZeroInfNanPreserveFloat32` (`gfx/shader/include/nvsh_float_controls.h`).
+  FMNMX is NMin / NMax and saturate (bit 77) is NMin(NMax(x, 0), 1): NaN-ignoring, a NaN
+  saturates to 0 (UNVERIFIED against hardware).
 - Constant buffer bank n ≥ 3: a `Uniform` block `{ uvec4 c[N]; }` (ArrayStride 16), descriptor
   set 0, binding n − 3. N covers the highest offset read.
 - Vertex: one `vec4` input per generic vector in the input map (location = vector index), one
   `vec4` output per generic vector in the output map, `Position` built-in. `ALD`/`AST` become
-  per-component loads/stores. Inputs fed by integer attribute formats are retyped to uvec4 /
+  per-component loads/stores. Generic outputs start as (0, 0, 0, 1), so a component the program
+  does not store is defined in the next stage (D-046; the default is UNVERIFIED). Inputs fed by integer attribute formats are retyped to uvec4 /
   ivec4 by the runtime per pipeline (`gfx/shader/include/nvsh_vinput.h`, D-046): the shader then
   sees the raw integer words the hardware loads.
 - Fragment: `FragCoord` built-in, one `vec4` input per generic vector (perspective only in strict
-  mode), one `vec4` output per render target; registers stored to the outputs at `EXIT`.
+  mode), one `vec4` output per render target the header lists; the listed components' registers
+  are stored to the outputs at `EXIT`. Targets and components the header does not list are not
+  declared or stored: the runtime clears their colour write-mask bits from the reflection's
+  output masks (D-046), so they keep their old value. Flat inputs (532 of the game's 7,022
+  fragment programs, 1,485 components) take the provoking vertex: the runtime asks for the last
+  one (VK_EXT_provoking_vertex) where the device has it (UNVERIFIED that the console uses the last).
 - Straight-line programs only: a single unconditional `EXIT`, then the closing branch.
 - Strict mode (default) accepts only encodings marked verified above; `--lax` also accepts the
   unverified operand modifiers, other forms, flat/linear inputs and other render targets.

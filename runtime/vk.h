@@ -60,6 +60,8 @@ typedef struct {
     int draw_indirect_count;            /* Vulkan 1.2 drawIndirectCount enabled */
     int subgroup32;                     /* stages (VkShaderStageFlags) that can require 32-lane subgroups (D-041), 0 none */
     uint32_t subgroup_size;             /* the default subgroup size */
+    int float_preserve;                 /* shaderSignedZeroInfNanPreserveFloat32: translated shaders keep that mode (D-046) */
+    int provoking_last;                 /* VK_EXT_provoking_vertex enabled: flat inputs take the last vertex (D-046) */
     int lost;                           /* first submit error (VkResult), 0 none */
     uint64_t host_align;                /* its minImportedHostPointerAlignment */
 } Vk;
