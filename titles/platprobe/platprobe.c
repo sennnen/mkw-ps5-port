@@ -260,9 +260,32 @@ static void map_limits(void) {
     }
 }
 
+// RADV maps one 2 MiB zero block under every unbound piece of a sparse image: how many views of one block may a
+// title hold? 2 MiB views until refused, then 64 KiB views (of another block) in a fresh range.
+static void zero_views(void) {
+    for (int pass = 0; pass < 2; pass++) {
+        uint64_t view = pass ? 64ull << 10 : 2ull << 20, size = 64ull << 30;
+        void *base = (void *)(uintptr_t)(pass ? 0x6000000000ull : 0x5000000000ull);
+        if (sceKernelReserveVirtualRange(&base, size, 0, 0x200000)) { say("zero views: no reservation"); return; }
+        int64_t phys = 0;
+        if (sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), 2 << 20, 2 << 20, PS5_KERNEL_DIRECT_TYPE_CPU, &phys)) return;
+        uint64_t n = 0;
+        int rm = 0;
+        for (; (n + 1) * view <= size; n++) {
+            void *at = (char *)base + n * view;
+            rm = sceKernelMapDirectMemory(&at, view, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_GPU_READ | PS5_KERNEL_PROT_GPU_WRITE,
+                                          PS5_KERNEL_MAP_FIXED, phys, view);
+            if (rm) break;
+        }
+        say("zero views: %llu views of %llu KiB of one block (%llu MiB of views) before map %#x", (unsigned long long)n,
+            (unsigned long long)(view >> 10), (unsigned long long)(n * view >> 20), rm);
+        sceKernelMunmap(base, size);
+    }
+}
+
 int main(void) {
     dirs();
-    map_limits();
+    zero_views();
     plat_exit(0);
     say("start: direct memory %lld MiB", (long long)(sceKernelGetDirectMemorySize() >> 20));
     memory();

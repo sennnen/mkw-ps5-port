@@ -589,7 +589,7 @@ void vk_dump_dispatch(VkExec *ex, const GfxShader *cs, VkPipeline p, const VkPip
         const VkTexImage *t = h ? vk_texture_by_id(NVN_HANDLE_TEX(h), &v, &hv) : NULL;
         if (!t) continue;
         uint32_t lv = hv && v.set_levels ? v.base_level : 0, layer = hv && v.set_layers ? v.min_layer : 0;
-        if (lv >= t->levels || layer >= t->layers) continue;
+        if (!vk_tex_level(t, lv, &lv) || lv >= t->levels || layer >= t->layers) continue;   // MKW_SPARSE_SKIP
         uint32_t w = t->width >> lv ? t->width >> lv : 1, hh = t->height >> lv ? t->height >> lv : 1;
         uint32_t dd = t->type == VK_IMAGE_TYPE_3D ? (t->depth >> lv ? t->depth >> lv : 1) : 1;
         char fn[16], name[160];

@@ -461,6 +461,7 @@ typedef struct {
     int32_t x, y, z;           // region origin
     uint32_t w, h, nz;         // region extent; nz: slices (3D) or layers
     int astc_bw, astc_bh;      // ASTC decoded on upload (decoded_ok): its block, 0 otherwise
+    int skipped;               // 0 returned: the level is one the image left out (MKW_SPARSE_SKIP), dropped
 } Sub;
 
 // Resolves tex, its view and a copy region to image coordinates. 0 (warned) when the copy cannot be replayed.
@@ -490,6 +491,10 @@ static int sub_resolve(const tex_t *t, const view_t *v, int has_v, const NVNcopy
         return 0;
     }
     s->level = has_v && v->set_levels ? v->base_level : 0;
+    if (!vk_tex_level(img, s->level, &s->level)) {   // the image's level from here on
+        vk_sparse_dropped(VK_SKIPPED_COPY);
+        return s->skipped = 1, 0;
+    }
     s->layer0 = has_v && v->set_layers ? v->min_layer : 0;
     uint32_t lw = max1(img->width >> s->level), lh = max1(img->height >> s->level);
     s->x = r->xoffset, s->y = r->yoffset, s->z = r->zoffset;
@@ -578,8 +583,9 @@ static int astc_into_sparse(const p_copy_t2t *p) {
         p->src->d.target == NVN_TEXTURE_TARGET_3D)
         return 0;
     Sub d;
-    if (!sub_resolve(p->dst, &p->dv, p->has_dv, &p->dr, 1, &d, 1) || !vk_sparse_is(d.img->image) ||
-        (d.img->format != VK_FORMAT_BC7_SRGB_BLOCK && d.img->format != VK_FORMAT_BC7_UNORM_BLOCK))
+    if (!sub_resolve(p->dst, &p->dv, p->has_dv, &p->dr, 1, &d, 1))
+        return d.skipped;   // dropped: the source must not get an image of its own (copy_t2t would make one)
+    if (!vk_sparse_is(d.img->image) || (d.img->format != VK_FORMAT_BC7_SRGB_BLOCK && d.img->format != VK_FORMAT_BC7_UNORM_BLOCK))
         return 0;
     uint32_t level = p->has_sv && p->sv.set_levels ? p->sv.base_level : 0;
     uint32_t layer = (p->has_sv && p->sv.set_layers ? p->sv.min_layer : 0) + (uint32_t)p->sr.zoffset;
@@ -617,7 +623,7 @@ static void copy_t2t(VkExec *ex, const p_copy_t2t *p) {
     int to_bc7 = d.img->format == VK_FORMAT_BC7_SRGB_BLOCK || d.img->format == VK_FORMAT_BC7_UNORM_BLOCK;
     if (s.astc_bw && s.astc_bw == d.astc_bw && s.astc_bh == d.astc_bh && s.img->format != d.img->format && to_bc7) {
         uint32_t dl0 = d.layer0 + (uint32_t)d.z;
-        if (vk_texture_astc_copy(p->src, s.level, s.layer0 + (uint32_t)s.z, s.nz, (uint32_t)s.x, (uint32_t)s.y, s.w, s.h,
+        if (vk_texture_astc_copy(p->src, s.level + s.img->lskip, s.layer0 + (uint32_t)s.z, s.nz, (uint32_t)s.x, (uint32_t)s.y, s.w, s.h,
                                  d.img->image, d.aspect, d.level, dl0, d.x, d.y, 1)) {
             vk_texture_gpu_written(p->dst);
             vk_sparse_written(d.img->image, d.level, dl0, s.nz, d.x, d.y, s.w, s.h);

@@ -21,6 +21,11 @@
 // the current one (hypothesis for the TCP faults of run-race41 and run-mesh3: amdgpu clears the PTEs of a replaced
 // range before writing the new ones, and a read in flight there faults). A slot that does not fit leaves its block
 // non-resident (reads give zero: residencyNonResidentStrict), with a log line.
+//
+// MKW_SPARSE_SKIP=n (default 1 on the PS5, 0 elsewhere): the Vulkan image of a large sparse texture leaves out its top n
+// levels. On the PS5 every unbound block of a sparse image is a view of one zero block, so its whole virtual size
+// counts against the process's 32 GiB of mappings, and MKW's arrays are over 20 GiB of it; one level less is a quarter.
+// Guest level g is Vulkan level g - n (VkTexImage.lskip); binds, copies and targets of the levels left out are dropped.
 #include <stdlib.h>
 #include <string.h>
 
@@ -64,12 +69,15 @@ typedef struct SparseImg {
     uint64_t addr, size;          // NVN storage range
     VkImageAspectFlags aspect;
     VkFormat fmt;
-    uint32_t w, h, layers, nlev;  // nlev: levels bound per tile (whole NVN tiles and below the Vulkan mip tail)
+    uint32_t w, h, layers, nlev;  // NVN level 0; nlev: levels bound per tile (whole NVN tiles and below the Vulkan mip
+                                  // tail). Levels here are NVN's: Vulkan level = level - skip
+    uint32_t skip;                // NVN levels the Vulkan image leaves out (MKW_SPARSE_SKIP); tiles from level skip
     uint32_t ntw, nth;            // NVN tile in texels
     uint32_t gw, gh;              // Vulkan sparse block in texels
     uint32_t nnvn;                // NVN levels with whole tiles (nnvn >= nlev)
     uint32_t tiles_x[16], tiles_y[16], tile0[16], stride;   // NVN tiles a row, rows, first page of each level; pages a layer
-    uint32_t bx[16], blk0[16], nblk;           // Vulkan blocks a row and first block of each level; blocks a layer
+    uint32_t bx[16], blk0[16], nblk;           // Vulkan blocks a row and first block of each level (skip..nlev-1);
+                                               // blocks a layer
     VkDeviceSize slot_size;
     uint32_t type_bits;
     Slot **bound;                 // layers * nblk
@@ -109,7 +117,7 @@ static VkSemaphore order_tl;      // timeline: one value per graphics-queue subm
 static VkSemaphore bind_sem;      // MKW_SPARSE_ORDER=0: binary, signalled by a bind for the next replayed submission
 static uint64_t order_val, bind_val;
 static int binary_pending;        // MKW_SPARSE_ORDER=0: a bind signalled bind_sem for the submission being made   // last value handed out; value of the last bind (0: none yet)
-static int64_t n_slots, n_failed, n_binds, n_images, n_blocks, n_over, n_written, n_tail_writes;
+static int64_t n_slots, n_failed, n_binds, n_images, n_blocks, n_over, n_written, n_tail_writes, n_skipped_pages;
 static VmaAllocation *dying_tails;   // tail memory of destroyed images: freed behind the next submission
 static int ndying_tails, cdying_tails, ntail_pending;
 
@@ -260,14 +268,14 @@ static void mark_dirty(SparseImg *s, size_t i) {
 
 // The bind of block i of s to what bound[] names now.
 static VkSparseImageMemoryBind make_bind(const SparseImg *s, uint32_t i) {
-    uint32_t layer = i / s->nblk, r = i % s->nblk, l = 0;
+    uint32_t layer = i / s->nblk, r = i % s->nblk, l = s->skip;
     while (l + 1 < s->nlev && r >= s->blk0[l + 1]) l++;
     r -= s->blk0[l];
     uint32_t x = r % s->bx[l] * s->gw, y = r / s->bx[l] * s->gh;
     uint32_t lw = s->w >> l ? s->w >> l : 1, lh = s->h >> l ? s->h >> l : 1;
     const Slot *sl = s->bound[i];
     return (VkSparseImageMemoryBind){
-        .subresource = {s->aspect, l, layer},
+        .subresource = {s->aspect, l - s->skip, layer},
         .offset = {(int32_t)x, (int32_t)y, 0},
         .extent = {lw - x < s->gw ? lw - x : s->gw, lh - y < s->gh ? lh - y : s->gh, 1},
         .memory = sl ? sl->blk->mem : VK_NULL_HANDLE,
@@ -280,6 +288,12 @@ static void bind_page(VkCtx *c, SparseImg *s, uint64_t p) {
     if (layer >= s->layers) return;   // the mip tails: never mapped by MKW
     while (l + 1 < s->nnvn && rel >= s->tile0[l + 1]) l++;
     if (l >= s->nlev) return;         // inside the Vulkan mip tail
+    if (l < s->skip) {                // a level the image leaves out (MKW_SPARSE_SKIP)
+        if (++n_skipped_pages == 1 || (n_skipped_pages >= 1024 && !(n_skipped_pages & (n_skipped_pages - 1))))
+            rt_log("vk: sparse: page of level %u of %ux%u layers %u not bound: level left out (MKW_SPARSE_SKIP; %lld "
+                   "pages so far)", l, s->w, s->h, s->layers, (long long)n_skipped_pages);
+        return;
+    }
     uint32_t t = rel - s->tile0[l], tx = t % s->tiles_x[l], ty = t / s->tiles_x[l];
     uint32_t lw = s->w >> l ? s->w >> l : 1, lh = s->h >> l ? s->h >> l : 1;
     uint64_t pa = 0;
@@ -312,9 +326,11 @@ static uint32_t tail_count(const SparseImg *s) {   // mip tails of s: one a laye
 
 static VkDeviceSize round_up(VkDeviceSize v, VkDeviceSize a) { return (v + a - 1) / a * a; }
 
-// Memory for the levels of s outside NVN's tiles (see tail_alloc in SparseImg); levels: the image's mip count.
+// Memory for the levels of s outside NVN's tiles (see tail_alloc in SparseImg); levels: NVN's mip count (sr's levels
+// are the Vulkan image's, s->skip fewer).
 static void tail_alloc(VkCtx *c, SparseImg *s, const VkSparseImageMemoryRequirements *sr, uint32_t levels, uint32_t types) {
-    s->nmips = levels, s->tail_end = sr && sr->imageMipTailFirstLod < levels ? sr->imageMipTailFirstLod : levels;
+    s->nmips = levels;
+    s->tail_end = sr && sr->imageMipTailFirstLod + s->skip < levels ? sr->imageMipTailFirstLod + s->skip : levels;
     if (sr) s->tail_req = *sr;
     for (uint32_t l = s->nlev; l < s->tail_end; l++) {
         uint32_t lw = s->w >> l ? s->w >> l : 1, lh = s->h >> l ? s->h >> l : 1;
@@ -349,7 +365,7 @@ static void tail_binds(const SparseImg *s, VkSparseImageMemoryBindInfo *ib, VkSp
             uint32_t lw = s->w >> l ? s->w >> l : 1, lh = s->h >> l ? s->h >> l : 1;
             for (uint32_t y = 0; y < lh; y += s->gh)
                 for (uint32_t x = 0; x < lw; x += s->gw, off += s->slot_size)
-                    bb[n++] = (VkSparseImageMemoryBind){.subresource = {s->aspect, l, layer},
+                    bb[n++] = (VkSparseImageMemoryBind){.subresource = {s->aspect, l - s->skip, layer},
                                                         .offset = {(int32_t)x, (int32_t)y, 0},
                                                         .extent = {lw - x < s->gw ? lw - x : s->gw, lh - y < s->gh ? lh - y : s->gh, 1},
                                                         .memory = s->tail_mem, .memoryOffset = off};
@@ -403,10 +419,48 @@ static void tail_bind_now(VkCtx *c, SparseImg *s) {
     s->tail_pending = 0;
 }
 
-int vk_sparse_create(const VkImageCreateInfo *ci0, const nvn_texdesc *d, uint64_t addr, uint64_t size, VkImage *out) {
+// MKW_SPARSE_SKIP: top levels a large sparse image leaves out (see the top of the file).
+static uint32_t skip_cfg(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = cfg_get("MKW_SPARSE_SKIP");
+#ifdef __PROSPERO__
+        v = e && *e ? atoi(e) : 1;
+#else
+        v = e && *e ? atoi(e) : 0;
+#endif
+        v = v < 0 ? 0 : v > 8 ? 8 : v;
+        if (v) rt_log("vk: sparse: images of 4096 or more a side leave out their top %d level(s) (MKW_SPARSE_SKIP)", v);
+    }
+    return (uint32_t)v;
+}
+
+// The levels the image of a sparse texture leaves out. Only a short side of 4096 or more: the 8192 and 16384 arrays
+// and masks hold nearly all the virtual range (an 8192x8192x68 BC7 array is 4.3 GiB of it), the 512x512 ones (foliage
+// maps) a few MiB, and they keep their detail. At least 2048 texels stay on the short side, at least one level and
+// every level below the tiles (tiled: NVN levels with whole tiles; the skipped ones must be among them).
+static uint32_t skip_for(const VkImageCreateInfo *ci, uint32_t tiled) {
+    uint32_t n = skip_cfg(), side = ci->extent.width < ci->extent.height ? ci->extent.width : ci->extent.height;
+    if (side < 4096) return 0;
+    while (n && (n >= ci->mipLevels || n > tiled || (side >> n) < 2048)) n--;
+    return n;
+}
+
+static volatile int32_t n_dropped[VK_SKIPPED_N];
+void vk_sparse_dropped(int what) {
+    static const char *const names[VK_SKIPPED_N] = {"copy or clear", "render target", "storage view", "texel read or write"};
+    if (what < 0 || what >= VK_SKIPPED_N) return;
+    int32_t n = plat_inc32(&n_dropped[what]);
+    if (n == 1 || (n >= 1024 && !(n & (n - 1))))
+        rt_log("vk: sparse: %s of a level left out (MKW_SPARSE_SKIP) dropped (%d so far)", names[what], n);
+}
+
+int vk_sparse_create(const VkImageCreateInfo *ci0, const nvn_texdesc *d, uint64_t addr, uint64_t size, VkImage *out,
+                     uint32_t *skip) {
     VkCtx *c = vk_ctx();
     static volatile int32_t nwarn;
     *out = VK_NULL_HANDLE;
+    *skip = 0;
     if (!on() || !(d->flags & NVN_TEXTURE_FLAGS_SPARSE) || !nvn_gpu_only(addr) || ci0->imageType != VK_IMAGE_TYPE_2D ||
         ci0->samples != VK_SAMPLE_COUNT_1_BIT || !(ci0->usage & VK_IMAGE_USAGE_SAMPLED_BIT))
         return 0;
@@ -428,6 +482,7 @@ int vk_sparse_create(const VkImageCreateInfo *ci0, const nvn_texdesc *d, uint64_
     if (!s) rt_fatal("vk: out of memory (sparse image)");
     s->addr = addr, s->size = size, s->fmt = ci.format, s->aspect = fp[0].aspectMask;
     s->w = ci.extent.width, s->h = ci.extent.height, s->layers = ci.arrayLayers;
+    s->skip = lay[0] > 0 ? skip_for(&ci, (uint32_t)lay[0]) : 0;
     s->ntw = (uint32_t)lay[1], s->nth = (uint32_t)lay[2];
     s->gw = fp[0].imageGranularity.width, s->gh = fp[0].imageGranularity.height;
     if (!s->gw || !s->gh || s->ntw % s->gw || s->nth % s->gh || lay[0] > 16) {
@@ -437,8 +492,11 @@ int vk_sparse_create(const VkImageCreateInfo *ci0, const nvn_texdesc *d, uint64_
         free(s);
         return 0;
     }
+    ci.extent.width >>= s->skip, ci.extent.height >>= s->skip, ci.mipLevels -= s->skip;   // 2D: depth stays 1
     if (vkCreateImage(c->device, &ci, NULL, &s->img) != VK_SUCCESS) {
-        if (plat_inc32(&nwarn) <= 8) rt_log("vk: sparse: vkCreateImage failed (VkFormat %d %ux%u)", (int)ci.format, s->w, s->h);
+        if (plat_inc32(&nwarn) <= 8)
+            rt_log("vk: sparse: vkCreateImage failed (VkFormat %d %ux%u, %u levels left out)", (int)ci.format, s->w, s->h,
+                   s->skip);
         free(s);
         return 0;
     }
@@ -448,31 +506,31 @@ int vk_sparse_create(const VkImageCreateInfo *ci0, const nvn_texdesc *d, uint64_
     VkSparseImageMemoryRequirements sr;
     vkGetImageSparseMemoryRequirements(c->device, s->img, &nr, &sr);
     s->slot_size = mr.alignment, s->type_bits = mr.memoryTypeBits;
-    s->nlev = (uint32_t)lay[0] < ci.mipLevels ? (uint32_t)lay[0] : ci.mipLevels;
-    if (nr && sr.imageMipTailFirstLod < s->nlev) s->nlev = sr.imageMipTailFirstLod;   // not seen on RADV: log below
+    s->nlev = (uint32_t)lay[0] < ci0->mipLevels ? (uint32_t)lay[0] : ci0->mipLevels;
+    if (nr && sr.imageMipTailFirstLod + s->skip < s->nlev) s->nlev = sr.imageMipTailFirstLod + s->skip;   // not seen on RADV
     s->nnvn = (uint32_t)lay[0];
     for (uint32_t l = 0, page = 0, blk = 0; l < s->nnvn; l++) {
         uint32_t lw = s->w >> l ? s->w >> l : 1, lh = s->h >> l ? s->h >> l : 1;
         s->tiles_x[l] = (lw + s->ntw - 1) / s->ntw, s->tiles_y[l] = (lh + s->nth - 1) / s->nth, s->tile0[l] = page;
         page += s->tiles_x[l] * s->tiles_y[l];
         s->stride = page;
-        if (l < s->nlev) {
+        if (l >= s->skip && l < s->nlev) {
             s->bx[l] = (lw + s->gw - 1) / s->gw, s->blk0[l] = blk;
             blk += s->bx[l] * ((lh + s->gh - 1) / s->gh);
             s->nblk = blk;
         }
     }
-    if (!(s->bound = calloc((size_t)s->layers * s->nblk, sizeof *s->bound)) ||
-        !(s->dirty = calloc((size_t)s->layers * s->nblk, 1)))
+    if (!(s->bound = calloc((size_t)s->layers * s->nblk + 1, sizeof *s->bound)) ||
+        !(s->dirty = calloc((size_t)s->layers * s->nblk + 1, 1)))
         rt_fatal("vk: out of memory (sparse table)");
-    tail_alloc(c, s, nr ? &sr : NULL, ci.mipLevels, mr.memoryTypeBits);
+    tail_alloc(c, s, nr ? &sr : NULL, ci0->mipLevels, mr.memoryTypeBits);
     tail_bind_now(c, s);
     plat_mutex_lock(&sp_lock);
     s->next = images, images = s;
     if (s->tail_pending) ntail_pending++;
     n_images++;
     // Coarse levels first, so a full budget leaves fine detail out rather than whole layers.
-    for (int l = (int)s->nlev - 1; l >= 0; l--)
+    for (int l = (int)s->nlev - 1; l >= (int)s->skip; l--)
         for (uint32_t y = 0; y < s->layers; y++) {
             uint64_t lo = s->addr + ((uint64_t)y * s->stride + s->tile0[l]) * PAGE;
             bind_range(c, s, lo, lo + (uint64_t)s->tiles_x[l] * s->tiles_y[l] * PAGE);
@@ -481,10 +539,12 @@ int vk_sparse_create(const VkImageCreateInfo *ci0, const nvn_texdesc *d, uint64_
     plat_mutex_unlock(&sp_lock);
     if (ni <= 16 || !(ni & (ni - 1)))
         rt_log("vk: sparse image %lld: %#llx %ux%u layers %u VkFormat %d, NVN tile %ux%u (%u levels, %u pages a layer), "
-               "Vulkan block %ux%u of %llu bytes, mip tail from level %u; %lld slots live", (long long)ni,
-               (unsigned long long)addr, s->w, s->h, s->layers, (int)ci.format, s->ntw, s->nth, (unsigned)lay[0],
-               s->stride, s->gw, s->gh, (unsigned long long)s->slot_size, nr ? sr.imageMipTailFirstLod : 0, (long long)ns);
+               "Vulkan block %ux%u of %llu bytes, mip tail from level %u, %u top levels left out; %lld slots live",
+               (long long)ni, (unsigned long long)addr, s->w, s->h, s->layers, (int)ci.format, s->ntw, s->nth,
+               (unsigned)lay[0], s->stride, s->gw, s->gh, (unsigned long long)s->slot_size,
+               nr ? sr.imageMipTailFirstLod + s->skip : 0, s->skip, (long long)ns);
     *out = s->img;
+    *skip = s->skip;
     return 1;
 }
 
@@ -539,6 +599,7 @@ void vk_sparse_written(VkImage img, uint32_t level, uint32_t layer0, uint32_t la
     plat_mutex_lock(&sp_lock);
     SparseImg *s = images;
     while (s && s->img != img) s = s->next;
+    if (s) level += s->skip;   // level is the Vulkan image's: NVN's from here on
     if (s && level >= s->nlev && level < 32 && !(s->tail_written >> level & 1)) {
         s->tail_written |= 1u << level, n_tail_writes++;
         rt_log("vk: sparse: first write to level %u of %ux%u layers %u (outside the tiles; %s)", level, s->w, s->h,

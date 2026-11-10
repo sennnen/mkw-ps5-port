@@ -58,9 +58,11 @@ static uint64_t usable_cpus(void);
 // of the rbp chain (the runtime keeps frame pointers in the C it compiles at -O2? not always: the chain is a hint).
 // Offsets in the title resolve against llvm-pie.elf (tools/ps5/build-mkwr.sh keeps it beside the title).
 #include <dlfcn.h>
+#include <ps5platform/kernel.h>
 #define REG_MAX 1024
 static struct { pthread_t t; char name[32]; volatile int32_t live; } reg[REG_MAX];
 static PlatMutex reg_lock = PLAT_MUTEX_INIT;
+static __thread int32_t my_reg;   // the calling thread's slot + 1 (0: none), for the profiler's signal handler
 
 void ps5_thread_register(const char *name) {
     plat_mutex_lock(&reg_lock);
@@ -69,6 +71,7 @@ void ps5_thread_register(const char *name) {
             reg[i].t = pthread_self();
             snprintf(reg[i].name, sizeof reg[i].name, "%s", name ? name : "?");
             reg[i].live = 1;
+            my_reg = i + 1;
             break;
         }
     plat_mutex_unlock(&reg_lock);
@@ -78,7 +81,41 @@ static void reg_drop(void) {
     plat_mutex_lock(&reg_lock);
     for (int i = 0; i < REG_MAX; i++)
         if (reg[i].live && pthread_equal(reg[i].t, pthread_self())) reg[i].live = 0;
+    my_reg = 0;
     plat_mutex_unlock(&reg_lock);
+}
+
+// The title's code: the executable mapping around one of its functions, found once outside any handler. dladdr knows
+// nothing of the title on the console (the stack report printed bare addresses), so its base is the mapping's start:
+// the ELF's text is linked at 0, so an offset from here resolves against llvm-pie.elf as it is.
+static uint64_t text_lo, text_hi;
+
+static void title_text(void) {
+    if (text_hi) return;
+    void *s = NULL, *e = NULL;
+    uint32_t prot = 0, p2 = 0;
+    if (!sceKernelQueryMemoryProtection((void *)(uintptr_t)title_text, &s, &e, &prot)) {
+        uint64_t lo = (uint64_t)(uintptr_t)s, hi = (uint64_t)(uintptr_t)e;
+        for (int i = 0; i < 64 && lo > 0x10000; i++) {   // the map may keep the text in several entries
+            if (sceKernelQueryMemoryProtection((void *)(uintptr_t)(lo - 1), &s, &e, &p2) || p2 != prot ||
+                (uint64_t)(uintptr_t)e != lo)
+                break;
+            lo = (uint64_t)(uintptr_t)s;
+        }
+        for (int i = 0; i < 64; i++) {
+            if (sceKernelQueryMemoryProtection((void *)(uintptr_t)hi, &s, &e, &p2) || p2 != prot ||
+                (uint64_t)(uintptr_t)s != hi)
+                break;
+            hi = (uint64_t)(uintptr_t)e;
+        }
+        text_lo = lo, text_hi = hi;
+    } else {
+        text_lo = 0x400000, text_hi = 0x400000 + 0xc1a8000;   // where it was on the console (run 9)
+    }
+    char line[160];
+    snprintf(line, sizeof line, "platform: title text %#llx-%#llx (prot %#x)", (unsigned long long)text_lo,
+             (unsigned long long)text_hi, prot);
+    ps5_log(line);
 }
 
 static void where(char *out, size_t cap, uint64_t a) {
@@ -111,12 +148,7 @@ static void stack_handler(int sig, siginfo_t *si, void *uc) {
     ps5_log(line);
     // Return addresses into the title found on the stack (a thread stopped inside a system library has no usable
     // rbp chain): the first ten words that point into the title's code.
-    static uint64_t lo, hi;
-    if (!hi) {
-        Dl_info d = {0};
-        dladdr((void *)stack_handler, &d);
-        lo = (uint64_t)(uintptr_t)d.dli_fbase, hi = lo + 0xd000000;   // the code of the title (LOAD 0 is ~0xc1a7000)
-    }
+    uint64_t lo = text_lo, hi = text_hi;   // title_text, from ps5_stacks_start
     n = snprintf(line, sizeof line, "stacks:   %s scan:", name);
     const uint64_t *q = (const uint64_t *)(uintptr_t)(m->mc_rsp & ~7ull);
     for (int i = 0, k = 0; i < 4096 && k < 12 && n < (int)sizeof line - 24; i++) {
@@ -147,10 +179,280 @@ void ps5_stacks_start(void) {
     const char *e = getenv("MKW_PS5_STACKS");
     unsigned period = e ? (unsigned)atoi(e) : 0;
     if (!period) return;
+    title_text();
     struct sigaction sa = {.sa_sigaction = stack_handler, .sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK};
     sigemptyset(&sa.sa_mask);
     sigaction(SIGUSR1, &sa, NULL);
     plat_thread_spawn(stacks_main, (void *)(uintptr_t)period, "ps5 stacks", 0);
+}
+
+// ---- the sampling profiler (MKW_PS5_PROF=<hz> in game/env.txt), ours (D-055). A thread sends SIGPROF to every
+// registered thread hz times a second; the handler adds the interrupted instruction to a fixed hash table (no locks,
+// no allocation, no logging). A sample weighs the thread's CPU time since its previous sample, so blocked threads
+// count for nothing (MKW_PS5_PROF_WALL=1: one per sample instead). Keys, by kind:
+//   title: the instruction's 16-byte bucket in the title's code;
+//   sys:   an instruction in a system library (>= 0x800000000), keyed by the first return address into the title
+//          found in the 64 words above rsp ("called from") and the library's 1 MiB region;
+//   other: anything else.
+// Every MKW_PS5_PROF_PERIOD seconds (30) the same thread logs the top buckets, then more of them packed ("prof+"),
+// and per-thread totals, then starts over. tools/ps5/prof.py resolves the offsets against llvm-pie.elf.
+#define PROF_SLOTS 65536u   // a power of two
+#define PROF_PROBE 64
+#define PROF_STACK_WORDS 64
+#define PROF_LIB 0x800000000ull
+enum { PK_TITLE = 1, PK_SYS = 2, PK_OTHER = 3 };   // never 0: a zero key is an empty slot
+#define PK_NOCALLER 0xfffffffull
+
+typedef struct { uint64_t key, aux, n; } ProfSlot;   // aux: the last instruction seen (sys, other)
+
+static ProfSlot *prof_tab[2];
+static uint64_t *prof_thr[2];   // per registry slot (REG_MAX: unregistered): weight, samples
+static uint64_t prof_lost[2];
+static volatile int32_t prof_cur;
+static int prof_wall;
+static uint64_t prof_cap_us;   // a sample weighs at most this (a thread off the CPU for long, the first sample)
+static __thread uint64_t prof_last_cpu;
+
+static void prof_handler(int sig, siginfo_t *si, void *uc) {
+    (void)sig, (void)si;
+    int saved = errno;
+    const mcontext_t *m = &((const ucontext_t *)uc)->uc_mcontext;
+    int c = __atomic_load_n(&prof_cur, __ATOMIC_ACQUIRE);
+    uint64_t t = my_reg ? (uint64_t)(my_reg - 1) : REG_MAX, w = 1;
+    if (!prof_wall) {
+        struct timespec ts;
+        if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts)) goto out;
+        uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec, last = prof_last_cpu;
+        prof_last_cpu = now;
+        w = last && now > last ? (now - last) / 1000 : 0;
+        if (w > prof_cap_us) w = prof_cap_us;
+    }
+    __atomic_fetch_add(&prof_thr[c][t * 2 + 1], 1, __ATOMIC_RELAXED);
+    if (!w) goto out;
+    __atomic_fetch_add(&prof_thr[c][t * 2], w, __ATOMIC_RELAXED);
+    uint64_t rip = (uint64_t)m->mc_rip, key, aux = 0;
+    if (rip >= text_lo && rip < text_hi) {
+        key = (uint64_t)PK_TITLE << 62 | t << 51 | (rip - text_lo) >> 4;
+    } else if (rip >= PROF_LIB) {
+        uint64_t caller = PK_NOCALLER;
+        const uint64_t *q = (const uint64_t *)(uintptr_t)(m->mc_rsp & ~7ull);
+        for (int i = 0; i < PROF_STACK_WORDS; i++) {
+            if (i && ((uintptr_t)(q + i) & 0x3fff) == 0 && !plat_mem_readable((uint64_t)(uintptr_t)(q + i), 8)) break;
+            uint64_t v = q[i];
+            if (v > text_lo + 0x1000 && v < text_hi) {
+                caller = (v - text_lo) >> 4;
+                break;
+            }
+        }
+        key = (uint64_t)PK_SYS << 62 | t << 51 | (rip >> 20 & 0x7fffff) << 28 | caller, aux = rip;
+    } else {
+        key = (uint64_t)PK_OTHER << 62 | t << 51 | (rip >> 12 & 0x7ffffffffull), aux = rip;
+    }
+    ProfSlot *tab = prof_tab[c];
+    uint32_t h = (uint32_t)((key * 0x9e3779b97f4a7c15ull) >> 40) & (PROF_SLOTS - 1);
+    for (int i = 0; i < PROF_PROBE; i++, h = (h + 1) & (PROF_SLOTS - 1)) {
+        uint64_t k = __atomic_load_n(&tab[h].key, __ATOMIC_RELAXED);
+        if (!k) {
+            uint64_t z = 0;
+            k = __atomic_compare_exchange_n(&tab[h].key, &z, key, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED) ? key : z;
+        }
+        if (k == key) {
+            __atomic_fetch_add(&tab[h].n, w, __ATOMIC_RELAXED);
+            if (aux) __atomic_store_n(&tab[h].aux, aux, __ATOMIC_RELAXED);
+            goto out;
+        }
+    }
+    __atomic_fetch_add(&prof_lost[c], w, __ATOMIC_RELAXED);
+out:
+    errno = saved;
+}
+
+#define PROF_KEEP 512
+static ProfSlot prof_top[PROF_KEEP];   // the reporter's alone
+
+static void prof_name(char *out, size_t cap, uint64_t t, char (*names)[32]) {
+    snprintf(out, cap, "%s", t < REG_MAX && names[t][0] ? names[t] : "?");
+    for (char *p = out; *p; p++)
+        if (*p == ' ') *p = '_';
+}
+
+static void prof_report(int c, unsigned period, int ntop, int nmore) {
+    static char names[REG_MAX][32];
+    plat_mutex_lock(&reg_lock);
+    for (int i = 0; i < REG_MAX; i++) memcpy(names[i], reg[i].name, sizeof names[i]);
+    plat_mutex_unlock(&reg_lock);
+    ProfSlot *tab = prof_tab[c];
+    uint64_t *thr = prof_thr[c];
+    uint64_t kind[4] = {0}, sys_called = 0, total = 0, used = 0;
+    int keep = ntop + nmore, nk = 0;
+    if (keep > PROF_KEEP) keep = PROF_KEEP;
+    for (uint32_t i = 0; i < PROF_SLOTS; i++) {
+        ProfSlot s = tab[i];
+        if (!s.key || !s.n) continue;
+        used++, total += s.n, kind[s.key >> 62] += s.n;
+        if (s.key >> 62 == PK_SYS && (s.key & PK_NOCALLER) != PK_NOCALLER) sys_called += s.n;
+        if (nk == keep && s.n <= prof_top[nk - 1].n) continue;
+        int j = nk < keep ? nk++ : nk - 1;
+        while (j > 0 && prof_top[j - 1].n < s.n) prof_top[j] = prof_top[j - 1], j--;
+        prof_top[j] = s;
+    }
+    char line[256];
+    double all = total ? (double)total : 1;
+    snprintf(line, sizeof line,
+             "prof: report %us unit %s total %llu title %.1f%% sys %.1f%% (%.1f%% called from the title) other %.1f%%"
+             " buckets %llu lost %llu",
+             period, prof_wall ? "samples" : "us", (unsigned long long)total, kind[PK_TITLE] * 100 / all,
+             kind[PK_SYS] * 100 / all, sys_called * 100 / all, kind[PK_OTHER] * 100 / all, (unsigned long long)used,
+             (unsigned long long)prof_lost[c]);
+    ps5_log(line);
+    // Per thread name (worker pools share one): CPU time and share of one core, samples taken.
+    struct { char name[32]; uint64_t w, n; int k; } tn[48];
+    int ntn = 0;
+    uint64_t rest_w = 0;
+    for (uint64_t t = 0; t <= REG_MAX; t++) {
+        uint64_t w = thr[t * 2], n = thr[t * 2 + 1];
+        if (!n) continue;
+        char nm[32];
+        prof_name(nm, sizeof nm, t, names);
+        int j = 0;
+        while (j < ntn && strcmp(tn[j].name, nm)) j++;
+        if (j == ntn) {
+            if (ntn == 48) { rest_w += w; continue; }
+            snprintf(tn[j].name, sizeof tn[j].name, "%s", nm), tn[j].w = tn[j].n = 0, tn[j].k = 0, ntn++;
+        }
+        tn[j].w += w, tn[j].n += n, tn[j].k++;
+    }
+    for (int a = 1; a < ntn; a++)   // by weight, heaviest first
+        for (int b = a; b > 0 && tn[b - 1].w < tn[b].w; b--) {
+            __typeof__(tn[0]) x = tn[b];
+            tn[b] = tn[b - 1], tn[b - 1] = x;
+        }
+    for (int j = 0; j < ntn && j < 32; j++) {
+        if (prof_wall)
+            snprintf(line, sizeof line, "prof: thread %s x%d samples %llu %.1f%%", tn[j].name, tn[j].k,
+                     (unsigned long long)tn[j].n, tn[j].w * 100 / all);
+        else
+            snprintf(line, sizeof line, "prof: thread %s x%d cpu %llums %.1f%% of a core, samples %llu %.1f%%",
+                     tn[j].name, tn[j].k, (unsigned long long)(tn[j].w / 1000), tn[j].w / 10000.0 / period,
+                     (unsigned long long)tn[j].n, tn[j].w * 100 / all);
+        ps5_log(line);
+    }
+    if (rest_w) {
+        snprintf(line, sizeof line, "prof: thread (more names) %llu", (unsigned long long)rest_w);
+        ps5_log(line);
+    }
+    // The top buckets, one a line.
+    for (int i = 0; i < nk && i < ntop; i++) {
+        const ProfSlot *s = &prof_top[i];
+        char nm[32];
+        prof_name(nm, sizeof nm, s->key >> 51 & 0x7ff, names);
+        int n = snprintf(line, sizeof line, "prof: %llu %.2f%% %s ", (unsigned long long)s->n, s->n * 100 / all, nm);
+        uint64_t k = s->key >> 62, low = s->key & PK_NOCALLER;
+        if (k == PK_TITLE)
+            snprintf(line + n, sizeof line - (size_t)n, "title+%#llx", (unsigned long long)(low << 4));
+        else if (k == PK_SYS && low != PK_NOCALLER)
+            snprintf(line + n, sizeof line - (size_t)n, "sys@%#llx from title+%#llx", (unsigned long long)s->aux,
+                     (unsigned long long)(low << 4));
+        else
+            snprintf(line + n, sizeof line - (size_t)n, "%s@%#llx", k == PK_SYS ? "sys" : "other",
+                     (unsigned long long)s->aux);
+        ps5_log(line);
+    }
+    // The next ones packed, for the per-function totals: <n>t<offset> (title), <n>c<offset> (sys called from),
+    // <n>s (sys, no caller found), <n>o (other).
+    int n = 0;
+    for (int i = ntop; i < nk; i++) {
+        const ProfSlot *s = &prof_top[i];
+        if (!n) n = snprintf(line, sizeof line, "prof+");
+        uint64_t k = s->key >> 62, low = s->key & PK_NOCALLER;
+        if (k == PK_TITLE)
+            n += snprintf(line + n, sizeof line - (size_t)n, " %llut%llx", (unsigned long long)s->n,
+                          (unsigned long long)(low << 4));
+        else if (k == PK_SYS && low != PK_NOCALLER)
+            n += snprintf(line + n, sizeof line - (size_t)n, " %lluc%llx", (unsigned long long)s->n,
+                          (unsigned long long)(low << 4));
+        else
+            n += snprintf(line + n, sizeof line - (size_t)n, " %llu%c", (unsigned long long)s->n,
+                          k == PK_SYS ? 's' : 'o');
+        if (n > 170 || i == nk - 1) ps5_log(line), n = 0;
+    }
+    ps5_log("prof: end");
+    memset(tab, 0, PROF_SLOTS * sizeof *tab);
+    memset(thr, 0, (REG_MAX + 1) * 2 * sizeof *thr);
+    prof_lost[c] = 0;
+}
+
+static unsigned prof_env(const char *name, unsigned def, unsigned lo, unsigned hi) {
+    const char *e = getenv(name);
+    unsigned v = e && *e ? (unsigned)atoi(e) : def;
+    return v < lo ? lo : v > hi ? hi : v;
+}
+
+static void prof_main(void *arg) {
+    unsigned hz = (unsigned)(uintptr_t)arg;
+    unsigned period = prof_env("MKW_PS5_PROF_PERIOD", 30, 1, 3600);
+    int ntop = (int)prof_env("MKW_PS5_PROF_TOP", 40, 0, 200);
+    int nmore = (int)prof_env("MKW_PS5_PROF_MORE", 300, 0, PROF_KEEP);
+    uint64_t tick = 1000000000ull / hz, next = plat_now_ns() + tick, report = plat_now_ns() + period * 1000000000ull;
+    for (;;) {
+        uint64_t now = plat_now_ns();
+        if (next > now) {   // nanosleep, not plat_sleep_ns: that spins for the last stretch
+            struct timespec ts = {(time_t)((next - now) / 1000000000u), (long)((next - now) % 1000000000u)};
+            nanosleep(&ts, NULL);
+            continue;
+        }
+        next += tick;
+        if (next < now) next = now + tick;   // fell behind: no burst
+        plat_mutex_lock(&reg_lock);
+        for (int i = 0; i < REG_MAX; i++)
+            if (reg[i].live && !pthread_equal(reg[i].t, pthread_self())) pthread_kill(reg[i].t, SIGPROF);
+        plat_mutex_unlock(&reg_lock);
+        if (now >= report) {
+            int c = __atomic_load_n(&prof_cur, __ATOMIC_RELAXED);
+            __atomic_store_n(&prof_cur, c ^ 1, __ATOMIC_RELEASE);
+            plat_sleep_ns(20000000);   // the handlers still on the old table finish
+            prof_report(c, period, ntop, nmore);
+            report = plat_now_ns() + period * 1000000000ull;
+            next = plat_now_ns() + tick;
+        }
+    }
+}
+
+void ps5_prof_start(void) {
+    unsigned hz = prof_env("MKW_PS5_PROF", 0, 0, 5000);
+    if (!hz) return;
+    title_text();
+    prof_wall = prof_env("MKW_PS5_PROF_WALL", 0, 0, 1);
+    struct timespec a = {0}, b = {0};
+    if (!prof_wall && clock_gettime(CLOCK_THREAD_CPUTIME_ID, &a)) prof_wall = 1;   // no thread CPU clock: count samples
+    if (!prof_wall) {
+        uint64_t end = plat_now_ns() + 2000000;
+        while (plat_now_ns() < end) {}
+        if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &b) || (b.tv_sec == a.tv_sec && b.tv_nsec == a.tv_nsec)) prof_wall = 1;
+    }
+    prof_cap_us = 10000000ull / hz;   // ten ticks, at least 0.1 s: the reporter's own pause is not lost
+    if (prof_cap_us < 100000) prof_cap_us = 100000;
+    size_t tsz = PROF_SLOTS * sizeof(ProfSlot), rsz = (REG_MAX + 1) * 2 * sizeof(uint64_t);
+    size_t sz = (2 * (tsz + rsz) + 0xffff) & ~(size_t)0xffff;
+    char *p = ps5_stack_alloc_now(sz);   // backed at once: the handler must never fault on it
+    if (!p) {
+        ps5_log("prof: no memory for the tables");
+        return;
+    }
+    memset(p, 0, sz);
+    prof_tab[0] = (ProfSlot *)p, prof_tab[1] = (ProfSlot *)(p + tsz);
+    prof_thr[0] = (uint64_t *)(p + 2 * tsz), prof_thr[1] = (uint64_t *)(p + 2 * tsz + rsz);
+    struct sigaction sa = {.sa_sigaction = prof_handler, .sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK};
+    sigemptyset(&sa.sa_mask);
+    sigaddset(&sa.sa_mask, SIGUSR1);   // the interruption handler must never stop a thread inside this one
+    sigaddset(&sa.sa_mask, SIGUSR2);
+    sigaction(SIGPROF, &sa, NULL);
+    char line[200];
+    snprintf(line, sizeof line, "prof: %u Hz, report every %us, unit %s, title text %#llx-%#llx", hz,
+             prof_env("MKW_PS5_PROF_PERIOD", 30, 1, 3600), prof_wall ? "samples" : "us of thread CPU",
+             (unsigned long long)text_lo, (unsigned long long)text_hi);
+    ps5_log(line);
+    plat_thread_spawn(prof_main, (void *)(uintptr_t)hz, "ps5 prof", 0);
 }
 
 static void *thread_main(void *p) {

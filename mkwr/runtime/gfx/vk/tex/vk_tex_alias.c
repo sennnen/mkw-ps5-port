@@ -32,7 +32,9 @@ static int img_block(const Tex *e, int *bw, int *bh) {
 static int alias_compatible(const Tex *e, const Tex *src) {
     const VkTexImage *p = &e->pub, *q = &src->pub;
     if (e->f.depth || e->f.stencil || src->f.depth || src->f.stencil || p->samples > 1 || q->samples > 1) return 0;
-    if (p->type != q->type || p->width != q->width || p->height != q->height || p->depth != q->depth) return 0;
+    if (p->type != q->type || p->width != q->width || p->height != q->height || p->depth != q->depth ||
+        p->lskip != q->lskip)
+        return 0;
     if (e->t.L.size != src->t.L.size || nvn_tex_is_linear(&e->t.d) != nvn_tex_is_linear(&src->t.d)) return 0;
     int ew, eh, sw, sh, eb = img_block(e, &ew, &eh), sb = img_block(src, &sw, &sh);
     return eb && eb == sb && ew == sw && eh == sh;

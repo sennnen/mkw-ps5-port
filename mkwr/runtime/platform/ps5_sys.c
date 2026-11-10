@@ -78,6 +78,7 @@ __attribute__((constructor)) static void ps5_start(void) {
     env_file();
     ps5_thread_register("main");
     ps5_stacks_start();
+    ps5_prof_start();
 }
 
 uintptr_t plat_exe_base(void) {

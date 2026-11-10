@@ -256,8 +256,17 @@ static VkImageView get_view(VkExec *ex, const VkTexImage *img, const view_t *v, 
     }
     if (!ok) return VK_NULL_HANDLE;
     uint32_t l0 = hv && v->set_levels ? v->base_level : 0;
+    uint32_t nl = hv && v->set_levels && v->nlevels ? v->nlevels : img->levels + img->lskip - l0;
+    // MKW_SPARSE_SKIP (vk_sparse.c): a view from a level the image left out starts at its first level, with as many
+    // fewer levels (at least one); a storage view there has nothing to write to.
+    if (img->lskip) {
+        uint32_t g0 = l0;
+        if (!vk_tex_level(img, g0, &l0)) {
+            if (storage) return vk_sparse_dropped(VK_SKIPPED_STORAGE), VK_NULL_HANDLE;
+            l0 = 0, nl = nl > img->lskip - g0 ? nl - (img->lskip - g0) : 1;
+        }
+    }
     if (l0 >= img->levels) return VK_NULL_HANDLE;
-    uint32_t nl = hv && v->set_levels && v->nlevels ? v->nlevels : img->levels - l0;
     if (l0 + nl > img->levels) nl = img->levels - l0;
     if (storage) nl = 1;
     // MKW_TEX_QUALITY=half|quarter (Graphics tab; "full" by default): sampled views of

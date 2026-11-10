@@ -9,6 +9,6 @@ OUT="$MKW_ROOT/logs/PPSA99203/shots"
 mkdir -p "$OUT"
 for f in $(curl -s --max-time 60 "$URL" | tr -d "\r" | awk "{print \$NF}" | grep "\.png$"); do
     curl -s --max-time 120 -o "$OUT/$f" "$URL$f"
-    [ "${1:-}" = --clear ] && curl -s -Q "-DELE /data/homebrew/PPSA99203/game/shots/$f" "$URL" >/dev/null || true
+    [ "${1:-}" = --clear ] && curl -s "$URL" -Q "DELE /data/homebrew/PPSA99203/game/shots/$f" -o /dev/null >/dev/null || true
 done
 ls -la "$OUT"

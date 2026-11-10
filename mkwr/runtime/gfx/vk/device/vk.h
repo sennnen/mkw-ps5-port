@@ -265,7 +265,11 @@ int vk_mem_virt_phys(uint64_t addr, uint64_t *phys);   // virtual pool page at a
 // queue lock held, before each graphics-queue submission: the changed bindings (binds), behind every earlier submission,
 // and the wait and signal of that submission on the sparse order timeline.
 void vk_texture_report(uint64_t addr);   // MKW_CTL "tex ADDR": textures over addr (vk_texture.c)
-int vk_sparse_create(const VkImageCreateInfo *ci, const nvn_texdesc *d, uint64_t addr, uint64_t size, VkImage *img);
+// *skip: the top levels the image leaves out (MKW_SPARSE_SKIP; the caller shrinks its VkTexImage, sets lskip).
+int vk_sparse_create(const VkImageCreateInfo *ci, const nvn_texdesc *d, uint64_t addr, uint64_t size, VkImage *img,
+                     uint32_t *skip);
+void vk_sparse_dropped(int what);   // a use of a skipped level left out: counted, logged once per kind (VK_SKIPPED_*)
+enum { VK_SKIPPED_COPY, VK_SKIPPED_TARGET, VK_SKIPPED_STORAGE, VK_SKIPPED_TEXELS, VK_SKIPPED_N };
 uint64_t vk_sparse_destroy(VkImage img);   // the submission its binds are done by (0: none)
 int vk_sparse_is(VkImage img);   // 1: img is a sparse image made by vk_sparse_create
 void vk_sparse_remap(uint64_t addr, uint64_t size);
@@ -377,7 +381,15 @@ typedef struct {
     VkFormat twin;                 // its sRGB / UNORM twin, the only other format a view of it may have (listed)
     uint8_t fb_learned;            // a draw sampled it while it was a written attachment of the open pass: its passes
                                    // attach it in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT (vk_exec.c vk_exec_pass_begin)
+    uint8_t lskip;                 // MKW_SPARSE_SKIP: guest level g is Vulkan level g - lskip; width, height, levels are
+                                   // the Vulkan image's (vk_tex_level)
 } VkTexImage;
+// Guest level g of img as a Vulkan level: 1 and *l, 0 for a level the image left out (lskip).
+static inline int vk_tex_level(const VkTexImage *img, uint32_t g, uint32_t *l) {
+    if (g < img->lskip) return 0;
+    *l = g - img->lskip;
+    return 1;
+}
 void vk_exec_recent_log(void);   // the last programs drawn or dispatched with (vk_exec_dstat.c), at a device loss
 // GPU breadcrumbs (diag/vk_crumbs.c, VK_AMD_buffer_marker): a start and an end mark around each upload batch, render
 // pass and dispatch, and at a device loss the last started and finished of each with what it was.

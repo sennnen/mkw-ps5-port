@@ -233,6 +233,10 @@ typedef struct { VkImage image; uint32_t l0, l1, a0, a1; } SubRange;
 static SubRange sub_of(const VkTexImage *img, const view_t *v, int hv) {
     SubRange r = {img->image, 0, img->levels, 0, img->layers};
     if (hv && v->set_levels) r.l0 = v->base_level, r.l1 = v->base_level + (v->nlevels ? v->nlevels : img->levels);
+    if (hv && v->set_levels && img->lskip) {   // NVN levels to the image's (MKW_SPARSE_SKIP)
+        r.l0 = r.l0 > img->lskip ? r.l0 - img->lskip : 0;
+        r.l1 = r.l1 > img->lskip ? r.l1 - img->lskip : 1;
+    }
     if (hv && v->set_layers) r.a0 = v->min_layer, r.a1 = v->min_layer + (v->nlayers ? v->nlayers : img->layers);
     return r;
 }
