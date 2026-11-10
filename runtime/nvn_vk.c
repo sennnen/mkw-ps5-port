@@ -100,6 +100,11 @@ static VkFormatFeatureFlags features(uint32_t vkfmt) {
     return fp.optimalTilingFeatures;
 }
 
+/* Upload buffers are released when their frame completes (D-043). So that a burst of uploads does
+ * not hold them all at once (the PS5 is short of memory, D-037), the GPU is waited for whenever
+ * more than UPLOAD_BUDGET bytes of them are outstanding: before D-043 each was freed at once. */
+#define UPLOAD_BUDGET (128ull << 20)
+static uint64_t upload_pending, upload_flushes;
 /* Copy the guest contents of every level and layer into the image (image in GENERAL layout,
  * vk_lock held, no rendering open in the frame: the copy is recorded into it). 0 on success. */
 static int upload(TexImage *t) {
@@ -244,6 +249,12 @@ static int upload(TexImage *t) {
     }
     vk_defer(VK_DEAD_BUFFER, (uint64_t)buf);  /* freed when the frame completes (the memory is unmapped with it) */
     vk_defer(VK_DEAD_MEMORY, (uint64_t)mem);
+    upload_pending += total;
+    if (upload_pending > UPLOAD_BUDGET) {  /* callers are outside replay: the frame may end here */
+        vk_idle();
+        upload_pending = 0;
+        upload_flushes++;
+    }
     static uint64_t uploads;
     if (ok && (__atomic_add_fetch(&uploads, 1, __ATOMIC_RELAXED) <= 16 || bad_blocks))
         rt_log("nvn-vk: uploaded texture 0x%llx (%s %ux%u, %u levels, %u layers%s)%s", (unsigned long long)t->tex, fi->name,
@@ -939,11 +950,24 @@ static uint64_t stg_alloc(uint64_t n, uint64_t align) {
  * Uniform, storage, vertex, index and indirect data are then read by the GPU where the game wrote
  * them: no copies, and GPU writes (compute) are visible to later reads and to the CPU. A pool whose
  * import fails falls back to the per-submit staging copies. */
-typedef struct { uint64_t gpu, size, storage; VkBuffer buf; VkDeviceMemory mem; uint64_t off; int state; } VkPool;
+typedef struct { uint64_t gpu, size, storage; VkBuffer buf; VkDeviceMemory mem; uint64_t off; int state; uint64_t used_seq; } VkPool;  /* used_seq: last frame that bound it (D-043) */
 #define MAX_VKPOOLS 16384  /* live pools; slots of finalized pools are reused */
 static VkPool vpools[MAX_VKPOOLS];
 static int nvpools;
 static pthread_mutex_t vpool_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Live pools in GPU-address order (pools do not overlap, as in nvn.c's list): replay finds the pool
+ * of an address by bisection (a linear search over every slot, several times per draw, before
+ * D-043). vpool_lock held. */
+static struct { uint64_t gpu; int slot; } vidx[MAX_VKPOOLS];
+static int nvidx;
+static int vidx_pos(uint64_t gpu) {  /* entries before the result start at or below gpu */
+    int lo = 0, hi = nvidx;
+    while (lo < hi) {
+        int mid = (lo + hi) / 2;
+        if (vidx[mid].gpu <= gpu) lo = mid + 1; else hi = mid;
+    }
+    return lo;
+}
 
 void nvnvk_pool_created(uint64_t gpu, uint64_t storage, uint64_t size) {
     if (!storage || !size) return;
@@ -951,24 +975,42 @@ void nvnvk_pool_created(uint64_t gpu, uint64_t storage, uint64_t size) {
     int slot = -1;
     for (int i = 0; i < nvpools; i++) if (!vpools[i].gpu) { slot = i; break; }
     if (slot < 0 && nvpools < MAX_VKPOOLS) slot = nvpools++;
-    if (slot >= 0) vpools[slot] = (VkPool){.gpu = gpu, .size = size, .storage = storage};
-    else {
+    if (slot >= 0) {
+        vpools[slot] = (VkPool){.gpu = gpu, .size = size, .storage = storage};
+        int at = vidx_pos(gpu);
+        memmove(&vidx[at + 1], &vidx[at], (size_t)(nvidx - at) * sizeof vidx[0]);
+        vidx[at].gpu = gpu; vidx[at].slot = slot;
+        nvidx++;
+    } else {
         static int logged;
         if (!logged++) rt_log("nvn-vk: more than %d live memory pools: the rest are read through copies", MAX_VKPOOLS);
     }
     pthread_mutex_unlock(&vpool_lock);
 }
+/* nvnMemoryPoolFinalize. Submitted work may still read or write the game's memory through the pool's
+ * buffer, and from now on the game may reuse that memory and nvn.c no longer translates the pool's
+ * addresses (D-049): the one place where a finalized resource waits for the GPU (D-043). The wait
+ * is for the last frame that bound the pool (ended first if it is the one being recorded), so
+ * pools that were not used lately, or never imported, cost nothing. vk_lock is held throughout: no
+ * new use can be recorded meanwhile. Textures need no wait: their Vulkan objects are destroyed
+ * when the frame completes (nvnvk_texture_finalized), and their texels were copied at upload. */
+static uint64_t pool_waits;  /* diagnostics */
 void nvnvk_pool_destroyed(uint64_t gpu) {
     vk_lock();
+    uint64_t seq = 0;
+    pthread_mutex_lock(&vpool_lock);
+    for (int i = 0; i < nvpools; i++)
+        if (vpools[i].gpu == gpu && vpools[i].buf && vpools[i].used_seq > seq) seq = vpools[i].used_seq;
+    pthread_mutex_unlock(&vpool_lock);
+    if (seq > vk_frame_done()) { pool_waits++; vk_wait_frame(seq); }
     pthread_mutex_lock(&vpool_lock);
     for (int i = 0; i < nvpools; i++)
         if (vpools[i].gpu == gpu) {
-            /* Frames in flight may still read the game's memory through it, and the game may reuse
-             * that memory now: wait for the GPU (rare: pools live long). D-043. */
-            if (vpools[i].buf) vk_idle();
             if (vpools[i].buf) vkDestroyBuffer(vk.dev, vpools[i].buf, NULL);
             if (vpools[i].mem) vkFreeMemory(vk.dev, vpools[i].mem, NULL);
             memset(&vpools[i], 0, sizeof vpools[i]);
+            for (int k = 0; k < nvidx; k++)
+                if (vidx[k].slot == i) { memmove(&vidx[k], &vidx[k + 1], (size_t)(nvidx - k - 1) * sizeof vidx[0]); nvidx--; break; }
         }
     pthread_mutex_unlock(&vpool_lock);
     vk_unlock();
@@ -1015,12 +1057,10 @@ static int vpool_import(VkPool *p) {
 }
 /* The pool buffer and offset holding guest GPU range [gpu, gpu + size), if imported (vk_lock held). */
 static VkPool *pool_find(uint64_t gpu, uint64_t size) {
-    static int last;  /* the pool found last: draws bind from a few pools (D-043) */
     pthread_mutex_lock(&vpool_lock);
-    VkPool *p = 0;
-    if (last < nvpools && vpools[last].gpu && gpu >= vpools[last].gpu && gpu + size <= vpools[last].gpu + vpools[last].size) p = &vpools[last];
-    for (int i = 0; i < nvpools && !p; i++)
-        if (vpools[i].gpu && gpu >= vpools[i].gpu && gpu + size <= vpools[i].gpu + vpools[i].size) { p = &vpools[i]; last = i; }
+    int at = vidx_pos(gpu);
+    VkPool *p = at ? &vpools[vidx[at - 1].slot] : 0;
+    if (p && !(p->gpu && gpu + size <= p->gpu + p->size)) p = 0;
     pthread_mutex_unlock(&vpool_lock);
     return p;
 }
@@ -1035,6 +1075,7 @@ static int pool_range(uint64_t gpu, uint64_t size, uint64_t align, VkBuffer *buf
     if (align && o % align) return 0;
     *buf = p->buf;
     *off = o;
+    p->used_seq = vk_frame_next();  /* bound by the frame being recorded (nvnvk_pool_destroyed) */
     return 1;
 }
 /* Why pool_range fails for (gpu, size, align) (diagnostics). */
@@ -1073,53 +1114,87 @@ static void memory_barrier(VkCommandBuffer cb) {
  * memory on the CPU (staging copies of ranges that cannot be bound in place, an indirect draw
  * count on a device without drawIndirectCount). The GPU writes guest memory only through imported
  * pools (stores and atomics of compute and fragment shaders, UpdateUniformBuffer). Those writes are
- * noted by range (resolved GPU address); a CPU read overlapping one that was submitted earlier and
- * may not have finished waits for the queue first, so it sees what it saw when every submit waited.
- * Writes in the command buffer being recorded are not waited for (they come after the read, as
- * before). Past WR_CAP outstanding ranges, any read of an imported pool waits. */
-typedef struct { uint64_t addr, end, seq; } WRange;  /* seq: frame it was submitted in, 0 still recording */
-#define WR_CAP 256
+ * noted by range (resolved GPU address): a set of disjoint intervals in address order (ranges
+ * that overlap or touch are merged), each with the last frame submitted that writes it and whether
+ * the command buffer being recorded does. A CPU read overlapping a range that submitted work may
+ * not have finished writing waits for the queue first, so it sees what it saw when every submit
+ * waited. Writes in the command buffer being recorded are not waited for (they come after the
+ * read, as before). Intervals leave when their frame is known complete; if the set is full all the
+ * same, every imported pool counts as written until the frame of that moment completes. */
+typedef struct { uint64_t addr, end, sub; uint32_t rec; } WRange;  /* sub: last submitted frame writing it (0 none); rec: being recorded */
+#define WR_CAP 1024
 static WRange gw[WR_CAP];
-static uint32_t gw_n;
-static uint64_t wr_all_seq;  /* overflow: every imported pool counts as written by this frame */
+static uint32_t gw_n, gw_peak;
+static uint64_t wr_all_seq;  /* overflow: every imported pool counts as written by this frame (~0: the one being recorded) */
+static uint64_t wr_overflows, read_waits;  /* diagnostics: overflows; CPU reads that waited for the queue */
 static uint64_t gpu_addr(uint64_t gpu, uint64_t size) { uint64_t p = nvn_gpu_resolve(gpu, size); return p ? p : gpu; }
-static void gpu_wrote(uint64_t gpu, uint64_t size) {  /* replay recorded a GPU write of guest memory */
-    if (!size) return;
-    uint64_t a = gpu_addr(gpu, size);
-    for (uint32_t i = 0; i < gw_n; i++)
-        if (!gw[i].seq && gw[i].addr <= a && a + size <= gw[i].end) return;
-    if (gw_n == WR_CAP) { wr_all_seq = ~0ull; return; }  /* resolved at the kick */
-    gw[gw_n++] = (WRange){a, a + size, 0};
+static uint32_t wr_first(uint64_t a) {  /* the first interval that ends at or after a */
+    uint32_t lo = 0, hi = gw_n;
+    while (lo < hi) {
+        uint32_t mid = (lo + hi) / 2;
+        if (gw[mid].end < a) lo = mid + 1; else hi = mid;
+    }
+    return lo;
 }
-static void gpu_writes_kick(void) {  /* the open command buffer is about to be submitted (vk_lock held) */
-    uint64_t seq = vk_frame_seq();
-    for (uint32_t i = 0; i < gw_n; i++) if (!gw[i].seq) gw[i].seq = seq;
-    if (wr_all_seq == ~0ull) wr_all_seq = seq;
-}
-static void *gpu_read(uint64_t gpu, uint64_t size) {
+static void wr_prune(void) {  /* drop the intervals whose writes are known complete */
     uint64_t done = vk_frame_done();
     uint32_t k = 0;
-    for (uint32_t i = 0; i < gw_n; i++)  /* drop the ranges of completed frames */
-        if (!gw[i].seq || gw[i].seq > done) gw[k++] = gw[i];
+    for (uint32_t i = 0; i < gw_n; i++)
+        if (gw[i].rec || gw[i].sub > done) gw[k++] = gw[i];
     gw_n = k;
     if (wr_all_seq && wr_all_seq != ~0ull && wr_all_seq <= done) wr_all_seq = 0;
-    int wait = 0;
-    if (gw_n || wr_all_seq) {
-        uint64_t a = gpu_addr(gpu, size);
-        for (uint32_t i = 0; i < gw_n && !wait; i++) wait = gw[i].seq && a < gw[i].end && gw[i].addr < a + size;
-        if (!wait && wr_all_seq && wr_all_seq != ~0ull) {
-            VkPool *p = pool_find(a, size);
-            wait = p && p->state > 0;
-        }
+}
+static void gpu_wrote(uint64_t gpu, uint64_t size) {  /* replay recorded a GPU write of guest memory */
+    if (!size) return;
+    uint64_t a = gpu_addr(gpu, size), e = a + size;
+    uint32_t i = wr_first(a), j = i;
+    while (j < gw_n && gw[j].addr <= e) j++;
+    if (j == i + 1 && gw[i].rec && gw[i].addr <= a && e <= gw[i].end) return;  /* known */
+    if (j == i) {  /* nothing overlaps or touches: a new interval at i */
+        if (gw_n == WR_CAP) wr_prune(), i = wr_first(a);
+        if (gw_n == WR_CAP) { wr_all_seq = ~0ull; wr_overflows++; return; }  /* resolved at the kick */
+        memmove(&gw[i + 1], &gw[i], (gw_n - i) * sizeof gw[0]);
+        gw[i] = (WRange){a, e, 0, 1};
+        if (++gw_n > gw_peak) gw_peak = gw_n;
+        return;
+    }
+    WRange m = {a < gw[i].addr ? a : gw[i].addr, e, 0, 1};
+    for (uint32_t k = i; k < j; k++) {
+        if (gw[k].end > m.end) m.end = gw[k].end;
+        if (gw[k].sub > m.sub) m.sub = gw[k].sub;
+    }
+    gw[i] = m;
+    memmove(&gw[i + 1], &gw[j], (gw_n - j) * sizeof gw[0]);
+    gw_n -= j - i - 1;
+}
+static void gpu_writes_kick(void) {  /* the open command buffer is about to be submitted (vk_lock held) */
+    uint64_t seq = vk_frame_next();
+    for (uint32_t i = 0; i < gw_n; i++) if (gw[i].rec) { gw[i].sub = seq; gw[i].rec = 0; }
+    if (wr_all_seq == ~0ull) wr_all_seq = seq;
+    wr_prune();
+}
+/* Whether [gpu, gpu + size) overlaps a noted write: bit 0 by submitted work that may not have
+ * finished, bit 1 by the command buffer being recorded. */
+static int wr_overlap(uint64_t gpu, uint64_t size) {
+    if (!gw_n) return 0;
+    uint64_t a = gpu_addr(gpu, size), e = a + size, done = vk_frame_done();
+    int r = 0;
+    for (uint32_t i = wr_first(a + 1); i < gw_n && gw[i].addr < e; i++) r |= (gw[i].sub > done ? 1 : 0) | (gw[i].rec ? 2 : 0);
+    return r;
+}
+static void *gpu_read(uint64_t gpu, uint64_t size) {
+    int wait = wr_overlap(gpu, size) & 1;
+    if (!wait && wr_all_seq && wr_all_seq != ~0ull && wr_all_seq > vk_frame_done()) {
+        VkPool *p = pool_find(gpu_addr(gpu, size), size);
+        wait = p && p->state > 0;
     }
     if (wait) {
-        static uint64_t waits;
-        if (__atomic_add_fetch(&waits, 1, __ATOMIC_RELAXED) <= 4)
+        if (++read_waits <= 4)
             rt_log("nvn-vk: CPU read of 0x%llx (+0x%llx) written by submitted GPU work: waiting for the queue", (unsigned long long)gpu,
                    (unsigned long long)size);
-        vk_queue_idle();
-        k = 0;
-        for (uint32_t i = 0; i < gw_n; i++) if (!gw[i].seq) gw[k++] = gw[i];
+        vk_queue_idle();  /* everything submitted is complete now */
+        uint32_t k = 0;
+        for (uint32_t i = 0; i < gw_n; i++) if (gw[i].rec) { gw[i].sub = 0; gw[k++] = gw[i]; }
         gw_n = k;
         if (wr_all_seq != ~0ull) wr_all_seq = 0;
     }
@@ -1127,19 +1202,19 @@ static void *gpu_read(uint64_t gpu, uint64_t size) {
 }
 
 /* Uniform buffers are copied when the submit is replayed (a snapshot, as the GPU saw them when every
- * submit waited), except ranges GPU work recorded or submitted earlier writes and that has not
+ * submit waited), except ranges that GPU work recorded or submitted earlier writes and that has not
  * finished (UpdateUniformBuffer, compute stores): those are bound in place, in GPU order (D-039).
- * With frames in flight the GPU reads later than the submit, and the game rewrites uniform data
- * after it submits (seen in another NVN 2 title, docs/REFERENCES.md; UNVERIFIED for this one).
- * MKW_UBO_IN_PLACE=1 binds every imported range in place (D-039 alone). D-043. */
+ * With frames in flight the GPU reads later than the submit; on the console the game's own syncs
+ * keep it from rewriting data the GPU has not read, but our GPU may run later relative to the game
+ * than the console's, and another NVN 2 title was seen rewriting uniform blocks right after its
+ * submit (docs/REFERENCES.md; UNVERIFIED for this one). Vertex, index, storage and indirect data
+ * stay bound in place (D-039). MKW_UBO_IN_PLACE=1 (game/uboinplace.txt) binds uniform ranges in
+ * place too. D-043. */
 static int ubo_in_place(uint64_t gpu, uint64_t size) {
     static int all = -1;
     if (all < 0) all = getenv("MKW_UBO_IN_PLACE") != 0;
-    if (all || wr_all_seq) return 1;
-    uint64_t a = gpu_addr(gpu, size), done = vk_frame_done();
-    for (uint32_t i = 0; i < gw_n; i++)
-        if ((!gw[i].seq || gw[i].seq > done) && a < gw[i].end && gw[i].addr < a + size) return 1;
-    return 0;
+    if (all || (wr_all_seq && (wr_all_seq == ~0ull || wr_all_seq > vk_frame_done()))) return 1;
+    return wr_overlap(gpu, size) != 0;
 }
 
 /* Guest GPU memory -> staging (deduplicated per submit by address and size). */
@@ -1923,8 +1998,6 @@ static TexImage *handle_texture(CpuState *c, const State *st, uint64_t handle, i
 static uint32_t align_ubo(void) { uint32_t a = (uint32_t)vk.props.limits.minUniformBufferOffsetAlignment; return a < 16 ? 16 : a; }
 
 enum { SK_NO_SHADER, SK_UNTRANSLATED, SK_MODE, SK_TARGET, SK_DATA, SK_PIPELINE };
-static int32_t recent_cs[1024];  /* compute entries dispatched in the current submit, + 1 (diagnostics) */
-static uint32_t recent_n;
 /* What each dispatch of the current submit ran with, as the CPU saw it at replay (diagnostics for a
  * GPU failure: a loop bound or a group count read from memory decides how long a dispatch runs). */
 typedef struct {
@@ -2757,7 +2830,6 @@ static void do_dispatch(CpuState *c, VkCommandBuffer cb, State *st, const Op *op
     memory_barrier(cb);  /* left out right after another barrier (consecutive dispatches) */
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, L->pl, 0, 1, &set, 0, NULL);
-    if (recent_n < 1024) recent_cs[recent_n++] = cs + 1;
     {
         CsTrace *q = &cs_trace[cs_trace_n++ % 512];
         cs_capture(q, st, op, cs, groups);
@@ -3062,6 +3134,73 @@ static void prepare(CpuState *c, Seg *s, State *st, int depth) {
     }
 }
 
+/* ---- what the submits still on the GPU ran (diagnostics for a GPU failure) ----
+ * A submit is no longer waited for (D-043), so a failure shows up later, at some wait or submit,
+ * when the traces of the submit being replayed describe other work. Each submit's summary (compute
+ * entries, the last dispatch of each entry with what it was given, entries not run, last draw) is
+ * kept until its frame is known complete; when the device is first reported lost, the submits
+ * still in flight are printed, oldest first: the GPU runs them in order, so the failing one is
+ * among them. With one frame in flight every submit waits and the report names the submit. */
+#define FLIGHT_CAP 32
+#define FLIGHT_CS 48
+typedef struct {
+    uint64_t submit, frame, present;
+    int vs, fs;
+    uint32_t ncs, ndisp, nmissed;
+    uint32_t index[FLIGHT_CS];
+    CsTrace cs[FLIGHT_CS];  /* the last dispatch of each entry, newest first */
+    struct { int cs; uint8_t why; } missed[64];
+} Flight;
+static Flight *flight;
+static uint64_t flight_n;
+static int loss_reported;
+static void flight_note(void) {  /* the submit just replayed, about to be kicked (vk_lock held) */
+    if (!flight) flight = calloc(FLIGHT_CAP, sizeof *flight);
+    if (!flight) return;
+    Flight *f = &flight[flight_n++ % FLIGHT_CAP];
+    f->submit = submits;
+    f->frame = vk_frame_next();
+    f->present = presents;
+    f->vs = last_draw_vs; f->fs = last_draw_fs;
+    f->ndisp = cs_trace_n;
+    f->ncs = 0;
+    uint32_t first = cs_trace_n > 512 ? cs_trace_n - 512 : 0;
+    for (uint32_t k = cs_trace_n; k > first && f->ncs < FLIGHT_CS; k--) {
+        const CsTrace *q = &cs_trace[(k - 1) % 512];
+        int dup = 0;
+        for (uint32_t j = 0; j < f->ncs && !dup; j++) dup = f->cs[j].cs == q->cs;
+        if (dup) continue;
+        f->index[f->ncs] = k - 1;
+        f->cs[f->ncs++] = *q;
+    }
+    f->nmissed = cs_missed_n;
+    memcpy(f->missed, cs_missed, cs_missed_n * sizeof cs_missed[0]);
+}
+static void loss_report(void) {  /* after anything that can find the device lost (vk_lock held) */
+    if (!vk.lost || loss_reported) return;
+    loss_reported = 1;
+    uint64_t done = vk_frame_done(), first = flight_n > FLIGHT_CAP ? flight_n - FLIGHT_CAP : 0;
+    int exact = vk_frames_in_flight() == 1;
+    if (exact && flight_n) first = flight_n - 1;  /* every submit waited: the last one failed */
+    uint32_t shown = 0;
+    for (uint64_t i = first; i < flight_n && flight; i++) {
+        const Flight *f = &flight[i % FLIGHT_CAP];
+        if (!exact && f->frame <= done) continue;
+        if (!shown++ && !exact)
+            rt_log("nvn-vk: the GPU failed while these submits were running or queued (oldest first; frames up to %llu had completed; "
+                   "MKW_FRAMES_IN_FLIGHT=1 or game/frames.txt with 1 waits for every submit and names the one):", (unsigned long long)done);
+        char b[1024] = "";
+        for (uint32_t k = 0, o = 0; k < f->ncs && o + 24 < sizeof b; k++) o += (uint32_t)snprintf(b + o, sizeof b - o, " %d", f->cs[k].cs);
+        rt_log("nvn-vk: %s submit %llu (frame %llu, after present %llu): %u dispatches; its compute entries, last first:%s; last draw (vs/fs) %d/%d",
+               exact ? "the GPU failed in" : " ", (unsigned long long)f->submit, (unsigned long long)f->frame, (unsigned long long)f->present,
+               f->ndisp, b, f->vs, f->fs);
+        for (uint32_t k = 0; k < f->ncs; k++) cs_trace_log(&f->cs[k], f->index[k]);
+        for (uint32_t k = 0; k < f->nmissed; k++)
+            rt_log("  cs %d not run (%s)", f->missed[k].cs, f->missed[k].why == 0 ? "skip list" : f->missed[k].why == 1 ? "untranslated" : f->missed[k].why == 2 ? "pipeline" : "data");
+    }
+    if (!shown) rt_log("nvn-vk: the GPU failed with no submit of this backend in flight (frames up to %llu had completed)", (unsigned long long)done);
+}
+
 /* ---- frames in flight (D-043, runtime/vk.c) ----
  * A frame's slot opens when its previous use has completed: its staging buffer and descriptor
  * pools are free again. NVN submits are recorded into the open frame and submitted at once without
@@ -3092,6 +3231,8 @@ static uint64_t *sync_slot(uint64_t sync, int insert) {
             return &syncs[h].seq;
         }
     }
+    static int logged;
+    if (insert && !logged++) rt_log("nvn-vk: more than %d sync objects: the rest never wait for the GPU", SYNC_CAP);
     return 0;
 }
 void nvnvk_fence_sync(uint64_t sync) {
@@ -3119,8 +3260,9 @@ void nvnvk_sync_wait(uint64_t sync) {
     vk_lock();
     if (vk_frame_done() < seq) {
         sync_blocked++;
-        if (seq >= vk_frame_seq()) sync_open++;  /* the frame was still being recorded: ended early */
+        if (seq >= vk_frame_next()) sync_open++;  /* the frame was still being recorded: ended early */
         vk_wait_frame(seq);
+        loss_report();
     }
     vk_unlock();
 }
@@ -3128,6 +3270,7 @@ void nvnvk_finish(void) {
     if (!vk_init()) return;
     vk_lock();
     vk_idle();
+    loss_report();
     vk_unlock();
 }
 
@@ -3168,14 +3311,12 @@ void nvnvk_submit(CpuState *c, uint32_t n, const uint64_t *handles) {
     pre.smppool = last_smppool;
     for (uint32_t i = 0; i < n; i++) prepare(c, seg_get(handles[i]), &pre, 0);
     vk_lock();
-    uint64_t t_rec = host_ticks_ns(), w_rec = vk_wait_ns, c_rec = compile_ns;
+    uint64_t t_rec = host_ticks_ns(), w_rec = vk_wait_ns, c_rec = compile_ns, q_rec = vk_queue_ns;
     dummy_init();
     stg_clear_tab();
     VkCommandBuffer cb = vk_cmd();  /* the frame's (D-043): images made by prepare are initialised ahead in it */
     bar_clean = 0;
     memset(&gs, 0, sizeof gs);  /* a new command buffer each submit: nothing bound yet */
-    memset(recent_cs, 0, sizeof recent_cs);
-    recent_n = 0;
     cs_trace_n = 0;
     upd_trace_n = 0;
     cs_missed_n = 0;
@@ -3190,34 +3331,13 @@ void nvnvk_submit(CpuState *c, uint32_t n, const uint64_t *handles) {
         replay(c, cb, s, &st, 0);
     }
     end_rendering(cb, &st);
-    int lost0 = vk.lost;
     gpu_writes_kick();
-    vk_kick();  /* not waited for (D-043); MKW_FRAMES_IN_FLIGHT=1 waits, for exact failure reports */
-    if (vk.lost && !lost0) {  /* the first failing submit: what it ran last (diagnostics) */
-        char b[4000] = "";
-        for (uint32_t k = 0, o = 0; k < recent_n && o + 24 < sizeof b; k++) {
-            int dup = 0;
-            for (uint32_t j = 0; j < k; j++) dup |= recent_cs[j] == recent_cs[k];
-            if (!dup) o += (uint32_t)snprintf(b + o, sizeof b - o, " %d", recent_cs[k] - 1);
-        }
-        rt_log("nvn-vk: the GPU failed in submit %llu; its last compute entries:%s; last draws (vs/fs) %d/%d", (unsigned long long)submits, b,
-               last_draw_vs, last_draw_fs);
-        /* The last dispatch of each entry, newest first. */
-        uint32_t first = cs_trace_n > 512 ? cs_trace_n - 512 : 0, shown = 0;
-        for (uint32_t k = cs_trace_n; k > first && shown < 48; k--) {
-            const CsTrace *q = &cs_trace[(k - 1) % 512];
-            int dup = 0;
-            for (uint32_t j = cs_trace_n; j > k; j--) dup |= cs_trace[(j - 1) % 512].cs == q->cs;
-            if (dup) continue;
-            shown++;
-            cs_trace_log(q, k - 1);
-        }
-        for (uint32_t k = 0; k < cs_missed_n; k++)
-            rt_log("  cs %d not run (%s)", cs_missed[k].cs, cs_missed[k].why == 0 ? "skip list" : cs_missed[k].why == 1 ? "untranslated" : cs_missed[k].why == 2 ? "pipeline" : "data");
-    }
+    flight_note();
+    vk_kick();  /* not waited for (D-043); with one frame in flight it waits, as before */
+    loss_report();
     uint64_t t_end = host_ticks_ns();
     submit_ns += t_end - t_submit;
-    rec_ns += (t_end - t_rec) - (vk_wait_ns - w_rec) - (compile_ns - c_rec);
+    rec_ns += (t_end - t_rec) - (vk_wait_ns - w_rec) - (compile_ns - c_rec) - (vk_queue_ns - q_rec);
     vk_unlock();
 }
 
@@ -3383,6 +3503,10 @@ void nvnvk_present(CpuState *c, uint64_t tex) {
     frame_dump(t);  /* waits for the GPU when it dumps */
     if (presents % 600 == 0) pipeline_cache_save();
     vk_present_image(t ? t->img : VK_NULL_HANDLE, t ? t->w : 1, t ? t->h : 1, VK_IMAGE_LAYOUT_GENERAL);
+    static long fake_loss = -1;  /* MKW_FAKE_GPU_LOSS=<present>: pretend the device was lost then, to see the report (diagnostics) */
+    if (fake_loss < 0) fake_loss = getenv("MKW_FAKE_GPU_LOSS") ? atol(getenv("MKW_FAKE_GPU_LOSS")) : 0;
+    if (fake_loss && presents == (uint64_t)fake_loss && !vk.lost) vk.lost = -4;
+    loss_report();
     vk_unlock();
     if (presents % 600 == 1 && rt_draws) block_report();
     if (presents % 600 == 1) {
@@ -3421,19 +3545,26 @@ void nvnvk_present(CpuState *c, uint64_t tex) {
                (unsigned long long)si_nopool, (unsigned long long)si_noimage, (unsigned long long)si_noview);
     if (presents % 600 == 1) rt_log("nvn-vk: %llu images hold %llu MB of device memory", (unsigned long long)image_count, (unsigned long long)(image_bytes >> 20));
     if (presents % 120 == 1) {
-        static uint64_t p0, s0, r0, c0, w0, d0;
-        uint64_t dd = draws_done + dispatches_done - d0;
-        rt_log("nvn-vk: CPU over the last %llu presents: %llu ms in submits, %llu ms recording (%.2f us per executed draw or dispatch, %llu), "
-               "%llu ms compiling pipelines, %llu ms waiting for the GPU", (unsigned long long)(presents - p0), (unsigned long long)((submit_ns - s0) / 1000000),
+        /* Where the CPU's time went (D-043). "Waiting for the GPU" is every wait: syncs, a frame slot
+         * coming free, CPU reads of GPU-written memory, pool finalizes, frame dumps. */
+        static uint64_t p0, s0, r0, c0, w0, d0, q0, f0, t0;
+        uint64_t dd = draws_done + dispatches_done - d0, now = host_ticks_ns();
+        rt_log("nvn-vk: CPU over the last %llu presents (%llu ms): %llu ms in submits, %llu ms recording (%.2f us per executed draw or dispatch, %llu), "
+               "%llu ms in vkQueueSubmit, %llu ms compiling pipelines, %llu ms waiting for the GPU, %llu ms acquiring and presenting",
+               (unsigned long long)(presents - p0), (unsigned long long)(t0 ? (now - t0) / 1000000 : 0), (unsigned long long)((submit_ns - s0) / 1000000),
                (unsigned long long)((rec_ns - r0) / 1000000), dd ? (double)(rec_ns - r0) / 1000.0 / (double)dd : 0.0, (unsigned long long)dd,
-               (unsigned long long)((compile_ns - c0) / 1000000), (unsigned long long)((vk_wait_ns - w0) / 1000000));
+               (unsigned long long)((vk_queue_ns - q0) / 1000000), (unsigned long long)((compile_ns - c0) / 1000000),
+               (unsigned long long)((vk_wait_ns - w0) / 1000000), (unsigned long long)((vk_flip_ns - f0) / 1000000));
         p0 = presents; s0 = submit_ns; r0 = rec_ns; c0 = compile_ns; w0 = vk_wait_ns; d0 = draws_done + dispatches_done;
+        q0 = vk_queue_ns; f0 = vk_flip_ns; t0 = now;
     }
     if (presents % 600 == 1)
-        rt_log("nvn-vk: %d frames in flight; sync waits %llu, %llu waited for the GPU (%llu on the frame being recorded); staging peak %llu KB "
-               "per frame; descriptor sets %llu reused, %llu written", vk_frames_in_flight(), (unsigned long long)sync_waits,
-               (unsigned long long)sync_blocked, (unsigned long long)sync_open, (unsigned long long)(stg_peak >> 10),
-               (unsigned long long)setc_hits, (unsigned long long)setc_misses);
+        rt_log("nvn-vk: %d frames in flight; sync waits %llu, %llu waited for the GPU (%llu on the frame being recorded); %llu CPU reads and "
+               "%llu pool finalizes and %llu upload bursts waited; GPU-written ranges at most %u (%llu overflows); staging peak %llu KB per frame; "
+               "descriptor sets %llu reused, %llu written", vk_frames_in_flight(), (unsigned long long)sync_waits, (unsigned long long)sync_blocked,
+               (unsigned long long)sync_open, (unsigned long long)read_waits, (unsigned long long)pool_waits, (unsigned long long)upload_flushes,
+               gw_peak, (unsigned long long)wr_overflows,
+               (unsigned long long)(stg_peak >> 10), (unsigned long long)setc_hits, (unsigned long long)setc_misses);
     if (presents % 120 == 1)
         rt_log("nvn-vk: dispatches: %llu recorded, %llu executed; skipped: %llu no shader, %llu untranslated, %llu pipeline, %llu data",
                (unsigned long long)dispatches, (unsigned long long)dispatches_done, (unsigned long long)cs_no_shader,

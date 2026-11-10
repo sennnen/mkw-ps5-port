@@ -83,7 +83,8 @@ VkCommandBuffer vk_cmd(void);           /* the current frame's open command buff
 int vk_frame_slot(void);                /* the current frame's slot (opens the frame) */
 void vk_kick(void);                     /* submit what is recorded so far, no wait */
 uint64_t vk_frame_end(VkSemaphore wait, VkPipelineStageFlags wait_stage, VkSemaphore signal);  /* -> its sequence number */
-uint64_t vk_frame_seq(void);            /* sequence number the open (or next) frame will have */
+uint64_t vk_frame_seq(void);            /* the frame that completes everything recorded so far (0: nothing ever) */
+uint64_t vk_frame_next(void);           /* sequence number the frame being recorded (or the next one) will have */
 uint64_t vk_frame_done(void);           /* last frame known complete */
 void vk_wait_frame(uint64_t seq);       /* until frame `seq` completed (ends it if still open) */
 void vk_idle(void);                     /* end the open frame, wait for everything */
@@ -92,4 +93,6 @@ void vk_defer(int kind, uint64_t handle);  /* destroy once the GPU no longer use
 void vk_set_frame_hook(void (*hook)(int slot));  /* called when a slot opens for a new frame */
 int vk_frames_in_flight(void);
 extern uint64_t vk_wait_ns;             /* CPU time spent waiting for the GPU (diagnostics) */
+extern uint64_t vk_queue_ns;            /* in vkQueueSubmit of frame work */
+extern uint64_t vk_flip_ns;             /* acquiring swapchain images and queueing presents */
 #endif

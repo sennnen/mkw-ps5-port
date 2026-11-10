@@ -1,6 +1,6 @@
 # State
 
-Last updated: 2026-11-09 (translator: atomics, subgroup operations, D-041). Read this and DECISIONS.md first.
+Last updated: 2026-11-10 (renderer speed: frames in flight, D-043). Read this and DECISIONS.md first.
 
 ## Phase 0: exit criteria met (2026-11-07)
 
@@ -415,6 +415,40 @@ main (the worktree branches are merged and can be deleted).
   2^39; the PS5 drops its 0x8000000000 hint (PS5 behaviour UNVERIFIED, rebuild needed to pick it up).
 - No lifted code changes; the runtime/platform change needs a relink on the Mac and a PS5 rebuild.
 
+### Renderer speed: frames in flight (2026-11-10, D-043)
+
+- **Works (Mac):** submits are no longer waited for. Work is recorded into a frame, each NVN
+  submit goes to the GPU at once, the frame ends at present with a fence, and up to 3 frames (Mac)
+  or 2 (PS5) are in flight, each with its own command pool, staging buffer and descriptor pools.
+  nvnQueueFenceSync / nvnSyncWait / nvnQueueFinish are real waits now. Descriptor sets are cached
+  per frame, redundant binds, dynamic state and barriers are left out, lookups are hashed or
+  bisected. Mac menus: ~21-25 presents/s where main does ~12; the renderer's CPU time per present
+  went from ~57 ms to 12-16 ms; a 150 s run gets to 2,300-3,000 presents instead of 1,300
+  (docs/PERF.md). Loading-screen frames match main's (frame 1 byte for byte).
+- **Switches, no rebuild:** `MKW_FRAMES_IN_FLIGHT=1` or `game/frames.txt` containing `1` = wait at
+  every submit, the old behaviour (first thing to try if the PS5 picture or stability changes);
+  `MKW_UBO_IN_PLACE=1` or `game/uboinplace.txt` = uniform buffers bound in place instead of copied
+  at replay; `MKW_FAKE_GPU_LOSS=<present>` shows the failure report; `MKW_SYNC_LOG=<n>`.
+- **Finalized resources:** nvnMemoryPoolFinalize waits for the last frame that bound the pool
+  (one place, `nvnvk_pool_destroyed`); texture objects are destroyed when their frame completes.
+  In the Mac runs 795 pools were finalized and none had to wait.
+- **GPU failure report:** lists the submits still in flight (the failing one is among them) with
+  the dispatch traces of D-049; with one frame in flight it names the submit, as before. Checked
+  with the fake loss only.
+- **UNVERIFIED on the PS5 (not built into the title or run there by this change):** everything
+  above; in particular the present path (per-frame acquire semaphore, per-image "rendered"
+  semaphore, present queued before the blit has run), `vkQueueWaitIdle`, the fence on the frame's
+  last command buffer standing for the kicked ones, memory with two 64 MB staging buffers, and
+  how much faster it is. The runtime compiles with the PS5 compiler and flags
+  (objects in a private directory; `tools/ps5/build-mkw.sh` not run). The first PS5 run's
+  "CPU over the last N presents" lines say where the console's time goes.
+- **Broken / open:** one of seven Mac runs of the new code stopped presenting at 481 presents
+  with the known signature of the draws-on stall (a worker thread, 0x40065, spinning in lifted
+  SDK code at sdk+0x143e20 on core 2 while a ready priority-46 thread pinned there waits; main
+  thread in WaitLightEvent): not shown to be new or old. Pipelines still compile on the replay
+  thread (9-12 s of a 150 s Mac run). Barrier masks are still ALL_COMMANDS. Syncs are per
+  frame, not per submit.
+
 ## Next three steps
 
 1. Composite the world into the title screen: find why the 3D buffers do not reach the presented
@@ -424,5 +458,7 @@ main (the worktree branches are merged and can be deleted).
    render targets (free or alias, report the total).
 2. Input: DualSense as Pro Controller(s) through hid (PS5_NATIVE.md step 2), so the title screen
    can be passed; system language and the PS5 user name at the same time.
-3. Speed with draws on: pipeline cache on disk (compile stalls), per-draw descriptor and staging
-   costs; mesh shaders (VK_EXT_mesh_shader on RADV) after that.
+3. Speed with draws on (D-043 merged): measure it on the PS5 (build, run 330 s, read the
+   "CPU over the last N presents" lines; `game/frames.txt` with 1 is the fallback), then act on
+   where the console's time goes: pipelines compiled off the replay thread, per-submit syncs,
+   narrower barriers; mesh shaders (VK_EXT_mesh_shader on RADV) after that.

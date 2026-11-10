@@ -171,6 +171,25 @@ int boot_main(const char *dir, unsigned seconds) {
                 rt_log("compute entries skipped: %s", sk);
             }
         }
+        /* Renderer speed switches (D-043). frames.txt: frames in flight, as MKW_FRAMES_IN_FLIGHT (1 waits
+         * for the GPU at every submit: the renderer before D-043, and exact GPU-failure reports).
+         * uboinplace.txt: uniform buffers bound where the game wrote them instead of copied when the
+         * submit is replayed, as MKW_UBO_IN_PLACE=1. */
+        snprintf(flag, sizeof flag, "%s/../frames.txt", dir);
+        if (!getenv("MKW_FRAMES_IN_FLIGHT")) {
+            static char fr[8];
+            long n = host_read_at(flag, 0, fr, sizeof fr - 1);
+            if (n > 0 && fr[0] >= '1' && fr[0] <= '9') {
+                fr[1] = 0;
+                setenv("MKW_FRAMES_IN_FLIGHT", fr, 1);
+                rt_log("frames in flight: %s (frames.txt)", fr);
+            }
+        }
+        snprintf(flag, sizeof flag, "%s/../uboinplace.txt", dir);
+        if (!getenv("MKW_UBO_IN_PLACE") && host_read_at(flag, 0, &probe, 1) >= 0) {
+            setenv("MKW_UBO_IN_PLACE", "1", 1);
+            rt_log("uniform buffers bound in place (uboinplace.txt)");
+        }
         if (!getenv("MKW_PIPELINE_CACHE")) {  /* compiled pipelines kept between runs (nvn_vk.c) */
             static char pc[512];
             snprintf(pc, sizeof pc, "%s/../pipelines.bin", dir);
