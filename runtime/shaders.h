@@ -27,6 +27,7 @@ void shaders_report(void);
  * code_limit: bytes readable there; ctrl_cpu: CPU addresses of the NVN control sections (0 = none). */
 void shader_program_set(uint64_t prog, uint32_t n, const uint64_t *code_cpu, const uint64_t *code_limit, const uint64_t *ctrl_cpu);
 int shader_program_get(uint64_t prog, ShaderProgram *out);
+uint64_t shader_hash(int index);  /* the program hash of a cache entry (0 if out of range): diagnostics */
 /* Reflection (and SPIR-V, NULL if not translated) of a cache entry; NULL if unreadable. */
 const NvshCacheReflect *shader_get(int index, const uint32_t **words, uint32_t *nwords);
 #endif

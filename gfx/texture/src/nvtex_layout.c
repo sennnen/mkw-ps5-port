@@ -40,6 +40,42 @@ void nvtex_desc_pick_block_dims(nvtex_desc *d, uint32_t target) {
     }
 }
 
+uint32_t nvtex_desc_pick_sparse(nvtex_desc *d, uint32_t target, nvtex_sparse_layout *out) {
+    const nvtex_format_info *f = nvtex_info(d->format);
+    nvtex_sparse_layout z = {0, 0, 0, 0};
+    if (out) *out = z;
+    if (!f || f->bytes_per_block == 12 || target == NVTEX_TARGET_1D || target == NVTEX_TARGET_1D_ARRAY || target >= NVTEX_TARGET_BUFFER) return 0;
+    uint32_t bpp = f->bytes_per_block, bw, bh, bd = 0;
+    if (target == NVTEX_TARGET_3D) {
+        if (bpp == 16 || bpp == 8) { bw = 2; bh = 1; bd = 4; }
+        else if (bpp == 4) { bw = 1; bh = 2; bd = 4; }
+        else { bw = 0; bh = 2; bd = 5; }
+    } else if (bpp >= 2 && bpp <= 16 && !(bpp & 1)) {
+        /* One byte per even element size 2..16 (the constants at sdk+0x59c364 and 0x59c368). */
+        static const uint8_t w_log2[8] = {3, 3, 2, 4, 2, 2, 2, 4}, h_log2[8] = {4, 4, 5, 3, 5, 5, 5, 3};
+        bw = w_log2[(bpp - 2) / 2];
+        bh = h_log2[(bpp - 2) / 2];
+    } else { bw = 2; bh = 5; }
+    z.tile_w = (64 / bpp) << bw;
+    z.tile_h = 8u << bh;
+    z.tile_d = 1u << bd;
+    if (d->samples >= 2) { z.tile_w /= ms_w(d->samples); z.tile_h /= ms_h(d->samples); }  /* the SDK's width divisor is a table not read here */
+    if (f->block_w >= 2) { z.tile_w *= f->block_w; z.tile_h *= f->block_h; }
+    uint32_t w = d->width, h = d->height, dep = target == NVTEX_TARGET_3D ? max1(d->depth) : z.tile_d;
+    while (z.tiled_levels < d->levels && w >= z.tile_w && h >= z.tile_h && dep >= z.tile_d) {
+        z.tiled_levels++;
+        w >>= 1;
+        h >>= 1;
+        if (target == NVTEX_TARGET_3D) dep >>= 1;
+    }
+    if (!z.tiled_levels) return 0;
+    d->block_w_log2 = (uint8_t)bw;
+    d->block_h_log2 = (uint8_t)bh;
+    d->block_d_log2 = (uint8_t)bd;
+    if (out) *out = z;
+    return z.tiled_levels;
+}
+
 /* Level geometry without its offset. */
 static int level_shape(const nvtex_desc *d, const nvtex_format_info *f, uint32_t L, nvtex_level *o) {
     memset(o, 0, sizeof *o);

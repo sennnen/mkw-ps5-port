@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "nvn_sparse.h"
 #include "nvn_vk.h"
 #include "nvtex.h"
 #include "shaders.h"
@@ -265,6 +266,7 @@ static TexImage *tex_image(CpuState *c, uint64_t tex, int source) {
             }
             vk_unlock();
         }
+        if (source && (found->info.flags & 0x20)) nvnsp_sync(tex);  /* sparse textures (D-051): tiles mapped or written since */
         return found;
     }
     /* Textures whose image could not be made are not tried again (each try costs allocations). */
@@ -300,6 +302,16 @@ static TexImage *tex_image(CpuState *c, uint64_t tex, int source) {
         ff = features(vkfmt);
     }
     t.vkfmt = vkfmt;
+    /* Sparse textures (D-051, nvn_sparse.c): the image starts at the first mip level whose chain
+     * fits the budget; the mapped tiles are uploaded into it by nvnsp_sync. */
+    uint32_t sp_skip = 0;
+    int sparse = (ti.flags & 0x20) && nvnsp_plan(tex, t.conv, source, &sp_skip) == 0;
+    for (uint32_t s = 0; sparse && s < sp_skip && t.levels > 1; s++) {
+        t.skip++;
+        t.levels--;
+        t.w = t.w > 1 ? t.w / 2 : 1;
+        t.h = t.h > 1 ? t.h / 2 : 1;
+    }
     /* CPU-decoded ASTC (the PS5) over 4096 texels: start at the first mip level that fits, so one
      * texture cannot take 256 MB (8192x8192 RGBA8); without such levels the texture is not uploaded. */
     while (t.conv == NVTEX_CONV_ASTC_RGBA8 && (t.w > 4096 || t.h > 4096) && t.levels > 1) {
@@ -339,7 +351,7 @@ static TexImage *tex_image(CpuState *c, uint64_t tex, int source) {
      * console) over 128 MB, are not made: the stand-in is sampled instead. Allocating them whole
      * exhausted the PS5's memory (a 6 GB sparse array). Smaller sparse textures are made whole:
      * among them the title scene's 512x512x101 depth array and 512x512 terrain textures. */
-    if (((ti.flags & 0x20) && mr.size > (128ull << 20)) || mr.size > (256ull << 20)) {
+    if ((!sparse && (ti.flags & 0x20) && mr.size > (128ull << 20)) || mr.size > (256ull << 20)) {
         static int logged;
         if (logged++ < 12) rt_log("nvn-vk: texture 0x%llx not made (%s, %llu MB: %s %ux%u, %u layers)", (unsigned long long)tex,
                                   (ti.flags & 0x20) ? "sparse" : "too large", (unsigned long long)(mr.size >> 20), fi ? fi->name : "?", t.w, t.h, t.layers);
@@ -377,14 +389,17 @@ static TexImage *tex_image(CpuState *c, uint64_t tex, int source) {
     }
     vk_submit_wait(cb, VK_NULL_HANDLE, VK_NULL_HANDLE);
     if (source) t.uploaded = upload(&t) == 0;
+    if (ti.flags & 0x20) t.uploaded = 1;  /* sparse: no memory of its own to upload from; tiles come through nvnsp_sync (D-051) */
     vk_unlock();
     pthread_mutex_lock(&tex_lock);
     for (int i = 0; i < ntex; i++)  /* another thread made it meanwhile */
         if (texs[i].tex == tex) { pthread_mutex_unlock(&tex_lock); vkDestroyImage(vk.dev, t.img, NULL); vkFreeMemory(vk.dev, t.mem, NULL); return &texs[i]; }
+    NvnspImage spim = {.img = t.img, .skip = t.skip, .levels = t.levels, .layers = t.layers, .conv = t.conv, .bytes = t.bytes};
     for (int i = 0; i < ntex; i++)  /* a slot freed by nvnvk_texture_finalized */
         if (!texs[i].tex && !texs[i].img) {
             texs[i] = t;
             pthread_mutex_unlock(&tex_lock);
+            if (sparse) { nvnsp_image_made(tex, &spim); if (source) nvnsp_sync(tex); }  /* D-051 */
             return &texs[i];
         }
     if (ntex == captex) {
@@ -397,6 +412,7 @@ static TexImage *tex_image(CpuState *c, uint64_t tex, int source) {
     texs[ntex] = t;
     TexImage *r = &texs[ntex++];
     pthread_mutex_unlock(&tex_lock);
+    if (sparse) { nvnsp_image_made(tex, &spim); if (source) nvnsp_sync(tex); }  /* D-051 */
     rt_log("nvn-vk: image for texture 0x%llx: %s %ux%ux%u, %u levels, %u layers, target %u, VkFormat %u, swizzle %u %u %u %u, flags 0x%x%s",
            (unsigned long long)tex, fi ? fi->name : "?", t.w, t.h, t.depth, t.levels, t.layers, ti.target, vkfmt, ti.swizzle[0], ti.swizzle[1],
            ti.swizzle[2], ti.swizzle[3], ti.flags, t.uploaded ? ", contents uploaded" : "");
@@ -1486,6 +1502,11 @@ static VkImageView image_view_v(TexImage *t, VkImageViewType type, const uint32_
     uint64_t vw = view ? (uint64_t)view[0] | (uint64_t)view[1] << 32 : 0;
     uint32_t vsw = view && (vw >> 59 & 1) ? view[3] : 0;
     uint32_t base_level = view && (vw >> 56 & 1) ? (uint32_t)(vw >> 32 & 0xff) : 0, nlev = view && (vw >> 56 & 1) ? (uint32_t)(vw >> 40 & 0xff) : 0;
+    if (t->skip && (t->info.flags & 0x20) && nlev) {  /* D-051: the view's levels are the texture's; the image starts at level skip */
+        uint32_t end = base_level + nlev > t->skip ? base_level + nlev - t->skip : 1;
+        base_level = base_level > t->skip ? base_level - t->skip : 0;
+        nlev = end > base_level ? end - base_level : 1;
+    }
     if (base_level >= t->levels) base_level = 0;
     if (!nlev || base_level + nlev > t->levels) nlev = t->levels - base_level;
     for (int i = 0; i < 8; i++)
@@ -1576,7 +1597,7 @@ static void end_rendering(VkCommandBuffer cb, State *st) {
  * 2D views of 3D images, which Metal (the Mac) does not allow: not drawn yet. */
 static int target_ok(const TexImage *t) {
     return t && (features(t->vkfmt) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) && t->aspect == VK_IMAGE_ASPECT_COLOR_BIT && t->depth == 1 &&
-           !is_3d(t->info.target);
+           !is_3d(t->info.target) && !(t->skip && (t->info.flags & 0x20));  /* not a sparse image without its top levels (D-051) */
 }
 static int begin_rendering(VkCommandBuffer cb, State *st) {
     if (st->rendering) return 1;
@@ -1850,6 +1871,7 @@ static void do_draw(CpuState *c, VkCommandBuffer cb, State *st, const NvnvkDraw 
                     PoolEnt pe2;
                     if (pool_get(0, st->texpool, (uint32_t)(handle & 0xfffff), &pe2) && pe2.obj) {
                         si_noimage++;
+                        nvnsp_sampled(pe2.obj, shader_hash(s ? fs : vs), s, (int)vt, 0);  /* sparse textures (D-051) */
                         static int nlog;
                         if (nlog++ < 12) {
                             TexInfo ti2 = tex_info(c, pe2.obj);
@@ -1872,6 +1894,11 @@ static void do_draw(CpuState *c, VkCommandBuffer cb, State *st, const NvnvkDraw 
             PoolEnt se;
             static const uint32_t def_sampler[6] = {0, 0x447a0000u /* 1000.0 */, 0, 0x3f800000u, 0x08110111u, 0};
             const uint32_t *sw = pool_get(1, st->smppool, (uint32_t)(handle >> 20) & 0xfff, &se) ? se.w : def_sampler;
+            uint32_t sw_skip[6];
+            if (t && (t->info.flags & 0x20)) {  /* sparse textures (D-051): LOD values count from the image's first level */
+                nvnsp_sampled(t->tex, shader_hash(s ? fs : vs), s, (int)vt, sw);
+                if (t->skip) sw = nvnsp_sampler(sw, t->skip, sw_skip);
+            }
             ii[nwr] = (VkDescriptorImageInfo){sampler_for(sw), v, VK_IMAGE_LAYOUT_GENERAL};
             wr[nwr] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = base + tx->binding,
                                              .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii[nwr]};
@@ -2193,6 +2220,7 @@ static VkPipeline compute_pipeline(int cs, const State *st, DLayout *L) {
 static VkImageView storage_view(TexImage *t, VkImageViewType type) {
     int k = type == VK_IMAGE_VIEW_TYPE_3D ? 2 : type == VK_IMAGE_VIEW_TYPE_2D_ARRAY ? 1 : 0;
     if (t->sviews[k]) return t->sviews[k];
+    if (t->skip && (t->info.flags & 0x20)) return VK_NULL_HANDLE;  /* a sparse image without its top levels (D-051) is not written to */
     if (!(features(t->vkfmt) & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) || t->aspect != VK_IMAGE_ASPECT_COLOR_BIT) return VK_NULL_HANDLE;
     int is3 = t->depth > 1 || is_3d(t->info.target);
     if (is3 != (k == 2)) return VK_NULL_HANDLE;
@@ -2357,6 +2385,8 @@ static void do_dispatch(CpuState *c, VkCommandBuffer cb, State *st, const Op *op
         PoolEnt se;
         static const uint32_t def_sampler[6] = {0, 0x447a0000u, 0, 0x3f800000u, 0x08110111u, 0};
         const uint32_t *sw = pool_get(1, st->smppool, (uint32_t)(handle >> 20) & 0xfff, &se) ? se.w : def_sampler;
+        uint32_t sw_skip[6];
+        if (t && t->skip && (t->info.flags & 0x20)) sw = nvnsp_sampler(sw, t->skip, sw_skip);  /* sparse textures (D-051) */
         ii[nwr] = (VkDescriptorImageInfo){sampler_for(sw), v, VK_IMAGE_LAYOUT_GENERAL};
         wr[nwr] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = tx->binding,
                                          .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii[nwr]};
@@ -3004,6 +3034,7 @@ void nvnvk_present(CpuState *c, uint64_t tex) {
         rt_log("nvn-vk: texture stand-ins: %llu no handle bound, %llu handle not in the pool, %llu image not made, %llu no view", (unsigned long long)si_nohandle,
                (unsigned long long)si_nopool, (unsigned long long)si_noimage, (unsigned long long)si_noview);
     if (presents % 600 == 1) rt_log("nvn-vk: %llu images hold %llu MB of device memory", (unsigned long long)image_count, (unsigned long long)(image_bytes >> 20));
+    nvnsp_present(presents);  /* sparse textures (D-051): upload time budget, report */
     if (presents % 120 == 1)
         rt_log("nvn-vk: dispatches: %llu recorded, %llu executed; skipped: %llu no shader, %llu untranslated, %llu pipeline, %llu data",
                (unsigned long long)dispatches, (unsigned long long)dispatches_done, (unsigned long long)cs_no_shader,

@@ -10,6 +10,7 @@
 
 #include <pthread.h>
 
+#include "nvn_sparse.h"
 #include "rt.h"
 #include "shaders.h"
 
@@ -186,6 +187,24 @@ int boot_main(const char *dir, unsigned seconds) {
                 snprintf(buf, sizeof buf, "%.*s", (int)n, script);
                 free(script);
                 setenv("MKW_INPUT_SCRIPT", buf, 1);
+            }
+        }
+        /* Sparse textures (D-051, runtime/nvn_sparse.c): nosparse.txt / MKW_NO_SPARSE=1 switch the path
+         * off (as before D-051); sparse.txt holds MKW_SPARSE_BUDGET ("<MB in all>[,<MB per image>[,<ms per frame>]]"). */
+        snprintf(flag, sizeof flag, "%s/../nosparse.txt", dir);
+        if ((getenv("MKW_NO_SPARSE") && *getenv("MKW_NO_SPARSE") == '1') || host_read_at(flag, 0, &probe, 1) >= 0) {
+            nvnsp_set_enabled(0);
+            rt_log("sparse textures: path off (nosparse)");
+        }
+        snprintf(flag, sizeof flag, "%s/../sparse.txt", dir);
+        if (!getenv("MKW_SPARSE_BUDGET")) {
+            static char sb[64];
+            long n = host_read_at(flag, 0, sb, sizeof sb - 1);
+            if (n > 0) {
+                sb[n] = 0;
+                for (long i = 0; i < n; i++) if (sb[i] == '\n' || sb[i] == '\r' || sb[i] == ' ') sb[i] = i + 1 < n && sb[i + 1] > ' ' ? ',' : 0;
+                setenv("MKW_SPARSE_BUDGET", sb, 1);
+                rt_log("sparse textures: budget %s (sparse.txt)", sb);
             }
         }
         snprintf(flag, sizeof flag, "%s/../verbose.txt", dir);
