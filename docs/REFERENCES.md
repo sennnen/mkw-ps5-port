@@ -237,3 +237,12 @@ no deferred binds, no `Downsample`/`Resolve`, no `CopyTextureToBuffer`.
   write detection is why `nvn_sparse.c` sweeps mapped pages. The tile layout, the mapping pattern
   and the copy-based streaming in D-051 are from our title's SDK code and calls. Nothing copied,
   built or run.
+- **NX2navi**, read for the renderer speed work (D-043): docs/architecture.md only (facts and
+  ideas; no code or comments copied). Learnt, all
+  UNVERIFIED for this game: that title rewrites per-object uniform blocks soon after submitting
+  the frame that reads them, so a replay that lets the GPU run later than the submit must
+  snapshot CPU-written uniform ranges at replay time (D-043 copies uniform buffers unless GPU work
+  still pending writes them); they replay on the submitting thread and hand the `vkCmd*` calls to
+  a recorder thread; pipelines are built ahead or on background threads, and a draw whose
+  pipeline is not ready is skipped when its targets were drawn the frame before (not done here:
+  the Mac's remaining stalls are pipeline compiles, docs/PERF.md).

@@ -483,15 +483,17 @@ int nvnsp_plan(uint64_t tex, int conv, int source, uint32_t *skip) {
     return r;
 }
 
-/* The staging buffer for uploads (vk_lock held). */
+/* An upload buffer (vk_lock held): made for one batch and mapped; the copy that reads it is recorded
+ * into the current frame, so the buffer lives until that frame completes (D-043): staging_release.
+ * As for nvn_vk.c's uploads, the GPU is waited for when too many of them are outstanding. */
+#define SP_UPLOAD_BUDGET (64ull << 20)
 static VkBuffer stg;
 static VkDeviceMemory stg_mem;
 static uint8_t *stg_map;
-static uint64_t stg_size;
+static uint64_t stg_size, stg_pending;
 static int staging(uint64_t need) {
-    if (stg_size >= need) return 1;
-    if (stg) { vkUnmapMemory(vk.dev, stg_mem); vkDestroyBuffer(vk.dev, stg, NULL); vkFreeMemory(vk.dev, stg_mem, NULL); stg = VK_NULL_HANDLE; stg_size = 0; }
-    need = (need + 0xfffff) & ~0xfffffull;
+    if (stg) return 0;  /* one at a time */
+    need = (need + 0xffff) & ~0xffffull;
     VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = need,
                               .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
     if (vkCreateBuffer(vk.dev, &bci, NULL, &stg)) { stg = VK_NULL_HANDLE; return 0; }
@@ -507,6 +509,26 @@ static int staging(uint64_t need) {
     }
     stg_size = need;
     return 1;
+}
+/* now: nothing recorded reads it (it is destroyed at once); else when the frame recorded into completes. */
+static void staging_release(int now) {
+    if (!stg) return;
+    if (now) {
+        vkUnmapMemory(vk.dev, stg_mem);
+        vkDestroyBuffer(vk.dev, stg, NULL);
+        vkFreeMemory(vk.dev, stg_mem, NULL);
+    } else {
+        vk_defer(VK_DEAD_BUFFER, (uint64_t)stg);  /* the memory is unmapped when it is freed */
+        vk_defer(VK_DEAD_MEMORY, (uint64_t)stg_mem);
+        stg_pending += stg_size;
+    }
+    stg = VK_NULL_HANDLE;
+    stg_map = 0;
+    stg_size = 0;
+    if (stg_pending > SP_UPLOAD_BUDGET) {  /* callers are outside replay: the frame may end here */
+        vk_idle();
+        stg_pending = 0;
+    }
 }
 
 void nvnsp_image_made(uint64_t tex, const NvnspImage *im) {
@@ -541,19 +563,21 @@ void nvnsp_image_made(uint64_t tex, const NvnspImage *im) {
     uint32_t bw = im->conv == NVTEX_CONV_ASTC_RGBA8 ? 4 : fi->block_w, bh = im->conv == NVTEX_CONV_ASTC_RGBA8 ? 4 : fi->block_h;
     uint64_t one = (uint64_t)((w0 + bw - 1) / bw) * ((h0 + bh - 1) / bh) * 16;  /* at most 16 bytes per block */
     vk_lock();
-    VkBufferImageCopy *rg = calloc(levels ? levels : 1, sizeof *rg);
+    VkBufferImageCopy *rg = calloc((size_t)(levels ? levels : 1) * (layers ? layers : 1), sizeof *rg);
     if (rg && staging(one)) {
         static const uint8_t void_extent[16] = {0xfc, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0};
         if (astc) for (uint64_t o = 0; o < one; o += 16) memcpy(stg_map + o, void_extent, 16);
         else memset(stg_map, 0, one);
-        for (uint32_t a = 0; a < layers; a++) {  /* every level reads the same bytes */
+        uint32_t nrg = 0;
+        for (uint32_t a = 0; a < layers; a++)  /* every level of every layer reads the same bytes */
             for (uint32_t l = 0; l < levels; l++)
-                rg[l] = (VkBufferImageCopy){.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, a, 1},
-                                            .imageExtent = {w0 >> l ? w0 >> l : 1, h0 >> l ? h0 >> l : 1, 1}};
-            VkCommandBuffer cb = vk_begin();
-            vkCmdCopyBufferToImage(cb, stg, im->img, VK_IMAGE_LAYOUT_GENERAL, levels, rg);
-            vk_submit_wait(cb, VK_NULL_HANDLE, VK_NULL_HANDLE);
-        }
+                rg[nrg++] = (VkBufferImageCopy){.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, a, 1},
+                                                .imageExtent = {w0 >> l ? w0 >> l : 1, h0 >> l ? h0 >> l : 1, 1}};
+        /* Recorded into the frame, after the image's creation and before the copies and draws that use it (D-043). */
+        VkCommandBuffer cb = vk_cmd();
+        vkCmdCopyBufferToImage(cb, stg, im->img, VK_IMAGE_LAYOUT_GENERAL, nrg, rg);
+        vk_barrier(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_ASPECT_COLOR_BIT);
+        staging_release(0);
     }
     free(rg);
     vk_unlock();
@@ -605,7 +629,8 @@ int nvnsp_sync(uint64_t tex) {
         pthread_mutex_unlock(&sp_lock);
         if (!work_todo) break;
         /* vk_lock first: nvn_vk.c releases a texture's image under it, after nvnsp_texture_finalized
-         * has removed the texture here, so an image found below stays alive until the unlock. */
+         * has removed the texture here, so an image found below is not released before the unlock
+         * (and its Vulkan objects live until the frame recorded into completes, D-043). */
         vk_lock();
         pthread_mutex_lock(&sp_lock);
         t = sp_find(tex);
@@ -705,8 +730,10 @@ int nvnsp_sync(uint64_t tex) {
         }
         static VkBufferImageCopy rg[SP_BATCH * SP_MAX_LEVELS];
         uint32_t nrg = 0;
-        uint64_t off = 0, tiles = 0, tails = 0, trig[3] = {0, 0, 0};
-        if (staging(16u << 20)) {
+        uint64_t off = 0, tiles = 0, tails = 0, trig[3] = {0, 0, 0}, need_stg = SP_PAGE;
+        for (int i = 0; i < n; i++)  /* a tile is 64 KiB, four times that as BC3 from ASTC 8x8; a tail at most its pages, times four */
+            need_stg += 4 * (items[i].tail ? (uint64_t)tail_pages * SP_PAGE : im.conv == NVTEX_CONV_ASTC_RGBA8 ? nvtex_bc3_size(tl.tile_w, tl.tile_h) / 4 + SP_PAGE : SP_PAGE);
+        if (staging(need_stg)) {
             for (int i = 0; i < n; i++) {
                 const Item *it = &items[i];
                 if (it->tail) {
@@ -734,12 +761,13 @@ int nvnsp_sync(uint64_t tex) {
                 }
                 trig[it->trigger]++;
             }
-            if (nrg) {
-                VkCommandBuffer cb = vk_begin();
+            if (nrg) {  /* recorded into the frame ahead of the draws that sample it, after earlier frames' reads (D-043) */
+                VkCommandBuffer cb = vk_cmd();
+                vk_barrier(cb, im.img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_ASPECT_COLOR_BIT);
                 vkCmdCopyBufferToImage(cb, stg, im.img, VK_IMAGE_LAYOUT_GENERAL, nrg, rg);
                 vk_barrier(cb, im.img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_ASPECT_COLOR_BIT);
-                vk_submit_wait(cb, VK_NULL_HANDLE, VK_NULL_HANDLE);
             }
+            staging_release(nrg == 0);
         }
         vk_unlock();
         total += (int)(tiles + tails);
@@ -771,6 +799,7 @@ static void sparse_dump(uint64_t presents) {
     struct { VkImage img; uint32_t level, layers, w, h, bw, bh, srgb; uint64_t tex; } job[8];
     int n = 0;
     vk_lock();  /* before sp_lock: the images stay alive until the unlock (see nvnsp_sync) */
+    vk_idle();  /* the GPU has done everything recorded so far (D-043): the read-back below is synchronous */
     pthread_mutex_lock(&sp_lock);
     for (int i = 0; i < nsp && n < 8; i++) {
         const SpTex *t = &sp[i];
@@ -808,6 +837,7 @@ static void sparse_dump(uint64_t presents) {
             fclose(f);
         }
         free(rgba);
+        staging_release(1);
     }
     vk_unlock();
 }

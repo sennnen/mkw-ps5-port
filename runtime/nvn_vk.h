@@ -75,6 +75,11 @@ void nvnvk_copy(void *rec, uint64_t src, const int32_t *sr, uint32_t slevel, uin
 void nvnvk_call(void *rec, uint64_t handle);
 void nvnvk_submit(CpuState *c, uint32_t n, const uint64_t *handles);
 void nvnvk_present(CpuState *c, uint64_t tex);
+/* CPU waits for the GPU (D-043: submitted work runs while the CPU continues). */
+void nvnvk_fence_sync(uint64_t sync);  /* nvnQueueFenceSync: the sync signals when the work so far is done */
+void nvnvk_sync_reset(uint64_t sync);  /* signalled (initialised, or handed out by the window) */
+void nvnvk_sync_wait(uint64_t sync);   /* nvnSyncWait: until it signals */
+void nvnvk_finish(void);               /* nvnQueueFinish: until everything submitted is done */
 void nvnvk_count_draw(void);
 void nvnvk_count_dispatch(void);
 /* nvn.c: the physical GPU address of a range in a virtual pool's mapped pages, 0 if not mapped
