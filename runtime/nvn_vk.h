@@ -60,6 +60,9 @@ void nvnvk_blend_color(void *rec, const float *rgba);
 void nvnvk_stencil(void *rec, uint32_t kind, uint32_t faces, uint32_t value);  /* kind: 0 reference, 1 compare mask, 2 write mask */
 void nvnvk_pool(void *rec, uint32_t kind, uint64_t pool);   /* kind 0 texture pool, 1 sampler pool */
 void nvnvk_draw(void *rec, const NvnvkDraw *d);
+/* nvnCommandBufferDrawMeshTasks(first, count) (D-045): `count` workgroups of the bound task stage, or
+ * of the mesh stage when the program has no task stage, numbered from `first`. */
+void nvnvk_draw_mesh(void *rec, uint32_t first, uint32_t count);
 void nvnvk_ubo_update(void *rec, uint64_t addr, const void *data, uint32_t size);
 void nvnvk_register_texture(uint64_t pool, uint32_t id, uint64_t tex, const void *view);
 /* words: sampler builder +8, +12, +16, +20, +44, +48 */
@@ -67,7 +70,8 @@ void nvnvk_register_sampler(uint64_t pool, uint32_t id, uint64_t sampler, const 
 void nvnvk_set_modes(int origin, int depth);  /* nvnDeviceSetWindowOriginMode / SetDepthMode; -1 keeps */
 void *nvn_gpu_cpu(uint64_t gpu, uint64_t size); /* nvn.c: GPU address -> CPU, NULL outside every pool */
 void nvnvk_clear(void *rec, uint32_t index, const float *rgba, uint32_t mask);
-void nvnvk_copy(void *rec, uint64_t src, const int32_t *sr, uint64_t dst, const int32_t *dr);
+/* Regions: x, y, z, width, height, depth in texels of the given mip level; z is the layer of an array. */
+void nvnvk_copy(void *rec, uint64_t src, const int32_t *sr, uint32_t slevel, uint64_t dst, const int32_t *dr, uint32_t dlevel);
 void nvnvk_call(void *rec, uint64_t handle);
 void nvnvk_submit(CpuState *c, uint32_t n, const uint64_t *handles);
 void nvnvk_present(CpuState *c, uint64_t tex);

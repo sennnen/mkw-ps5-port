@@ -136,10 +136,22 @@ Evidence:
 - **Verified** (rule 5's default choice): for the UI textures the file's block height equals the
   SDK's default choice in every case; for the other textures the converter often picks smaller
   block heights (counts in the survey), which is why the packaged layout must be honoured.
+- **Sparse textures** (NVN texture flag 0x20, D-051; `nvtex_desc_pick_sparse`): the SDK
+  (sdk+0x59c2e0, called by `nvnTextureBuilderGetSparseTileLayout` and, through sdk+0x59c154, by
+  the layout code) makes one block exactly 64 KiB, a **tile**, with block dimensions chosen from
+  the bytes per element: 2 or 4 bytes: 8 x 16 GOBs; 8 or 16: 16 x 8; 1 (and odd sizes): 4 x 32;
+  3D textures get a block depth of 16 or 32 instead. In texels: R8 256x256, R16 / D16 256x128,
+  RG16 / RGBA8 128x128, BC4 512x256, BC6H 256x256, ASTC 8x8 512x512. The tiled levels are those
+  at least one tile wide and high; the smaller levels (the mip tail) follow with shrinking blocks
+  (rule 3), and layers are a whole number of tiles apart (rule 4). `GetSparseTileLayout` answers
+  four ints: tiled levels, tile width, height, depth in texels (NVN 1's
+  NVNtextureSparseTileLayout). Verified: for every sparse texture the game makes up to its title
+  screen (ten shapes, 180 textures) the model gives the SDK's four values and the SDK's storage
+  size (`nvn-sparse: texture ... model agrees`; the values are in the self-test). The order of
+  GOBs across a block more than one GOB wide stays inferred (no texel data was read through it).
 - **Not covered**: the SDK's size-minimising flags (layout struct bits 9 and 13 recompute the size
-  with block dimensions 0 and keep the smaller), sparse textures' tile choice (sdk+0x59c2e0), and
-  the storage-size rounding (64 KiB unless the memory kind is the device's generic kind,
-  `runtime/nvn.c`).
+  with block dimensions 0 and keep the smaller) and the storage-size rounding (64 KiB unless the
+  memory kind is the device's generic kind, `runtime/nvn.c`).
 
 ## ASTC decoder
 

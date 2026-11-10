@@ -609,6 +609,121 @@ Decisions:
   sticks on player 1, for automated runs past the title screen. The Mac stays headless (no
   keyboard input).
 
+## D-045 (2026-11-10) Mesh-shader draws: task and mesh programs on VK_EXT_mesh_shader
+
+The game calls DrawMeshTasks 78,545 times before its title screen is up and nothing drew them
+(they fell into a counter). Now the whole path exists; it has not run on a GPU yet, because
+MoltenVK has no mesh shaders and the console was not available to this session.
+
+**What the programs are** (SHADER_ISA.md "Mesh and task programs" has the encodings). Task and
+mesh programs carry vertex- or tess-eval-type headers; the stage, workgroup size, payload size,
+vertex / primitive limits and primitive type are in the NVN control section. They exchange data
+through two instructions (0x123 load, 0x127 store) on a stage memory with regions for vertex and
+per-primitive outputs, primitive index bytes, the primitive count and the task payload. Which
+generic components a mesh writes per primitive is named by a second 0x80-byte header after its
+code, found through the control section. The game uses DrawMeshTasks(first = 0, count = 1) only;
+the indirect and 3D variants are counted and logged, not drawn.
+
+**Translator.** Stages task (6) and mesh (7) join vertex, fragment and compute: 24 of the 24
+programs of the game translate (lax; every reading is UNVERIFIED) and pass spirv-val for Vulkan
+1.3. Modules are SPIR-V 1.4 with SPV_EXT_mesh_shader; the tool validates 1.4 modules for
+Vulkan 1.3 and the rest as before. The cache format is unchanged (version 3): `mesh_info` takes
+a reserved word, zero in older caches, and an older cache simply has no SPIR-V for these programs.
+
+**Decisions.**
+- *The program stays a function; `main` does what Vulkan needs around it.* NVIDIA's code writes
+  outputs into stage memory in any order and the primitive count last; VK_EXT_mesh_shader wants
+  SetMeshOutputsEXT first. So the stage memory is workgroup memory and main copies it out after a
+  barrier. Costs shared memory (24,580 bytes for the largest mesh seen up to the title screen,
+  256 vertices and 192 primitives; the specification's minimum for maxMeshSharedMemorySize is
+  28,672) and a copy; a direct mapping would need the count before the writes.
+- *Per-primitive outputs are linked at run time, not translated.* The header that names them is
+  not part of the code the cache is keyed by, so the translator declares 16 scalar placeholders
+  and runtime/mesh_link.c moves them to their (location, component) per pipeline and marks the
+  fragment inputs PerPrimitiveEXT (a copy of the fragment module, raised to SPIR-V 1.4). The
+  first version of this session guessed them from "fragment inputs the mesh does not write";
+  the header replaced the guess. More than 16 per-primitive components, or system values there,
+  are refused (the game's maximum is 13, generics only).
+- *Counts are clamped.* A task launches at most one mesh workgroup per thread (true of every task
+  of the game: the count is a POPC of a ballot), indices are clamped to the vertex limit, counts
+  to the primitive limit, memory indices to their arrays: a wrong reading must not hang the GPU.
+- *Workgroup size through the WorkgroupSize built-in*, as compute does: LocalSizeId needs the
+  maintenance4 feature, which the runtime does not enable.
+- *32-lane subgroups* are required for task and mesh stages where the device allows it (D-041).
+  Where it does not, a workgroup of at most 32 threads still runs (its lanes are the same in a
+  wider subgroup: UNVERIFIED); larger ones are refused.
+- *One descriptor set for three stages*: mesh bindings as the vertex stage's, fragment + 128,
+  task + 256, read from the bindings of NVN stages 7, 1 and 6. Task and mesh programs get the
+  bound storage-buffer ranges in bank 0 (0x670 / 0x770 + 16 i: address, size), as compute
+  programs do; the fragment stage keeps do_draw's zeros.
+- *nvn_vk.c is shared with other sessions*, so the mesh path is one new section plus small hooks:
+  `pipeline_for` became `pipeline_make(key, layout, mesh)` (the draw-state half is shared, the
+  stages differ) and the descriptor writes are a copy of do_draw's rather than a refactoring of it.
+  Folding the two together is worth doing once the path is known to work.
+- *Switches for the console*: `nomesh.txt` / MKW_NO_MESH (extension not enabled: exactly the old
+  behaviour), `skipmesh.txt` / MKW_SKIP_MESH (mesh cache entries, -1 all), MKW_MESH_LOG,
+  MKW_MESH_PROBE, and on a device without mesh shaders MKW_MESH_DRYRUN, which links every program
+  combination as a pipeline would and writes the modules out for spirv-val.
+
+**Not done.** `first` other than 0 (refused, counted); indirect and 3D mesh draws; points and
+lines; per-primitive system values (layer, viewport, culling); storage-buffer writes from task
+and mesh stages are not followed by a memory barrier before later reads (inside a render pass);
+rasterizer discard is still dropped for all draws (D-049).
+
+## D-047 (2026-11-10) Sound: a native audio renderer under the SDK's nn::audio, mixed on a host thread
+
+What the game uses (logged runs to the title screen; every structure in docs/AUDIO.md): one
+`IAudioRenderer` (48 kHz, 240-sample frames, 96 voices, 11 submixes, 16 effects, 96 splitters,
+revision `REV?`), no audout. Voices are mono 48 kHz, DSP ADPCM for effects and for streamed music
+(one 14,336-sample block per wave buffer) and PCM16 for four voices the game feeds continuously;
+everything is routed through splitters into six-buffer submixes; two aux effects hand submixes to
+the game's own processing and back; one I3DL2 reverb; one capture effect; one six-input device
+sink. On the console the audio server turns that description into DSP commands every 5 ms. The
+SDK's client code (which builds the description) stays, as with every other service (D-023).
+
+Decisions:
+- **The server side is native code** (`runtime/audio_renderer.c`): RequestUpdate only copies the
+  parameters into the renderer's own state and returns the voice feedback (played samples, consumed
+  wave buffers), pool and effect states and the frame count. **One host thread renders** a
+  240-sample frame at a time: per voice decode (PCM16, DSP ADPCM with per-buffer contexts and
+  loops; PCM8/32/float written but not exercised), four-point cubic sample-rate conversion, the
+  two voice biquads, then into its splitter destinations (or its mix) with volumes ramped across
+  the frame; mixes deepest-first, effects, then into their destinations; the final mix through the
+  device sink to stereo. The renderer's system event is signalled after each frame, as the console
+  does, so the game's sound thread runs at the device's pace. Game threads never mix.
+- **Floats on the 16-bit scale** throughout (aux buffers exchange s32 on that scale with the game).
+- **Aux and capture effects are real** (rings in the game's memory, with the DSP-side counters the
+  SDK's own `WriteAuxBufferDsp` / `ReadAuxBufferDsp` keep), because the game's processing sits in
+  the signal path of two submixes. **I3DL2 reverb, reverb, delay, limiter, compressor pass
+  through** for now; the reverb submix only gets a few percent of each voice. Not done either:
+  depop, voice drop, circular-buffer sinks.
+- **The game is told the output is stereo** (as before). It still puts some sound in the rear
+  buffers of the final mix, so six sink inputs are folded down with the Switch 1 default
+  coefficients (UNVERIFIED for Switch 2).
+- **Host output** (`host_audio_open` / `host_audio_output`, rt.h): the host says how many frames
+  one call takes and blocks until the device took them; that paces the mixer. PS5: one
+  `sceAudioOut` main port, 48 kHz 16-bit stereo, 256-frame grains (PS4 signatures and constants,
+  the SDK has stubs but no headers: UNVERIFIED, every first call logged, and a guard keeps the
+  mixer at real time if the calls fail or do not block). Mac: no device; the thread paces itself
+  by the clock and `MKW_AUDIO_WAV=<file>` records the mix (CoreAudio playback was left out: the
+  WAV is the evidence, and a headless run should not make noise). `MKW_NO_AUDIO=1` or
+  `game/noaudio.txt` keeps the device closed without a rebuild; the renderer still runs, because
+  the game waits on its voices' progress.
+- **Known ground truth for later exactness**: the game's SDK contains the console's DSP code
+  itself (`nn::audio::dsp::CommandListProcessor` and 150 more symbols: data sources, resampler,
+  biquads, mix ramps, depop, every effect, the 6-to-2 down-mix, the true-peak limiter). The
+  biquad's sign convention and the aux ring counters were taken from there; the resampler tables,
+  reverbs and down-mix coefficients can be.
+
+Result (Mac, no draws, 2026-11-10; details and method in docs/AUDIO.md, "Evidence"): the WAV of a
+105-second run holds about 25 s of pitched material while the game loads, a short
+loud vocal-like cue, then continuous music from two stream voices to the end. Judged from
+spectrograms (partials, note onsets), spectral flatness (0.01-0.10; white noise 0.56), tuning (45%
+of the strongest spectral peaks within 10 cents of equal temperament; noise 20%) and the absence
+of seams at the 240-sample frame and 14,336-sample block boundaries; nobody has listened to it on
+speakers yet. Levels are what the data says: the music peaks at -20 dBFS (UNVERIFIED that the
+console is that quiet). The mixer costs 1-3.5% of one Mac core. Nothing has run on the PS5.
+
 ## D-048 (2026-11-09) Guest memory ends below 2^39 (the intermittent RomFS start-up crash)
 
 About one Mac run in 4-10 stopped early with `romfs: short read ... into 0xd87a3d40` (EFAULT): the
@@ -685,3 +800,117 @@ PushGraphicsConstants 942. No deferred binds, Downsample, Resolve or texture-to-
 - Still dropped, in the order they are likely to matter: depth clamp and polygon offset clamp
   (pipeline state), rasterizer discard, depth bounds, PushGraphicsConstants (meaning unknown),
   multisample state, point size, line width.
+
+## D-050 (2026-11-09) The PS5 commits the game's heap on first touch
+
+With the GPU loss gone (D-049) the PS5 ran its 330 s, and the log showed the next limit:
+`vkAllocateMemory` failed once ~2,020 images held ~2,065 MB, after which 745,853 draws sampled
+the stand-in texture because their image "was not made". The PS5 gives one title 12,224 MiB of
+direct memory for everything (HARDWARE.md). The game calls `svcSetHeapSize(0x1dae00000)`
+(7,598 MiB) at start and the runtime committed and zeroed all of it at once; with modules, lifted
+code, thread stacks and staging that left about 2 GiB for the GPU. On the Mac, where the kernel
+hands pages out on first touch, the whole process (heap, modules, runtime) had touched about
+4.3 GiB when it reached the title screen without draws (`vmmap --summary`: dirty + swapped).
+
+Decision: on the PS5 the heap is registered as a lazy range (`host_commit_lazy`): direct memory is
+allocated and mapped 2 MiB at a time by the fault handler when our own code first touches a page
+(`on_crash` -> `lazy_fault`; a real fault is still reported: a second fault at the same address
+with the memory present is not retried). The kernel does not fault on our behalf, it returns
+EFAULT, and the GPU needs real pages, so memory is made real before it is handed over
+(`host_touch`): file reads into guest buffers (`host_read_at`, the save-data read) and pool
+imports (`vpool_import`). Other hosts keep their behaviour (`host_commit_lazy` = `host_commit`).
+`MKW_EAGER_HEAP=1` or `game/eagerheap.txt` restores the old behaviour. The log says how much heap
+has been touched every 512 MiB.
+
+Not done: the alias region (MapPhysicalMemory) and code/data regions are still committed at once;
+a texture memory budget (drop the top mip of large sampled textures when memory is short, BC1 for
+ASTC without alpha) if the freed memory is still not enough.
+EFAULT cases not covered would show as short reads or failed calls with guest buffers: none seen
+in the first run (see STATE.md for the measured numbers).
+
+## D-051 (2026-11-10) Sparse textures: ordinary images from the first mip level that fits, filled by the game's own copies
+
+**What the game does** (all from its own calls, logged by `runtime/nvn_sparse.c`; Mac runs to the
+title screen; the Switch 2 itself was not measured):
+
+- *Which textures.* 30 live textures carry flag 0x20 at the title screen, about 150 more are
+  made and finalized on the way (512x512 R8 / R16 / RG16 / RGTC1 with packaged layouts 0x304 and
+  0x403): four `RGBA_ASTC_8x8_SRGB` and two `BPTC_UFLOAT` 8192x8192 arrays of 68 layers and 12
+  levels (two sets of ASTC, BC6H, ASTC), `RGBA8SN` arrays of 2 layers (one 6144x6144, five
+  3072x3072, four 1536x1536), `DEPTH16` arrays 512x512 x 101 and 256x256 x 401, four `RG16` and two
+  `R16` 8192x8192, four `R8` 16384x16384, two `R8SN` 512x512. 21.6 GiB of virtual range in all.
+- *Tile layout.* `nvnTextureGetSparseTileLayout` (about 110 calls a run) answers four ints: tiled levels,
+  tile width, height and depth in texels, i.e. NVN 1's NVNtextureSparseTileLayout. A tile is one
+  64 KiB block of the block-linear layout; the rule (sdk+0x59c2e0) is in docs/TEXTURES.md and
+  `nvtex_desc_pick_sparse`. For every sparse texture the game made, our model gives the SDK's
+  four values and the SDK's storage size (`model agrees` in the log; ASTC 8x8 512x512 with 5 tiled
+  levels, BC6H 256x256 with 6, RGBA8 / RG16 128x128, R16 / D16 256x128, R8 256x256, BC4 512x256).
+- *Pools and requests.* The textures sit in virtual pools (flags 0x2a1); `nvnMemoryPoolMapVirtual`
+  (9,184 map and 81 unmap requests in 200 s) maps 64 KiB pages of physical pools (flags 0x18c:
+  CPU-mapped, no direct GPU use). The 40-byte request is NVN 1's (pool, physical offset, virtual
+  offset, size, then an int that is 256 in the requests logged, meaning UNVERIFIED): read that
+  way, the pages mapped per level are exact tile counts of the model (256, 64 and 16 tiles a layer
+  for levels 0 to 2 of the ASTC arrays, 1,024 / 256 / 64 for BC6H, and so on).
+- *What is mapped.* At start-up: both depth arrays whole, layer 0 of every RGBA8SN array, levels
+  3 and up (1024x1024 down) of all 68 layers of the six big arrays, and all levels of 5 layers of
+  the second set; loading the title scene adds levels 0 to 2 of 4 layers of the first set and
+  windows of the RG16 / R16 / R8 textures (64 tiles a level at most). At the title screen 34,075
+  of 345,556 pages are mapped: 2.1 GiB of 21.6 GiB; per texture 7.4 to 9 % of the big arrays,
+  3.5 % of RG16 8192x8192, 1.6 % of R8 16384x16384, 50 % of the RGBA8SN arrays, all of the depth
+  arrays.
+- *Where the texels come from.* **Not through the mapped pages.** Every mapped page read as zeros
+  whenever it was looked at (when mapped, and again every few frames for 200 s), and none of the
+  123,255 `nvnMemoryPoolFlushMappedRange` calls touched one. The data arrives on the GPU:
+  `nvnCommandBufferCopyTextureToTexture`, 2,301 calls into the six big arrays before the title
+  screen, one per mip level (the destination view's level) and layer (the region's z), from
+  ordinary textures: first every level of a blank 8192x8192 texture into the layers, then each
+  streamed texture's levels into the top-left corner of the matching levels (regions like 180x511
+  into level 3). The depth arrays and the 6144x6144 RGBA8SN array are render targets. Nothing
+  wrote the RG16 / R16 / R8 textures before the title screen (no copy, never a render target, no
+  storage image binding reached): their pages hold zeros there.
+- *How they are sampled.* The world's fragment programs (e.g. d6a0d46973020959) take the level of
+  detail from `TMML` queries on 2D textures and sample the arrays with an explicit LOD and an
+  integer layer; there is no indirection texture, a layer is one streamed texture. Most programs
+  bind the arrays through 2D bindings (the translator's reflection): those sample layer 0 (see
+  "open").
+
+**Decision.** A sparse texture gets an ordinary Vulkan image that starts at the first mip level
+whose whole chain fits a budget (128 MB an image, 1,536 MB for all; `MKW_SPARSE_BUDGET` /
+`game/sparse.txt`), whole when it fits (as before D-051). The game's copies are replayed with
+their level and layer, copies into left-out levels are dropped, and views and samplers are shifted
+by the levels left out (explicit LODs through the sampler's bias). The page table is still
+followed per texture (which tiles are mapped, and a look at the mapped pages: if the CPU ever
+writes texels there, the tile or mip tail is uploaded, after a map, a flush or a slow sweep), but
+up to the title screen that path uploads nothing. `MKW_NO_SPARSE=1` / `game/nosparse.txt`
+restores the old behaviour (sparse textures over 128 MB are not made).
+
+Why not the alternatives: (a) host sparse images: MoltenVK has none; the PS5's driver reports
+sparse binding and 2D/3D residency (docs/hardware/vulkan-capdump.md), but whether binding works
+there is UNVERIFIED and cannot be tried without the console, so nothing depends on it; `vk.c`
+logs the features and the block sizes of the formats concerned for the next step. It would keep
+full resolution near the camera at the memory of what is mapped (about 2.9 GB for the six
+arrays at the title screen, 1.9 GB of it ASTC re-encoded as BC3) instead of 1/4 to 1/8 of the
+resolution in 0.55 GB. (b) An atlas of mapped tiles needs an
+indirection the game's shaders do not have. (c), chosen, degrades evenly and never allocates more
+than the budget.
+
+Also changed, because the copies need it: `CopyTextureToTexture` honours the views' levels and
+the regions' z as the layer for every texture (it copied level 0, layer 0 only), rounds
+compressed regions to blocks, and texture views with a layer range get their own image views
+(any number per image).
+
+Result (Mac, 200 s runs to the title screen and beyond, 2,041 presents): the six arrays have
+images (ASTC from level 2, 2048x2048, BC6H from level 3: 91 MB each; with ASTC as BC3, the PS5's
+path, all from level 3: 91 MB each); 2,238 of the 2,301 copies are replayed, 63 belong to
+left-out levels; the 512-texel level read back from the GPU shows the streamed texture atlases;
+530,522 draws sample a sparse image; 71,923 draws still sample the stand-in, all of them the
+RG16 8192x8192 textures whose console content at that point is zeros as far as the calls show.
+Before (same build, `MKW_NO_SPARSE=1`): see STATE.md.
+
+Open / UNVERIFIED: everything on the PS5 (the path is the same code; RADV's handling of
+partial-block copy regions; memory); what later scenes do (CPU-written tiles, unmapping at scale,
+the RG16 / R16 / R8 clip maps and the 6144x6144 RGBA8SN target, which need the texture whole:
+341 to 384 MB each, so they keep the stand-in and their draws are skipped); programs that sample
+the arrays through 2D bindings read layer 0 (translator: is the array bit of those TEX
+instructions missed?); implicit-LOD samples of an image without its top levels come out sharper
+than asked.

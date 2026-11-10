@@ -30,10 +30,10 @@
 #define SP_SWEEP 16               /* pages looked at per texture and frame for writes nobody announced */
 
 enum { PG_DIRTY = 1, PG_UPLOADED = 2, PG_QUEUED = 4, PG_SEEN = 8, PG_FLUSHED = 16, PG_SWEPT = 32 };
-enum { WHY_NONE, WHY_OFF, WHY_SHAPE, WHY_FORMAT, WHY_TARGET, WHY_BUDGET, WHY_COUNT };
+enum { WHY_NONE, WHY_OFF, WHY_SHAPE, WHY_FORMAT, WHY_TARGET, WHY_BUDGET, WHY_GPU, WHY_COUNT };
 static const char *const why_text[WHY_COUNT] = {"not asked for yet", "sparse path switched off", "3D, cube or multisample, or a layout the model does not cover",
-                                                "format not uploadable on this host", "a render target or copy destination too large to make whole",
-                                                "over the memory budget"};
+                                                "format not uploadable on this host", "a render target too large to make whole", "over the memory budget",
+                                                "filled on the GPU by draws or compute (no copy into it, no data in its pages) and too large to make whole"};
 
 typedef struct {
     uint64_t tex, gpu, size;         /* the NVN texture, its virtual GPU range */
@@ -55,6 +55,10 @@ typedef struct {
     uint64_t sweep_frame;
     uint64_t maps, unmaps, remaps, flushes;
     uint64_t sampled, standins;      /* draws that sampled the image / the stand-in */
+    uint64_t copies_into;            /* nvnCommandBufferCopyTextureToTexture calls with it as the destination */
+    uint64_t copies_done, copies_dropped;  /* replayed into the image / dropped: their level is left out */
+    int copy_hint;
+    uint64_t as_target, as_storage;  /* times asked for as a colour target / a storage image */
     uint64_t up_tiles, up_tails, up_bytes, up_after_map, up_after_flush, up_after_sweep, skipped_levels, zero_looks;
     NvnspImage im;
     int have_im, why, used_as_target;
@@ -77,11 +81,11 @@ static int sp_verbose(void) {
 }
 
 /* The budget: MKW_SPARSE_BUDGET="<all sparse images, MB>[,<one image, MB>[,<upload ms per frame>]]"
- * (boot.c sets it from game/sparse.txt on the PS5). Defaults: 1024 MB in all, 128 MB per image
+ * (boot.c sets it from game/sparse.txt on the PS5). Defaults: 1536 MB in all, 128 MB per image
  * (the size up to which sparse textures were made whole before D-051), 8 ms of uploads a frame. */
 static void budget_init(void) {
     if (budget_bytes) return;
-    unsigned long v[3] = {1024, 128, 8};
+    unsigned long v[3] = {1536, 128, 8};
     const char *e = getenv("MKW_SPARSE_BUDGET");
     for (int i = 0; e && *e && i < 3; i++) {
         char *end;
@@ -338,11 +342,29 @@ void nvnsp_layout_asked(uint64_t tex, const int32_t a[4]) {
         rt_log("nvn-sparse: nvnTextureGetSparseTileLayout(0x%llx) = %d tiled levels, tile %dx%dx%d", (unsigned long long)tex, a[0], a[1], a[2], a[3]);
 }
 
+static uint64_t st_copies_into, st_copies_from;
+void nvnsp_copy_seen(uint64_t src, const uint32_t *sview, const int32_t *sr, uint64_t dst, const uint32_t *dview, const int32_t *dr, uint32_t flags) {
+    if (!nsp) return;
+    pthread_mutex_lock(&sp_lock);
+    SpTex *a = sp_find(src), *b = sp_find(dst);
+    if (a) st_copies_from++;
+    if (b) { st_copies_into++; b->copies_into++; }
+    static int logged;
+    if ((a || b) && (logged++ < 24 || sp_verbose() > 1)) {
+        const nvtex_format_info *fa = a ? nvtex_info(a->info.format) : 0, *fb = b ? nvtex_info(b->info.format) : 0;
+        rt_log("nvn-sparse: copy 0x%llx (%s %ux%u, view %08x %08x) region %d,%d,%d %dx%dx%d -> 0x%llx (%s %ux%u, view %08x %08x) region %d,%d,%d %dx%dx%d, flags 0x%x",
+               (unsigned long long)src, a ? fa ? fa->name : "?" : "not sparse", a ? a->info.w : 0, a ? a->info.h : 0, sview ? sview[0] : 0, sview ? sview[1] : 0,
+               sr[0], sr[1], sr[2], sr[3], sr[4], sr[5], (unsigned long long)dst, b ? fb ? fb->name : "?" : "not sparse", b ? b->info.w : 0, b ? b->info.h : 0,
+               dview ? dview[0] : 0, dview ? dview[1] : 0, dr[0], dr[1], dr[2], dr[3], dr[4], dr[5], flags);
+    }
+    pthread_mutex_unlock(&sp_lock);
+}
+
 /* Which programs sample sparse textures (diagnostics): one line per (program, texture format). */
-typedef struct { uint64_t hash, n, standin; uint32_t format, w, h; int stage, view; uint32_t smp[6]; } SpUse;
+typedef struct { uint64_t hash, n, standin; uint32_t format, w, h; int stage, view; uint32_t smp[6], vw[2], layers_seen; } SpUse;
 static SpUse uses[256];
 static int nuses;
-void nvnsp_sampled(uint64_t tex, uint64_t program_hash, int stage, int view_type, const uint32_t *sampler) {
+void nvnsp_sampled(uint64_t tex, uint64_t program_hash, int stage, int view_type, const uint32_t *sampler, const uint32_t *view) {
     pthread_mutex_lock(&sp_lock);
     SpTex *t = sp_find(tex);
     if (t) {
@@ -355,6 +377,11 @@ void nvnsp_sampled(uint64_t tex, uint64_t program_hash, int stage, int view_type
             *u = (SpUse){.hash = program_hash, .format = t->info.format, .w = t->info.w, .h = t->info.h, .stage = stage, .view = view_type};
         }
         if (u) {
+            if (view) {
+                if (u->vw[0] != view[0] || u->vw[1] != view[1]) u->layers_seen++;  /* changes of view between draws */
+                u->vw[0] = view[0];
+                u->vw[1] = view[1];
+            }
             u->n++;
             if (!sampler) u->standin++;
             else memcpy(u->smp, sampler, sizeof u->smp);
@@ -388,6 +415,40 @@ static uint64_t host_bytes(const SpTex *t, uint32_t skip, uint32_t bpb, uint32_t
     return n * t->layers;
 }
 
+/* Whether the CPU has put anything into the texture's mapped pages: up to 64 of them, spread
+ * over the texture, are looked at (sp_lock held). */
+static int pages_have_data(const SpTex *t) {
+    uint32_t step = t->resident > 64 ? t->resident / 64 : 1, seen = 0;
+    for (uint32_t pg = 0; pg < t->npages; pg++) {
+        if (!t->phys[pg] || seen++ % step) continue;
+        const uint8_t *p = nvn_gpu_cpu(t->phys[pg], SP_PAGE);
+        if (p && !page_is_zero(p)) return 1;
+    }
+    return 0;
+}
+
+void nvnsp_copy_dst(uint64_t tex) {
+    if (!nsp) return;
+    pthread_mutex_lock(&sp_lock);
+    SpTex *t = sp_find(tex);
+    if (t && !t->have_im) t->copy_hint = 1;
+    pthread_mutex_unlock(&sp_lock);
+}
+void nvnsp_used(uint64_t tex, int kind) {
+    if (!nsp) return;
+    pthread_mutex_lock(&sp_lock);
+    SpTex *t = sp_find(tex);
+    if (t) { if (kind == 1) t->as_target++; else t->as_storage++; }
+    pthread_mutex_unlock(&sp_lock);
+}
+void nvnsp_copy_done(uint64_t tex, int done) {
+    if (!nsp) return;
+    pthread_mutex_lock(&sp_lock);
+    SpTex *t = sp_find(tex);
+    if (t) { if (done) t->copies_done++; else t->copies_dropped++; }
+    pthread_mutex_unlock(&sp_lock);
+}
+
 int nvnsp_plan(uint64_t tex, int conv, int source, uint32_t *skip) {
     budget_init();
     int r = -1;
@@ -395,7 +456,8 @@ int nvnsp_plan(uint64_t tex, int conv, int source, uint32_t *skip) {
     SpTex *t = sp_find(tex);
     const nvtex_format_info *fi = t ? nvtex_info(t->info.format) : 0;
     if (t && fi) {
-        if (!source) t->used_as_target = 1;
+        if (!source && !t->copy_hint) t->used_as_target = 1;
+        t->copy_hint = 0;
         uint32_t bpb = fi->bytes_per_block, bw = fi->block_w, bh = fi->block_h;
         if (conv == NVTEX_CONV_ASTC_RGBA8) { bpb = 16; bw = bh = 4; }  /* BC3 */
         int uploadable = (conv == NVTEX_CONV_NONE || conv == NVTEX_CONV_ASTC_RGBA8) && !(fi->flags & (NVTEX_F_DEPTH | NVTEX_F_STENCIL));
@@ -403,9 +465,10 @@ int nvnsp_plan(uint64_t tex, int conv, int source, uint32_t *skip) {
         uint64_t whole = host_bytes(t, 0, bpb, bw, bh);
         if (!enabled) t->why = WHY_OFF;
         else if (whole <= tex_cap_bytes && image_bytes + whole <= budget_bytes) { *skip = 0; r = 0; }  /* whole, whatever it is used for */
-        else if (!source || t->used_as_target) t->why = whole <= tex_cap_bytes ? WHY_BUDGET : WHY_TARGET;
+        else if (t->used_as_target) t->why = whole <= tex_cap_bytes ? WHY_BUDGET : WHY_TARGET;
         else if (!shape || !t->model_ok) t->why = WHY_SHAPE;
         else if (!uploadable) t->why = WHY_FORMAT;
+        else if (!t->copies_into && !pages_have_data(t)) t->why = WHY_GPU;  /* an image without its top levels cannot be drawn or computed into */
         else {
             t->why = WHY_BUDGET;
             for (uint32_t s = 1; s < t->d.levels && s < SP_MAX_LEVELS; s++) {
@@ -429,7 +492,8 @@ static int staging(uint64_t need) {
     if (stg_size >= need) return 1;
     if (stg) { vkUnmapMemory(vk.dev, stg_mem); vkDestroyBuffer(vk.dev, stg, NULL); vkFreeMemory(vk.dev, stg_mem, NULL); stg = VK_NULL_HANDLE; stg_size = 0; }
     need = (need + 0xfffff) & ~0xfffffull;
-    VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = need, .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
+    VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = need,
+                              .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
     if (vkCreateBuffer(vk.dev, &bci, NULL, &stg)) { stg = VK_NULL_HANDLE; return 0; }
     VkMemoryRequirements mr;
     vkGetBufferMemoryRequirements(vk.dev, stg, &mr);
@@ -698,12 +762,64 @@ int nvnsp_sync(uint64_t tex) {
     return total;
 }
 
+/* MKW_SPARSE_DUMP=<dir> (diagnostics, where the host samples ASTC itself: the Mac): every 600
+ * presents the 512-texel level of the first layers of the ASTC sparse images that copies went
+ * into is read back from the GPU, decoded and written as PPM. Game-derived: outside the repository. */
+static void sparse_dump(uint64_t presents) {
+    const char *dir = getenv("MKW_SPARSE_DUMP");
+    if (!dir || presents % 600 != 1) return;
+    struct { VkImage img; uint32_t level, layers, w, h, bw, bh, srgb; uint64_t tex; } job[8];
+    int n = 0;
+    vk_lock();  /* before sp_lock: the images stay alive until the unlock (see nvnsp_sync) */
+    pthread_mutex_lock(&sp_lock);
+    for (int i = 0; i < nsp && n < 8; i++) {
+        const SpTex *t = &sp[i];
+        const nvtex_format_info *fi = t->tex ? nvtex_info(t->info.format) : 0;
+        if (!fi || !t->have_im || !t->copies_done || !(fi->flags & NVTEX_F_ASTC) || t->im.conv != NVTEX_CONV_NONE) continue;
+        uint32_t l = t->im.skip;
+        while (l + 1 < t->d.levels && (t->d.width >> l) > 512) l++;
+        if (l - t->im.skip >= t->im.levels) continue;
+        job[n].img = t->im.img; job[n].level = l - t->im.skip; job[n].layers = t->layers < 6 ? t->layers : 6;
+        job[n].w = t->d.width >> l ? t->d.width >> l : 1; job[n].h = t->d.height >> l ? t->d.height >> l : 1;
+        job[n].bw = fi->block_w; job[n].bh = fi->block_h; job[n].srgb = (fi->flags & NVTEX_F_SRGB) != 0; job[n].tex = t->tex;
+        n++;
+    }
+    pthread_mutex_unlock(&sp_lock);
+    for (int i = 0; i < n; i++) {
+        uint64_t one = (uint64_t)((job[i].w + job[i].bw - 1) / job[i].bw) * ((job[i].h + job[i].bh - 1) / job[i].bh) * 16;
+        uint8_t *rgba = malloc((size_t)job[i].w * job[i].h * 4);
+        if (!rgba || !staging(one * job[i].layers)) { free(rgba); continue; }
+        VkBufferImageCopy rg[6];
+        for (uint32_t a = 0; a < job[i].layers; a++)
+            rg[a] = (VkBufferImageCopy){.bufferOffset = one * a, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, job[i].level, a, 1},
+                                        .imageExtent = {job[i].w, job[i].h, 1}};
+        VkCommandBuffer cb = vk_begin();
+        vkCmdCopyImageToBuffer(cb, job[i].img, VK_IMAGE_LAYOUT_GENERAL, stg, job[i].layers, rg);
+        vk_submit_wait(cb, VK_NULL_HANDLE, VK_NULL_HANDLE);
+        for (uint32_t a = 0; a < job[i].layers; a++) {
+            char path[512];
+            snprintf(path, sizeof path, "%s/sparse-%06llu-%llx-layer%u-%ux%u.ppm", dir, (unsigned long long)presents, (unsigned long long)(job[i].tex & 0xffffff),
+                     a, job[i].w, job[i].h);
+            FILE *f = fopen(path, "wb");
+            if (!f) continue;
+            nvtex_decode_astc(stg_map + one * a, job[i].w, job[i].h, job[i].bw, job[i].bh, (int)job[i].srgb, rgba, 0);
+            fprintf(f, "P6\n%u %u\n255\n", job[i].w, job[i].h);
+            for (uint64_t q = 0; q < (uint64_t)job[i].w * job[i].h; q++) fwrite(rgba + 4 * q, 1, 3, f);
+            fclose(f);
+        }
+        free(rgba);
+    }
+    vk_unlock();
+}
+
 void nvnsp_present(uint64_t presents) {
+    sparse_dump(presents);
     pthread_mutex_lock(&sp_lock);
     cur_frame = presents;
     frame_ns = 0;
     if (presents % (sp_verbose() ? 120 : 600) != 1 || !nsp) { pthread_mutex_unlock(&sp_lock); return; }
     uint64_t res = 0, total = 0, tiles = 0, tails = 0, bytes = 0, standins = 0, sampled = 0, am = 0, af = 0, as = 0, skl = 0, queued = 0, data_pages = 0;
+    uint64_t cdone = 0, cdrop = 0;
     int n = 0, images = 0;
     uint64_t why_n[WHY_COUNT] = {0}, why_draws[WHY_COUNT] = {0};
     for (int i = 0; i < nsp; i++) {
@@ -715,6 +831,7 @@ void nvnsp_present(uint64_t presents) {
         queued += t->nqueue;
         tiles += t->up_tiles; tails += t->up_tails; bytes += t->up_bytes; standins += t->standins; sampled += t->sampled;
         am += t->up_after_map; af += t->up_after_flush; as += t->up_after_sweep; skl += t->skipped_levels;
+        cdone += t->copies_done; cdrop += t->copies_dropped;
         images += t->have_im;
         if (t->standins && !t->have_im) { why_n[t->why]++; why_draws[t->why] += t->standins; }
         if (!t->have_im && !t->standins && !(sp_verbose() && t->resident)) continue;
@@ -740,31 +857,36 @@ void nvnsp_present(uint64_t presents) {
         else snprintf(ib, sizeof ib, "no image: %s", why_text[t->why]);
         rt_log("nvn-sparse: present %llu: texture 0x%llx %s %ux%u x%u: %u of %u pages mapped (%.1f%%) in %u layers, %u uploaded with data;%s; %llu maps, "
                "%llu unmaps, %llu remaps, %llu flushes; %s; uploads: %llu tiles, %llu tails, %llu KiB (%llu after a map, %llu after a flush, %llu found by "
-               "the sweep), %llu tiles above the image's first level, %u queued; draws: %llu sampled it, %llu the stand-in%s",
+               "the sweep), %llu tiles above the image's first level, %u queued; copies into it: %llu recorded, %llu done, %llu of left-out levels; draws: "
+               "%llu sampled it, %llu the stand-in; asked for as a target %llu times, as a storage image %llu times%s",
                (unsigned long long)presents, (unsigned long long)t->tex, fi ? fi->name : "?", t->info.w, t->info.h, t->info.depth, t->resident, t->npages,
                t->npages ? 100.0 * t->resident / t->npages : 0.0, layers_res, data, b, (unsigned long long)t->maps, (unsigned long long)t->unmaps,
                (unsigned long long)t->remaps, (unsigned long long)t->flushes, ib, (unsigned long long)t->up_tiles, (unsigned long long)t->up_tails,
                (unsigned long long)(t->up_bytes >> 10), (unsigned long long)t->up_after_map, (unsigned long long)t->up_after_flush,
-               (unsigned long long)t->up_after_sweep, (unsigned long long)t->skipped_levels, t->nqueue, (unsigned long long)t->sampled,
-               (unsigned long long)t->standins, t->used_as_target ? "; used as a target" : "");
+               (unsigned long long)t->up_after_sweep, (unsigned long long)t->skipped_levels, t->nqueue, (unsigned long long)t->copies_into,
+               (unsigned long long)t->copies_done, (unsigned long long)t->copies_dropped, (unsigned long long)t->sampled,
+               (unsigned long long)t->standins, (unsigned long long)t->as_target, (unsigned long long)t->as_storage,
+               t->used_as_target ? "; first use: a render target" : "");
     }
     for (int i = 0; i < nuses && sp_verbose(); i++) {
         const nvtex_format_info *fi = nvtex_info(uses[i].format);
         float lod[4];
         memcpy(lod, uses[i].smp, 16);
         rt_log("nvn-sparse: program %016llx (stage %d, view type %d) samples %s %ux%u: %llu draws, %llu with the stand-in; sampler LOD %g..%g bias %g "
-               "aniso %g word 0x%08x",
+               "aniso %g word 0x%08x; last view %08x %08x, %u view changes",
                (unsigned long long)uses[i].hash, uses[i].stage, uses[i].view, fi ? fi->name : "?", uses[i].w, uses[i].h, (unsigned long long)uses[i].n,
-               (unsigned long long)uses[i].standin, lod[0], lod[1], lod[2], lod[3], uses[i].smp[4]);
+               (unsigned long long)uses[i].standin, lod[0], lod[1], lod[2], lod[3], uses[i].smp[4], uses[i].vw[0], uses[i].vw[1], uses[i].layers_seen);
     }
     rt_log("nvn-sparse: present %llu: %d sparse textures, %llu of %llu pages mapped (%llu MiB of %llu MiB); %d images hold %llu MB (budget %llu MB, %llu "
            "refusals); uploads: %llu tiles, %llu tails, %llu MiB in %llu ms (%llu after a map, %llu after a flush, %llu found by the sweep), %llu tiles "
-           "above an image's first level, %llu queued, %llu frames over the time budget; draws: %llu sampled a sparse image, %llu a stand-in",
+           "above an image's first level, %llu queued, %llu frames over the time budget; copies: %llu into sparse textures (%llu done, %llu of left-out "
+           "levels), %llu from; draws: %llu sampled a sparse image, %llu a stand-in",
            (unsigned long long)presents, n, (unsigned long long)res, (unsigned long long)total, (unsigned long long)(res >> 4),
            (unsigned long long)(total >> 4), images, (unsigned long long)(image_bytes >> 20), (unsigned long long)(budget_bytes >> 20),
            (unsigned long long)budget_refused, (unsigned long long)tiles, (unsigned long long)tails, (unsigned long long)(bytes >> 20),
            (unsigned long long)(upload_ns / 1000000), (unsigned long long)am, (unsigned long long)af, (unsigned long long)as, (unsigned long long)skl,
-           (unsigned long long)queued, (unsigned long long)late_frames, (unsigned long long)sampled, (unsigned long long)standins);
+           (unsigned long long)queued, (unsigned long long)late_frames, (unsigned long long)st_copies_into, (unsigned long long)cdone,
+           (unsigned long long)cdrop, (unsigned long long)st_copies_from, (unsigned long long)sampled, (unsigned long long)standins);
     (void)data_pages;
     for (int w = 0; w < WHY_COUNT; w++)
         if (why_n[w]) rt_log("nvn-sparse:   stand-ins: %llu draws on %llu textures without an image: %s", (unsigned long long)why_draws[w],

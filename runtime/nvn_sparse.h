@@ -26,6 +26,10 @@ void nvnsp_flushed(uint64_t gpu, uint64_t size);
 /* nvnTextureGetSparseTileLayout was called (diagnostics). */
 void nvnsp_layout_asked(uint64_t tex, const int32_t answer[4]);
 
+/* nvnCommandBufferCopyTextureToTexture (diagnostics: copies from or into sparse textures). Views
+ * are NVNtextureView words (16 bytes) or NULL; regions x, y, z, width, height, depth. */
+void nvnsp_copy_seen(uint64_t src, const uint32_t *sview, const int32_t *sr, uint64_t dst, const uint32_t *dview, const int32_t *dr, uint32_t flags);
+
 /* ---- from nvn_vk.c (the Vulkan backend) ---- */
 /* How to make the image of a sparse texture: *skip = the number of top mip levels to leave out so
  * that the image stays within the budget (0: whole). conv: the nvtex_conversion of its format on
@@ -33,6 +37,13 @@ void nvnsp_layout_asked(uint64_t tex, const int32_t answer[4]);
  * Returns -1 when the texture is not a known sparse texture, the path is off, or nothing fits:
  * the caller then does what it did before D-051. */
 int nvnsp_plan(uint64_t tex, int conv, int source, uint32_t *skip);
+/* The next nvnsp_plan of this texture with source 0 is for the destination of a copy, not for a
+ * render target: such an image may leave out top levels (copies into them are dropped). */
+void nvnsp_copy_dst(uint64_t tex);
+/* A copy into the texture was replayed (done 1) or dropped because its level is left out (0). */
+void nvnsp_copy_done(uint64_t tex, int done);
+/* The image is asked for as a colour target (kind 1) or a storage image (kind 2): counted. */
+void nvnsp_used(uint64_t tex, int kind);
 /* The image of a sparse texture, once made (nvn_vk.c owns it and releases it under vk_lock). */
 typedef struct {
     VkImage img;
@@ -50,8 +61,9 @@ int nvnsp_sync(uint64_t tex);
 const uint32_t *nvnsp_sampler(const uint32_t *words, uint32_t skip, uint32_t out[6]);
 /* A draw samples the texture (diagnostics: which programs sample sparse textures, how often the
  * stand-in was used). stage: 0 vertex, 1 fragment; sampler: its 6 words, or NULL when the
- * stand-in is sampled. Not a sparse texture: nothing happens. */
-void nvnsp_sampled(uint64_t tex, uint64_t program_hash, int stage, int view_type, const uint32_t *sampler);
+ * stand-in is sampled; view: the 4 NVNtextureView words of its pool entry. Not a sparse texture:
+ * nothing happens. */
+void nvnsp_sampled(uint64_t tex, uint64_t program_hash, int stage, int view_type, const uint32_t *sampler, const uint32_t *view);
 /* Every present: starts a new frame's upload time budget; reports every 600 presents (every 120
  * and in more detail with MKW_SPARSE_LOG=1). */
 void nvnsp_present(uint64_t presents);

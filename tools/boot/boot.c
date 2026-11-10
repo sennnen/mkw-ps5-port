@@ -148,6 +148,8 @@ int boot_main(const char *dir, unsigned seconds) {
         snprintf(flag, sizeof flag, "%s/../profile.txt", dir);
         char probe;
         rt_profile = (getenv("MKW_PROFILE") && *getenv("MKW_PROFILE") == '1') || host_read_at(flag, 0, &probe, 1) >= 0;
+        snprintf(flag, sizeof flag, "%s/../eagerheap.txt", dir);
+        rt_eager_heap = (getenv("MKW_EAGER_HEAP") && *getenv("MKW_EAGER_HEAP") == '1') || host_read_at(flag, 0, &probe, 1) >= 0;
         snprintf(flag, sizeof flag, "%s/../draws.txt", dir);
         rt_draws = (getenv("MKW_DRAWS") && *getenv("MKW_DRAWS") == '1') || host_read_at(flag, 0, &probe, 1) >= 0;
         if (rt_draws) rt_log("draws: executed (draw path v1, D-035)");
@@ -170,6 +172,27 @@ int boot_main(const char *dir, unsigned seconds) {
                 for (long i = 0; i < n; i++) if (sk[i] == '\n' || sk[i] == '\r' || sk[i] == ' ') sk[i] = ',';
                 setenv("MKW_SKIP_CS", sk, 1);
                 rt_log("compute entries skipped: %s", sk);
+            }
+        }
+        /* nomesh.txt: mesh-shader draws off, VK_EXT_mesh_shader not enabled (MKW_NO_MESH, D-045);
+         * meshlog.txt: MKW_MESH_LOG=20; skipmesh.txt: mesh cache entries not to draw (MKW_SKIP_MESH;
+         * -1 = all, the extension stays on). */
+        snprintf(flag, sizeof flag, "%s/../nomesh.txt", dir);
+        if (!getenv("MKW_NO_MESH") && host_read_at(flag, 0, &probe, 1) >= 0) {
+            setenv("MKW_NO_MESH", "1", 1);
+            rt_log("mesh-shader draws: off (nomesh.txt)");
+        }
+        snprintf(flag, sizeof flag, "%s/../meshlog.txt", dir);  /* the first 20 mesh program combinations described (MKW_MESH_LOG) */
+        if (!getenv("MKW_MESH_LOG") && host_read_at(flag, 0, &probe, 1) >= 0) setenv("MKW_MESH_LOG", "20", 1);
+        snprintf(flag, sizeof flag, "%s/../skipmesh.txt", dir);
+        if (!getenv("MKW_SKIP_MESH")) {
+            static char sk[512];
+            long n = host_read_at(flag, 0, sk, sizeof sk - 1);
+            if (n > 0) {
+                sk[n] = 0;
+                for (long i = 0; i < n; i++) if (sk[i] == '\n' || sk[i] == '\r' || sk[i] == ' ') sk[i] = ',';
+                setenv("MKW_SKIP_MESH", sk, 1);
+                rt_log("mesh entries skipped: %s", sk);
             }
         }
         if (!getenv("MKW_PIPELINE_CACHE")) {  /* compiled pipelines kept between runs (nvn_vk.c) */
@@ -207,6 +230,9 @@ int boot_main(const char *dir, unsigned seconds) {
                 rt_log("sparse textures: budget %s (sparse.txt)", sb);
             }
         }
+        /* noaudio.txt: the system audio output stays closed (runtime/audio_renderer.c, D-047). */
+        snprintf(flag, sizeof flag, "%s/../noaudio.txt", dir);
+        if (!getenv("MKW_NO_AUDIO") && host_read_at(flag, 0, &probe, 1) >= 0) setenv("MKW_NO_AUDIO", "1", 1);
         snprintf(flag, sizeof flag, "%s/../verbose.txt", dir);
         rt_verbose = (getenv("MKW_VERBOSE") && *getenv("MKW_VERBOSE") == '1') || host_read_at(flag, 0, &probe, 1) >= 0;
         sched_profile_start();
