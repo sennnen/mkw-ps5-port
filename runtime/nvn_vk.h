@@ -58,6 +58,9 @@ void nvnvk_scissor(void *rec, uint32_t index, const int32_t *xywh);
 void nvnvk_hang_check(void);  /* watchdog: report a submit stuck in the driver (the GPU hung in earlier work) */
 void nvnvk_depth_range(void *rec, float n, float f);
 void nvnvk_blend_color(void *rec, const float *rgba);
+void nvnvk_render_cond(void *rec, uint32_t mode, uint64_t addr);  /* mode 0 if equal, 1 if not equal, 2 SetRenderEnable(addr != 0) */
+void nvnvk_report(void *rec, uint32_t type, uint64_t addr);      /* ReportCounter in replay order */
+void nvnvk_push_constants(void *rec, uint32_t slot, uint32_t offset, const void *data, uint32_t size);  /* root table slot = bank 24 + slot */
 void nvnvk_stencil(void *rec, uint32_t kind, uint32_t faces, uint32_t value);  /* kind: 0 reference, 1 compare mask, 2 write mask */
 void nvnvk_pool(void *rec, uint32_t kind, uint64_t pool);   /* kind 0 texture pool, 1 sampler pool */
 void nvnvk_draw(void *rec, const NvnvkDraw *d);

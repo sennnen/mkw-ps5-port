@@ -276,3 +276,56 @@ no deferred binds, no `Downsample`/`Resolve`, no `CopyTextureToBuffer`.
   first NGG generation only. Used as the lead for D-045's empty-workgroup fix (our own code in the
   translated mesh `main`). Recollection of the source, to be checked against it; that the PS5's
   GPU behaves like that generation is UNVERIFIED.
+
+## Other Mario Kart World ports and the emulator that first ran it (research of 2026-11-10)
+
+Asked for by the user after D-049..D-052 ("stop treating GPL like it's toxic"; "you never looked for
+a Mario Kart World one"). Read for facts and approaches; GPL sources are welcome to learn from (code
+copied from a GPL project would make this repository GPL, which has not been decided). Every claim
+below is theirs, UNVERIFIED for our port until our own runs agree. Our dump is the base game, 1.0.0
+(no update), build id `9e244438…`, the same binary as mkw-recomp and kartnative.
+
+| Project | Licence | What it is | State it reports |
+|---|---|---|---|
+| [adriadam10/mkw-recomp](https://github.com/adriadam10/mkw-recomp) (e3f3b99) | MIT (copied parts keep theirs) | Static recompilation of MKW 1.0.0, totk-pc-recomp lineage, NVN2 over Vulkan (VMA), own SM86 → GLSL → SPIR-V translator, mesh shaders through VK_EXT_mesh_shader or as compute, Vulkan sparse images | Boots, movies, menus and races on Linux (RADV, Radeon 660M, ~30 fps at 720p) and Windows; "on some AMD drivers the GPU can hang" |
+| [pahorema/kartnative](https://github.com/pahorema/kartnative) (47f2d1d) | MIT | nxnative fork: the game's ARM code runs natively on Apple silicon, NVN2 on Metal, an SM86 frontend inside a vendored Ryujinx translator | Whole Grand Prix cups at 60 fps, terrain, water, movies; detailed per-game notes in `dm/games/0400C3F00006E000/README.md` and `docs/reference/` |
+| [STS78721/MKW-THWOMP](https://github.com/STS78721/MKW-THWOMP) (8e83a67) | GPL-3.0 + MIT | Recompilation of MKW 1.8.0, Eden/Eglantine shader recompiler | Intro, title, menus; races load |
+| [Takoroka/eden-nx2](https://git.eden-emu.dev/Takoroka/eden-nx2) (50fa86b) | GPL-3.0 | Eden (yuzu lineage) taught Switch 2 services and Ampere; the first to run MKW (title, cup movie, race) | `NX2_NOTES.md`: 149 blockers, each with cause and fix |
+| Eglantine, Eden-NS2-Android, nx2android | GPL-3.0 | Eden-nx2 forks that run MKW 1.8.0 (45-60 fps reported on PCs) | Not read yet |
+
+Findings that bear on this port (where each is used, it is cited again):
+
+- **Constant bank 24 is the game's push constants** (kartnative `docs/reference/rendering.md`):
+  `nvnCommandBufferPushGraphicsConstants(cmd, slot, offset, size, data)` (sdk+0x5d34b0; bytes, clamped
+  to 256, below 4 nothing) loads Ampere's root table; graphics programs read slot k as bank 24 + k.
+  MKW's one call (main+0x16d72e8) pushes {1/W, 1/H, W, H} into slot 0. Five agl programs read it
+  (SMAA, which at render scale 1.0 writes the scene into the final target). Confirmed in our corpus:
+  exactly five programs read `c[0x18]` (entries 445, 1088, 2720, 9599, 10590, all agl). We dropped
+  the call, so they read zeros.
+- **Conditional rendering must be evaluated** (kartnative, "Conditional rendering evaluated at
+  replay"): after the forward pass shades the scene target MKW records two ClearColor of it, each
+  under `SetRenderEnableConditional(RENDER_IF_NOT_EQUAL, rec)` and followed by
+  `ReportCounter(TIMESTAMP_TOP, rec)` (counter field 0, time in the second field); drawn anyway, they
+  wipe "black terrain, karts and buildings under a sky on every title shot". Evaluated from memory at
+  replay, with reports replayed earlier in the same submission applied first, the title scenes
+  render whole. Our D-049 counted conditions only at record time (and reports were written at record
+  time, once per recording: wrong for command buffers submitted more than once).
+- **Counter type 0x10 is TIMESTAMP_TOP** (kartnative `nvn2.md`, ReportCounter types 0x00-0x11); our
+  D-049 statistics masked the type with 15 and called it type 0.
+- **Uncompressed textures the CPU wrote before their first sample** (kartnative terrain tiles):
+  260x260 R16 / RG8 / RGBA8 / RG11B10F tiles in a 0x24 pool are filled by the CPU, then the texture
+  object is made over them; a host that only uploads on flush draws flat ground and no sea.
+- **Sparse arrays** (eden-nx2 rows 87, 94; kartnative; mkw-recomp `vk_sparse.c`): the 8192x8192x68
+  ASTC / BC6H arrays are filled by GPU copies, sampled from levels the game maps; eden-nx2 keeps the
+  levels from the first that fits 512 MiB, mkw-recomp uses Vulkan sparse images with 64 KiB slots
+  and orders `vkQueueBindSparse` after every earlier submission (it saw AMD page faults otherwise).
+- **Mesh shaders on RADV** (mkw-recomp `sm86/translate/glsl/head.py`): drawn by default since their
+  run mesh1 without hangs; outputs kept in shared memory, which is zeroed first ("shared memory keeps
+  the previous workgroup's bytes on AMD"), at most 32 vertices emitted per workgroup.
+- **Translator facts from eden-nx2**: SM70+ MUFU.SIN/COS take turns (sin(2πx)) (row 95); CALL.REL.NOINC
+  is a forward branch (row 67); P6 must be preserved around R2UR / MATCH / HFMA2.RELU in their
+  lowering (row 93, colour cast); the game polls CNTPCT while waiting for the GPU (row 127).
+- **Services** (eden-nx2, kartnative): nv::InitCheck aborts unless the host answers it (we found the
+  same, D-052 era); `nn::codec` video (VP9 movies, libvpx), `nn::syncpt` events; 31.25 MHz counter;
+  six cores; the SDK's job system uses WaitForAddress / SignalToAddress pairs heavily (~1,400 SVCs a
+  frame, eden-nx2 row 109) and a global scheduler lock is a known bottleneck there too.

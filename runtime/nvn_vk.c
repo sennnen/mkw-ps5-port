@@ -571,7 +571,7 @@ int nvnvk_write_texels(const TexInfo *t, const int32_t *r, const void *data, uin
 enum {
     OP_TARGETS, OP_CLEAR, OP_COPY, OP_CALL, OP_CLEAR_DS, OP_PROGRAM, OP_VATTRIB, OP_VSTREAM, OP_VBUF, OP_UBO, OP_TEX,
     OP_STATE, OP_VIEWPORT, OP_SCISSOR, OP_DEPTH_RANGE, OP_POOL, OP_DRAW, OP_UBO_UPDATE, OP_SSBO, OP_DISPATCH, OP_IMAGE,
-    OP_BLEND_COLOR, OP_STENCIL,
+    OP_BLEND_COLOR, OP_STENCIL, OP_PUSH, OP_RCOND, OP_REPORT,
     OP_MESH,  /* DrawMeshTasks (D-045): draw.first, draw.count = first workgroup, workgroups */
 };
 typedef struct {
@@ -596,6 +596,7 @@ typedef struct {
         struct { float c[4]; } blend_color;
         struct { uint32_t kind, faces, value; } stencil;  /* kind: 0 reference, 1 compare mask, 2 write mask */
         struct { uint32_t kind; uint64_t pool; } pool;
+        struct { uint32_t mode; uint64_t addr; } rcond;  /* mode 0 draw if equal, 1 if not equal, 2 SetRenderEnable(addr != 0); OP_REPORT: mode = counter type */
         struct { uint64_t addr; uint32_t size; void *data; } update;  /* data owned by the op */
         NvnvkDraw draw;
     };
@@ -637,7 +638,7 @@ static uint64_t seg_publish(Seg *s) {
     pthread_mutex_unlock(&seg_lock);
     if (old) {
         for (uint32_t i = 0; i < old->n; i++)
-            if (old->ops[i].type == OP_UBO_UPDATE) free(old->ops[i].update.data);
+            if (old->ops[i].type == OP_UBO_UPDATE || old->ops[i].type == OP_PUSH) free(old->ops[i].update.data);
         free(old->ops);
         free(old);
     }
@@ -651,6 +652,7 @@ static Seg *seg_get(uint64_t h) {
 /* ---- the NVN entry points (called from nvn.c with the command buffer's Rec) ---- */
 static uint64_t draws, draws_done, indirect_done, dispatches, dispatches_done, presents, submits;
 static uint64_t cs_no_shader, cs_untranslated, cs_pipeline, cs_data;  /* dispatches skipped, by reason */
+static uint64_t rc_skip_draw, rc_skip_clear, rc_evals, rc_off, rc_unreadable;  /* conditional rendering (D-053) */
 static uint64_t standins, standin_log;
 static uint64_t si_nohandle, si_nopool, si_noimage, si_noview;  /* stand-ins by cause */
 static uint64_t skip_no_shader, skip_untranslated, skip_mode, skip_target, skip_data, skip_indirect;  /* indirect: also draws not executed (rt_draws off) */
@@ -778,6 +780,35 @@ void nvnvk_depth_range(void *rec, float n, float f) {
     if (!rt_draws) return;  /* draw state is only needed when draws execute */
     Op *op = seg_push(cur(rec), OP_DEPTH_RANGE);
     op->depth_range.n = n; op->depth_range.f = f;
+}
+/* Conditional rendering and counter reports, in replay order (D-053). SetRenderEnableConditional
+ * compares the 64-bit words at addr and addr + 16 when the replay reaches it (NVN1's modes: 0 draws
+ * if equal, 1 if not equal; kartnative reads the same for NVN2); ReportCounter writes {value 0,
+ * time} at the replay, so a condition after it in the submission sees it, as on the GPU. MKW wraps
+ * clears of its scene target in such conditions; drawn anyway they wipe the shaded scene. */
+void nvnvk_render_cond(void *rec, uint32_t mode, uint64_t addr) {
+    if (!rt_draws) return;
+    Op *op = seg_push(cur(rec), OP_RCOND);
+    op->rcond.mode = mode; op->rcond.addr = addr;
+}
+void nvnvk_report(void *rec, uint32_t type, uint64_t addr) {
+    if (!rt_draws) return;
+    Op *op = seg_push(cur(rec), OP_REPORT);
+    op->rcond.mode = type; op->rcond.addr = addr;
+}
+/* PushGraphicsConstants (D-053): Ampere's root table, read by graphics programs as constant banks
+ * 24 + slot; eight blocks of 256 bytes kept in the replay state. */
+void nvnvk_push_constants(void *rec, uint32_t slot, uint32_t offset, const void *data, uint32_t size) {
+    if (!rt_draws || !data || size < 4 || slot > 7 || offset >= 256) return;
+    if (size > 256) size = 256;
+    if (offset + size > 256) size = 256 - offset;
+    void *copy = malloc(size);
+    if (!copy) return;
+    memcpy(copy, data, size);
+    Op *op = seg_push(cur(rec), OP_PUSH);
+    op->update.addr = slot | offset << 8;
+    op->update.size = size;
+    op->update.data = copy;
 }
 void nvnvk_blend_color(void *rec, const float *rgba) {
     if (!rt_draws) return;
@@ -916,6 +947,8 @@ typedef struct {
     float dn, df;
     float blend_color[4];
     uint32_t stencil[3][2];  /* [reference, compare mask, write mask][front, back] */
+    uint64_t push[8][32];    /* PushGraphicsConstants: root table slot k = constant bank 24 + k (D-053) */
+    int render_off;          /* conditional rendering switched drawing off (D-053) */
     uint64_t texpool, smppool;
     uint64_t last_prog; uint32_t last_stages;  /* diagnostics */
 } State;
@@ -1766,6 +1799,12 @@ static VkPipeline pipeline_make(const PKey *k, DLayout *L, const MeshPipe *mp) {
                                                  .cullMode = (VkCullModeFlags)cull,  /* NONE 0, FRONT 1, BACK 2, both 3: same bits */
                                                  .frontFace = (k->poly >> 2) & 1 ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE,
                                                  .lineWidth = 1};
+    /* MKW_MESH_DEBUG / game/meshdebug.txt (diagnostics for the PS5's hang in mesh draws): 1 mesh
+     * pipelines discard before rasterisation, 2 they cull every triangle. */
+    static int mesh_debug = -1;
+    if (mesh_debug < 0) mesh_debug = getenv("MKW_MESH_DEBUG") ? atoi(getenv("MKW_MESH_DEBUG")) : 0;
+    if (mp && mesh_debug == 1) rs.rasterizerDiscardEnable = VK_TRUE;
+    if (mp && mesh_debug == 2) rs.cullMode = VK_CULL_MODE_FRONT_AND_BACK;
     /* Flat inputs from the primitive's last vertex, as on the console (D-046, UNVERIFIED; 532 of the
      * game's 7,022 fragment programs have flat inputs). */
     static const VkPipelineRasterizationProvokingVertexStateCreateInfoEXT pv_last = {
@@ -2335,6 +2374,14 @@ static void do_draw(CpuState *c, VkCommandBuffer cb, State *st, const NvnvkDraw 
                         if (o2 != ~0ull) off = o2;
                     }
                 }
+            } else if (cb_->bank >= 24 && cb_->bank < 32) {  /* pushed constants (D-053) */
+                int fresh;
+                const uint64_t *pw = st->push[cb_->bank - 24];
+                off = blk_get(5, cb_->bank, (uint32_t)range, pw, 32, align_ubo(), &fresh);
+                if (off != ~0ull && fresh) {
+                    memset(stg_map + off, 0, range);
+                    memcpy(stg_map + off, pw, range < 256 ? range : 256);
+                }
             } else if (cb_->bank == 1) {  /* blocks shared by equal draws (blk_get, D-043) */
                 int hw = s ? NVSH_STAGE_FRAGMENT : NVSH_STAGE_VERTEX, fresh;
                 uint64_t n = st->bank1_size[hw] < range ? st->bank1_size[hw] : range;
@@ -2780,6 +2827,12 @@ static uint32_t mesh_stages(const MeshPipe *mp, MeshBuild *mb, VkPipelineShaderS
     const void *next[3] = {NULL, NULL, NULL};
     for (int s = 0; s < 3; s++) {
         if (!refl[s] || !(refl[s]->notes & NVSH_NOTE_SUBGROUP) || vk.subgroup_size == 32) continue;
+        /* MKW_MESH_NO32 / game/meshno32.txt: task and mesh stages of at most 32 threads keep the
+         * device's subgroup size (diagnostics: 32-lane geometry waves are suspected of hanging
+         * the PS5's GPU when a mesh workgroup outputs primitives). */
+        static int no32 = -1;
+        if (no32 < 0) no32 = getenv("MKW_MESH_NO32") != 0;
+        if (no32 && s < 2 && local[s] <= 32) continue;
         if (vk.subgroup32 & bit[s]) next[s] = &rs32;
         else if (local[s] > 32) {
             if (logged++ < 8) rt_log("nvn-vk: mesh pipeline %d/%d/%d: stage %d uses 32-lane subgroup operations; this device cannot require 32 lanes: not run", mp->ts, mp->ms, mp->fs, s);
@@ -2822,7 +2875,12 @@ static uint32_t mesh_stages(const MeshPipe *mp, MeshBuild *mb, VkPipelineShaderS
         /* Specialization constants (gfx/shader/include/nvsh.h): the output memory is the vertex
          * blocks, then the per-primitive blocks. */
         uint32_t outmem = (mp->vertices + 31) / 32 * mp->nv * 32 + (mp->primitives + 31) / 32 * mp->npp * 32;
-        const uint32_t v[9] = {mp->mlocal, 1, 1, mp->vertices, mp->primitives, mp->payload_words, outmem ? outmem : 1, mp->npp, 3 * mp->primitives};
+        /* MKW_MESH_DEBUG=3 (diagnostics): a module without per-primitive outputs writes its first
+         * placeholder anyway (the PS5 hung on exactly the mesh programs that have none). */
+        static int dbg3 = -1;
+        if (dbg3 < 0) dbg3 = getenv("MKW_MESH_DEBUG") && atoi(getenv("MKW_MESH_DEBUG")) == 3;
+        uint32_t npp_spec = dbg3 && !mp->npp ? 1 : mp->npp;
+        const uint32_t v[9] = {mp->mlocal, 1, 1, mp->vertices, mp->primitives, mp->payload_words, outmem ? outmem : 1, npp_spec, 3 * mp->primitives};
         static const uint32_t ids[9] = {0, 1, 2, 4, 5, 6, 7, 8, 9};
         for (uint32_t i = 0; i < 9; i++) { mb->mspec[i] = v[i]; mb->mme[i] = (VkSpecializationMapEntry){ids[i], 4 * i, 4}; }
         mb->msi = (VkSpecializationInfo){9, mb->mme, sizeof mb->mspec, mb->mspec};
@@ -3161,16 +3219,43 @@ static void do_mesh_draw(CpuState *c, VkCommandBuffer cb, State *st, uint32_t fi
     int why = mesh_shaders(st, ent, refl);
     if (why == SK_NO_SHADER) { skip(st, SK_NO_SHADER, &skip_no_shader); return; }
     if (why >= 0) { skip(st, SK_UNTRANSLATED, &skip_untranslated); return; }
+    /* The list may also hold "max=<n>" (only the first n mesh draws of the run are executed) and
+     * "only=<n>" (of the draws from the n-th on, only the n-th): for finding one draw that hangs
+     * the GPU by its number. Draw numbers are logged with "mesh draw #<n>" from max / only on. */
     static int skip_list[64], nskip = -1;
+    static long mesh_max = -1, mesh_only = -1;
     if (nskip < 0) {
         nskip = 0;
         for (const char *e = getenv("MKW_SKIP_MESH"); e && *e && nskip < 64;) {
-            skip_list[nskip++] = atoi(e);
+            if (!strncmp(e, "max=", 4)) mesh_max = atol(e + 4);
+            else if (!strncmp(e, "only=", 5)) mesh_only = atol(e + 5);
+            else skip_list[nskip++] = atoi(e);
             e = strchr(e, ',');
             if (e) e++;
         }
     }
     for (int k = 0; k < nskip; k++) if (skip_list[k] == ent[1] || skip_list[k] == -1) { mesh_skiplist++; skip(st, SK_MODE, &skip_mode); return; }
+    {
+        static uint64_t ordinal;  /* mesh draws that got this far, executed or not */
+        uint64_t n = ++ordinal;
+        long from = mesh_only >= 0 ? mesh_only : mesh_max;
+        if (from >= 0 && (long)n + 3 >= from && (long)n <= from + 12)
+        {
+            rt_log("mesh draw #%llu: task %d mesh %d fs %d, %u workgroups from %u, target %ux%u", (unsigned long long)n, ent[0], ent[1], ent[2],
+                   count, first, st->n && st->color[0] ? st->color[0]->w : 0, st->n && st->color[0] ? st->color[0]->h : 0);
+            rt_log("  state: %u colour targets (fmt %u, %u layers, %u levels, target 0x%llx), depth %s; blend %08x %08x, colour %08x, mask %08x, depth %08x %08x, poly %08x; viewport %g %g %g %g, scissor %d %d %d %d (%d/%d), range %g..%g",
+                   st->n, st->n && st->color[0] ? st->color[0]->format : 0, st->n && st->color[0] ? st->color[0]->layers : 0,
+                   st->n && st->color[0] ? st->color[0]->levels : 0, st->n && st->color[0] ? (unsigned long long)st->color[0]->tex : 0ull,
+                   st->depth ? "yes" : "no", st->blend[0][0], st->blend[0][1], st->color_w, st->cmask, st->depth0, st->depth1, st->poly,
+                   (double)st->vp[0], (double)st->vp[1], (double)st->vp[2], (double)st->vp[3], st->sc[0], st->sc[1], st->sc[2], st->sc[3],
+                   st->have_vp, st->have_sc, (double)st->dn, (double)st->df);
+        }
+        if ((mesh_max >= 0 && (long)n > mesh_max) || (mesh_only >= 0 && (long)n >= mesh_only && (long)n != mesh_only)) {
+            mesh_skiplist++;
+            skip(st, SK_MODE, &skip_mode);
+            return;
+        }
+    }
     MeshPipe mp;
     mesh_pipe(st, ent, refl, &mp);
     /* Triangles only (every mesh of the game); a per-primitive header we cannot use; workgroups
@@ -3774,6 +3859,7 @@ static void replay(CpuState *c, VkCommandBuffer cb, Seg *s, State *st, int depth
             st->depth = op->targets.depth ? tex_find(op->targets.depth) : 0;
             break;
         case OP_CLEAR: {
+            if (st->render_off) { rc_skip_clear++; break; }
             if (tracing()) rt_log("trace: clear %u of %llx rgba %g %g %g %g mask %x", op->clear.index,
                                   op->clear.index < st->n && st->color[op->clear.index] ? (unsigned long long)(st->color[op->clear.index]->tex & 0xffffff) : 0ull,
                                   op->clear.rgba[0], op->clear.rgba[1], op->clear.rgba[2], op->clear.rgba[3], op->clear.mask);
@@ -3790,6 +3876,7 @@ static void replay(CpuState *c, VkCommandBuffer cb, Seg *s, State *st, int depth
             break;
         }
         case OP_CLEAR_DS: {
+            if (st->render_off) { rc_skip_clear++; break; }
             TexImage *t = st->depth;
             if (!t || t->aspect == VK_IMAGE_ASPECT_COLOR_BIT) break;
             end_rendering(cb, st);
@@ -3921,6 +4008,28 @@ static void replay(CpuState *c, VkCommandBuffer cb, Seg *s, State *st, int depth
         case OP_SCISSOR: if (op->scissor.index == 0) { memcpy(st->sc, op->scissor.s, 16); st->have_sc = 1; } break;
         case OP_DEPTH_RANGE: st->dn = op->depth_range.n; st->df = op->depth_range.f; break;
         case OP_BLEND_COLOR: memcpy(st->blend_color, op->blend_color.c, 16); break;
+        case OP_RCOND: {
+            static int off_switch = -1;
+            if (off_switch < 0) off_switch = getenv("MKW_NO_RCOND") != 0;
+            if (op->rcond.mode == 2) { st->render_off = !op->rcond.addr; break; }
+            rc_evals++;
+            const uint64_t *w = nvn_gpu_cpu(op->rcond.addr, 24);
+            if (!w) { rc_unreadable++; st->render_off = 0; break; }
+            int equal = w[0] == w[2];
+            st->render_off = off_switch ? 0 : op->rcond.mode == 0 ? !equal : equal;
+            rc_off += st->render_off;
+            break;
+        }
+        case OP_REPORT: {
+            uint64_t *w = nvn_gpu_cpu(op->rcond.addr, 16);
+            if (w) { w[0] = 0; w[1] = host_ticks_ns(); }
+            break;
+        }
+        case OP_PUSH: {
+            uint32_t slot = (uint32_t)op->update.addr & 7, off = (uint32_t)(op->update.addr >> 8) & 0xff;
+            memcpy((uint8_t *)st->push[slot] + off, op->update.data, op->update.size);
+            break;
+        }
         case OP_STENCIL:
             /* Faces: bit 0 front, bit 1 back (the NVN 1 values; UNVERIFIED for NVN 2). */
             if (op->stencil.kind < 3)
@@ -3954,8 +4063,9 @@ static void replay(CpuState *c, VkCommandBuffer cb, Seg *s, State *st, int depth
             stg_clear_tab();  /* copies of this range made earlier in the submit are stale now */
             break;
         }
-        case OP_MESH: mesh_replay(c, cb, st, op); break;
+        case OP_MESH: if (st->render_off) { rc_skip_draw++; break; } mesh_replay(c, cb, st, op); break;
         case OP_DRAW:
+            if (st->render_off) { rc_skip_draw++; break; }
             if (tracing()) {
                 uint64_t d0 = draws_done, a = skip_no_shader, b2 = skip_untranslated, m = skip_mode, tg = skip_target, dt = skip_data;
                 if (!stg_full) do_draw(c, cb, st, &op->draw);
@@ -4569,10 +4679,14 @@ void nvnvk_present(CpuState *c, uint64_t tex) {
                (unsigned long long)sync_open, (unsigned long long)read_waits, (unsigned long long)pool_waits, (unsigned long long)upload_flushes,
                gw_peak, (unsigned long long)wr_overflows,
                (unsigned long long)(stg_peak >> 10), (unsigned long long)setc_hits, (unsigned long long)setc_misses);
-    if (presents % 120 == 1)
+    if (presents % 120 == 1) {
+        rt_log("nvn-vk: conditional rendering: %llu conditions evaluated, %llu switched drawing off, %llu unreadable; skipped %llu draws, %llu clears",
+               (unsigned long long)rc_evals, (unsigned long long)rc_off, (unsigned long long)rc_unreadable, (unsigned long long)rc_skip_draw,
+               (unsigned long long)rc_skip_clear);
         rt_log("nvn-vk: dispatches: %llu recorded, %llu executed; skipped: %llu no shader, %llu untranslated, %llu pipeline, %llu data",
                (unsigned long long)dispatches, (unsigned long long)dispatches_done, (unsigned long long)cs_no_shader,
                (unsigned long long)cs_untranslated, (unsigned long long)cs_pipeline, (unsigned long long)cs_data);
+    }
 }
 
 void nvnvk_set_tex_info(TexInfo (*f)(CpuState *c, uint64_t tex)) { tex_info = f; }

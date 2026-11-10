@@ -3338,6 +3338,11 @@ uint32_t Tr::emit_mesh_main(uint32_t body_fn, std::vector<uint32_t> &mlocals) {
     uint32_t V = spec(4, 64), P = spec(5, 64), NP = spec(8, 0), S = spec(7, 64 * 32), SI = spec(9, 3 * 64);
     uint32_t nv = uint32_t(ms_vslots.size());
     uint32_t pc = ext(tU(), spv::UMin, {count, P});
+    // MKW_MESH_VARIANT (diagnostics, read when the cache is built; never set for a real cache):
+    // 1 the program runs but the primitive count is taken as 0; 2 every index is 0; 3 every
+    // vertex is written as (0, 0, 0, 1).
+    static const int variant = std::getenv("MKW_MESH_VARIANT") ? std::atoi(std::getenv("MKW_MESH_VARIANT")) : 0;
+    if (variant == 1) pc = cu(0);
     // Never zero primitives. A workgroup of the game's quad meshes whose threads all leave early
     // (nothing of theirs in view) writes no count; with a primitive count of 0 the PS5's GPU stopped
     // in its geometry stage (geometry engine, shader exporter and primitive assembly busy, the scan
@@ -3359,6 +3364,7 @@ uint32_t Tr::emit_mesh_main(uint32_t body_fn, std::vector<uint32_t> &mlocals) {
                                                op(spv::OpBitwiseAnd, tU(), {v, cu(31)})});
         for (uint32_t s = 0; s < nv; s++) {
             uint32_t val = asF(mem(op(spv::OpIAdd, tU(), {base, cu(s * 32)})));
+            if (variant == 3) val = cf(ms_vslots[s].var == v_pos && ms_vslots[s].comp == 3 ? 1.0f : 0.0f);
             uint32_t p = op(spv::OpAccessChain, b.t_ptr(spv::Output, tF()), {ms_vslots[s].var, v, cu(ms_vslots[s].comp)});
             b.op_void(spv::OpStore, {p, val});
         }
@@ -3372,7 +3378,7 @@ uint32_t Tr::emit_mesh_main(uint32_t body_fn, std::vector<uint32_t> &mlocals) {
         for (unsigned k = 0; k < 3; k++) {
             uint32_t at = ext(tU(), spv::UMin, {op(spv::OpIAdd, tU(), {op(spv::OpIMul, tU(), {p, cu(3)}), cu(k)}), simax});
             uint32_t ix = op(spv::OpLoad, tU(), {op(spv::OpAccessChain, b.t_ptr(spv::Workgroup, tU()), {ms_idx, at})});
-            c[k] = ext(tU(), spv::UMin, {ix, vmax});
+            c[k] = variant == 2 ? cu(0) : ext(tU(), spv::UMin, {ix, vmax});
         }
         uint32_t uv3 = b.t_vec(tU(), 3);
         b.op_void(spv::OpStore, {op(spv::OpAccessChain, b.t_ptr(spv::Output, uv3), {ms_tri, p}), op(spv::OpCompositeConstruct, uv3, {c[0], c[1], c[2]})});
@@ -3648,6 +3654,18 @@ void Tr::emit_one(size_t i) {
     if (term) { // unreachable code after a terminator within a block
         if (opt.collect) res.status[i] = InsnStatus::Unreached;
         return;
+    }
+    {   // MKW_MESH_CUT_LEN / MKW_MESH_CUT_AT (diagnostics, read when the cache is built): the mesh
+        // program of that many instructions ends at instruction index AT, as if an EXIT stood there.
+        static const long cut_len = std::getenv("MKW_MESH_CUT_LEN") ? std::atol(std::getenv("MKW_MESH_CUT_LEN")) : -1;
+        static const long cut_at = std::getenv("MKW_MESH_CUT_AT") ? std::atol(std::getenv("MKW_MESH_CUT_AT")) : -1;
+        if (cut_len >= 0 && i == 0 && std::getenv("MKW_MESH_CUT_SAY")) std::fprintf(stderr, "cut: stage %d, %zu instructions\n", int(stage), prog.code.size());
+        if (cut_len >= 0 && stage == Stage::Mesh && long(prog.code.size()) == cut_len && long(i) >= cut_at) {
+            ret_or_kill(false);
+            ulo = ~0ull; uhi = ~0ull;  // nothing of this instruction is read
+            end_insn();
+            return;
+        }
     }
     uint32_t l_then = 0, l_after = 0;
     if (guarded) {

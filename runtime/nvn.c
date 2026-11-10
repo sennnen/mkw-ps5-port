@@ -654,6 +654,18 @@ static void cmd_set_scissors(CpuState *c) {  /* (cmd, first, count, const int* x
 }
 /* Blend colour and stencil values: arguments as in NVN 1 (UNVERIFIED for NVN 2): (cmd, const float
  * rgba[4]); (cmd, faces, value) with faces bit 0 front, bit 1 back. */
+/* PushGraphicsConstants(cmd, int slot, int offset, int size, const void *data) (sdk+0x5d34b0, per
+ * kartnative's reading: bytes, clamped to 256, below 4 nothing). MKW pushes {1/W, 1/H, W, H} into
+ * slot 0 for its five SMAA programs. */
+static void cmd_push_graphics_constants(CpuState *c) {
+    static int logged;
+    if (logged++ < 4) {
+        const float *f = gptr(c->x[4]);
+        rt_log("nvn: PushGraphicsConstants slot %llu offset %llu size %llu: %g %g %g %g", (unsigned long long)c->x[1],
+               (unsigned long long)c->x[2], (unsigned long long)c->x[3], f[0], f[1], f[2], f[3]);
+    }
+    nvnvk_push_constants(rec(cmd(c)), (uint32_t)c->x[1], (uint32_t)c->x[2], gptr(c->x[4]), (uint32_t)c->x[3]);
+}
 static void cmd_set_blend_color(CpuState *c) { nvnvk_blend_color(rec(cmd(c)), gptr(c->x[1])); }
 static void cmd_set_stencil_ref(CpuState *c) { nvnvk_stencil(rec(cmd(c)), 0, (uint32_t)c->x[1], (uint32_t)c->x[2]); }
 static void cmd_set_stencil_value_mask(CpuState *c) { nvnvk_stencil(rec(cmd(c)), 1, (uint32_t)c->x[1], (uint32_t)c->x[2]); }
@@ -1089,7 +1101,10 @@ static void *gpu_cpu_or_die(CpuState *c, uint64_t gpu, uint64_t size) {
 static uint64_t report_types[16];
 static void cmd_report_counter(CpuState *c) {  /* (cmd, counter type, buffer address) */
     uint64_t *r = gpu_cpu_or_die(c, c->x[2], 16);
-    report_types[c->x[1] & 15]++;
+    report_types[c->x[1] & 15]++;  /* 0x10 (TIMESTAMP_TOP) counts as 0 here */
+    /* With draws executing, the report is written when the replay reaches it (D-053): a condition
+     * recorded before it must not see it, and a command buffer submitted again writes it again. */
+    if (rt_draws) { nvnvk_report(rec(cmd(c)), (uint32_t)c->x[1], c->x[2]); return; }
     r[0] = 0;
     r[1] = host_ticks_ns();
 }
@@ -1109,16 +1124,18 @@ static void cmd_render_enable_cond(CpuState *c) {  /* (cmd, mode, buffer address
     int m = (int)(c->x[1] & 1), k = !r ? 2 : r[0] == r[2] ? 0 : 1;
     cond_stats[m][k]++;
     static int logged;
-    if (logged++ < 40)
+    if (logged++ < 12)
         rt_log("nvn: SetRenderEnableConditional mode %llu at 0x%llx: %llx (t %llx) against %llx (t %llx)", (unsigned long long)c->x[1],
                (unsigned long long)c->x[2], r ? (unsigned long long)r[0] : 0, r ? (unsigned long long)r[1] : 0,
                r ? (unsigned long long)r[2] : 0, r ? (unsigned long long)r[3] : 0);
+    nvnvk_render_cond(rec(cmd(c)), (uint32_t)(c->x[1] & 1), c->x[2]);  /* evaluated at replay (D-053) */
 }
 static void cmd_render_enable(CpuState *c) {  /* (cmd, bool) */
     static uint64_t n[2];
     static int logged;
     n[c->x[1] & 1]++;
     if (logged++ < 8) rt_log("nvn: SetRenderEnable(%llu)", (unsigned long long)c->x[1]);
+    nvnvk_render_cond(rec(cmd(c)), 2, c->x[1] & 1);
 }
 void nvn_report_conditional(void) {
     rt_log("nvn: conditional rendering: mode 0 %llu equal, %llu different, %llu unreadable; mode 1 %llu equal, %llu different, %llu unreadable",
@@ -1344,6 +1361,7 @@ static const NvnNative natives[] = {
     {"nvnCommandBufferSetScissors", cmd_set_scissors},
     {"nvnCommandBufferSetDepthRange", cmd_set_depth_range},
     {"nvnCommandBufferSetBlendColor", cmd_set_blend_color},
+    {"nvnCommandBufferPushGraphicsConstants", cmd_push_graphics_constants},
     {"nvnCommandBufferSetStencilRef", cmd_set_stencil_ref},
     {"nvnCommandBufferSetStencilValueMask", cmd_set_stencil_value_mask},
     {"nvnCommandBufferSetStencilMask", cmd_set_stencil_mask},

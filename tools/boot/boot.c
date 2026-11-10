@@ -214,6 +214,17 @@ int boot_main(const char *dir, unsigned seconds) {
         /* nomesh.txt: mesh-shader draws off, VK_EXT_mesh_shader not enabled (MKW_NO_MESH, D-045);
          * meshlog.txt: MKW_MESH_LOG=20; skipmesh.txt: mesh cache entries not to draw (MKW_SKIP_MESH;
          * -1 = all, the extension stays on). */
+        /* norcond.txt: conditional rendering not evaluated (everything drawn, as before D-053). */
+        snprintf(flag, sizeof flag, "%s/../norcond.txt", dir);
+        if (!getenv("MKW_NO_RCOND") && host_read_at(flag, 0, &probe, 1) >= 0) setenv("MKW_NO_RCOND", "1", 1);
+        snprintf(flag, sizeof flag, "%s/../meshdebug.txt", dir);
+        if (!getenv("MKW_MESH_DEBUG")) {
+            char md[8] = "";
+            long n = host_read_at(flag, 0, md, sizeof md - 1);
+            if (n > 0) { md[n] = 0; setenv("MKW_MESH_DEBUG", md, 1); rt_log("mesh debug mode %s (meshdebug.txt)", md); }
+        }
+        snprintf(flag, sizeof flag, "%s/../meshno32.txt", dir);
+        if (!getenv("MKW_MESH_NO32") && host_read_at(flag, 0, &probe, 1) >= 0) setenv("MKW_MESH_NO32", "1", 1);
         snprintf(flag, sizeof flag, "%s/../nomesh.txt", dir);
         if (!getenv("MKW_NO_MESH") && host_read_at(flag, 0, &probe, 1) >= 0) {
             setenv("MKW_NO_MESH", "1", 1);

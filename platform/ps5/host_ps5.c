@@ -615,8 +615,20 @@ void host_audio_output(const int16_t *frames) {
 }
 
 static void on_crash(int sig, siginfo_t *si, void *uc) {
-    (void)uc;
     if ((sig == SIGSEGV || sig == SIGBUS) && lazy_fault((uint64_t)(uintptr_t)si->si_addr)) return;
+    {   /* where in the host program (resolve offline: the ELF is loaded at 0x400000, see the profile line) */
+        const mcontext_t *m = &((const ucontext_t *)uc)->uc_mcontext;
+        char line[200];
+        uint64_t sp = (uint64_t)m->mc_rsp, bp = (uint64_t)m->mc_rbp, r[6] = {0};
+        for (int i = 0; i < 6 && bp > sp && bp < sp + (1u << 20) && !(bp & 7); i++) {
+            r[i] = ((const uint64_t *)(uintptr_t)bp)[1];
+            bp = ((const uint64_t *)(uintptr_t)bp)[0];
+        }
+        snprintf(line, sizeof line, "host: fault at rip 0x%llx (frames 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx)", (unsigned long long)m->mc_rip,
+                 (unsigned long long)r[0], (unsigned long long)r[1], (unsigned long long)r[2], (unsigned long long)r[3],
+                 (unsigned long long)r[4], (unsigned long long)r[5]);
+        host_log(line);
+    }
     rt_crash(sig, (uint64_t)(uintptr_t)si->si_addr);
     _exit(128 + sig);
 }

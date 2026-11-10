@@ -1183,3 +1183,30 @@ Open (measured next): how much of the 225 us this removes; the sync lock itself 
 mutex for every arbitration, address wait, event, scheduler decision of ~100 threads) is the
 next suspect for the game threads' own speed; `host_log` at 8% says logging on the console is
 expensive (klog): periodic diagnostics should stay rare there.
+
+## D-053 (2026-11-10) Push constants as constant banks 24-31; conditional rendering and counter reports in replay order
+
+Found by reading the other Mario Kart World ports (REFERENCES.md, "Other Mario Kart World ports"),
+after weeks of a black world behind the title logo.
+
+- **PushGraphicsConstants** (`cmd, slot, offset, size, data`; bytes, at most 256, below 4 nothing;
+  per kartnative's reading of sdk+0x5d34b0) is recorded as `OP_PUSH` and kept in the replay state as
+  eight 256-byte blocks; a program's constant bank 24 + k reads block k (a shared constant block,
+  `blk_get` kind 5). In our corpus exactly five programs read bank 24 (entries 445, 1088, 2720, 9599,
+  10590: agl's SMAA, which at render scale 1.0 writes the scene into the final target); they read
+  zeros before. Mac run: the game pushes {1/2048, 1/1152, 2048, 1152} into slot 0 (376 calls by
+  present 961). The deferred form (data read at submit) is not implemented: MKW does not call it.
+- **Conditional rendering**: `SetRenderEnableConditional(mode, addr)` and `SetRenderEnable(b)` are
+  recorded (`OP_RCOND`) and evaluated when the replay reaches them, from the 64-bit words at addr and
+  addr + 16 (mode 0 draws if equal, 1 if not equal: NVN1's numbering, which the driver's encoding of
+  the compute and copy forms confirms in kartnative's notes); while off, draws, mesh draws and
+  colour / depth clears are skipped. Unreadable words draw. `MKW_NO_RCOND=1` / `game/norcond.txt`
+  draws everything, as before.
+- **ReportCounter** with draws on is written at replay (`OP_REPORT`: {0, time}), not at record time:
+  MKW clears its scene target under `RENDER_IF_NOT_EQUAL(rec)` and reports a timestamp into rec
+  after each clear; a report written at record time made the conditions see it too early, and a
+  command buffer submitted again never wrote it again. Without draws the old record-time write stays.
+  The type MKW uses is 0x10 (TIMESTAMP_TOP); D-049's statistics masked it to 0.
+- Mac run to present 961: 5,227 conditions evaluated, 2,052 switched drawing off (all of them before
+  clears: no draw was skipped), and the title scene's sun flare appears for the first time (frame
+  901). Console result: STATE.md.
