@@ -113,7 +113,11 @@ def main():
         with open(KLOG, "rb") as fh:
             fh.seek(start)
             text = fh.read().decode(errors="replace")
-        lines = [l for l in text.splitlines() if f"[{a.tag}" in l or "SIGSEGV" in l or "signal:" in l or "GPU fault" in l]
+        # "SIGSEGV:       normal" is a line of the Mono banner the system UI prints when it starts
+        # (it restarts when the console finds it unresponsive): not a crash of the title.
+        lines = [l for l in text.splitlines()
+                 if f"[{a.tag}" in l or ("SIGSEGV" in l and "SIGSEGV:  " not in l) or "signal:" in l or "GPU fault" in l
+                 or "Killing Shell UI" in l or "suspending " + title in l or "Start resuming" in l]
         for l in lines[seen:]:
             print(l[:300])
         seen = len(lines)
@@ -123,7 +127,7 @@ def main():
             print("no output from the title yet; launching again")
             print(ctl(f"launch {title}"))
             launched, attempts = time.time(), attempts + 1
-        if any(f"[{a.tag}] done" in l or "SIGSEGV" in l or "signal:" in l for l in lines):
+        if any(f"[{a.tag}] done" in l or ("SIGSEGV" in l and "SIGSEGV:  " not in l) or "signal:" in l for l in lines):
             ended = True
             break
     if not ended:
