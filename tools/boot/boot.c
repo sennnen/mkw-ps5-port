@@ -211,6 +211,9 @@ int boot_main(const char *dir, unsigned seconds) {
                 setenv("MKW_INPUT_SCRIPT", buf, 1);
             }
         }
+        /* noaudio.txt: the system audio output stays closed (runtime/audio_renderer.c, D-047). */
+        snprintf(flag, sizeof flag, "%s/../noaudio.txt", dir);
+        if (!getenv("MKW_NO_AUDIO") && host_read_at(flag, 0, &probe, 1) >= 0) setenv("MKW_NO_AUDIO", "1", 1);
         snprintf(flag, sizeof flag, "%s/../verbose.txt", dir);
         rt_verbose = (getenv("MKW_VERBOSE") && *getenv("MKW_VERBOSE") == '1') || host_read_at(flag, 0, &probe, 1) >= 0;
         sched_profile_start();

@@ -271,6 +271,10 @@ void host_rumble(int slot, float left, float right) { (void)slot; (void)left; (v
 int host_language(char code[8]) { (void)code; return 0; }   /* MKW_LANGUAGE on the Mac */
 int host_user_name(char *out, size_t size) { (void)out; (void)size; return 0; }  /* MKW_USER_NAME */
 
+/* Audio: no output device on the Mac (the mixer paces itself; MKW_AUDIO_WAV records the mix). */
+unsigned host_audio_open(void) { return 0; }
+void host_audio_output(const int16_t *frames) { (void)frames; }
+
 /* Recursive lock for the guest memory map (runtime/memory.c). */
 static pthread_mutex_t map_lock;
 static pthread_once_t map_once = PTHREAD_ONCE_INIT;

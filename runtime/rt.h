@@ -59,6 +59,11 @@ int host_language(char code[8]);                 /* the system language as a Swi
 int host_user_name(char *out, size_t size);      /* the launching user's name (UTF-8); 0 if unknown */
 int hid_user_nickname(char out[33]);             /* acc nickname: MKW_USER_NAME, else the host user, else "Player" */
 int hid_language(char code[8]);                  /* MKW_LANGUAGE, else the host's, else "en-GB" */
+/* System audio output (D-047): 48 kHz, interleaved 16-bit stereo. host_audio_open returns the
+ * frames each host_audio_output call takes (it blocks until the device takes them, which paces the
+ * mixer), or 0 when there is no output device (the mixer then paces itself by the clock). */
+unsigned host_audio_open(void);
+void host_audio_output(const int16_t *frames);
 void host_map_lock(void);                        /* recursive; guards the guest memory map */
 void host_map_unlock(void);
 size_t host_thread_stack_size(void);            /* host stack for each guest thread */
