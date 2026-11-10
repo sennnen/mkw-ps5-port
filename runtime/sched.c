@@ -312,6 +312,8 @@ void sched_profile_report(void) {
     int n = 0;
     for (int i = 0; i < PROF_SLOTS; i++) if (prof[i].n) { top[n][0] = prof[i].pc << 4; top[n][1] = prof[i].n; n++; }
     qsort(top, (size_t)n, sizeof top[0], prof_cmp);
+    /* Where this binary is loaded, for symbolising the addresses offline when dladdr cannot. */
+    rt_log("profile: sched_profile_report is at %p", (void *)(uintptr_t)sched_profile_report);
     rt_log("profile: %llu samples, %d distinct 16-byte buckets; hottest:", (unsigned long long)prof_total, n);
     for (int i = 0; i < n && i < 80; i++) {
         Dl_info info = {0};

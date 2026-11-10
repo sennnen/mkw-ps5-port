@@ -25,6 +25,7 @@ static void *watchdog(void *p) {
         rt_log("watchdog %u s: %llu SVCs, %llu IPC requests, RomFS %llu reads / %llu MB; main thread near %s", t,
                (unsigned long long)rt_stat_svcs, (unsigned long long)rt_stat_ipc, (unsigned long long)rt_stat_romfs_reads,
                (unsigned long long)(rt_stat_romfs_bytes >> 20), m && m->c ? module_symbolize(m->c->x[30]) : "?");
+        if (rt_profile && t % 60 == 0) sched_profile_report();  /* cumulative; a run may end before the last report */
         char top[256] = "";
         for (int k = 0, n = 0; k < 256; k++)
             if (rt_stat_svc_by_number[k] > 100) n += snprintf(top + n, sizeof top - (size_t)n, " 0x%02x:%llu", k, (unsigned long long)rt_stat_svc_by_number[k]);
@@ -160,6 +161,9 @@ int boot_main(const char *dir, unsigned seconds) {
             setenv("MKW_FRAME_DUMP", fd, 1);
             setenv("MKW_FRAME_DUMP_EVERY", "600", 1);
             rt_log("frames: dumping every 600th presented frame to %s", fd);
+            /* framedumptargets.txt: every render target drawn into as well (large: a few frames only). */
+            snprintf(flag, sizeof flag, "%s/../framedumptargets.txt", dir);
+            if (host_read_at(flag, 0, &probe, 1) >= 0) setenv("MKW_FRAME_DUMP_TARGETS", "1", 1);
         }
         /* skipcs.txt (diagnostics on the PS5): compute cache entries not to run, as MKW_SKIP_CS. */
         snprintf(flag, sizeof flag, "%s/../skipcs.txt", dir);
