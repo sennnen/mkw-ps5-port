@@ -972,3 +972,28 @@ a texture memory budget (drop the top mip of large sampled textures when memory 
 ASTC without alpha) if the freed memory is still not enough.
 EFAULT cases not covered would show as short reads or failed calls with guest buffers: none seen
 in the first run (see STATE.md for the measured numbers).
+
+## D-052 (2026-11-10) Where the PS5's time goes: the sync lock; the pool list gets its own lock
+
+First console numbers with D-043's counters, title screen: 120 presents took 57 s; 43.9 s of that
+inside submits, 31.8 s of it recording (225 us per executed draw or dispatch, 141,151 of them),
+0.2 s in vkQueueSubmit, 11 ms waiting for the GPU. The Mac records a draw in 13-18 us. So the
+console is CPU-bound in our own replay, not GPU-bound.
+
+The sampling profiler (`game/profile.txt`; every 2 ms the host pc of each thread holding a guest
+core; addresses resolved offline against the linked ELF, which is loaded at 0x400000: the report
+prints the address of `sched_profile_report` for that) gave, of 65,873 samples in 180 s: 47% in
+`sync_svc` (36% in two 16-byte buckets that are the call sites of `host_sync_lock` in
+WaitForAddress and SignalToAddress), 8% `host_log`, 4% `host_ticks_ns`, 3% `kobj_svc`, and
+almost nothing in nvn_vk.c or the driver. Read: the game's threads queue for the runtime's one
+sync lock, and the render thread, whose replay took the same lock for every pool lookup
+(`nvn_gpu_cpu`, the 4 GiB rule's two `in_pool` calls: several per draw), spent its recording time
+waiting in that queue, where the sampler does not see it as running.
+
+Decision: the pool list in nvn.c has its own spin lock, held for a bisection or an append and
+never across a call (`pools_lock`). The Vulkan-side pool creation is called outside it.
+
+Open (measured next): how much of the 225 us this removes; the sync lock itself (one pthread
+mutex for every arbitration, address wait, event, scheduler decision of ~100 threads) is the
+next suspect for the game threads' own speed; `host_log` at 8% says logging on the console is
+expensive (klog): periodic diagnostics should stay rare there.
