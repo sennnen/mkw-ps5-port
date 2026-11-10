@@ -86,8 +86,200 @@ static int create_display_swapchain(void) {
     VkSemaphoreCreateInfo semi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     vkCreateSemaphore(vk.dev, &semi, NULL, &vk.acquired);
     vkCreateSemaphore(vk.dev, &semi, NULL, &vk.rendered);
+    for (uint32_t i = 0; i < vk.nswap && i < 8; i++) vkCreateSemaphore(vk.dev, &semi, NULL, &vk.rendered_img[i]);
     rt_log("vk: swapchain %ux%u, %u images", vk.extent.width, vk.extent.height, vk.nswap);
     return 1;
+}
+
+/* ---- frames in flight (D-043) ----
+ * Work is recorded into the current frame's command buffers and submitted without waiting: the
+ * CPU runs ahead of the GPU by up to `nframes - 1` frames. Each frame has its own command pool,
+ * fence and acquire semaphore; a frame's slot is reused only after its fence has signalled, and
+ * objects released while frames are in flight (images, buffers, memory, views) are destroyed then.
+ * vk_kick() submits what was recorded so far (no fence) so the GPU starts early; vk_frame_end()
+ * submits the rest with the frame's fence and moves to the next slot. With MKW_FRAMES_IN_FLIGHT=1
+ * every kick and frame end waits for the GPU (the behaviour before D-043, for diagnostics). */
+#define VK_MAX_FRAMES 4
+typedef struct { int kind; uint64_t h; } VkDead;
+typedef struct {
+    VkCommandPool pool;
+    VkCommandBuffer *cbs;
+    uint32_t ncb, used;
+    VkCommandBuffer cur;   /* open command buffer, or 0 */
+    VkFence fence;
+    VkSemaphore acquired;  /* swapchain acquire (display) */
+    int open, pending;
+    int work;              /* something was recorded in it (a command buffer was opened) */
+    uint64_t seq;
+    VkDead *dead;
+    uint32_t ndead, capdead;
+} VkFrame;
+static VkFrame frames[VK_MAX_FRAMES];
+static uint32_t nframes = 1, fcur;
+static uint64_t seq_submitted, seq_done;
+static void (*frame_hook)(int slot);
+
+static void frames_init(void) {
+    const char *e = getenv("MKW_FRAMES_IN_FLIGHT");
+#ifdef __APPLE__
+    uint32_t dflt = 3;
+#else
+    uint32_t dflt = 2;  /* PS5: each frame in flight holds its own staging buffer (64 MB or more); memory is short there */
+#endif
+    nframes = e && atoi(e) >= 1 ? (uint32_t)atoi(e) : dflt;
+    if (nframes > VK_MAX_FRAMES) nframes = VK_MAX_FRAMES;
+    VkCommandPoolCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,
+                                   .queueFamilyIndex = vk.family};
+    VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkSemaphoreCreateInfo semi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    for (uint32_t i = 0; i < nframes; i++) {
+        vkCreateCommandPool(vk.dev, &pci, NULL, &frames[i].pool);
+        vkCreateFence(vk.dev, &fci, NULL, &frames[i].fence);
+        if (vk.display) vkCreateSemaphore(vk.dev, &semi, NULL, &frames[i].acquired);
+    }
+    rt_log("vk: %u frames in flight", nframes);
+}
+void vk_set_frame_hook(void (*hook)(int slot)) { frame_hook = hook; }
+int vk_frames_in_flight(void) { return (int)nframes; }
+
+static void lost(VkResult r, const char *what) {
+    if (r && !vk.lost) {
+        vk.lost = r;
+        rt_log("vk: %s failed (%d; device lost = -4)", what, (int)r);
+    }
+}
+static void destroy_dead(VkFrame *f) {
+    for (uint32_t i = 0; i < f->ndead; i++) {
+        VkDead *d = &f->dead[i];
+        switch (d->kind) {
+        case VK_DEAD_IMAGE: vkDestroyImage(vk.dev, (VkImage)d->h, NULL); break;
+        case VK_DEAD_VIEW: vkDestroyImageView(vk.dev, (VkImageView)d->h, NULL); break;
+        case VK_DEAD_BUFFER: vkDestroyBuffer(vk.dev, (VkBuffer)d->h, NULL); break;
+        case VK_DEAD_MEMORY: vkFreeMemory(vk.dev, (VkDeviceMemory)d->h, NULL); break;
+        }
+    }
+    f->ndead = 0;
+}
+/* Wait for a submitted frame's fence (vk_lock held). */
+uint64_t vk_wait_ns;   /* time the CPU spent waiting for the GPU (diagnostics) */
+uint64_t vk_queue_ns;  /* in vkQueueSubmit of frame work (MoltenVK encodes there) */
+uint64_t vk_flip_ns;   /* acquiring a swapchain image and queueing its present */
+static void frame_wait(VkFrame *f) {
+    if (!f->pending) return;
+    uint64_t t0 = host_ticks_ns();
+    VkResult r = vkWaitForFences(vk.dev, 1, &f->fence, VK_TRUE, UINT64_MAX);
+    vk_wait_ns += host_ticks_ns() - t0;
+    lost(r, "vkWaitForFences");
+    vkResetFences(vk.dev, 1, &f->fence);
+    f->pending = 0;
+    if (f->seq > seq_done) seq_done = f->seq;
+    destroy_dead(f);  /* nothing submitted up to this frame uses them any more, and nothing later does */
+}
+/* Open the current slot for recording: its previous submission has finished, its objects released. */
+static VkFrame *frame_open(void) {
+    VkFrame *f = &frames[fcur];
+    if (f->open) return f;
+    frame_wait(f);
+    destroy_dead(f);  /* (a frame whose submit failed) */
+    vkResetCommandPool(vk.dev, f->pool, 0);
+    f->used = 0;
+    f->cur = VK_NULL_HANDLE;
+    f->open = 1;
+    f->work = 0;
+    if (frame_hook) frame_hook((int)fcur);
+    return f;
+}
+int vk_frame_slot(void) { frame_open(); return (int)fcur; }
+
+VkCommandBuffer vk_cmd(void) {
+    VkFrame *f = frame_open();
+    if (f->cur) return f->cur;
+    if (f->used == f->ncb) {
+        uint32_t n = f->ncb ? f->ncb * 2 : 16;
+        f->cbs = realloc(f->cbs, n * sizeof *f->cbs);
+        VkCommandBufferAllocateInfo cai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = f->pool,
+                                           .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = n - f->ncb};
+        vkAllocateCommandBuffers(vk.dev, &cai, f->cbs + f->ncb);
+        f->ncb = n;
+    }
+    f->cur = f->cbs[f->used++];
+    f->work = 1;
+    VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                   .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    vkBeginCommandBuffer(f->cur, &bi);
+    return f->cur;
+}
+
+static VkResult submit(VkCommandBuffer cb, VkSemaphore wait, VkPipelineStageFlags stage, VkSemaphore signal, VkFence fence) {
+    VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = wait ? 1 : 0, .pWaitSemaphores = &wait,
+                       .pWaitDstStageMask = &stage, .commandBufferCount = cb ? 1 : 0, .pCommandBuffers = &cb,
+                       .signalSemaphoreCount = signal ? 1 : 0, .pSignalSemaphores = &signal};
+    uint64_t t0 = host_ticks_ns();
+    VkResult r = vkQueueSubmit(vk.queue, 1, &si, fence);
+    vk_queue_ns += host_ticks_ns() - t0;
+    lost(r, "vkQueueSubmit");
+    return r;
+}
+
+void vk_kick(void) {
+    VkFrame *f = &frames[fcur];
+    if (!f->open || !f->cur) return;
+    vkEndCommandBuffer(f->cur);
+    submit(f->cur, VK_NULL_HANDLE, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_NULL_HANDLE, VK_NULL_HANDLE);
+    f->cur = VK_NULL_HANDLE;
+    if (nframes == 1) vk_queue_idle();
+}
+
+/* The fence goes with the frame's last command buffer (an empty one if everything was kicked): a
+ * queue runs its submissions in order, so that one completing means the kicked ones have (what
+ * every driver does; the specification only promises it for the batch the fence is given with). */
+uint64_t vk_frame_end(VkSemaphore wait, VkPipelineStageFlags wait_stage, VkSemaphore signal) {
+    VkFrame *f = frame_open();
+    VkCommandBuffer last = vk_cmd();
+    vkEndCommandBuffer(last);
+    VkResult r = submit(last, wait, wait_stage, signal, f->fence);
+    f->cur = VK_NULL_HANDLE;
+    f->open = 0;
+    f->seq = ++seq_submitted;
+    f->pending = r == VK_SUCCESS;
+    if (!f->pending) { vkQueueWaitIdle(vk.queue); seq_done = f->seq; }  /* nothing will signal the fence */
+    fcur = (fcur + 1) % nframes;
+    if (nframes == 1) frame_wait(f);
+    return f->seq;
+}
+
+/* The frame whose completion means "everything recorded so far is done": the open frame if it holds
+ * work, else the last one ended. */
+uint64_t vk_frame_seq(void) { return frames[fcur].open && frames[fcur].work ? seq_submitted + 1 : seq_submitted; }
+uint64_t vk_frame_next(void) { return seq_submitted + 1; }  /* the frame being recorded, or the next one */
+uint64_t vk_frame_done(void) { return seq_done; }
+
+void vk_wait_frame(uint64_t seq) {
+    if (seq > seq_submitted) vk_frame_end(VK_NULL_HANDLE, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_NULL_HANDLE);
+    for (uint32_t i = 0; i < nframes; i++)
+        if (frames[i].pending && frames[i].seq <= seq) frame_wait(&frames[i]);
+    if (seq_done < seq && seq <= seq_submitted) seq_done = seq;  /* nothing older is pending */
+}
+
+void vk_idle(void) {
+    if (frames[fcur].open) vk_frame_end(VK_NULL_HANDLE, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_NULL_HANDLE);
+    for (uint32_t i = 0; i < nframes; i++) frame_wait(&frames[i]);
+}
+
+void vk_queue_idle(void) {
+    uint64_t t0 = host_ticks_ns();
+    lost(vkQueueWaitIdle(vk.queue), "vkQueueWaitIdle");
+    vk_wait_ns += host_ticks_ns() - t0;
+}
+
+void vk_defer(int kind, uint64_t handle) {
+    if (!handle) return;
+    VkFrame *f = frame_open();  /* released after this frame (submitted after every user) completes */
+    if (f->ndead == f->capdead) {
+        f->capdead = f->capdead ? f->capdead * 2 : 256;
+        f->dead = realloc(f->dead, f->capdead * sizeof *f->dead);
+    }
+    f->dead[f->ndead++] = (VkDead){kind, handle};
 }
 
 int vk_init(void) {
@@ -279,6 +471,7 @@ int vk_init(void) {
     rt_log("vk: %s, Vulkan %u.%u, queue family %u%s", props.deviceName, VK_VERSION_MAJOR(props.apiVersion),
            VK_VERSION_MINOR(props.apiVersion), vk.family, vk.display ? ", display" : ", headless");
     if (vk.display && !create_display_swapchain()) vk.display = 0;
+    frames_init();
     vk_state = 1;
     vk_unlock();
     return 1;
@@ -316,8 +509,10 @@ void vk_submit_wait(VkCommandBuffer cb, VkSemaphore wait, VkSemaphore signal) {
     VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = wait ? 1 : 0, .pWaitSemaphores = &wait,
                        .pWaitDstStageMask = &stage, .commandBufferCount = 1, .pCommandBuffers = &cb,
                        .signalSemaphoreCount = signal ? 1 : 0, .pSignalSemaphores = &signal};
+    uint64_t t0 = host_ticks_ns();
     VkResult r = vkQueueSubmit(vk.queue, 1, &si, vk.fence);
     VkResult w = r ? r : vkWaitForFences(vk.dev, 1, &vk.fence, VK_TRUE, UINT64_MAX);
+    vk_wait_ns += host_ticks_ns() - t0;
     vkResetFences(vk.dev, 1, &vk.fence);
     if ((r || w) && !vk.lost) {
         vk.lost = r ? r : w;
@@ -326,15 +521,25 @@ void vk_submit_wait(VkCommandBuffer cb, VkSemaphore wait, VkSemaphore signal) {
 }
 
 /* Show an image (colour, in TRANSFER_SRC_OPTIMAL layout or `layout`) on the display, scaled to
- * the screen. Headless: nothing. Called with vk_lock held, outside any open command buffer. */
+ * the screen, and end the frame (D-043; headless: only the frame ends). Called with vk_lock held,
+ * with no rendering open in the frame's command buffer. */
 void vk_present_image(VkImage src, uint32_t w, uint32_t h, VkImageLayout layout) {
     static uint64_t presents;
     presents++;
-    if (!vk.display) return;
+    if (!vk.display) { vk_frame_end(VK_NULL_HANDLE, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_NULL_HANDLE); return; }
+    vk_kick();  /* the frame's work starts before the wait for a swapchain image */
+    VkFrame *f = frame_open();
     uint32_t index;
-    VkResult r = vkAcquireNextImageKHR(vk.dev, vk.swapchain, UINT64_MAX, vk.acquired, VK_NULL_HANDLE, &index);
-    if (r < 0) { if (presents < 5) rt_log("vk: acquire failed (%d)", r); return; }
-    VkCommandBuffer cb = vk_begin();
+    uint64_t t0 = host_ticks_ns();
+    VkResult r = vkAcquireNextImageKHR(vk.dev, vk.swapchain, UINT64_MAX, f->acquired, VK_NULL_HANDLE, &index);
+    vk_flip_ns += host_ticks_ns() - t0;
+    if (r < 0) {
+        if (presents < 5) rt_log("vk: acquire failed (%d)", r);
+        vk_frame_end(VK_NULL_HANDLE, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_NULL_HANDLE);
+        return;
+    }
+    VkSemaphore rendered = vk.rendered_img[index < 8 ? index : 0];
+    VkCommandBuffer cb = vk_cmd();
     VkImage dst = vk.swap[index];
     vk_barrier(cb, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
     VkClearColorValue black = {{0, 0, 0, 1}};
@@ -355,9 +560,11 @@ void vk_present_image(VkImage src, uint32_t w, uint32_t h, VkImageLayout layout)
         if (layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) vk_barrier(cb, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, layout, VK_IMAGE_ASPECT_COLOR_BIT);
     }
     vk_barrier(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_ASPECT_COLOR_BIT);
-    vk_submit_wait(cb, vk.acquired, vk.rendered);
-    VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &vk.rendered,
+    vk_frame_end(f->acquired, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, rendered);  /* not waited for (D-043) */
+    VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &rendered,
                            .swapchainCount = 1, .pSwapchains = &vk.swapchain, .pImageIndices = &index};
+    t0 = host_ticks_ns();
     r = vkQueuePresentKHR(vk.queue, &pi);
+    vk_flip_ns += host_ticks_ns() - t0;
     if (r < 0 && presents < 5) rt_log("vk: present failed (%d)", r);
 }

@@ -275,6 +275,32 @@ static void queue_submit(CpuState *c) {  /* (queue, int count, const NVNcommandH
     memcpy(h, gptr(c->x[2]), n * 8);
     nvnvk_submit(c, n, h);
 }
+/* Submitted work runs while the game continues (D-043): syncs and Finish wait for it. A sync the
+ * game waits for is always reported as already signalled (NVN 1's 0), as before: the wait happens
+ * here, whatever the timeout. */
+static void queue_fence_sync(CpuState *c) {  /* (queue, sync, condition, flags) */
+    static int nlog = -1;
+    if (nlog < 0) nlog = getenv("MKW_SYNC_LOG") ? atoi(getenv("MKW_SYNC_LOG")) : 0;
+    if (nlog > 0 && nvnvk_presents() > 300) {
+        nlog--;
+        rt_log("nvn: FenceSync 0x%llx from %s (thread 0x%x, present %llu)", (unsigned long long)c->x[1], ft_describe(c->x[30]),
+               thread_current() ? thread_current()->handle : 0, (unsigned long long)nvnvk_presents());
+    }
+    nvnvk_fence_sync(c->x[1]);
+}
+static void queue_finish(CpuState *c) { (void)c; nvnvk_finish(); }
+static void sync_initialize(CpuState *c) { nvnvk_sync_reset(c->x[0]); ret(c, 1); }  /* (sync, device) -> bool */
+static void sync_wait(CpuState *c) {  /* (sync, timeout ns) -> NVNsyncWaitResult */
+    static int nlog = -1;  /* MKW_SYNC_LOG=n: who waits for which sync (diagnostics) */
+    if (nlog < 0) nlog = getenv("MKW_SYNC_LOG") ? atoi(getenv("MKW_SYNC_LOG")) : 0;
+    if (nlog > 0 && nvnvk_presents() > 300) {
+        nlog--;
+        rt_log("nvn: SyncWait 0x%llx timeout %lld from %s (thread 0x%x, present %llu)", (unsigned long long)c->x[0], (long long)c->x[1],
+               ft_describe(c->x[30]), thread_current() ? thread_current()->handle : 0, (unsigned long long)nvnvk_presents());
+    }
+    nvnvk_sync_wait(c->x[0]);
+    ret(c, 0);
+}
 /* Command buffers: state in the object (every nvnCommandBuffer function is native). Nothing is
  * recorded, so memory handed in is never used: "used" is 0 and "free" is all of it. */
 typedef struct { uint64_t tag, cmd_size, ctrl_size, callback, callback_data; uint32_t row_stride, image_stride, recording; void *rec; } Cmd;
@@ -856,6 +882,7 @@ static void window_acquire(CpuState *c) {  /* (window, sync, int* index) -> NVNw
     uint32_t n = (uint32_t)SDK(c, "nvnWindowBuilderGetNumTextures", w->builder);
     uint32_t active = w->active ? w->active : n;
     *(int32_t *)gptr(c->x[2]) = (int32_t)(w->next++ % (active ? active : 1));
+    if (c->x[1]) nvnvk_sync_reset(c->x[1]);  /* the texture is available at once: its sync is signalled */
     ret(c, 0);  /* success (NVN 1 value) */
 }
 static void queue_present(CpuState *c) {  /* (queue, window, int texture index) */
@@ -1086,7 +1113,7 @@ static const NvnNative natives[] = {
     {"nvnQueueSetDebugLabel", ignored},
     {"nvnQueueSubmitCommands", queue_submit},
     {"nvnQueueFlush", ignored},
-    {"nvnQueueFinish", ignored},
+    {"nvnQueueFinish", queue_finish},
     {"nvnQueuePresentTexture", queue_present},
     {"nvnQueueGetError", ret_zero},
     {"nvnQueueGetTotalCommandMemoryUsed", ret_zero},
@@ -1094,12 +1121,12 @@ static const NvnNative natives[] = {
     {"nvnQueueGetTotalComputeMemoryUsed", ret_zero},
     {"nvnQueueGetTotalRayTracingMemoryUsed", ret_zero},
     {"nvnQueueResetMemoryUsageCounts", ignored},
-    {"nvnQueueFenceSync", ignored},
+    {"nvnQueueFenceSync", queue_fence_sync},
     {"nvnQueueWaitSync", ignored},
-    {"nvnSyncInitialize", ret_true},
+    {"nvnSyncInitialize", sync_initialize},
     {"nvnSyncFinalize", ignored},
     {"nvnSyncSetDebugLabel", ignored},
-    {"nvnSyncWait", ret_zero},          /* NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED (NVN 1 value) */
+    {"nvnSyncWait", sync_wait},
     {"nvnCommandBufferInitialize", cmd_initialize},
     {"nvnCommandBufferAddCommandMemory", cmd_add_command_memory},
     {"nvnCommandBufferAddControlMemory", cmd_add_control_memory},

@@ -30,7 +30,7 @@
     X(CmdCopyBufferToImage2) X(CmdClearAttachments) X(DestroyImageView) X(GetMemoryHostPointerPropertiesEXT) X(CmdUpdateBuffer) \
     X(CmdDrawIndexedIndirect) X(CmdDrawIndirect) X(CmdDrawIndexedIndirectCount) X(CreateComputePipelines)              \
     X(CmdDispatch) X(CmdDispatchIndirect) X(CmdCopyBuffer) X(CreatePipelineCache) X(GetPipelineCacheData) \
-    X(CmdDrawMeshTasksEXT) X(DestroyShaderModule)
+    X(CmdDrawMeshTasksEXT) X(DestroyShaderModule) X(ResetCommandPool)
 
 #define X(n) extern PFN_vk##n vk##n;
 VK_FNS(X)
@@ -53,6 +53,7 @@ typedef struct {
     VkImage swap[8];
     uint32_t nswap;
     VkSemaphore acquired, rendered;
+    VkSemaphore rendered_img[8];        /* per swapchain image: the blit done, waited by its present (D-043) */
     VkPhysicalDeviceFeatures features;  /* enabled */
     VkPhysicalDeviceProperties props;
     int depth_clip_control;             /* VK_EXT_depth_clip_control enabled */
@@ -76,7 +77,26 @@ void vk_lock(void);
 void vk_unlock(void);
 uint32_t vk_memory_type(uint32_t type_bits, VkMemoryPropertyFlags want);
 void vk_barrier(VkCommandBuffer cb, VkImage img, VkImageLayout from, VkImageLayout to, VkImageAspectFlags aspect);
-VkCommandBuffer vk_begin(void);
+VkCommandBuffer vk_begin(void);  /* one-shot command buffer, synchronous (diagnostics, start-up) */
 void vk_submit_wait(VkCommandBuffer cb, VkSemaphore wait, VkSemaphore signal);
 void vk_present_image(VkImage src, uint32_t w, uint32_t h, VkImageLayout layout);
+
+/* Frames in flight (D-043), all with vk_lock held. */
+enum { VK_DEAD_IMAGE, VK_DEAD_VIEW, VK_DEAD_BUFFER, VK_DEAD_MEMORY };
+VkCommandBuffer vk_cmd(void);           /* the current frame's open command buffer (opens the frame) */
+int vk_frame_slot(void);                /* the current frame's slot (opens the frame) */
+void vk_kick(void);                     /* submit what is recorded so far, no wait */
+uint64_t vk_frame_end(VkSemaphore wait, VkPipelineStageFlags wait_stage, VkSemaphore signal);  /* -> its sequence number */
+uint64_t vk_frame_seq(void);            /* the frame that completes everything recorded so far (0: nothing ever) */
+uint64_t vk_frame_next(void);           /* sequence number the frame being recorded (or the next one) will have */
+uint64_t vk_frame_done(void);           /* last frame known complete */
+void vk_wait_frame(uint64_t seq);       /* until frame `seq` completed (ends it if still open) */
+void vk_idle(void);                     /* end the open frame, wait for everything */
+void vk_queue_idle(void);               /* wait for everything submitted (the open command buffer stays open) */
+void vk_defer(int kind, uint64_t handle);  /* destroy once the GPU no longer uses it */
+void vk_set_frame_hook(void (*hook)(int slot));  /* called when a slot opens for a new frame */
+int vk_frames_in_flight(void);
+extern uint64_t vk_wait_ns;             /* CPU time spent waiting for the GPU (diagnostics) */
+extern uint64_t vk_queue_ns;            /* in vkQueueSubmit of frame work */
+extern uint64_t vk_flip_ns;             /* acquiring swapchain images and queueing presents */
 #endif
