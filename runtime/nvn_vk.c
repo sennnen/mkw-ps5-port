@@ -909,6 +909,7 @@ static int vpool_import(VkPool *p) {
     p->state = -1;
     if (!vk.host_import || !vkGetMemoryHostPointerPropertiesEXT) return 0;
     uint64_t a = vk.host_align, base = p->storage & ~(a - 1), end = (p->storage + p->size + a - 1) & ~(a - 1);
+    host_touch((void *)(uintptr_t)base, end - base);  /* the GPU maps these pages: they must exist (D-050) */
     VkMemoryHostPointerPropertiesEXT hp = {.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
     if (vkGetMemoryHostPointerPropertiesEXT(vk.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, (void *)(uintptr_t)base, &hp))
         return 0;
