@@ -440,7 +440,16 @@ main (the worktree branches are merged and can be deleted).
   screen; counted, not drawn: D-045 in progress); (2) the world's sparse textures (4096x4096x68
   ASTC arrays and others, flag 0x20, mapped page by page with MapVirtual: not made, every draw
   that samples one uses the stand-in: 165,857 such draws by present 720; D-051 in progress).
-- Speed on the PS5: ~4.7 presents per second on the title screen (1,561 in 330 s). D-043 in
+- **Leaving the title screen** (console, scripted input `game/input.txt`, A at frame 1000): the
+  game reads the press, loads the next screen (two new program stages, 256 new pipelines, new
+  2048x1152 target sets, menu icons) and about 30 frames later the console logs "Killing Shell UI
+  since HP3D has timed out" and our next submit loses the device. Repeatable 3 of 3, also with
+  the heap committed up front (so not D-050). The compute inputs of the failing submit are all
+  sane. Open; next: skip all compute (`skipcs.txt` = -1) and then classes of draws to find the
+  job that runs for seconds. Suspects: compute entries 9299 / 4584 / 10649, which are dispatched
+  but untranslated, may be the ones that write indirect draw arguments. After such an event the
+  console's UI restarts and may suspend the next launch once; the launch after that works.
+- Speed on the PS5: ~5.5 presents per second on the title screen (1,801 in 330 s). D-043 in
   progress (asynchronous submits, descriptor set cache).
 - In progress in helper worktrees (branches `worktree-agent-*`): D-043 speed, D-045 mesh shaders,
   D-046 remaining shader blockers and correctness items from the other NVN 2 port's notes
