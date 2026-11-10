@@ -545,12 +545,14 @@ main (the worktree branches are merged and can be deleted).
   how much faster it is. The runtime compiles with the PS5 compiler and flags (objects in a
   private directory; `tools/ps5/build-mkw.sh` not run). The first PS5 run's "CPU over the last N
   presents" lines say where the console's time goes.
-- **Broken / open:** the draws-on stall (Known problems) still happens on the Mac: 2 of 13 runs
-  of the new code stopped presenting at the end of the loading screen (481 and 721 presents),
-  none of 4 runs of main in the same session. It is the guest scheduler, not the renderer: one to
-  three worker threads spin in the SDK's lock at sdk+0x143e20 (called from main+0x26a060) while
-  the thread that holds it was preempted inside main+0x26a060 and waits for the core one of the
-  spinners occupies; no thread is in the renderer. Faster frames may make it likelier. Pipelines
+- **Broken / open:** the draws-on stall (Known problems) still happens on the Mac: 3 of 16 runs
+  of the new code stopped presenting at the end of the loading screen (481, 721 and 841
+  presents), none of 3 runs of main in the same session. It is not in the renderer: one to three
+  worker threads spin for good in an SDK lock loop (sdk+0x143e20, called from main+0x26a060, all
+  on one lock object; once sdk+0x142e20) while a ready lower-priority thread waits for the core
+  a spinner occupies and the main thread sits in WaitLightEvent; in the one process sample taken,
+  a thread had been preempted inside main+0x26a060 and no thread was in nvn_vk.c or vk.c. Faster
+  frames may make it likelier (a suspicion, not shown). Pipelines
   still compile on the replay thread (9-12 s of a 150 s Mac run). Barrier masks are still
   ALL_COMMANDS. Syncs are per frame, not per submit.
 

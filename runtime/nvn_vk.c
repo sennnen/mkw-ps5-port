@@ -3925,9 +3925,15 @@ static void loss_report(void) {  /* after anything that can find the device lost
             rt_log("nvn-vk: the GPU failed with no submit running: by the marks the GPU writes, submit %u had finished and the next had not started "
                    "(what lies between: image setup and uploads recorded ahead of the next submit, the present blit)", finished);
     }
+    int exact = vk_frames_in_flight() == 1;  /* every submit waited: the last one failed */
+    if (named && exact && flight_n && mark_map && (uint32_t)flight[(flight_n - 1) % FLIGHT_CAP].submit != mark_map[MARK_STARTED]) {
+        /* The one case where the CPU knows the answer by itself: a check of the marks. */
+        rt_log("nvn-vk: the marks DISAGREE with the wait: with one frame in flight the submit that failed is the one just waited for, %llu",
+               (unsigned long long)flight[(flight_n - 1) % FLIGHT_CAP].submit);
+        named = 0;
+    }
     if (named) return;
-    int exact = vk_frames_in_flight() == 1;
-    if (exact && flight_n) first = flight_n - 1;  /* every submit waited: the last one failed */
+    if (exact && flight_n) first = flight_n - 1;
     uint32_t shown = 0;
     for (uint64_t i = first; i < flight_n && flight; i++) {
         const Flight *f = &flight[i % FLIGHT_CAP];
