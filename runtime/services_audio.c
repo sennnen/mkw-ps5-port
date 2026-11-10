@@ -1,17 +1,20 @@
-/* Audio (D-023): the SDK's nn::audio client code stays (it builds the renderer's parameter blocks
- * on the CPU); the audio service under it is native here. Switch 2 has one hub service, aud:u,
- * that hands out the managers (nn::audio::CreateUserClientSessionByHipc). Interfaces are named
- * as their first requests identify them; unknown commands are fatal. The native renderer (voice
- * decoding and mixing to the host's audio output) comes later; until then output is silent. */
+/* Audio (D-023, D-047): the SDK's nn::audio client code stays (it builds the renderer's parameter
+ * blocks on the CPU); the audio service under it is native here. Switch 2 has one hub service,
+ * aud:u, that hands out the managers (nn::audio::CreateUserClientSessionByHipc). Interfaces are
+ * named as their first requests identify them; unknown commands are fatal. The renderer itself
+ * (voice decoding, mixing, output) is audio_renderer.c. */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
+#include "audio.h"
 #include "rt.h"
 
 static void placeholder(CpuState *c, IpcCtx *x) { ipc_unimplemented(c, x); }
 
 /* AudioRendererParameter as sent (seen: 48000 Hz, 240 samples, 72 mix buffers, 11 submixes,
- * 96 voices, 2 sinks, 16 effects): u32 words in that order, then more. */
+ * 96 voices, 2 sinks, 16 effects, 0 performance frames, flags 1, 96 splitters, 384 splitter
+ * destinations, 0, revision "REV?"): u32 words in that order, then more. */
 typedef struct { uint32_t rate, samples, mix_buffers, submixes, voices, sinks, effects; } RendererParams;
 static RendererParams params_from(const IpcCtx *x) {
     RendererParams p = {0};
@@ -19,73 +22,31 @@ static RendererParams params_from(const IpcCtx *x) {
     return p;
 }
 
-/* IAudioRenderer (Switch 1 command numbers): one renderer per open; its system event is signalled
- * once per audio frame (sample count / sample rate) by a host thread, as the console's audio
- * server does after each frame. */
-#include <pthread.h>
-#include <stdlib.h>
-typedef struct { RendererParams p; KEvent *frame; int started; uint32_t time_limit, voice_drop; uint64_t work, work_size, frames; } Renderer;
+/* IAudioRenderer (Switch 1 command numbers): one native renderer (audio_renderer.c, D-047) per
+ * open. Its system event is signalled after every rendered audio frame (240 samples at 48 kHz) by
+ * the mixer thread, as the console's audio server does. */
+typedef struct { RendererParams p; AudioRenderer *ar; KEvent *frame; uint32_t time_limit, voice_drop; uint64_t work, work_size; } Renderer;
 
-static void *renderer_clock(void *arg) {
-    Renderer *r = arg;
-    uint64_t period = (uint64_t)r->p.samples * 1000000000ull / (r->p.rate ? r->p.rate : 48000);
-    uint64_t next = host_ticks_ns();
-    for (;;) {
-        next += period;
-        uint64_t now = host_ticks_ns();
-        if (next > now) host_sleep_ns(next - now);
-        kevent_signal(r->frame);
+/* MKW_AUDIO_DUMP=<dir>: the input blobs of the first 40 updates, every 200th, and every one that
+ * changes mixes or splitters (for working out layouts; docs/AUDIO.md). */
+static void dump_update(IpcBuffer in) {
+    static int ndump;
+    const char *dd = getenv("MKW_AUDIO_DUMP");
+    if (!dd) return;
+    int interesting = 0;
+    if (in.size >= 0x40) {
+        const uint32_t *h = (const uint32_t *)(uintptr_t)in.addr;
+        uint64_t so = 0x40ull + h[1] + h[2] + h[3] + h[4] + h[5], mo = so + h[9];
+        if (mo + 8 <= in.size && ((const uint32_t *)(uintptr_t)(in.addr + mo))[1]) interesting = 1;
+        if (so + 8 <= in.size && ((const uint32_t *)(uintptr_t)(in.addr + so))[1]) interesting = 1;
     }
-    return 0;
-}
-
-/* RequestUpdate. Input (seen, revision "REV" 0x3f): a 0x40-byte header {revision, then the byte
- * sizes of behaviour, memory pools, voices, voice channel resources, effects, mixes, sinks,
- * performance, splitters, ..., total at +0x3c} followed by those sections. Output: the same kind of
- * header and the result sections. Sizes per entry (from the 0x2950-byte output the SDK expects for
- * 400 pools, 96 voices, 16 effects, 2 sinks): behaviour 0xb0, pool 0x10, voice 0x10, effect 0x90,
- * sink 0x20, performance 0x10, render info 0x10. Pool states are the Switch 1 ones (UNVERIFIED):
- * request-attach 4 -> attached 5, request-detach 2 -> detached 3.
- * Null renderer for now: nothing is mixed, voices report no progress. */
-enum { IN_REV = 0, IN_BEHAVIOUR = 1, IN_POOLS = 2, IN_VOICES = 3, IN_VOICE_RES = 4, IN_EFFECTS = 5, IN_MIXES = 6, IN_SINKS = 7,
-       IN_PERF = 8, IN_SPLITTER = 9, IN_TOTAL = 15 };
-
-static uint32_t renderer_update(Renderer *r, const uint8_t *in, uint64_t in_size, uint8_t *out, uint64_t out_size) {
-    if (in_size < 0x40 || out_size < 0x40) return 0x6c1f;  /* audio module result: invalid size (ours) */
-    const uint32_t *ih = (const uint32_t *)in;
-    uint32_t npools = ih[IN_POOLS] / 0x20, nvoices = r->p.voices, neffects = r->p.effects, nsinks = r->p.sinks;
-    uint32_t sz_behaviour = 0xb0, sz_pools = npools * 0x10, sz_voices = nvoices * 0x10, sz_effects = neffects * 0x90,
-             sz_sinks = nsinks * 0x20, sz_perf = 0x10, sz_render = 0x10;
-    uint32_t total = 0x40 + sz_behaviour + sz_pools + sz_voices + sz_effects + sz_sinks + sz_perf + sz_render;
-    static int logged;
-    if (total != out_size && logged++ < 3)
-        rt_log("aud: RequestUpdate output 0x%llx bytes expected, layout gives 0x%x", (unsigned long long)out_size, total);
-    memset(out, 0, out_size);
-    uint32_t *oh = (uint32_t *)out;
-    oh[0] = ih[IN_REV];
-    oh[1] = sz_behaviour;
-    oh[2] = sz_pools;
-    oh[3] = sz_voices;
-    oh[5] = sz_effects;
-    oh[7] = sz_sinks;
-    oh[8] = sz_perf;
-    oh[10] = sz_render;
-    oh[15] = total;
-    /* Memory pools: answer attach/detach requests. Input entries are 0x20 bytes, state at +16. */
-    const uint8_t *ipool = in + 0x40 + ih[IN_BEHAVIOUR];
-    uint8_t *opool = out + 0x40 + sz_behaviour;
-    static uint32_t seen_states;
-    for (uint32_t i = 0; i < npools && 0x40 + sz_behaviour + (i + 1) * 0x10 <= out_size; i++) {
-        uint32_t st;
-        memcpy(&st, ipool + i * 0x20 + 16, 4);
-        if (st < 32 && !(seen_states & (1u << st))) { seen_states |= 1u << st; rt_log("aud: memory pool state %u seen", st); }
-        uint32_t o = st == 4 ? 5 : st == 2 ? 3 : st;
-        memcpy(opool + i * 0x10, &o, 4);
+    if (ndump < 40 || ndump % 200 == 0 || interesting) {
+        char path[512];
+        snprintf(path, sizeof path, "%s/upd-%05d.in", dd, ndump);
+        FILE *f = fopen(path, "wb");
+        if (f) { fwrite((void *)(uintptr_t)in.addr, 1, in.size, f); fclose(f); }
     }
-    /* Render info: frames rendered so far. */
-    uint64_t frames = ++r->frames;
-    if (total <= out_size) memcpy(out + total - sz_render, &frames, 8);
-    return 0;
+    ndump++;
 }
 
 static void renderer(CpuState *c, IpcCtx *x) {
@@ -94,9 +55,9 @@ static void renderer(CpuState *c, IpcCtx *x) {
     case 0: ipc_out_u32(x, r->p.rate); return;         /* GetSampleRate */
     case 1: ipc_out_u32(x, r->p.samples); return;      /* GetSampleCount */
     case 2: ipc_out_u32(x, r->p.mix_buffers); return;  /* GetMixBufferCount */
-    case 3: ipc_out_u32(x, r->started ? 0 : 1); return;  /* GetState: 0 started, 1 stopped (Switch 1 values) */
-    case 5: r->started = 1; rt_log("aud: renderer started"); return;  /* Start */
-    case 6: r->started = 0; return;                    /* Stop */
+    case 3: ipc_out_u32(x, audren_started(r->ar) ? 0 : 1); return;  /* GetState: 0 started, 1 stopped (Switch 1 values) */
+    case 5: audren_set_started(r->ar, 1); rt_log("aud: renderer started"); return;  /* Start */
+    case 6: audren_set_started(r->ar, 0); return;      /* Stop */
     case 7: x->copy[x->ncopy++] = kevent_readable_handle(r->frame); return;  /* QuerySystemEvent -> copy handle */
     case 8: r->time_limit = x->req.args[0]; return;      /* SetRenderingTimeLimit(u32 percent) */
     case 9: ipc_out_u32(x, r->time_limit ? r->time_limit : 100); return;  /* GetRenderingTimeLimit */
@@ -104,7 +65,8 @@ static void renderer(CpuState *c, IpcCtx *x) {
     case 13: ipc_out_u32(x, r->voice_drop ? r->voice_drop : 0x3f800000u); return;  /* GetVoiceDropParameter -> f32 (1.0 default, assumption) */
     case 4: {  /* RequestUpdate(A: input parameters; B: output, B: performance) */
         IpcBuffer in = ipc_in_buffer(x, 0), out = ipc_out_buffer(x, 0);
-        x->result = renderer_update(r, (const uint8_t *)(uintptr_t)in.addr, in.size, (uint8_t *)(uintptr_t)out.addr, out.size);
+        dump_update(in);
+        x->result = audren_update(r->ar, (const uint8_t *)(uintptr_t)in.addr, in.size, (uint8_t *)(uintptr_t)out.addr, out.size);
         return;
     }
     default: ipc_unimplemented(c, x);
@@ -157,12 +119,14 @@ static void renderer_manager(CpuState *c, IpcCtx *x) {
     case 0: {  /* OpenAudioRenderer(AudioRendererParameter, u64 aruid, pid; copy: transfer memory, process) */
         Renderer *r = calloc(1, sizeof *r);
         r->p = params_from(x);
+        char line[200];
+        int n = 0;
+        for (int i = 0; i < x->req.nargs && i < 16; i++) n += snprintf(line + n, sizeof line - n, " %08x", x->req.args[i]);
+        rt_log("aud: OpenAudioRenderer parameters:%s", line);
         if (x->req.num_copy >= 1 && kobj_transfer_memory(x->req.copy[0], &r->work, &r->work_size))
             rt_log("aud: OpenAudioRenderer without a transfer-memory handle");
         r->frame = kevent_new("aud:RendererFrame");
-        pthread_t t;
-        pthread_create(&t, 0, renderer_clock, r);
-        pthread_detach(t);
+        r->ar = audren_open(x->req.args, x->req.nargs, r->frame);
         rt_log("aud: OpenAudioRenderer (%u Hz, %u samples, %u voices), work 0x%llx + 0x%llx", r->p.rate, r->p.samples,
                r->p.voices, (unsigned long long)r->work, (unsigned long long)r->work_size);
         ipc_return_object(x, "aud:IAudioRenderer", renderer, r);

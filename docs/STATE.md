@@ -1,6 +1,6 @@
 # State
 
-Last updated: 2026-11-09 (translator: atomics, subgroup operations, D-041). Read this and DECISIONS.md first.
+Last updated: 2026-11-10 (sound, D-047). Read this and DECISIONS.md first.
 
 ## Phase 0: exit criteria met (2026-11-07)
 
@@ -299,6 +299,8 @@ main (the worktree branches are merged and can be deleted).
 - 8.5% of the program stages the game sets are not in the shader cache (extractor misses them).
 - `nvnDeviceGetTimestampInNanoseconds` must return 0 (real values slow the game ~30%).
 - Mesh-shader draws (DrawMeshTasks), indirect draws, compute dispatches: counted, not executed.
+  (Since then: compute D-040, indirect draws D-039, mesh-shader draws D-045, the last not yet run
+  on a GPU.)
 - 3D render targets are not drawn into (no 2D views of 3D images on Metal).
 
 ### First frames (2026-11-09)
@@ -415,12 +417,109 @@ main (the worktree branches are merged and can be deleted).
   2^39; the PS5 drops its 0x8000000000 hint (PS5 behaviour UNVERIFIED, rebuild needed to pick it up).
 - No lifted code changes; the runtime/platform change needs a relink on the Mac and a PS5 rebuild.
 
+### PS5: GPU loss fixed, heap on first touch, what the dark world is (2026-11-09/10, D-049, D-050)
+
+- **The GPU loss on the PS5 is fixed** (D-049): it was the runtime's memory-pool list (4,096 slots,
+  never given back), not a shader. After it filled, buffers in new pools were read from another
+  pool and a compute shader looped on those bytes. With the fix the console ran the whole 330 s
+  twice: 1,561 presents, 6,500 submits, 1,047,289 draws and ~120k dispatches executed, no failure.
+  Not yet run for longer than 330 s.
+- **The heap is committed on first touch on the PS5** (D-050): the game sets a 7,598 MiB heap and
+  had touched 2,560 MiB of it by present ~720. Before, all of it was committed at once and image
+  allocations failed at ~2 GB ("no memory for ..."); with the change there were no allocation
+  failures in the run (1,208 images, 1,521 MB at the end). `game/eagerheap.txt` switches it off.
+- **Stencil reference/masks and blend colour** are recorded and replayed (D-049); conditional
+  rendering is counted and always draws in this title so far.
+- **Controllers on the console** (D-044, first console run): the DualSense is opened and read
+  (`pad: player 1 read ...`), vibration calls reach `scePadSetVibration`, the system language is
+  read. Not yet checked: that button presses get the game past the title screen.
+- **svcCancelSynchronization** (0x19) is implemented; the game called it for the first time once a
+  controller was connected (PS5 run pending at the time of writing).
+- **What the PS5 shows**: frame 601 captured from the console is the MARIO KART WORLD logo on
+  black. Behind it, missing: (1) mesh-shader draws (78,545 DrawMeshTasks in a Mac run to the title
+  screen; counted, not drawn: D-045 in progress); (2) the world's sparse textures (4096x4096x68
+  ASTC arrays and others, flag 0x20, mapped page by page with MapVirtual: not made, every draw
+  that samples one uses the stand-in: 165,857 such draws by present 720; D-051 in progress).
+- **Leaving the title screen** (console, scripted input `game/input.txt`, A at frame 1000): the
+  game reads the press, loads the next screen (two new program stages, 256 new pipelines, new
+  2048x1152 target sets, menu icons) and about 30 frames later the console logs "Killing Shell UI
+  since HP3D has timed out" and our next submit loses the device. Repeatable 3 of 3, also with
+  the heap committed up front (so not D-050). The compute inputs of the failing submit are all
+  sane. Open; next: skip all compute (`skipcs.txt` = -1) and then classes of draws to find the
+  job that runs for seconds. Suspects: compute entries 9299 / 4584 / 10649, which are dispatched
+  but untranslated, may be the ones that write indirect draw arguments. After such an event the
+  console's UI restarts and may suspend the next launch once; the launch after that works.
+- Speed on the PS5: ~5.5 presents per second on the title screen (1,801 in 330 s). D-043 in
+  progress (asynchronous submits, descriptor set cache).
+- In progress in helper worktrees (branches `worktree-agent-*`): D-043 speed, D-045 mesh shaders,
+  D-046 remaining shader blockers and correctness items from the other NVN 2 port's notes
+  (REFERENCES.md), D-047 audio, D-051 sparse textures. Merged: D-044 controllers, D-048 start-up
+  crash.
+- Still dropped NVN calls that may matter (D-049 has the counts): depth clamp, polygon offset
+  clamp, rasterizer discard, depth bounds, PushGraphicsConstants.
+### Sound (2026-11-10, D-047)
+
+- **The game's audio is rendered natively** (`runtime/audio_renderer.c`, structures and evidence in
+  docs/AUDIO.md): RequestUpdate feeds a renderer that a host thread runs at 48 kHz (voices: PCM16
+  and DSP ADPCM with loops and per-buffer contexts, pitch, volume ramps, voice biquads; splitters;
+  submixes; aux and capture effects through the game's own buffers; the device sink folded to
+  stereo), with the voice feedback the game's streams need. Before, the service was a clock and
+  nothing else.
+- **Mac**: `MKW_AUDIO_WAV=<file>` records the mix (no device is opened). A run to the title screen
+  without draws gives loading sounds, a vocal cue and then continuous music; judged by analysis
+  (music-like spectrum, in tune, no seams), **not yet listened to**. 1-3.5% of one core.
+- **PS5** (`host_audio_open` / `host_audio_output` in platform/ps5/host_ps5.c, **not yet run on
+  the console**): one `sceAudioOut` main port, 48 kHz 16-bit stereo, 256-frame grains, the mixer
+  thread raised to priority 256. PS4-style prototypes: UNVERIFIED. The log lines starting
+  `audio out:` show every first call's result and whether 1000 grains take 5.3 s.
+  `game/noaudio.txt` (`MKW_NO_AUDIO=1`) keeps the device closed without a rebuild.
+- **Missing**: I3DL2 reverb (passes through), other DSP effects, depop, surround output, Opus
+  (`hwopus`: opening a decoder is still fatal; not reached by the title screen), volume level
+  checked against a console. Next for sound: listen on the console; a reverb from the SDK's own
+  DSP code; a host Opus decoder when the game first opens one.
+
+### Mesh-shader draws (2026-11-10, D-045): written, not yet run on a GPU
+
+- **The path exists end to end**: `nvnCommandBufferDrawMeshTasks` is recorded (`OP_MESH`) and
+  replayed with `vkCmdDrawMeshTasksEXT` on a pipeline of task (optional), mesh and fragment stages;
+  VK_EXT_mesh_shader is enabled when the device has it and its limits are logged
+  (`vk: mesh shaders ...` or `vk: no mesh shaders ...`). Task and mesh programs translate: **24 of
+  24** (3 task and 17 mesh programs of the Drive archive, 4 task programs captured at run time).
+  Corpus: **10,645 of 10,765** programs translate (was 10,621); 10,433 modules are byte-identical
+  to the previous cache, the 24 new ones and 188 compute modules that lost a dead constant were
+  all re-validated with spirv-val.
+- **Verified on the Mac** (no mesh shaders in MoltenVK, so nothing draws there): builds and runs to
+  the title screen with the new cache; `MKW_MESH_DRYRUN=<dir>` links every program combination the
+  game draws exactly as a pipeline would (10 combinations in the first 361 frames: 7 with a task
+  stage, 3 without; up to 13 per-primitive components) and all 20 linked modules pass spirv-val;
+  the per-primitive maps read at run time equal the headers in the archive. The PS5 toolchain
+  compiles the runtime (objects only; no title was built or uploaded).
+- **UNVERIFIED, everything that needs a GPU**: that the PS5's driver offers VK_EXT_mesh_shader with
+  task shaders at all; pipeline creation; the scalar per-primitive outputs linking to vec4
+  fragment inputs; 32-lane subgroups for task and mesh stages; that the output-memory layout and
+  the payload layout are read correctly (they come from the programs' own address arithmetic);
+  winding and culling of the mesh output.
+- **To test on the console**: rebuild the shader cache (`nvsh cache`, or take the one this
+  session built), rebuild the title, upload both. First run: read the `vk: mesh shaders` line and
+  the `nvn-vk: mesh draws:` line (every 120 presents). If the GPU is lost or the picture breaks:
+  `game/nomesh.txt` restores the old behaviour without a rebuild; `game/skipmesh.txt` with mesh
+  cache entries (or -1) narrows it down; `game/meshlog.txt` describes the first 20 program
+  combinations drawn (entries, limits, per-primitive map, bound storage buffers). The entries of a lost submit's
+  last mesh draw are logged with the compute diagnostics of D-049.
+- Not drawn: `first` other than 0, the indirect and 3D variants (the game used neither up to the
+  title screen; logged once if called), points and lines, per-primitive system values.
 ### Translator, third batch; shader interfaces follow the pipeline (2026-11-10, D-046)
 
-- **10,696 of 10,765 corpus programs translate** in lax mode (was 10,621), all spirv-val valid, no
-  program lost. New: FSWZADD (quad derivatives), ISETP.EX, EXIT with a predicate operand, TLD4
-  per-texel offsets, TLD.MS, TEX packed-half results, IPA form 2, HSETP2, and RET successors from
-  the CALL sites (buffer bases of 7 compute programs). All UNVERIFIED readings (SHADER_ISA.md).
+- **10,721 of 10,765 corpus programs translate** in lax mode (main with D-045: 10,645), all
+  spirv-val valid, no program lost. New: FSWZADD (quad derivatives), ISETP.EX, EXIT with a
+  predicate operand, TLD4 per-texel offsets, TLD.MS, TEX packed-half results, IPA form 2, HSETP2,
+  op 0x19f (image atomic add), and RET successors from the CALL sites (buffer bases of 7 compute
+  programs). All UNVERIFIED readings (SHADER_ISA.md). The six untranslated entries the PS5
+  executes around the title screen (cache entries 9299, 4584, 10649, 4620, 3650, 10561) all
+  translate now. What the three compute ones write: 9299 only a 2D storage image (an atomic add
+  of 1 at each thread's (x, y) where x / 64 >= a per-row value); 4584 and 10649 (2,470 and 2,268
+  instructions, 20 texture samples each, no atomics) per-element records of floats and packed
+  bytes in storage-buffer slots 13 to 16 and 22. None writes counters or indirect draw records.
 - **Integer vertex attributes**: per pipeline the runtime retypes the vertex module's inputs fed
   by integer formats to uvec4 / ivec4 (`nvsh_vinput.h`, `runtime/nvn_vinput.c`), so the shader
   gets the raw words the code expects. MACRESULT
@@ -435,10 +534,13 @@ main (the worktree branches are merged and can be deleted).
 - Shader cache format unchanged (version 3). The new runtime with an old cache still runs
   (integer attributes then stay unretyped, with a log line); a new cache needs the new runtime
   only on a device without the float-controls property.
-- Still refused (69 programs): 30 compute programs with packed-half matrix ops (HMMA 0x23c, LDSM
-  0x83b, HADD2 0x230, 0x240, 0x840, a VOTE predicate result), 12 tess-eval and 11 geometry
-  programs, 10 vertex-stage programs with ops 0x123 / 0x127 (task-shader-like), STG / LDG through
-  untraced pointers (3), ops 0x158 and 0x19f, one misaligned branch.
+- Still refused (44 programs): 30 compute programs with packed-half matrix ops (HMMA 0x23c, LDSM
+  0x83b, HADD2 0x230, 0x240, 0x840, a VOTE predicate result), 6 geometry programs, 4 task
+  programs with header outputs, one STG through an untraced pointer, op 0x158, one program
+  starting with op 0x000 and one misaligned branch.
+- **Inputs without a vertex attribute** (the program reads a location the NVN state enables no
+  attribute for) become the constant (0, 0, 0, 1) in the same per-pipeline variant (UNVERIFIED
+  value); Metal refused those pipelines, other drivers read undefined data.
 - Not handled: float fragment outputs into integer colour targets (the same mismatch as integer
   attributes; the runtime logs it when a pipeline does it), fragment inputs the vertex shader does
   not declare at all, multisampled textures behind `NVSH_TEXF_MULTISAMPLE` when the bound texture
@@ -446,12 +548,13 @@ main (the worktree branches are merged and can be deleted).
 
 ## Next three steps
 
-1. Composite the world into the title screen: find why the 3D buffers do not reach the presented
-   image (rank the passes between the world buffers and the final 2048x1152 target with
-   `MKW_FRAME_DUMP_TARGETS`); runtime: subgroup size 32 for `NVSH_NOTE_SUBGROUP` programs and
-   `fragmentStoresAndAtomics`, then rebuild the shader cache (D-041); PS5 GPU memory budget for
-   render targets (free or alias, report the total).
-2. Input: DualSense as Pro Controller(s) through hid (PS5_NATIVE.md step 2), so the title screen
-   can be passed; system language and the PS5 user name at the same time.
-3. Speed with draws on: pipeline cache on disk (compile stalls), per-draw descriptor and staging
-   costs; mesh shaders (VK_EXT_mesh_shader on RADV) after that.
+1. The world behind the title: merge and test on the console D-045 (mesh-shader draws) and D-051
+   (sparse textures), then find what still keeps the 3D buffers out of the presented image
+   (`MKW_FRAME_DUMP_TARGETS`), and add depth clamp / polygon offset clamp / rasterizer discard.
+   For D-045 the section "Mesh-shader draws" above has what to upload, what to read in the log
+   and the switches; once it works, fold the mesh path's copies of do_draw's descriptor and
+   dynamic-state code into shared helpers.
+2. Speed on the PS5: merge D-043 and measure on the console (presents per second, where the time
+   goes); get past the title screen with the DualSense (D-044) and see what the next screen needs.
+3. Sound on the console (D-047) and the D-046 correctness items (register zero-initialisation,
+   NaN preservation on AMD, unwritten outputs, provoking vertex); a run longer than 330 s.

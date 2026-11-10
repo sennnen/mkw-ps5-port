@@ -96,11 +96,11 @@ static void capture(const void *code, size_t size, uint64_t hash, int stage) {
     if (f) {
         fwrite(code, 1, size, f);
         fclose(f);
-        static const char *names[] = {"vertex", "tess-control", "tess-eval", "geometry", "fragment"};
+        static const char *names[] = {"vertex", "tess-control", "tess-eval", "geometry", "fragment", "unknown", "task", "mesh"};
         snprintf(path, sizeof path, "%s/index.tsv", dir);
         FILE *x = fopen(path, "a");
         if (x) {
-            fprintf(x, "%016llx\t%s\truntime\t%zu\t1\truntime\t0\n", (unsigned long long)hash, stage >= 0 && stage < 5 ? names[stage] : "unknown",
+            fprintf(x, "%016llx\t%s\truntime\t%zu\t1\truntime\t0\n", (unsigned long long)hash, stage >= 0 && stage < 8 ? names[stage] : "unknown",
                     (size - 0x80) / 16);
             fclose(x);
         }
@@ -134,23 +134,60 @@ void shader_program_set(uint64_t prog, uint32_t n, const uint64_t *code_cpu, con
         uint32_t w0;
         memcpy(&w0, (const void *)(uintptr_t)code_cpu[i], 4);
         if (header_plausible(w0)) p.stage[i] = (int)(w0 >> 10 & 15) - 1;  /* header: 1 vertex .. 5 pixel */
-        else if (ctrl_cpu && ctrl_cpu[i]) {
+        const uint8_t *ctl = ctrl_cpu && ctrl_cpu[i] ? (const uint8_t *)(uintptr_t)ctrl_cpu[i] : NULL;
+        uint32_t magic = 0;
+        if (ctl) memcpy(&magic, ctl, 4);
+        if (magic != 0x98761234u) ctl = NULL;
+        if (ctl && header_plausible(w0)) {
+            /* Task and mesh programs carry ordinary-looking headers; their stage is in the control
+             * section (D-045, UNVERIFIED: read from the programs the game binds for DrawMeshTasks). */
+            if (ctl[0x56] == NVSH_STAGE_TASK || ctl[0x56] == NVSH_STAGE_MESH) {
+                uint16_t wg, pay, lim[2];
+                memcpy(&wg, ctl + 0x58, 2);
+                memcpy(&pay, ctl + 0x5a, 2);
+                memcpy(lim, ctl + 0x60, 4);
+                p.stage[i] = ctl[0x56];
+                p.local[i][0] = wg ? wg : 1;
+                p.local[i][1] = p.local[i][2] = 1;
+                p.ms_payload[i] = pay;
+                p.ms_has_task[i] = ctl[0x5e];
+                p.ms_topology[i] = ctl[0x5f];
+                p.ms_vertices[i] = lim[0];
+                p.ms_primitives[i] = lim[1];
+                uint32_t pp[2];
+                memcpy(pp, ctl + 0x64, 8);
+                if (ctl[0x56] == NVSH_STAGE_MESH && pp[1]) {
+                    /* The per-primitive header: as a program header (type 1), output map only:
+                     * generic vectors from byte 0x36, a nibble each. System values (bytes 0x34,
+                     * 0x35, 0x48, 0x49) are in none of the game's: such a mesh is not drawn. */
+                    const uint8_t *h = (const uint8_t *)(uintptr_t)code_cpu[i] + pp[0];
+                    p.ms_npp[i] = 0xff;
+                    if (pp[1] == 0x80 && (uint64_t)pp[0] + 0x80 <= code_limit[i] && (h[0] & 0x1f) == 1 && !h[0x34] && !h[0x35] && !h[0x48] && !h[0x49]) {
+                        uint32_t n = 0;
+                        for (uint32_t g = 0; g < 32; g++)
+                            for (uint32_t k = 0; k < 4; k++)
+                                if (h[0x36 + g / 2] >> (4 * (g & 1) + k) & 1) {
+                                    if (n < NVSH_MESH_PERPRIM) p.ms_pp[i][n] = (uint8_t)(g * 4 + k);
+                                    n++;
+                                }
+                        if (n <= NVSH_MESH_PERPRIM) p.ms_npp[i] = (uint8_t)n;
+                    }
+                }
+            }
+        } else if (ctl) {
             /* Compute: the control section (magic 0x98761234) holds what a header would (D-040):
              * +0x58 workgroup size x, y, z; +0x64 shared memory bytes; bytes +0xb1 uniform buffers,
              * +0xb2 storage buffers, +0xb3 textures, +0xb6 images; +0xba bank-0 table size. */
-            const uint8_t *ctl = (const uint8_t *)(uintptr_t)ctrl_cpu[i];
             uint32_t cw[64];
             memcpy(cw, ctl, sizeof cw);
-            if (cw[0] == 0x98761234u) {
-                p.stage[i] = NVSH_STAGE_COMPUTE;
-                for (int k = 0; k < 3; k++) p.local[i][k] = cw[0x58 / 4 + k] ? cw[0x58 / 4 + k] : 1;
-                p.shared[i] = cw[0x64 / 4];
-                p.nubo[i] = ctl[0xb1];
-                p.nssbo[i] = ctl[0xb2];
-                p.ntex[i] = ctl[0xb3];
-                p.nimg[i] = ctl[0xb6];
-                p.bank0_size[i] = cw[0xb8 / 4] >> 16;
-            }
+            p.stage[i] = NVSH_STAGE_COMPUTE;
+            for (int k = 0; k < 3; k++) p.local[i][k] = cw[0x58 / 4 + k] ? cw[0x58 / 4 + k] : 1;
+            p.shared[i] = cw[0x64 / 4];
+            p.nubo[i] = ctl[0xb1];
+            p.nssbo[i] = ctl[0xb2];
+            p.ntex[i] = ctl[0xb3];
+            p.nimg[i] = ctl[0xb6];
+            p.bank0_size[i] = cw[0xb8 / 4] >> 16;
         }
         size_t size = nvsh_cache_program_size((const void *)(uintptr_t)code_cpu[i], (size_t)code_limit[i]);
         if (!size) continue;

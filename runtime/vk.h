@@ -29,7 +29,8 @@
     X(CmdSetBlendConstants) X(CmdSetStencilReference) X(CmdSetStencilCompareMask) X(CmdSetStencilWriteMask) \
     X(CmdCopyBufferToImage2) X(CmdClearAttachments) X(DestroyImageView) X(GetMemoryHostPointerPropertiesEXT) X(CmdUpdateBuffer) \
     X(CmdDrawIndexedIndirect) X(CmdDrawIndirect) X(CmdDrawIndexedIndirectCount) X(CreateComputePipelines)              \
-    X(CmdDispatch) X(CmdDispatchIndirect) X(CmdCopyBuffer) X(CreatePipelineCache) X(GetPipelineCacheData)
+    X(CmdDispatch) X(CmdDispatchIndirect) X(CmdCopyBuffer) X(CreatePipelineCache) X(GetPipelineCacheData) \
+    X(CmdDrawMeshTasksEXT) X(DestroyShaderModule)
 
 #define X(n) extern PFN_vk##n vk##n;
 VK_FNS(X)
@@ -62,6 +63,8 @@ typedef struct {
     uint32_t subgroup_size;             /* the default subgroup size */
     int float_preserve;                 /* shaderSignedZeroInfNanPreserveFloat32: translated shaders keep that mode (D-046) */
     int provoking_last;                 /* VK_EXT_provoking_vertex enabled: flat inputs take the last vertex (D-046) */
+    int mesh;                           /* VK_EXT_mesh_shader (D-045): 1 mesh shaders, 2 also task shaders; 0 none */
+    VkPhysicalDeviceMeshShaderPropertiesEXT mesh_props;
     int lost;                           /* first submit error (VkResult), 0 none */
     uint64_t host_align;                /* its minImportedHostPointerAlignment */
 } Vk;

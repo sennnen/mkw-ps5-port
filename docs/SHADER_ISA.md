@@ -330,7 +330,8 @@ suggested where to look.
 | SPH 0x3a..0x3b | one bit per system-value word from 0x2c0; byte 0x3b bits 0..1 = point sprite S/T (0x2e0/0x2e4) | 8 programs, all 0x03 | those programs read a[0x2e0]/a[0x2e4] with IPA |
 
 Not decoded in this batch: EXIT with a predicate operand and IPA form 2 (both decoded in the
-D-046 batch below); op 0x03b (LDSM-like, next to HMMA, 9); op 0x123 (tess/geometry stages only).
+D-046 batch below); op 0x03b (LDSM-like, next to HMMA, 9). Op 0x123 turned out to belong to task
+and mesh programs (the section after the D-046 batch).
 
 ### Readings from the game's code, batch of D-046 (all UNVERIFIED)
 
@@ -349,12 +350,102 @@ agrees, and it is cited as "NX2navi agrees" (still UNVERIFIED: neither is a hard
 | 0x160 TEX bit 79 | results as packed halves: enabled components two per register, Rd then Rc, low half first | 3 in 3 fragment programs | mask 0xf: HADD2.F32 of Rd.H0, Rd.H1, Rc.H0 (colour) and Rc.H1 (alpha tested before KILL); mask 0x8: Rd.H0 alpha-tested. NX2navi agrees |
 | 0x126 IPA (2) | IPA with the attribute address plus a uniform register: URa 24..29 (bit 91), otherwise as form 1 | 12 in 4 fragment programs | URa = USHF.L(UMOV URZ, 4) = 0 in all; translated for any value by selecting among the declared inputs |
 | 0x034 (1, 3) HSETP2 | compare the two half lanes: Ra 24..31 (negate 72, abs 73, swizzle 74..75), B register 32..39 or constant (swizzle 60..61, abs 62, negate 63; 0 H1_H0, 2 H0_H0, 3 H1_H1), comparison 76..79 as FSETP, Pd 81..83 lane 0, Pq 84..86 lane 1, combined with Pc 87..90 by 69..70; H_AND (71) not seen | 132 in 30 compute programs (still blocked by HMMA / LDSM), 2 in 2 vertex programs (form 3) | swizzles 74..75 = 2 and 60..61 = 2 / 3 in every sample (EQ of a register's own halves; RZ > c.H1); field positions as NX2navi's notes, which the samples are consistent with |
+| 0x19f (2) | an atomic reduction on a storage image without a result (to SUST 0x19b what RED 0x18e is to STG 0x186): bits 16..23 zero, coordinates Ra.. 24..31, data Rb 32..39, handle offset 40..53 (x4), bank 54..58, dimension 61..63, bit 84 set, operation 87..89 = 0 taken as ADD (RED's numbering); bits 77..79 = 7 not understood. Translated as OpAtomicIAdd on an R32ui image (reflection flag `NVSH_TEXF_ATOMIC`) | 1, in a 15-instruction compute program the console runs at the title screen | `v = buffer[tid.y * c + c']; if (float(tid.x) / 64 >= v) { R0 = 1; op 0x19f img[R4 = tid.x, R5 = tid.y], R0 }`: the data register is loaded with 1 just before; with 1 into a cleared image ADD, OR, MAX and exchange all agree |
 | CALL / RET | the game calls subroutines as `MOV Rx, <address after the CALL>; CALL`, RET jumping to that register | 559 CALL / RET in 232 programs | used by the dataflows: RET's successors are the instructions after the CALLs (it used to be "any block", which merged every block's storage-buffer bases; 7 compute programs could not trace their buffers) |
 
 Not decoded (left unsupported): the 30 compute programs with HMMA (0x23c), LDSM (0x83b), packed
-half arithmetic (0x230 HADD2, 0x240, 0x840) and VOTE predicate results; ops 0x123 / 0x127 in
-vertex-stage programs that look like task shaders (and in tess / geometry stages); STG through a
-pointer loaded from memory (1); ops 0x158, 0x19f and a misaligned branch (1 program each).
+half arithmetic (0x230 HADD2, 0x240, 0x840) and VOTE predicate results; STG / LDG through a
+pointer the dataflow cannot trace; op 0x158 and a misaligned branch (1 program each).
+
+## Mesh and task programs (D-045, all UNVERIFIED on hardware)
+
+The game calls `nvnCommandBufferDrawMeshTasks` 78,545 times on the way to its title screen, with
+24 task and mesh programs: 3 task and 17 mesh programs in
+`Shader/Drive.Nin_Ounce_NVN2.release.sarc.zs` and 4 task programs captured at run time, bound
+with stage bits 0x40 (task) and 0x80 (mesh). Everything below is read from those
+programs, their NVN control sections (`MKW_MESH_PROBE`) and the bytes around them in the archive;
+the names ISBERD / ISBEWR and the region numbering agree with what another NVN 2 port documents
+(REFERENCES.md), which was read after the fact and is not a hardware check either.
+
+**Which stage a program is.** The 0x80-byte program header does not say: task programs and mesh
+programs without a task stage carry a vertex-type header (shader type 1) with input-map bit 0x2fc
+(byte 0x2b = 0x80) set, mesh programs fed by a task stage a tess-eval-type header (type 3, byte 3 =
+0x02). The stage is in the NVN control section given to nvnProgramSetShaders (magic 0x98761234):
+
+| Control section | Meaning |
+|---|---|
+| +0x56 (u8) | NVN stage: 1 fragment, 6 task, 7 mesh (0 vertex, 5 compute by the same numbering) |
+| +0x58 (u16) | workgroup size (threads): 32 or 8 in the game |
+| +0x5a (u16) | bytes of the task payload area, 16-byte header included: 0x100 or 0x580 where a task stage exists, 0x80 without (the high byte counts 256-byte units) |
+| +0x5e (u8) | mesh: 1 when a task stage feeds it |
+| +0x5f (u8) | mesh: output primitive type; 3 (triangles) in every mesh of the game |
+| +0x60, +0x62 (u16) | mesh: maximum vertices, maximum primitives (128/64, 256/192, 32/16 ...) |
+| +0x64, +0x68 (u32) | mesh: offset from the program header and size (0x80) of the per-primitive header; 0 when there is none |
+
+The translator, which sees only the code, tells the stage from the stage-memory instructions
+(`program_stage` in decode.cpp): stores to regions 15, 0, 1 or loads from region 7 make a mesh
+program, stores to region 7 a task program.
+
+**The per-primitive header.** A mesh program that writes per-primitive values is followed (after
+its code, at the offset above) by a second 0x80-byte header: type 1, shader type 4, bytes 0x0b,
+0x0f, 0x10 = 1, and an **output map that names the per-primitive attributes** with the same bits
+as a program header's (generic vectors from byte 0x36, a nibble each). Example: a mesh whose
+vertices carry position and generics 4, 5 has a per-primitive map of generic 0.x and generics 1,
+2, 3; its fragment program reads exactly those with constant interpolation. `nvsh extract` scans
+for headers and so lists five of these blocks, with the task program that happens to follow them
+in the archive, as "geometry" programs (4076e5a857024469 and four more): they are not programs.
+
+**Stage memory.** Two instructions, both form 4, reach the memory a task hands to its mesh
+workgroups and a mesh hands to the rasterizer:
+
+| Op | Fields |
+|---|---|
+| 0x123 ISBERD | Rd 16..23 = [Ra 24..31 + imm 40..63]; bits 32..39, 64..71 zero |
+| 0x127 ISBEWR | [Ra 24..31 + imm 40..63] = Rb 32..39; bits 16..23, 64..71 zero |
+
+Bits 75..78 name a region and bit 79 the output side (bits 72..74 always zero), so the byte at
+72..79 is:
+
+| 72..79 | Stage | Meaning |
+|---|---|---|
+| 0xf8 (region 15, out) | mesh, store | the output memory, 32-bit words (below) |
+| 0x80 (region 0, out) | mesh, store | primitive index bytes: primitive p's corner k at byte 4 + 3 p + k (byte stores) |
+| 0x88 (region 1, out) | mesh, store | the primitive count; always `[RZ + 3]`, first with RZ (zero), then with the count |
+| 0xb8 (region 7, out) | task, store | the payload area: word at byte 4 = mesh workgroups to launch, payload words from byte 16 |
+| 0x38 (region 7, in) | mesh, load | the task's payload area: byte 0 = this workgroup's index in the launch, payload from byte 16 |
+| 0x78 (region 15, in) | task, mesh without task, load | byte 0 = the workgroup's own index (presumably counted from DrawMeshTasks' `first`; the game passes 0) |
+
+**Output memory layout** (from the address arithmetic of the game's meshes, e.g. `IMAD R, group,
+0x680, 0x3000` in f7a6bd88a726c490 with 256 vertices, 12 vertex components and 13 per-primitive
+ones): vertices in blocks of 32, one 128-byte line (32 words) per enabled output component in
+output-map order (position x, y, z, w, then the generic components):
+`byte = (v / 32) * lines * 128 + line * 128 + (v % 32) * 4`. The per-primitive values follow the
+`ceil(max vertices / 32)` vertex blocks in the same shape, primitives in blocks of 32 with one line
+per component of the per-primitive header's map.
+
+**How the game's tasks count.** Every task program tests each thread's object (LDG from the
+storage buffers at bank 0 + 0x670 + 16 i), takes a ballot (VOTE), gives each passing thread the
+index `POPC(ballot & lower lanes)`, stores that thread's record at `16 + index * record size`, and
+one lane, elected from the ballot, stores `POPC(ballot)` as the mesh workgroup count. So the count never
+exceeds the task's workgroup size. Mesh programs read their storage buffers from bank 0 +
+0x770 + 16 i. One more uniform op appears only here: **UPOPC URd, URb (0x0bf, form 1)**, the
+population count of a uniform register (2 samples, counting a VOTEU ballot).
+
+**Translation** (translate.cpp "Task and mesh programs", SPIR-V 1.4, SPV_EXT_mesh_shader). The
+program becomes a function; `main` clears the count, calls it, waits at a workgroup barrier, then
+a task emits `min(count, workgroup size)` mesh tasks with the payload (a `TaskPayloadWorkgroupEXT`
+array of words), and a mesh calls SetMeshOutputsEXT (NVIDIA's programs write the primitive count
+last, Vulkan wants it before any output write) and every thread copies vertices and primitives
+i, i + threads, ... from the output memory, kept in workgroup arrays, to the outputs: Position,
+a vec4 per generic at location = generic index, PrimitiveTriangleIndicesEXT (indices clamped to the
+vertex limit), and 16 scalar float PerPrimitiveEXT placeholders. Sizes are specialization
+constants (nvsh.h); the workgroup size uses the WorkgroupSize built-in as for compute. What the
+translator cannot know (limits, payload size, which generic components the placeholders are) the
+runtime supplies per pipeline: runtime/mesh_link.c rewrites the OutputVertices /
+OutputPrimitivesEXT literals and the placeholders' Location / Component decorations, and gives the
+fragment module PerPrimitiveEXT on the inputs at those locations. A scalar per-primitive output
+at (location, component) feeding a vec4 fragment input is what glslang's component layout
+qualifiers produce too, but whether the PS5's driver links it is UNVERIFIED.
 
 ## Translation model (gfx/shader/src/translate.cpp)
 

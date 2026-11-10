@@ -58,6 +58,10 @@ int host_commit(void *addr, size_t size) {
     return mprotect((void *)lo, hi - lo, PROT_READ | PROT_WRITE);
 }
 
+/* The kernel already gives pages out on first touch. */
+int host_commit_lazy(void *addr, size_t size) { return host_commit(addr, size); }
+void host_touch(void *addr, size_t size) { (void)addr; (void)size; }
+
 uint64_t host_ticks_ns(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -266,6 +270,10 @@ void host_pads(HostPad pads[HOST_MAX_PADS]) { memset(pads, 0, sizeof(HostPad) * 
 void host_rumble(int slot, float left, float right) { (void)slot; (void)left; (void)right; }
 int host_language(char code[8]) { (void)code; return 0; }   /* MKW_LANGUAGE on the Mac */
 int host_user_name(char *out, size_t size) { (void)out; (void)size; return 0; }  /* MKW_USER_NAME */
+
+/* Audio: no output device on the Mac (the mixer paces itself; MKW_AUDIO_WAV records the mix). */
+unsigned host_audio_open(void) { return 0; }
+void host_audio_output(const int16_t *frames) { (void)frames; }
 
 /* Recursive lock for the guest memory map (runtime/memory.c). */
 static pthread_mutex_t map_lock;

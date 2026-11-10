@@ -17,7 +17,7 @@
 
 namespace nvsh {
 
-enum class Stage { Unknown, Vertex, TessControl, TessEval, Geometry, Fragment, Compute };
+enum class Stage { Unknown, Vertex, TessControl, TessEval, Geometry, Fragment, Compute, Task, Mesh };
 const char *stage_name(Stage s);
 
 // Shader program header (0x80 bytes, little-endian bit numbering: bit n is bit n%8 of byte n/8).
@@ -104,6 +104,11 @@ bool parse_program(const uint8_t *p, size_t size, Program &out, std::string &err
 // shared memory size in the control section instead).
 bool parse_compute_program(const uint8_t *p, size_t size, Program &out, std::string &err);
 bool is_branch_to_self(const Insn &in);
+// The stage a program runs as. Task and mesh programs carry a vertex, tess-eval or geometry header
+// (SPH shader type 1/3/4: the header does not say); they are recognised by their output-memory
+// stores (op 0x127): per-vertex / primitive spaces = mesh, task-payload space = task (D-045,
+// SHADER_ISA.md "Mesh and task programs"; UNVERIFIED). Everything else: the header's stage.
+Stage program_stage(const Program &p);
 bool is_nop(const Insn &in);
 
 struct TranslateOptions {
@@ -146,6 +151,7 @@ struct TranslateResult {
     std::vector<TextureUse> images;  // storage images (binding 160 + i)
     uint32_t ssbo_written = 0;       // storage-buffer slots the program stores to
     uint32_t ssbo_mask = 0;          // storage-buffer slots read (LDG through driver bank 0, D-038)
+    uint32_t mesh_info = 0;          // task / mesh (D-045): NvshOutput.mesh_info
     // With TranslateOptions::collect: per instruction, and the reason when not Ok.
     std::vector<InsnStatus> status;
     std::vector<std::string> reason;

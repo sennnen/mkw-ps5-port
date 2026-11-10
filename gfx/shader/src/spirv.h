@@ -13,12 +13,12 @@
 namespace nvsh::spv {
 
 enum Op : uint16_t {
-    OpName = 5, OpMemberName = 6, OpExtInstImport = 11, OpExtInst = 12, OpMemoryModel = 14,
+    OpName = 5, OpMemberName = 6, OpExtension = 10, OpExtInstImport = 11, OpExtInst = 12, OpMemoryModel = 14,
     OpEntryPoint = 15, OpExecutionMode = 16, OpCapability = 17, OpTypeVoid = 19,
     OpTypeBool = 20, OpTypeInt = 21, OpTypeFloat = 22, OpTypeVector = 23, OpTypeImage = 25,
     OpTypeSampler = 26, OpTypeSampledImage = 27, OpTypeArray = 28, OpTypeRuntimeArray = 29, OpTypeStruct = 30,
     OpTypePointer = 32, OpTypeFunction = 33, OpConstantTrue = 41, OpConstantFalse = 42,
-    OpConstant = 43, OpSpecConstant = 50, OpSpecConstantComposite = 51, OpFunction = 54, OpFunctionEnd = 56, OpVariable = 59, OpLoad = 61,
+    OpConstant = 43, OpSpecConstant = 50, OpSpecConstantComposite = 51, OpFunction = 54, OpFunctionEnd = 56, OpFunctionCall = 57, OpVariable = 59, OpLoad = 61,
     OpStore = 62, OpAccessChain = 65, OpDecorate = 71, OpMemberDecorate = 72,
     OpVectorExtractDynamic = 77, OpCompositeConstruct = 80, OpCompositeExtract = 81,
     OpSampledImage = 86, OpImageSampleImplicitLod = 87, OpImageSampleExplicitLod = 88,
@@ -48,23 +48,32 @@ enum Op : uint16_t {
     OpGroupNonUniformBallot = 339,
     OpGroupNonUniformShuffle = 345, OpGroupNonUniformShuffleXor = 346, OpGroupNonUniformShuffleUp = 347,
     OpGroupNonUniformShuffleDown = 348, OpGroupNonUniformIAdd = 349, OpGroupNonUniformUMax = 357,
+    OpExecutionModeId = 331, OpEmitMeshTasksEXT = 5294, OpSetMeshOutputsEXT = 5295,
 };
-enum StorageClass : uint32_t { UniformConstant = 0, Input = 1, Uniform = 2, Output = 3, Workgroup = 4, Private = 6, Function = 7, StorageBuffer = 12 };
+enum StorageClass : uint32_t {
+    UniformConstant = 0, Input = 1, Uniform = 2, Output = 3, Workgroup = 4, Private = 6, Function = 7, StorageBuffer = 12,
+    TaskPayloadWorkgroupEXT = 5402,
+};
 enum Decoration : uint32_t {
     SpecId = 1, Block = 2, ArrayStride = 6, BuiltIn = 11, NoPerspective = 13, Flat = 14, Location = 30,
-    NonWritable = 24, Binding = 33, DescriptorSet = 34, Offset = 35,
+    NonWritable = 24, Component = 31, Binding = 33, DescriptorSet = 34, Offset = 35, PerPrimitiveEXT = 5271,
 };
 enum BuiltInKind : uint32_t {
     Position = 0, PointSize = 1, FragCoord = 15, PointCoord = 16, FrontFacing = 17,
-    FragDepth = 22, NumWorkgroups = 24, WorkgroupSize = 25, WorkgroupId = 26, LocalInvocationId = 27,
+    FragDepth = 22, NumWorkgroups = 24, WorkgroupSize = 25, WorkgroupId = 26, LocalInvocationId = 27, LocalInvocationIndex = 29,
     SubgroupSize = 36, SubgroupLocalInvocationId = 41, VertexIndex = 42, InstanceIndex = 43,
     SubgroupEqMask = 4416, SubgroupGeMask = 4417, SubgroupGtMask = 4418, SubgroupLeMask = 4419, SubgroupLtMask = 4420,
+    PrimitiveTriangleIndicesEXT = 5296,
 };
-enum ExecModel : uint32_t { Vertex = 0, Fragment = 4, GLCompute = 5 };
+enum ExecModel : uint32_t { Vertex = 0, Fragment = 4, GLCompute = 5, TaskEXT = 5364, MeshEXT = 5365 };
+enum ExecMode : uint32_t {
+    ModeLocalSize = 17, ModeOutputVertices = 26, ModeLocalSizeId = 38, ModeOutputPrimitivesEXT = 5270, ModeOutputTrianglesEXT = 5298,
+};
 enum Capability : uint32_t {
     CapShader = 1, CapInt64 = 11, CapImageQuery = 50, CapStorageImageReadWithoutFormat = 55,
     CapStorageImageWriteWithoutFormat = 56, CapGroupNonUniform = 61, CapGroupNonUniformVote = 62,
     CapGroupNonUniformArithmetic = 63, CapGroupNonUniformBallot = 64, CapGroupNonUniformShuffle = 65,
+    CapMeshShadingEXT = 5283,
 };
 enum Scope : uint32_t { ScopeDevice = 1, ScopeWorkgroup = 2, ScopeSubgroup = 3 };
 enum MemorySemantics : uint32_t {
@@ -96,10 +105,13 @@ public:
     }
 
     // Sections, in module order.
-    std::vector<uint32_t> caps, imports, entry, exec, debug, annot, types, vars, body;
+    std::vector<uint32_t> caps, exts, imports, entry, exec, debug, annot, types, vars, body;
 
     void capability(uint32_t c) {
         if (caps_.insert(c).second) emit(caps, OpCapability, {c});
+    }
+    void extension(const std::string &name) {
+        if (exts_.insert(name).second) emit(exts, OpExtension, str(name));
     }
 
     uint32_t type(const std::vector<uint32_t> &key_and_args, uint16_t op) {
@@ -178,7 +190,7 @@ public:
 
     std::vector<uint32_t> finish(uint32_t version) const {
         std::vector<uint32_t> m = {0x07230203, version, 0, next_, 0};
-        for (auto *s : {&caps, &imports, &entry, &exec, &debug, &annot, &types, &vars, &body})
+        for (auto *s : {&caps, &exts, &imports, &entry, &exec, &debug, &annot, &types, &vars, &body})
             m.insert(m.end(), s->begin(), s->end());
         return m;
     }
@@ -187,6 +199,7 @@ private:
     uint32_t next_ = 1;
     uint32_t true_ = 0, false_ = 0;
     std::set<uint32_t> caps_;
+    std::set<std::string> exts_;
     std::map<std::vector<uint32_t>, uint32_t> types_;
     std::map<std::pair<uint32_t, uint64_t>, uint32_t> consts_;
 };

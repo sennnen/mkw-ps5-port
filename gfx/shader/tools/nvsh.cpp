@@ -296,7 +296,13 @@ static bool compare_behaviour(const std::vector<uint32_t> &ours, const std::vect
 }
 
 static int run_spirv_val(const std::string &val, const std::string &file, std::string &out) {
-    std::string cmd = "'" + val + "' --target-env vulkan1.1 '" + file + "' 2>&1";
+    // Task and mesh modules are SPIR-V 1.4 (SPV_EXT_mesh_shader, D-045): validated for Vulkan 1.3.
+    uint32_t head[2] = {0, 0};
+    if (FILE *f = std::fopen(file.c_str(), "rb")) {
+        if (std::fread(head, 4, 2, f) != 2) head[1] = 0;
+        std::fclose(f);
+    }
+    std::string cmd = "'" + val + "' --target-env " + (head[1] > 0x00010300 ? "vulkan1.3" : "vulkan1.1") + " '" + file + "' 2>&1";
     FILE *p = popen(cmd.c_str(), "r");
     if (!p) return -1;
     char buf[512];
@@ -527,6 +533,37 @@ static std::vector<uint8_t> self_fs() {
     return b;
 }
 
+// Task and mesh programs (D-045): stage-memory stores (op 0x127, form 4): [Ra 24..31 + imm 40..63] =
+// Rb 32..39, space 72..79. Our own encodings of the layout in docs/SHADER_ISA.md.
+static Enc ms_store(unsigned space, unsigned ra, unsigned imm, unsigned rb) {
+    return Enc::make(0x927).set(24, 8, ra).set(32, 8, rb).set(40, 24, imm).set(72, 8, space);
+}
+
+static std::vector<uint8_t> self_task() {
+    std::vector<uint8_t> b(0x80, 0);
+    uint32_t w0 = 1 | (4 << 5) | (1 << 10) | (6 << 17);  // a vertex-type header, as the game's task programs
+    std::memcpy(b.data(), &w0, 4);
+    put(b, Enc::make(0x923).set(16, 8, 0).set(24, 8, 255).set(72, 8, 0x78)); // R0 = own workgroup id
+    put(b, ms_store(0xb8, 255, 16, 0));                                      // payload word 0 = R0
+    put(b, ms_store(0xb8, 255, 4, 255));                                     // mesh workgroups = 0
+    end_program(b);
+    return b;
+}
+
+static std::vector<uint8_t> self_mesh() {
+    std::vector<uint8_t> b(0x80, 0);
+    uint32_t w0 = 1 | (4 << 5) | (3 << 10) | (6 << 17);  // a tess-eval-type header, as the game's meshes after a task
+    std::memcpy(b.data(), &w0, 4);
+    b[0x35] = 0xf0;          // output position
+    b[0x36] = 0x03;          // output generic 0 xy
+    put(b, ms_store(0x88, 255, 3, 255));                                     // primitive count = 0
+    put(b, Enc::make(0x923).set(16, 8, 0).set(24, 8, 255).set(40, 24, 16).set(72, 8, 0x38)); // R0 = payload word 0
+    put(b, ms_store(0xf8, 0, 0x80, 0));                                      // output memory [R0 + 0x80] = R0
+    put(b, ms_store(0x80, 255, 4, 0));                                       // index byte 0 = R0
+    end_program(b);
+    return b;
+}
+
 static int cmd_selftest(int argc, char **argv) {
     std::string val, out;
     for (int i = 2; i + 1 < argc; i += 2) {
@@ -537,18 +574,21 @@ static int cmd_selftest(int argc, char **argv) {
     fs::create_directories(out);
     int failures = 0;
     struct Case { const char *name; std::vector<uint8_t> bytes; Stage stage; unsigned n; };
-    Case cases[] = {{"vs", self_vs(), Stage::Vertex, 9}, {"fs", self_fs(), Stage::Fragment, 12}};
+    Case cases[] = {{"vs", self_vs(), Stage::Vertex, 9}, {"fs", self_fs(), Stage::Fragment, 12},
+                    {"task", self_task(), Stage::Task, 5}, {"mesh", self_mesh(), Stage::Mesh, 6}};
     for (auto &c : cases) {
         Program p;
         std::string err;
-        if (!parse_program(c.bytes.data(), c.bytes.size(), p, err) || p.sph.stage() != c.stage ||
+        if (!parse_program(c.bytes.data(), c.bytes.size(), p, err) || program_stage(p) != c.stage ||
             p.code.size() != c.n || p.padding != 4) {
             std::printf("FAIL %s: parse (%s, %zu insns)\n", c.name, err.c_str(), p.code.size());
             failures++;
             continue;
         }
         for (auto &in : p.code) std::printf("  %s\n", disassemble(in).c_str());
-        TranslateResult r = translate(p);
+        TranslateOptions topt;
+        topt.strict = c.stage != Stage::Task && c.stage != Stage::Mesh;  // task / mesh: unverified encodings (D-045)
+        TranslateResult r = translate(p, topt);
         if (!r.ok) {
             std::printf("FAIL %s: insn %d: %s\n", c.name, r.error_index, r.error.c_str());
             failures++;
@@ -876,7 +916,7 @@ static int cmd_survey(int argc, char **argv) {
                         : (!h.plausible() || !parse_program(d.data() + off, d.size() - off, p, err))) continue;
             programs++;
             here++;
-            stages[compute ? Stage::Compute : p.sph.stage()]++;
+            stages[program_stage(p)]++;
             bool all = true;
             std::set<std::string> blockers;  // distinct reasons, for --list
             TranslateOptions copt = opt;
@@ -1020,6 +1060,7 @@ static int cmd_cache(int argc, char **argv) {
         r.error_index = out.error_index; r.code_bytes = uint32_t(n);
         r.ssbo_mask = out.ssbo_mask;
         r.ssbo_written = out.ssbo_written;
+        r.mesh_info = out.mesh_info;
         r.image_count = out.image_count; std::memcpy(r.images, out.images, sizeof r.images);
         std::memcpy(r.message, out.message, sizeof r.message);
         if (out.status == NVSH_OK || out.status == NVSH_OK_UNVERIFIED) {

@@ -15,6 +15,8 @@ const char *stage_name(Stage s) {
     case Stage::Geometry: return "geometry";
     case Stage::Fragment: return "fragment";
     case Stage::Compute: return "compute";
+    case Stage::Task: return "task";
+    case Stage::Mesh: return "mesh";
     default: return "unknown";
     }
 }
@@ -381,4 +383,29 @@ bool parse_compute_program(const uint8_t *p, size_t size, Program &out, std::str
     return parse_code(p, size, 0, out, err);
 }
 
+} // namespace nvsh
+
+namespace nvsh {
+Stage program_stage(const Program &p) {
+    if (p.compute) return Stage::Compute;
+    Stage s = p.sph.stage();
+    if (s != Stage::Vertex && s != Stage::TessEval && s != Stage::Geometry) return s;
+    // Ops 0x123 / 0x127 (form 4): loads / stores of the mesh pipeline's on-chip memory, space in bits
+    // 72..79 (D-045): 0xf8 per-vertex/per-primitive attributes, 0x80 primitive index bytes, 0x88 the
+    // primitive count, 0xb8 the task payload (stores); 0x78 own workgroup id, 0x38 the task's
+    // payload as the mesh sees it (loads).
+    bool mesh = false, task = false, any = false;
+    for (const Insn &x : p.code) {
+        unsigned o = x.op(), sp = unsigned(x.bits(72, 8));
+        if (o != 0x123 && o != 0x127) continue;
+        any = true;
+        if (o == 0x127 && (sp == 0xf8 || sp == 0x80 || sp == 0x88)) mesh = true;
+        if (o == 0x127 && sp == 0xb8) task = true;
+        if (o == 0x123 && sp == 0x38) mesh = true;
+    }
+    if (mesh && !task) return Stage::Mesh;
+    if (task && !mesh) return Stage::Task;
+    if (any) return Stage::Unknown;  // both, or loads only: not a shape seen in the game
+    return s;
+}
 } // namespace nvsh

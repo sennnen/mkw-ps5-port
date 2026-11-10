@@ -327,7 +327,27 @@ static void cmd_call_commands(CpuState *c) {  /* (cmd, int n, const NVNcommandHa
     const uint64_t *h = gptr(c->x[2]);
     for (uint64_t i = 0; i < c->x[1] && i < 64; i++) nvnvk_call(rec(cmd(c)), h[i]);
 }
+static long mprobe_left;  /* MKW_MESH_PROBE (diagnostics, below) */
+static struct MLast { uint64_t cmd, prog; uint32_t mask; } mlast[256];
+static void mprobe_draw(CpuState *c);
 static void cmd_draw(CpuState *c) { (void)c; nvnvk_count_draw(); }
+/* Mesh-shader draws (D-045). DrawMeshTasks(cmd, first, count): the only one the game calls up to its
+ * title screen (first 0, count 1 in every call seen). The indirect and 3D variants are counted, not
+ * drawn, and logged once each so that a scene that uses them shows up. */
+static void cmd_draw_mesh(CpuState *c) {
+    if (mprobe_left > 0) mprobe_draw(c);
+    nvnvk_draw_mesh(rec(cmd(c)), (uint32_t)c->x[1], (uint32_t)c->x[2]);
+}
+static void mesh_other(CpuState *c, const char *what, int *logged) {
+    if (!(*logged)++) rt_log("nvn: %s(0x%llx, 0x%llx, 0x%llx, 0x%llx) is not drawn yet (D-045)", what, (unsigned long long)c->x[1], (unsigned long long)c->x[2],
+                             (unsigned long long)c->x[3], (unsigned long long)c->x[4]);
+    nvnvk_count_draw();
+}
+static void cmd_mesh_indirect(CpuState *c) { static int l; mesh_other(c, "nvnCommandBufferDrawMeshTasksIndirect", &l); }
+static void cmd_mesh_multi(CpuState *c) { static int l; mesh_other(c, "nvnCommandBufferMultiDrawMeshTasksIndirect", &l); }
+static void cmd_mesh_multi_count(CpuState *c) { static int l; mesh_other(c, "nvnCommandBufferMultiDrawMeshTasksIndirectCount", &l); }
+static void cmd_mesh_3d(CpuState *c) { static int l; mesh_other(c, "nvnCommandBufferDrawMeshTasks3D", &l); }
+static void cmd_mesh_3d_indirect(CpuState *c) { static int l; mesh_other(c, "nvnCommandBufferDrawMeshTasks3DIndirect", &l); }
 
 /* ---- draw state and draws (recorded for nvn_vk.c; argument orders are NVN 1's C API, and the
  * values the game passes are range-checked below as a sanity check of that assumption) ---- */
@@ -376,6 +396,71 @@ static void cprobe_dispatch(uint64_t cmdp, const char *what) {
     rt_log("compute probe: %s program %016llx ssbo %08x tex %08x img %08x", what, (unsigned long long)hash, e.ssbo, e.tex, e.img);
 }
 
+/* MKW_MESH_PROBE=n (diagnostics): the first n programs bound with task/mesh stage bits (0x40,
+ * 0x80): their shader data as given to nvnProgramSetShaders, program headers and control heads. */
+typedef struct { uint64_t prog, sd[18]; uint32_t n, sw; } MProbe;
+static MProbe *mprobes;
+static pthread_mutex_t mprobe_lock = PTHREAD_MUTEX_INITIALIZER;
+static void mprobe_set(uint64_t prog, uint32_t n, uint32_t sw, const uint64_t *sd) {
+    static int init;
+    if (!init) { init = 1; mprobe_left = getenv("MKW_MESH_PROBE") ? atol(getenv("MKW_MESH_PROBE")) : 0; }
+    if (!mprobe_left) return;
+    pthread_mutex_lock(&mprobe_lock);
+    if (!mprobes) mprobes = calloc(8192, sizeof *mprobes);
+    uint32_t h = (uint32_t)((prog >> 3) % 8192);
+    while (mprobes[h].prog && mprobes[h].prog != prog) h = (h + 1) % 8192;
+    mprobes[h].prog = prog; mprobes[h].n = n > 6 ? 6 : n; mprobes[h].sw = sw;
+    memset(mprobes[h].sd, 0, sizeof mprobes[h].sd);
+    memcpy(mprobes[h].sd, sd, (size_t)mprobes[h].n * sw * 8);
+    pthread_mutex_unlock(&mprobe_lock);
+}
+static void *gpu_cpu(uint64_t gpu, uint64_t size);
+static void mprobe_bind(uint64_t prog, uint32_t mask) {
+    if (mprobe_left <= 0 || !(mask & 0xc0)) return;
+    static uint64_t seen[1024];
+    static int nseen;
+    pthread_mutex_lock(&mprobe_lock);
+    for (int k = 0; k < nseen; k++) if (seen[k] == prog) { pthread_mutex_unlock(&mprobe_lock); return; }
+    if (nseen < 1024) seen[nseen++] = prog;
+    MProbe e = {0};
+    if (mprobes) {
+        uint32_t h = (uint32_t)((prog >> 3) % 8192);
+        while (mprobes[h].prog && mprobes[h].prog != prog) h = (h + 1) % 8192;
+        e = mprobes[h];
+    }
+    mprobe_left--;
+    pthread_mutex_unlock(&mprobe_lock);
+    rt_log("mesh probe: program 0x%llx mask 0x%x, %u stages (stride %u words)", (unsigned long long)prog, mask, e.n, e.sw);
+    for (uint32_t i = 0; i < e.n; i++) {
+        const uint64_t *en = e.sd + i * e.sw;
+        const uint32_t *code = gpu_cpu(en[0], 0x100);
+        const uint32_t *ctl = gptr(en[1]);
+        rt_log("  stage %u: code 0x%llx control 0x%llx third 0x%llx", i, (unsigned long long)en[0], (unsigned long long)en[1],
+               (unsigned long long)(e.sw == 3 ? en[2] : 0));
+        for (int k = 0; code && k < 64; k += 8)
+            rt_log("  code +%03x: %08x %08x %08x %08x %08x %08x %08x %08x", k * 4, code[k], code[k + 1], code[k + 2], code[k + 3], code[k + 4],
+                   code[k + 5], code[k + 6], code[k + 7]);
+        for (int k = 0; ctl && k < ((ctl[0x54 / 4] >> 16 & 0xff) >= 6 ? 512 : 64); k += 8)
+            rt_log("  ctl +%03x: %08x %08x %08x %08x %08x %08x %08x %08x", k * 4, ctl[k], ctl[k + 1], ctl[k + 2], ctl[k + 3], ctl[k + 4], ctl[k + 5],
+                   ctl[k + 6], ctl[k + 7]);
+        if (code) {
+            MemRegion m;
+            mem_query((uint64_t)(uintptr_t)code, &m);
+            uint64_t lim = m.base + m.size > (uint64_t)(uintptr_t)code ? m.base + m.size - (uint64_t)(uintptr_t)code : 0;
+            size_t size = nvsh_cache_program_size(code, lim > (4u << 20) ? (4u << 20) : lim);
+            rt_log("  stage %u: program size %zu, hash %016llx", i, size, size ? (unsigned long long)nvsh_cache_hash(code, size) : 0ull);
+        }
+    }
+}
+
+static void mprobe_draw(CpuState *c) {
+    static int n;
+    int k = (int)((c->x[0] >> 4) % 256);
+    if (n++ < 30) rt_log("mesh probe: DrawMeshTasks(%llu, %llu) program 0x%llx mask 0x%x", (unsigned long long)c->x[1], (unsigned long long)c->x[2],
+                         (unsigned long long)(mlast[k].cmd == c->x[0] ? mlast[k].prog : 0), mlast[k].mask);
+    if (mlast[k].cmd == c->x[0]) mprobe_bind(mlast[k].prog, 0xc0);
+}
+
 static void cmd_bind_program(CpuState *c) {  /* (cmd, program, stage bits) */
     static uint64_t hist[64], n;
     hist[c->x[2] & 63]++;
@@ -385,6 +470,7 @@ static void cmd_bind_program(CpuState *c) {  /* (cmd, program, stage bits) */
         rt_log("nvn: BindProgram stage masks:%s", b);
     }
     if (c->x[2] & 0x20) cprobe_note(c->x[0], 0, c->x[1], 0);
+    if (mprobe_left > 0) { int k = (int)((c->x[0] >> 4) % 256); mlast[k].cmd = c->x[0]; mlast[k].prog = c->x[1]; mlast[k].mask = (uint32_t)c->x[2]; }
     nvnvk_program(rec(cmd(c)), c->x[1], (uint32_t)c->x[2]);
 }
 static void cmd_bind_vattrib(CpuState *c) {  /* (cmd, int n, const NVNvertexAttribState*: 4 bytes each) */
@@ -687,6 +773,7 @@ static void program_set_shaders_n(CpuState *c, unsigned sw) {
      * region), for the shader cache's hash (runtime/shaders.c). */
     uint64_t cpu[SHADER_MAX_STAGES] = {0}, lim[SHADER_MAX_STAGES] = {0};
     const uint64_t *sd = gptr(c->x[2]);
+    mprobe_set(c->x[0], (uint32_t)c->x[1], sw, sd);
     uint32_t n = (uint32_t)(c->x[1] < SHADER_MAX_STAGES ? c->x[1] : SHADER_MAX_STAGES);
     for (uint32_t i = 0; i < n; i++) {
         void *p = gpu_cpu(sd[i * sw], 0x90);
@@ -1143,6 +1230,9 @@ static const NvnNative natives[] = {
     {"nvnCommandBufferClearColor", cmd_clear_color},
     {"nvnCommandBufferCopyTextureToTexture", cmd_copy_texture},
     {"nvnCommandBufferCallCommands", cmd_call_commands},
+    {"nvnCommandBufferDrawMeshTasks", cmd_draw_mesh}, {"nvnCommandBufferDrawMeshTasksIndirect", cmd_mesh_indirect},
+    {"nvnCommandBufferMultiDrawMeshTasksIndirect", cmd_mesh_multi}, {"nvnCommandBufferMultiDrawMeshTasksIndirectCount", cmd_mesh_multi_count},
+    {"nvnCommandBufferDrawMeshTasks3D", cmd_mesh_3d}, {"nvnCommandBufferDrawMeshTasks3DIndirect", cmd_mesh_3d_indirect},
     {0, 0},
 };
 
