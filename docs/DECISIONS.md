@@ -1300,3 +1300,29 @@ How the port of D-054 is put together (file by file in `mkwr/UPSTREAM.md`):
   12 GiB in any pattern (platprobe: 64 KiB or 16 MiB pieces, 131,072 unmergeable mappings, two views
   each, GPU-visible), so the cap is on what those views add. `MKW_SPARSE_IMAGES=0` removes the
   refusals (run 18: 300 s, no crash; whole images then run the GPU heap out: 45 failed creations).
+
+## D-056 (2026-11-11) From the loading screen to a race: memory limit, texture uploads, system call cost
+
+- **The 32 GiB mapping limit.** A PS5 process may map at most 32 GiB in all (its RLIMIT_DATA; one block
+  could be viewed 16,358 x 2 MiB). RADV's sparse resources view a zero block under every unbound piece, and
+  MKW's sparse textures span >20 GiB, so mappings were refused past the loading screen. Big sparse images
+  (short side >= 4096) now skip their top mip level on the PS5 (`MKW_SPARSE_SKIP`, vk_sparse.c and the
+  level-translating paths; mkwr/UPSTREAM.md): their views shrink fourfold. Accepted cost: those textures
+  are one level coarser, and shaders doing texel math on them see half the size (unverified on screen).
+- **Textures re-uploaded every submit.** Without a write watch every bound texture counted as written at
+  every submit and was deswizzled and ASTC-decoded again (56 G texels in minutes). Untracked texture
+  storage is now hashed (XXH3) and uploaded only when it changed (`MKW_TEX_HASH`, default 1 on the PS5).
+  A write watch by page protection was built (ps5_mem.c, platprobe passes 54 checks) but stays off: a
+  write fault costs ~170 us on this console.
+- **System calls cost ~22 us** on this console (getpid, clock_gettime, sched_yield alike; platprobe), likely
+  the jailbreak's kernel patches (unverified). So: the clock reads the TSC (anchored to CLOCK_MONOTONIC);
+  the futex is the kernel's `_umtx_op` WAIT_UINT_PRIVATE / WAKE_PRIVATE (the condition-variable emulation
+  took 61% of the CPU); locks spin up to 30 us before sleeping; condition variables count their waiters and
+  skip wakes with none; audio is paced by the clock; `MKW_ASYNC_PREEMPT=2` (no owner interruption every
+  millisecond). A thread blocked in `_umtx_op` costs no CPU (platprobe).
+- **Emulated thread-locals** (-femulated-tls) are allocated with malloc on first access: every thread-local
+  a signal or fault handler reads is touched when the thread registers (the profiler's SIGPROF otherwise
+  corrupted the heap: two runs crashed in a resource load).
+- `lstat` fails in titles, `mkdir` answers oddly, dladdr finds nothing in titles (the stack report and the
+  profiler take the title's text range from sceKernelQueryMemoryProtection), FTP cannot delete files the
+  title wrote.

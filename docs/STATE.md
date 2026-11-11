@@ -1,6 +1,6 @@
 # State
 
-Last updated: 2026-11-10 (the port now runs mkw-recomp on the PS5, D-054/D-055). Read this and DECISIONS.md first.
+Last updated: 2026-11-11 (mkw-recomp on the PS5 reaches races, D-054/D-055/D-056). Read this and DECISIONS.md first.
 
 ## Now: mkw-recomp on the PS5 (2026-11-10, D-054, D-055)
 
@@ -8,37 +8,32 @@ The port is mkw-recomp (MIT, `mkwr/`) with a PS5 platform layer of ours. Our own
 translator (below this section) are superseded and stay only for reference.
 
 What works on the console (PPSA99203, `tools/ps5/build-mkwr.sh` then `run-title.py <out>/PPSA99203 --tag mkw`):
-- **The game renders on the PS5**: the world-map loading screen, correct at 1920x1080
-  (`MKW_SHOTS` frames, `tools/ps5/pull-shots.sh`; presents 100-300, 2026-11-10, run 15).
-- The platform layer, checked piece by piece by `titles/platprobe` (all pass, DECISIONS D-055).
-- Start-up: guest address space, Vulkan 1.4 on RADV, the 4K display swapchain, all modules, `nnMain`,
-  the RomFS image, the DualSense, audio output, all 11,561 shaders as SPIR-V (`game/spirv`).
-- Up to ~0.6x game speed in the loading scene (~35 fps of 60).
+- **The game runs from boot to a race on the PS5** (2026-11-11): loading map, the 3D title scene, the main
+  menu, character select (PlayStation button glyphs), course select, and a time trial with HUD, timer and
+  mini-map. Screenshots: `MKW_SHOTS` + `tools/ps5/pull-shots.sh` (or curl the newest `game/shots/fNNNNN.png`).
+- Automatic menu presses: `game/race.txt` (MKW_INPUT_SCRIPT: the quick-race presses, then A held from
+  ReadyRace+300) with `MKW_SEQ_NODES=/app0/game/seq_nodes.tsv` (made by `uv run tools/analisis/bindb.py` and
+  `MKW_GAME=$MKW_DUMP_DIR/base uv run tools/analisis/seq_nodes.py` in mkwr/, uploaded to game/).
+- Speed (run 27): boot to race in ~55 s; menus ~0.97x game speed; race ~0.4-0.65x (12-36 fps).
+- The platform layer, checked piece by piece by `titles/platprobe` (DECISIONS D-055).
 
-Broken:
-- **Memory wall, cause found**: RADV's PS5 winsys maps every unbound piece of a Vulkan sparse
-  image to one shared 2 MiB zero block, and the game's sparse textures span over 20 GiB of virtual
-  range: once they exist, `sceKernelMapDirectMemory` refuses every further mapping (ENOMEM) with
-  3-4 GiB still free. With `MKW_SPARSE_IMAGES=0` (run 18) no mapping is refused and the game runs
-  300 s without a crash; the sparse textures are then whole images, and later texture creations
-  fail with out-of-device-memory (45 in run 18). Fix to come: fewer zero-block mappings in RADV
-  (or a texture memory budget).
-- Frames reach present 400 on the loading map; speed falls to ~0.1x while the world loads.
-- Native mesh shaders hang the GPU (as in the old runtime, D-045): `MKW_MESH_COMPUTE=1` in env.txt.
-- A start-up hang at the save mount was seen in two runs of ~ten (a guest thread holding a core
-  inside a system call); not seen since the futex guard; watch.
+Broken / to do:
+- Race speed: the profile (`MKW_PS5_PROF=100`, `tools/ps5/prof.py`) still shows most CPU in futex system
+  calls from ~95 guest threads; every system call costs ~22 us on this console (jailbreak kernel patches?).
+- The menu backgrounds (character and course select) look garbled (purple/green); maybe the sparse level
+  skip's effect on texelFetch, maybe a shader bug: not looked at yet.
+- Native mesh shaders hang the GPU: `MKW_MESH_COMPUTE=1`. The pipeline prewarm stalls: `MKW_PIPE_PREBUILD=0`.
+- Write watch by page protection exists but is off (a fault costs ~170 us here); textures are hashed instead.
 
-Run settings live in `game/env.txt` on the console (one KEY=value a line): now `MKW_SHOTS=100-40000:100`,
-`MKW_SHOTS_DIR=/app0/game/shots`, `MKW_SHOTS_FULL=1`, `MKW_PS5_STACKS=120` (every thread's position, resolve
-with llvm-symbolizer on `$MKW_WORK_DIR/mkwr/ps5-title/llvm-pie.elf` at address - 0x400000),
-`MKW_MESH_COMPUTE=1`, `MKW_VRAM_HEADROOM=0`, `MKW_SPARSE_IMAGES=0`.
+Run settings live in `game/env.txt` on the console: `MKW_SHOTS=300-90000:300`, `MKW_SHOTS_DIR=/app0/game/shots`,
+`MKW_SHOTS_FULL=1`, `MKW_MESH_COMPUTE=1`, `MKW_VRAM_HEADROOM=0`, `MKW_PIPE_PREBUILD=0`,
+`MKW_INPUT_SCRIPT=/app0/game/race.txt`, `MKW_SEQ_WATCH=1`, `MKW_SKIP_MOVIES=1`, `MKW_SEQ_NODES=/app0/game/seq_nodes.tsv`,
+`MKW_PS5_PROF=100`, `MKW_PS5_PROF_PERIOD=30`, `MKW_ASYNC_PREEMPT=2`.
 
 Next three steps:
-1. Sparse textures without the zero-block mappings: in RADV's PS5 winsys (`radv_ps5_vrange_unbind`,
-   built in the PS5 container) map unbound ranges sparsely or share fewer views; or keep whole
-   images with a texture budget (smaller top levels for the big arrays).
-2. Run past the loading map to the title screen (longer runs; then the DualSense in menus).
-3. Speed (frame time while loading and in the title scene) and PS5_NATIVE.md on this base.
+1. Race speed: fewer system calls in the lock/wait paths and the emulated cores (profile after each change).
+2. The garbled menu backgrounds, then look over race frames for texture or shader errors.
+3. Steering in the race script (follow the course) and longer runs; then PS5_NATIVE.md on this base.
 
 ## Before: our own lifter and runtime (superseded by the section above)
 
