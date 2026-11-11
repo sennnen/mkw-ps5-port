@@ -254,13 +254,13 @@ void views_release(VkExec *ex) {
 // may be generated a few slices per frame. Direct-mapped: a slot another subresource took reads as not rendered, so a
 // collision makes a draw wait rather than skip.
 typedef struct { VkImage image; uint32_t level, layer; uint64_t last, prev; } TargetFrames;
-static TargetFrames tfr[1024];
+static TargetFrames tfr[4096];   // 1024 until the never-rendered rule below: a collision now makes a draw wait
 static PlatMutex tfr_lock = PLAT_MUTEX_INIT;   // chunks end passes on several threads (MKW_REPLAY_PAR)
 
 static TargetFrames *tfr_slot(const VkExecTarget *t) {
     uint64_t h = ((uint64_t)(uintptr_t)t->image ^ (uint64_t)t->level << 56 ^ (uint64_t)t->base_layer << 40) *
                  0x9E3779B97F4A7C15ull;
-    return &tfr[h >> 54];
+    return &tfr[h >> 52];
 }
 
 static int tfr_match(const TargetFrames *e, const VkExecTarget *t) {
@@ -282,16 +282,58 @@ static int tfr_recent(const VkExecTarget *t, uint64_t stamp) {
     return tfr_match(&e, t) && (e.last == stamp ? e.prev : e.last) == stamp - 1;
 }
 
+// MKW_PIPE_SKIP_FRESH (ours, PS5 backdrop work; default 1, 0 restores upstream): with MKW_PIPE_SKIP=any or fullscreen a
+// pass counts as per-frame when any of its targets was rendered in the previous frame, and a draw whose pipeline is
+// still building is then skipped until next frame. A one-shot pass that borrows a per-frame target (the frame's depth
+// buffer, another colour target) is skipped the same way and never comes back: its colour target keeps what it was
+// created with, and with MKW_TEX_ALIAS that is another descriptor's raw texels. So a colour target no pass has ever
+// rendered (no record here) makes the pass one-shot whatever its other targets say: the draw waits for its pipeline.
+// The first 16 cases are logged.
+static int fresh_rule(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = cfg_get("MKW_PIPE_SKIP_FRESH");
+        on = !(e && *e && !atoi(e));
+    }
+    return on;
+}
+
+// An image is gone (vk_exec_view.c vk_exec_image_gone): a new image may get its handle, and must not inherit its record.
+void vk_exec_targets_forget(VkImage image) {
+    plat_mutex_lock(&tfr_lock);
+    for (size_t i = 0; i < sizeof tfr / sizeof tfr[0]; i++)
+        if (tfr[i].image == image) tfr[i] = (TargetFrames){0};
+    plat_mutex_unlock(&tfr_lock);
+}
+
+static int tfr_known(const VkExecTarget *t) {
+    plat_mutex_lock_shared(&tfr_lock);
+    TargetFrames e = *tfr_slot(t);
+    plat_mutex_unlock_shared(&tfr_lock);
+    return tfr_match(&e, t) && e.last != 0;
+}
+
 int vk_exec_targets_recent(VkExec *ex, int any) {
     resolve_rt(ex);
     uint64_t stamp = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1;
     int n = 0, recent = 0;
+    const VkExecTarget *fresh = NULL;
     for (int i = 0; i < 9; i++) {
         const VkExecTarget *t = i < 8 ? &ex->color[i] : &ex->depth;
         if (!t->image) continue;
         n++;
         if (tfr_recent(t, stamp)) recent++;
         else if (!any) return 0;
+        else if (i < 8 && !fresh && !tfr_known(t)) fresh = t;
+    }
+    if (any && recent > 0 && fresh && fresh_rule()) {
+        static volatile int32_t said;
+        if (plat_inc32(&said) <= 16)
+            rt_log("vk_exec: frame %llu: a pass with a colour target never rendered before (VkFormat %d %ux%u level %u "
+                   "layer %u) and %d target(s) of the previous frame: its draws wait for their pipeline (MKW_PIPE_SKIP_FRESH)",
+                   (unsigned long long)stamp, (int)fresh->format, fresh->width, fresh->height, fresh->level,
+                   fresh->base_layer, recent);
+        return 0;
     }
     return any ? recent > 0 : n > 0;
 }

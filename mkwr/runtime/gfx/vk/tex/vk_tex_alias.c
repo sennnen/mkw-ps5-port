@@ -36,6 +36,21 @@ static int alias_compatible(const Tex *e, const Tex *src) {
         p->lskip != q->lskip)
         return 0;
     if (e->t.L.size != src->t.L.size || nvn_tex_is_linear(&e->t.d) != nvn_tex_is_linear(&src->t.d)) return 0;
+    // (ours, PS5 backdrop work; MKW_TEX_ALIAS_HDR=1 restores upstream) Not between a packed float format and any
+    // other: MKW's transient pool hands one address to R11G11B10F and RGBA8 targets of one size in turn, and an RGBA8
+    // image that took the R11G11B10F texels shows purple, teal and yellow noise wherever the game's own write into it
+    // does not land. The game never reads such bytes across the two formats (the console would show the same noise),
+    // so the new image starts empty instead.
+    static int hdr_raw = -1;
+    if (hdr_raw < 0) {
+        const char *v = cfg_get("MKW_TEX_ALIAS_HDR");
+        hdr_raw = v && *v && atoi(v);
+        rt_log("vk: texture aliases between a packed float format and another: %s (MKW_TEX_ALIAS_HDR)",
+               hdr_raw ? "raw texels copied" : "the new image starts empty");
+    }
+    int ep = e->f.vk == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || e->f.vk == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32;
+    int sp = src->f.vk == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || src->f.vk == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32;
+    if (!hdr_raw && (ep || sp) && e->f.vk != src->f.vk) return 0;
     int ew, eh, sw, sh, eb = img_block(e, &ew, &eh), sb = img_block(src, &sw, &sh);
     return eb && eb == sb && ew == sw && eh == sh;
 }

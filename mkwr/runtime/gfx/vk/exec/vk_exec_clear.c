@@ -134,9 +134,10 @@ void clear_color(VkExec *ex, const p_clear_color *c) {
 // is the blunt cross-check: depth images without HTILE at all.
 // Depth clears by target size and path, logged at the 1st and at each power of two from 256 on: which path a target's
 // clears take, whether any reach it at all in the menus, and the value. what: 0 image clear, 1 attachment clear in a
-// pass, 2 ClearTexture, 3 dropped by the render condition, 4 written out after the clear (depth_expand).
+// pass, 2 ClearTexture, 3 dropped by the render condition, 4 written out after the clear, 5 a clear of the stencil
+// alone (its depth value means nothing: the first census counted these as depth clears to 0).
 static void dx_note(uint32_t w, uint32_t h, int what, float depth) {
-    static struct { uint32_t w, h; uint64_t n[5]; } T[12];   // benign if two recording threads race
+    static struct { uint32_t w, h; uint64_t n[6]; float last; } T[12];   // benign if two recording threads race
     static int nt;
     int k = 0;
     while (k < nt && (T[k].w != w || T[k].h != h)) k++;
@@ -146,12 +147,14 @@ static void dx_note(uint32_t w, uint32_t h, int what, float depth) {
     }
     T[k].n[what]++;
     if (what == 4) return;
-    uint64_t n = T[k].n[0] + T[k].n[1] + T[k].n[2] + T[k].n[3];
+    if (what < 3) T[k].last = depth;
+    uint64_t n = T[k].n[0] + T[k].n[1] + T[k].n[2] + T[k].n[3] + T[k].n[5];
     if (n == 1 || (n >= 256 && !(n & (n - 1))))
         rt_log("vk: depth clears of %ux%u targets: %llu of the image, %llu in a pass, %llu ClearTexture, %llu dropped by "
-               "the render condition; %llu written out; last value %g, frame %llu", w, h, (unsigned long long)T[k].n[0],
-               (unsigned long long)T[k].n[1], (unsigned long long)T[k].n[2], (unsigned long long)T[k].n[3],
-               (unsigned long long)T[k].n[4], (double)depth, (unsigned long long)vk_exec_presented);
+               "the render condition, %llu of the stencil alone; %llu written out; last depth value %g, frame %llu", w, h,
+               (unsigned long long)T[k].n[0], (unsigned long long)T[k].n[1], (unsigned long long)T[k].n[2],
+               (unsigned long long)T[k].n[3], (unsigned long long)T[k].n[5], (unsigned long long)T[k].n[4],
+               (double)T[k].last, (unsigned long long)vk_exec_presented);
 }
 
 static int depth_expand_mode(void) {
@@ -182,7 +185,7 @@ void vk_exec_depth_cleared(VkExec *ex, const VkTexImage *img, VkImageAspectFlags
                            uint32_t layers, float depth, int from_tex) {
     if (!img) return;
     uint32_t w = img->width >> level ? img->width >> level : 1, h = img->height >> level ? img->height >> level : 1;
-    dx_note(w, h, from_tex ? 2 : 0, depth);
+    dx_note(w, h, !(asp & VK_IMAGE_ASPECT_DEPTH_BIT) ? 5 : from_tex ? 2 : 0, depth);
     if (!depth_expand_wants(img, asp)) return;
     VkImageMemoryBarrier2 b = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
                                .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
