@@ -416,3 +416,11 @@ Findings that bear on this port (where each is used, it is cited again):
   same, D-052 era); `nn::codec` video (VP9 movies, libvpx), `nn::syncpt` events; 31.25 MHz counter;
   six cores; the SDK's job system uses WaitForAddress / SignalToAddress pairs heavily (~1,400 SVCs a
   frame, eden-nx2 row 109) and a global scheduler lock is a known bottleneck there too.
+- PS5 8-channel audio out (mkwr `platform/ps5_sdl.c`, D-066): no local header declares
+  libSceAudioOut's formats (payload SDK, ps5-framegen and its vendor trees searched 2026-11-11).
+  Read, not copied, from the shadPS4 emulator (GPL-2.0, fetched 2026-11-11):
+  `src/core/libraries/audio/audioout.h` (formats S16 mono/stereo/8ch 0-2, float mono/stereo/8ch
+  3-5, S16/float 8ch STD 6/7; the port state {u16 output, u8 channel, u8 reserved, s16 volume, u16
+  reroute counter, u64 flag, u64 reserved[2]} and its output bits; the per-channel volume flags L R
+  C LFE LS RS LE RE) and `audioout.cpp` (the STD formats swap channels 4-5 with 6-7; Output waits
+  for the previous buffer). PS4 layouts, UNVERIFIED on the PS5's library.

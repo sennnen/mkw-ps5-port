@@ -384,6 +384,7 @@ void audio_mixer_open(AudioRenderer *r) {
     double trim_ms = te && *te ? strtod(te, NULL) : 60;
     if (!(trim_ms >= 0) || trim_ms > 300) trim_ms = 60;
     m->trim_frames = (uint32_t)(trim_ms * m->rate / 1000);
+    atomic_store(&m->level_reset, 1);
     r->mixer = m;
     atomic_store(&m->playing, r->state == 0);
     output_open(m, r->param.sample_rate);

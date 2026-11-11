@@ -23,8 +23,8 @@
 //                           and labels, read once at the first pad open
 //
 // Audio: a thread pulls 256-frame grains from the stream's callback and hands them to one port of the system output
-// (48 kHz, 16-bit stereo; sceAudioOutOutput blocks until the previous grain is taken, which paces it), as the earlier
-// runtime did (D-047).
+// (48 kHz, 16-bit stereo as the earlier runtime did, D-047; or 8 channels for the game's 5.1, D-066), paced by the clock
+// and by sceAudioOutOutput; the switches (MKW_PS5_AUDIO_*) are at "---- audio" below.
 #include <math.h>
 #include <pthread.h>
 #include <stdarg.h>
