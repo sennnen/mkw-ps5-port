@@ -25,6 +25,8 @@ with their licences); paths are configured in `config/local.env`.
 | libc++, libc++abi (from the payload SDK) | as in the SDK | Apache-2.0 WITH LLVM-exception | The runtime's C++ (menu, VMA) | Yes: the title |
 | shaderc `glslc`, SPIRV-Tools (Homebrew) | as installed | Apache-2.0 | mkw-recomp's offline shader translation (`tools/shaders/translate.py`) | No (tools) |
 | CUDA 12.8 `nvdisasm` (NVIDIA, fetched by `sm86/spec/spec.py`) | 12.8 | NVIDIA EULA: fetched to `$MKW_WORK_DIR/mkwr/nvidia`, run in an x86-64 container, never distributed | Builds the SM86 instruction spec the translator decodes with | No |
+| macOS `mkfile`, `hdiutil`, `newfs_exfat`, `diskutil`, `sips` | as in macOS | Apple (system tools) | `tools/ps5/make-pkg.sh` makes the exFAT image ShadowMountPlus mounts (docs/PS5_PKG.md) | No |
+| UFS2Tool (SvenGDK/UFS2Tool), optional, **not installed** | `b5307a60` (as PS5_Vulkan pins it) | not checked | `make-pkg.sh --format ffpkg` through `MKW_UFS2TOOL`; needs the .NET 8 SDK; downloading needs the user's OK | No |
 | Console runtime: elfldr, klogsrv, ftpsrv (ps5-payload-dev), ps5vkctl (PS5_Vulkan), etaHEN 2.5B + kstuff, ShadowMountPlus v1.6beta9 | as on the console | GPL-3.0 (elfldr, ftpsrv, klogsrv, ps5vkctl); etaHEN, ShadowMountPlus: not checked | Run on the console; we only send them | No |
 
 ## Licence flag (needs your decision)

@@ -53,8 +53,8 @@ void ps5_log_raw(const char *p, size_t n) {
 #include <sys/stat.h>
 // /app0/game/env.txt: one KEY=value per line (# starts a comment), set before main as a shell would, so runs change
 // settings (MKW_SHOTS, MKW_TRACE, ...) without a rebuild; a title gets no environment of its own.
-static void env_file(void) {
-    FILE *f = fopen("/app0/game/env.txt", "r");
+static void env_file(const char *path) {
+    FILE *f = fopen(path, "r");
     if (!f) return;
     char line[1024];
     while (fgets(line, sizeof line, f)) {
@@ -83,12 +83,62 @@ static const char *const ps5_defaults[][2] = {
                                    // ~30 GiB a stats interval and the title idled at 0.3-0.6x (run 88)
 };
 
+// A packaged title (tools/ps5/make-pkg.sh, docs/PS5_PKG.md) has /app0/game/packaged.txt: /app0 is then a mounted
+// image, maybe read-only and replaced whole by an update, so what the title writes (profile, mkw.ini, logs, caches,
+// the resolution overlay, env.txt) goes to a folder on /data, the file's first line (default /data/mkw/game), and the
+// game's files are looked for in the image first, then in that folder (romfs.img is too big for most images).
+// Without the file, everything stays in /app0/game as before.
+static char data_dir[256] = "/app0/game";
+static int packaged = -1;
+
+static void layout(void) {
+    if (packaged >= 0) return;
+    packaged = 0;
+    FILE *f = fopen("/app0/game/packaged.txt", "r");
+    if (!f) return;
+    char line[200] = "";
+    if (!fgets(line, sizeof line, f)) line[0] = 0;
+    fclose(f);
+    line[strcspn(line, "\r\n")] = 0;
+    snprintf(data_dir, sizeof data_dir, "%s", line[0] == '/' ? line : "/data/mkw/game");
+    for (char *s = data_dir + 1; *s; s++) {   // mkdir -p
+        if (*s != '/') continue;
+        *s = 0;
+        mkdir(data_dir, 0777);
+        *s = '/';
+    }
+    mkdir(data_dir, 0777);
+    packaged = 1;
+}
+
+// The first of /app0/game/<name> and <data dir>/<name> that exists, as the default of var.
+static void packaged_default(const char *var, const char *name) {
+    char p[320];
+    struct stat st;
+    snprintf(p, sizeof p, "/app0/game/%s", name);
+    if (stat(p, &st)) snprintf(p, sizeof p, "%s/%s", data_dir, name);
+    setenv(var, p, 0);
+}
+
 __attribute__((constructor)) static void ps5_start(void) {
     ps5_mem_init();
-    mkdir("/app0/game/profile", 0777);
-    setenv("MKW_PROFILE_DIR", "/app0/game/profile", 0);
+    layout();
+    char profile[320], env[320];
+    snprintf(profile, sizeof profile, "%s/profile", data_dir);
+    mkdir(profile, 0777);
+    setenv("MKW_PROFILE_DIR", profile, 0);
     ps5_log("platform: PS5 title start");
-    env_file();
+    env_file("/app0/game/env.txt");
+    if (packaged) {
+        snprintf(env, sizeof env, "%s/env.txt", data_dir);
+        env_file(env);   // the console's own settings beat the image's
+        packaged_default("MKW_EXEFS", "exefs");
+        packaged_default("MKW_ROMFS", "romfs.img");
+        packaged_default("MKW_SPIRV", "spirv");
+        char msg[400];
+        snprintf(msg, sizeof msg, "platform: packaged title, writable files in %s", data_dir);
+        ps5_log(msg);
+    }
     for (size_t i = 0; i < sizeof ps5_defaults / sizeof *ps5_defaults; i++) setenv(ps5_defaults[i][0], ps5_defaults[i][1], 0);
     ps5_thread_register("main");
     ps5_syscall_cost_log("start");
@@ -111,10 +161,12 @@ int plat_module_of(uintptr_t addr, char *name, size_t cap, uintptr_t *base) {
     return snprintf(name, cap, "%s", n ? n + 1 : d.dli_fname) < (int)cap;
 }
 
-// The title's own directory (/app0, the package root) holds the executable.
 // The executable as the runtime sees it: in /app0/game, so exefs/, the log, mkw.ini and the caches sit beside the game's
-// files there (the eboot itself is /app0/eboot.bin).
-int plat_exe_path(char *out, size_t cap) { return snprintf(out, cap, "/app0/game/mkw") < (int)cap; }
+// files there (the eboot itself is /app0/eboot.bin); in a packaged title, in the writable data folder (layout()).
+int plat_exe_path(char *out, size_t cap) {
+    layout();
+    return snprintf(out, cap, "%s/mkw", data_dir) < (int)cap;
+}
 
 size_t plat_getenv(const char *name, char *out, size_t cap) {
     const char *v = getenv(name);

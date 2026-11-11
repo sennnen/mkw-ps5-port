@@ -16,6 +16,8 @@
 //   MKW_NICKNAME=<text>               the account's nickname (UTF-8; at most 10 characters and 32 bytes, as a
 //                                      Switch nickname), default "Local", on the PS5 the PS5 user's name (ours)
 //   MKW_PS5_USER_NAME=0               PS5: keep "Local" instead of the name of the PS5 user who started the title
+//   MKW_PS5_FOCUS_PAUSE, MKW_PS5_FOCUS_GRACE_MS, MKW_PS5_FOCUS_VOLUME   PS5: what losing the focus does (ours, D-065;
+//                                      section "The PS5's focus and rest mode")
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,6 +33,7 @@
 #include "swkbd.h"
 #ifdef __PROSPERO__
 #include "platform/ps5_int.h"
+#include "platform/ps5_system.h"
 #endif
 
 #define NFP_R_DEVICE_NOT_FOUND 0x8073u     // nfp: no NFC reader on the host
@@ -80,6 +83,14 @@ static const char *switch_language(const char *tag) {
         }
         p += k;
     }
+#ifdef __PROSPERO__
+    // Ours (D-065): Brazilian Portuguese is its own Switch language, which MKW ships (romfs Mals/USpt beside EUpt);
+    // the PS5's European languages the game lacks fall back to British English, as the console's region would.
+    if (!strcmp(lang, "pt") && !strcmp(region, "BR")) return "pt-BR";
+    static const char *const european[] = {"fi", "sv", "da", "nb", "no", "pl", "tr", "cs", "hu", "el", "ro", "uk"};
+    for (size_t i = 0; i < sizeof european / sizeof *european; i++)
+        if (!strcmp(lang, european[i])) return "en-GB";
+#endif
     if (!strcmp(lang, "ja") || !strcmp(lang, "de") || !strcmp(lang, "it") || !strcmp(lang, "nl") ||
         !strcmp(lang, "ru") || !strcmp(lang, "ko") || !strcmp(lang, "pt"))
         return !strcmp(lang, "ja") ? "ja" : !strcmp(lang, "de") ? "de" : !strcmp(lang, "it") ? "it"
@@ -134,12 +145,19 @@ static void ov_cpu_boost(Cpu *c) {
 static void ov_operation_mode(Cpu *c) { ret_x(c, ov_handheld() ? 0 : 1); }
 static void ov_performance_mode(Cpu *c) { ret_x(c, ov_handheld() ? 0 : 1); }
 
-// void SetFocusHandlingMode(FocusHandlingMode mode): the nnMain checkpoint of --boot
+// void SetFocusHandlingMode(FocusHandlingMode mode): the nnMain checkpoint of --boot. MKW sets 2 (suspend and notify)
+// at start and switches between 1 (notify only) and 2 later (PS5 logs: main+0xc782e0, main+0x1d5a44).
 static volatile int32_t focus_mode;
+#ifdef __PROSPERO__
+static void ps5_focus_start(void);
+#endif
 static void ov_focus_mode(Cpu *c) {
     int64_t mode = (int32_t)arg_x(c, 0);
     if (mode < 0 || mode > 3) rt_fatal("nn::oe::SetFocusHandlingMode: unknown mode %lld", (long long)mode);
     plat_xchg32(&focus_mode, (int32_t)mode);
+#ifdef __PROSPERO__
+    ps5_focus_start();   // ours (D-065): the PS5's focus and rest mode reach nn::oe from here on
+#endif
     if (rt_config()->boot) {
         rt_boot_event("checkpoint", c, "SetFocusHandlingMode");
     } else {
@@ -243,6 +261,104 @@ static void ov_show_error_other(Cpu *c) {
     rt_log("err: game error dialog (an ErrorCode or argument form, x0 %#llx) from %s: dismissed",
            (unsigned long long)arg_x(c, 0), caller(c, lr, sizeof lr));
 }
+
+#ifdef __PROSPERO__
+// ==== The PS5's focus and rest mode (ours, D-065). platform/ps5_sysevent.c watches the system; here its focus becomes
+// nn::oe's: the focus state (1 in focus, 2 out of focus: the PS button's control centre or another system screen over
+// the game; 3 background: the home screen) and a FocusStateChanged message. In the focus handling modes that suspend
+// the application on a Switch (0 suspend, 2 suspend and notify, which MKW uses outside the scenes where it sets 1), the
+// game is then held in its present after a short grace (core/hacks/freeze.c), as a Switch freezes a suspended
+// application, and its sound fades to MKW_PS5_FOCUS_VOLUME. A save Commit still running is waited for (fs_save_flush),
+// so the console may go to rest mode or close the title from there. Back in focus the game runs on, and a Resume
+// message follows when the game asked for them (SetResumeNotificationEnabled), as after a Switch's suspension.
+// Message numbers 15 and 16 as libnx names them (AppletMessage_FocusStateChanged, _Resume); how MKW answers them on a
+// Switch 2 is UNVERIFIED.
+//
+//   MKW_PS5_FOCUS_PAUSE=auto|1|0      auto (default): hold the game when its focus handling mode suspends (0, 2);
+//                                     1: always; 0: never (the messages only)
+//   MKW_PS5_FOCUS_GRACE_MS=<ms>       time the game gets for the message before it is held, default 100
+//   MKW_PS5_FOCUS_VOLUME=<percent>    the sound while out of focus, default 0 (a suspended Switch is silent); 100 keeps it
+enum { OE_MSG_FOCUS = 15, OE_MSG_RESUME = 16 };
+float audio_device_volume(void);           // audio/audio_mixer.c (audren.h): IAudioDevice's output volume
+void audio_device_set_volume(float v);
+
+static volatile int32_t ps5_held;          // the game is held by us (not by ctl pause or F3)
+static float ps5_volume_before = -1.0f;    // the device volume before the fade, -1 while not faded (watcher thread)
+
+static int ps5_cfg_int(const char *name, int def) {
+    const char *e = cfg_get(name);
+    return e && *e ? atoi(e) : def;
+}
+
+static void ps5_fade(float from, float to) {
+    for (int i = 1; i <= 8; i++) {
+        audio_device_set_volume(from + (to - from) * (float)i / 8.0f);
+        plat_sleep_ms(15);
+    }
+}
+
+static int ps5_should_hold(void) {
+    const char *e = cfg_get("MKW_PS5_FOCUS_PAUSE");
+    if (e && !strcmp(e, "0")) return 0;
+    if (e && !strcmp(e, "1")) return 1;
+    int32_t m = focus_mode;
+    return m == 0 || m == 2;
+}
+
+static void ps5_on_focus(int state) {
+    if (assume_focus()) {
+        rt_log("oe: PS5 focus %d ignored (MKW_ASSUME_FOCUS=1)", state);
+        return;
+    }
+    if (state == 1) {
+        int held = plat_xchg32(&ps5_held, 0);
+        if (held) freeze_set(0, 0);
+        if (ps5_volume_before >= 0) {
+            ps5_fade(audio_device_volume(), ps5_volume_before);
+            ps5_volume_before = -1.0f;
+        }
+        plat_xchg32(&focus_state, 1);
+        oe_push_message(OE_MSG_FOCUS);
+        if (held && notify_resume) oe_push_message(OE_MSG_RESUME);
+        rt_log("oe: PS5 title back in focus: focus state 1%s%s", held ? ", the game runs on" : "",
+               held && notify_resume ? ", Resume message" : "");
+        return;
+    }
+    plat_xchg32(&focus_state, state);
+    oe_push_message(OE_MSG_FOCUS);
+    int hold = ps5_should_hold() && !ps5_held;
+    rt_log("oe: PS5 title %s: focus state %d (focus handling mode %d)%s", state == 3 ? "in the background" : "out of focus",
+           state, (int)focus_mode, hold ? ", the game is held" : ps5_held ? ", still held" : ", the game runs on");
+    if (hold) {
+        plat_sleep_ms((uint32_t)ps5_cfg_int("MKW_PS5_FOCUS_GRACE_MS", 100));
+        if (focus_state != 1 && !plat_xchg32(&ps5_held, 1)) freeze_set(1, 0);
+    }
+    int pct = ps5_cfg_int("MKW_PS5_FOCUS_VOLUME", 0);
+    if (ps5_volume_before < 0 && pct < 100) {
+        ps5_volume_before = audio_device_volume();
+        ps5_fade(ps5_volume_before, ps5_volume_before * (float)(pct < 0 ? 0 : pct) / 100.0f);
+    }
+    uint64_t t0 = plat_now_ns();
+    fs_save_flush();
+    rt_log("oe: save data safe (no Commit running) after %.1f ms", (double)(plat_now_ns() - t0) / 1e6);
+}
+
+static void ps5_on_resumed(uint64_t away_ns) {
+    rt_log("oe: the PS5 is back from rest mode%s%.0f s%s", away_ns ? " after " : "", away_ns ? (double)away_ns / 1e9 : 0.0,
+           notify_resume ? ": Resume message" : "");
+    if (notify_resume) oe_push_message(OE_MSG_RESUME);
+}
+
+static void ps5_on_suspending(void) {
+    fs_save_flush();
+    rt_log("oe: the PS5 may go to rest mode: save data safe (no Commit running)");
+}
+
+static void ps5_focus_start(void) {
+    static const Ps5SysHooks h = {ps5_on_focus, ps5_on_resumed, ps5_on_suspending};
+    ps5_sys_watch(&h);
+}
+#endif
 
 // ==== SDK-internal initialisation (services.c)
 static void ov_diag_startup(Cpu *c) { (void)c; rt_log("diag: host diagnostics"); }

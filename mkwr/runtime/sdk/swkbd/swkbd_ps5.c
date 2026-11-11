@@ -17,6 +17,10 @@
 // Written from the layout the shadPS4 emulator documents for the PS4's libSceImeDialog (src/core/libraries/ime/
 // ime_common.h, ime_dialog.h; GPL-2.0: read, not copied; docs/REFERENCES.md). The parameter is placed at the start of a
 // zeroed 1 KiB block, so a PS5 library reading a longer structure finds zeros (the defaults) after it.
+// What the local sources add (D-065): the PS5 library's exports (payload SDK stub, also ps5-framegen's
+// vendor/PS5_PayloadSDK/sce_stubs/libSceImeDialog.c) are the PS4 set (Init, GetStatus, GetResult, Term, Abort,
+// ForceClose, panel size and position) plus InitInternalWithSubInfo, which suggests the PS4 interface carried over;
+// no header or sample on this Mac gives the PS5 layout itself, so it stays UNVERIFIED and MKW_PS5_IME stays off.
 //
 // Environment:
 //   MKW_PS5_IME=1        the system keyboard (default 0: the starting text is taken)

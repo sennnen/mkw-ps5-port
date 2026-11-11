@@ -124,6 +124,11 @@ bool SDL_SetGamepadSensorEnabled(SDL_Gamepad *gamepad, SDL_SensorType type, bool
 float SDL_GetGamepadSensorDataRate(SDL_Gamepad *gamepad, SDL_SensorType type);
 bool SDL_GetGamepadSensorData(SDL_Gamepad *gamepad, SDL_SensorType type, float *data, int num_values);
 
+// Not SDL (PS5 only, platform/ps5_sdl.c): 1 once for each two-finger tap on a DualSense's touchpad since the last call,
+// when MKW_PS5_TOUCH_MENU=flag (the UI polls it to open its menu); with the default "combo" the tap is reported as
+// Minus+Plus instead (input.c's menu combo) and this stays 0. Any thread.
+int ps5_pad_touch_menu(void);
+
 // Virtual joysticks (MKW_VIRTUAL_PADS): not on the console; the attach fails.
 typedef enum SDL_JoystickType { SDL_JOYSTICK_TYPE_UNKNOWN, SDL_JOYSTICK_TYPE_GAMEPAD } SDL_JoystickType;
 typedef struct SDL_VirtualJoystickDesc {

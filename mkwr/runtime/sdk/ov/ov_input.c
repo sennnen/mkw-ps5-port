@@ -150,6 +150,30 @@ static void ov_controller_support(Cpu *c) {
     uint32_t mask = input_player_mask();
     int have = 0;
     while (have < hi && (mask >> have & 1)) have++;   // players 1..have, without a gap
+#ifdef __PROSPERO__
+    // PS5 (ours, D-065): MKW_PS5_PAD_WAIT=<seconds> (default 0, off) keeps the applet open that long for the missing
+    // controllers: a DualSense turned on there asks the console who is using it, and its user's pad becomes the next
+    // player (platform/ps5_sdl.c, in login order). Player 1's B ends the wait. The game's picture holds meanwhile.
+    const char *wait = cfg_get("MKW_PS5_PAD_WAIT");
+    int wait_s = wait && *wait ? atoi(wait) : 0;
+    if (have < lo && wait_s > 0) {
+        rt_log("hid: controller applet waits up to %d s for %d more controllers (B on player 1 ends it)", wait_s, lo - have);
+        int away = kern_core_away();
+        uint64_t end = plat_now_ns() + (uint64_t)wait_s * 1000000000ull;
+        while (have < lo && plat_now_ns() < end) {
+            plat_sleep_ms(200);
+            uint64_t b = 0;
+            int32_t x, y, z, w;
+            input_poll_player(1, &b, &x, &y, &z, &w);   // rescans the gamepads (input.c pads_update)
+            input_poll(&b, &x, &y, &z, &w);
+            if (b & (1ull << 1)) break;                 // B (input_map.h B_B)
+            mask = input_player_mask();
+            have = 0;
+            while (have < hi && (mask >> have & 1)) have++;
+        }
+        kern_core_back(&away);
+    }
+#endif
     int players = have >= lo ? have : 0;
     plat_mutex_lock(&lock);
     if (players) multi = players > 1, disconnected = 0;

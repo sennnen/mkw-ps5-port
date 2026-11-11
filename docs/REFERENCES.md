@@ -103,7 +103,20 @@ against the binary or hardware.
   strength 1..8}, weapon, vibration {position, amplitude 1..8, frequency}; mode 1 feedback, 3
   vibration) is prior knowledge of public reverse-engineered PS5 pad headers, not re-fetched, no
   local copy to compare, no code copied. Both UNVERIFIED on the console; the trigger switch is off by
-  default for that reason.
+  default for that reason. Searched again 2026-11-11 (payload SDK, ps5-framegen and its vendor tree,
+  Spotlight): still no local declaration of the trigger effect, so it stays opt-in (on only with
+  `MKW_PS5_TRIGGER_ACCEL`, where R2 accelerates).
+- PS5_VulkanTemplate (MIT, `~/Developer/ps5-framegen/vendor/PS5_VulkanTemplate`: `ps5/src/platform.c`
+  and `skills/ps5-homebrew/references/platform-contracts.md`, which cite PS5_vkQuake, ProsperoLight,
+  PS5_RetroArch and PS5_ProsperoEden as hardware-checked): `scePadSetVibrationMode(handle, 2)` for the
+  two-motor rumble, `scePadGetHandle(user, 0, 0)` for a handle already held, the 120-byte pad sample
+  (connected at 0x4c, timestamp in us at 0x50), button `0x80000000` = the system has the pad. Read
+  and re-declared in platform/ps5_sdl.c, no code copied. It also says DualSense haptics as sound go
+  through the pad's vibration audio port in PS5_RetroArch's `src/input_ps5.cpp` (RetroArch is GPL:
+  read only; not on this Mac).
+- Console raw pad reads (logs/klog.txt, `sdl: pad 0 read N`): the ScePadData offsets of the
+  quaternion (+12, w = 1 at rest), acceleration in G (+28; lying still y = +0.99, z = +0.14) and
+  angular velocity (+40), connected (+76): the gyro and accelerometer frame is SDL's.
 - nn::hid (Switch 1) as documented by public homebrew (libnx headers, switchbrew): npad button
   bit order, the 40-byte npad state, the 96-byte SixAxisSensorState field order and units,
   VibrationValue {amplitude/frequency low, high}, the IHidServer SendVibrationValues buffers.
@@ -148,6 +161,21 @@ against the binary or hardware.
   from the field list. That is the PS4 library's layout; the PS5's is UNVERIFIED. The library is
   loaded with `sceKernelLoadStartModule("/system/common/lib/libSceImeDialog.sprx")` (path
   UNVERIFIED on the PS5) so an unloadable module cannot stop the title at start.
+  Searched again 2026-11-11 (D-065): payload SDK headers and samples, ps5-framegen and its vendor
+  trees hold no ImeDialog declaration; the stub exports are the PS4 set plus
+  `sceImeDialogInitInternalWithSubInfo`. Layout still UNVERIFIED, `MKW_PS5_IME` stays off.
+- PS5 focus, rest mode and system settings (mkwr `platform/ps5_sysevent.c`, `sdk/ov/ov_system.c`,
+  D-065): function names from the payload SDK's libSceSystemService stub (`llvm-nm -D`:
+  `sceSystemServiceGetStatus`, `ReceiveEvent`, `ParamGetInt`, `EnableSuspendNotification`,
+  `DeclareReadyForSuspend`; no libSceSaveData, libSceLoginDialog or common-dialog stub). The
+  SceSystemServiceStatus fields (event count, then the bools UI overlaid, background execution, CPU
+  mode 7, live streaming, out of VR area), the event struct (s32 type + 8 KiB union), ON_RESUME
+  0x10000000 and the parameter ids (1 language, 2 date format, 3 time format, 4 time zone, 5 summer
+  time, 1000 enter button: 0 Circle, 1 Cross) are prior knowledge of the public PS4 homebrew SDKs
+  (OpenOrbis-style headers), no local copy, no code copied: the PS4 layout, UNVERIFIED on the PS5.
+  nn::oe messages 15 (FocusStateChanged) and 16 (Resume) and focus states 1/2/3 as libnx's
+  AppletMessage / AppletFocusState name them (ISC; values only). MKW ships Brazilian Portuguese
+  (romfs `Mals/USpt` beside `EUpt`), hence `pt-BR` for the PS5's language 17.
 - 120 Hz output (mkwr gfx_window_ps5.c `MKW_PS5_REFRESH`): PS5_Vulkan `docs/HARDWARE_FINDINGS.md`
   (R92: VideoOut output modes 1 = 59.94 Hz and 15 = 119.88 Hz; 15 refused with 0x80290016 unless
   param.json `attribute3` holds 0x80040) and `docs/M5_PHASE_C.md` (R93: an accepted 120 Hz mode is
@@ -156,6 +184,17 @@ against the binary or hardware.
   declares"). How RADV's own WSI orders the modes: UNVERIFIED (its source is in the build volume).
   The SDK's libSceVideoOut stub exports no title-level VRR call (`llvm-nm -D`: no *Vrr*); the
   PS5_Vulkan README reports VRR behaviour (48-120 Hz) on a VRR display in the 120 Hz mode.
+- Packaging (docs/PS5_PKG.md, `tools/ps5/make-pkg.sh`, 2026-11-11): ShadowMountPlus README
+  (github.com/drakmor/ShadowMountPlus, GPL-3.0): image formats `.ffpkg`/`.exfat`/`.ffpfs`/`.ffpfsc`,
+  scan paths, per-image `ro`/`rw` in `profiles.ini`, 64 KiB exFAT clusters, files at the image root.
+  Its `mkexfat_macos.sh` was read, not copied: the method (sparse `mkfile`, `hdiutil attach` as a raw
+  image without mounting, `newfs_exfat` on the whole device, mount, copy) is macOS's documented use
+  of its tools; our script is written from scratch. PS5_Vulkan `docs/FFPKG.md`/`DEPLOYMENT.md`
+  (GPL-3.0): the UFS2Tool `makefs` arguments `make-pkg.sh --format ffpkg` passes, the UFS2
+  superblock check, "no folder and image with the same title id in the scan paths", images
+  reported launching on 6.02 and 12.70. Real PS5 `.pkg`: community posts (GBAtemp `fpkg`, the
+  PSVIETHOA FPKG Builder release notes) name Drakmor's LibProsperoPkg as the engine and say it
+  needs the PS5 debug keys and Oodle; licence not found. All UNVERIFIED on our console (fw 9.00).
 - **NX2navi** (a static recompilation of another Switch 2 NVN2 title; its additions are "all rights
   reserved": read for facts only, no code or comments copied; user's pointer, 2026-11-09). From
   its `runtime/input.c` / `motion_fusion.c` comments (D-044): the Switch six-axis frame (x right,
