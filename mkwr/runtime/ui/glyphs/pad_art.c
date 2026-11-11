@@ -13,7 +13,7 @@
 // steering, each with A on Cross or on Circle (the face button A is bound to: MKW_PS5_ENTER_BUTTON, the system setting
 // or the remapping). The one-Joy-Con pictures (04-07) stay the game's: the PS5 never reports that style.
 //
-// MKW_PS5_PAD_ART=0|1: off / on (default: on on the PS5, off elsewhere).
+// MKW_PS5_PAD_ART=0|1: off / on (default: off until the art is redone).
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -54,11 +54,7 @@ static int enabled(void) {
     static int on = -1;
     if (on < 0) {
         const char *e = cfg_get("MKW_PS5_PAD_ART");
-#ifdef __PROSPERO__
-        on = !(e && *e && !atoi(e));
-#else
-        on = e && *e && atoi(e) > 0;
-#endif
+        on = e && *e && atoi(e) > 0;  // off everywhere until the art is redone (the user: "looks horrible")
     }
     return on;
 }
