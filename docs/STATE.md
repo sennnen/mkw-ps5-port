@@ -93,8 +93,12 @@ Diagnostics: `MKW_PS5_PROF=100` (profiler; see the crash note), `MKW_PS5_STACKS=
 cost, futex rates and CPU split every s seconds).
 
 Next three steps:
-1. 60 fps: the command replay (~25 ms a frame) and the guest hand-offs (each blocking futex call ~70 us of kernel
-   CPU here, ~13 000 a second). With the user's OK, pause kstuff while the title runs and re-measure.
+1. 60 fps (D-062): at MKW_FPS=60 on a fixed course (fresh-profile VS race) the game makes 32-35 fps; condition
+   spins (150/400 us), the spin hand-off, the kernel wake changes, guest-to-host priorities and the core gate change
+   nothing; MKW_REPLAY_PAR=1 (the frame's command buffer replayed on 3 more threads) gives 37-39 fps; 720p the same,
+   so not the GPU. No host thread is saturated; guest threads spend ~85% of their CPU in system calls. Next: measure
+   with kstuff paused (etaHEN pause_kstuff_on_open=1, enable_kstuff_on_close=1; the auto-mode safety check refused
+   that config change, so it needs the user), then remove hand-offs from the guest frame chain.
 2. Memory: the direct pool in Knockout Tour (guest memory and GPU textures held twice); the mapping limit that keeps
    the material arrays one level down (RADV's zero views). Compare the menu backdrops with a Switch 2 capture.
 3. PS5_NATIVE.md on this base (light bar done, adaptive triggers behind MKW_PS5_TRIGGERS, unverified).

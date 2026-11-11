@@ -1407,3 +1407,13 @@ How the port of D-054 is put together (file by file in `mkwr/UPSTREAM.md`):
   (present interval 1 or 2 ticks), so 120 distinct frames would need the game's physics stepped at 120 Hz; a 120 Hz
   output mode (param.json attribute3 0x80040 + `MKW_PS5_REFRESH=120`) only repeats frames, and VRR does not help a
   game that slows down when a frame is late.
+
+## D-062 (2026-11-11) What limits 60 fps
+
+- Sweep on one course at MKW_FPS=60 (logs/sweep60.txt): baseline 32-35 fps; MKW_PS5_CV_SPIN_US 150/400,
+  MKW_SPIN_HANDOFF_US=300, the MKW_KWAKE_* switches off, MKW_GUEST_HOST_PRIO=1, MKW_CORE_NUM_GATE=1: all 32-38 fps;
+  MKW_REPLAY_PAR=1: 37-39 fps (0.62x game speed); 720p with it: the same. The 60 fps profile (p60) has no host thread
+  near a full core (replay 46%, its chunk threads 3 x 21%, guest_main 29%) and the guest threads 85% in system calls:
+  a chain of hand-offs per frame, each a costly system call on this console. Pausing kstuff would tell how much of it
+  is the jailbreak's tax; that change to etaHEN's config was refused by the session's safety check and waits for the
+  user.
