@@ -253,6 +253,8 @@ VkResult pipe_create_compute(const VkComputePipelineCreateInfo *ci, VkPipeline *
 void pipe_delta_init(uint64_t main_file_bytes);   // after the main cache is loaded
 int pipe_delta_on(void);
 int pipe_delta_save(int last);                    // the caller holds vk_pipeline.c's save lock
+int pipe_delta_pending(void);                     // a swapped-out delta waits for its last build to be written
+int pipe_delta_save_pending(void);                // writes those whose builds ended; save lock held
 int pipe_delta_compact_due(void);
 void pipe_delta_compacted(void);
 void pipe_delta_shutdown(void);

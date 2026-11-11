@@ -298,6 +298,63 @@ static int fresh_rule(void) {
     return on;
 }
 
+// ---- pass shapes (ours, PS5 port, D-072; MKW_PIPE_SKIP_SHAPE, default 1, 0 the fresh rule as it was)
+// The fresh rule above made the main scene pass wait for every new pipeline: in run sh1 its colour target (2560x1440)
+// had no record in any frame ("seen 0/0" in frames 873 to 1907, with the depth buffer of the previous frame): another
+// image each frame, or a record another subresource keeps taking (the table is direct-mapped). Each new pipeline then
+// stopped the replay for its compile, 5-35 ms a draw and 1.4 s for the largest, where upstream skips the draw until
+// the pipeline is ready. A pass is told from a one-shot one by its shape instead: the formats, extents, levels and
+// layers of its colour targets and its depth image. A pass of the same shape ended in the previous frame: it is drawn
+// every frame, whatever images it uses, and its draws are skipped like any per-frame draw. The menu backdrop's
+// capture (a colour target of its own size with the frame's depth buffer, the case the fresh rule was made for) has no
+// such pass the frame before and still waits.
+typedef struct { uint64_t key, last, prev; } PassShape;
+static PassShape pshape[1024];   // direct-mapped, tfr_lock: a slot another shape took reads as not seen (the draw waits)
+
+static uint64_t pass_shape_key(const VkExec *ex) {
+    if (!ex->depth.image) return 0;   // no depth image to tie the pass to: no shape
+    uint64_t h = (uint64_t)(uintptr_t)ex->depth.image * 0x9E3779B97F4A7C15ull;
+    h ^= ((uint64_t)ex->depth.level << 32 | ex->depth.base_layer) + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+    for (int i = 0; i < 8; i++) {
+        const VkExecTarget *t = &ex->color[i];
+        if (!t->image) continue;
+        uint64_t v = (uint64_t)(uint32_t)t->format << 40 ^ (uint64_t)t->width << 20 ^ t->height;
+        uint64_t w = (uint64_t)i << 48 ^ (uint64_t)t->level << 32 ^ t->base_layer;
+        h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+        h ^= w + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+    }
+    return h ? h : 1;
+}
+
+static int pass_shape_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = cfg_get("MKW_PIPE_SKIP_SHAPE");
+        on = !(e && *e && !atoi(e));
+    }
+    return on;
+}
+
+// A pass ended (vk_exec_pass_end, after its targets' tfr_note).
+void pass_shape_note(const VkExec *ex, uint64_t stamp) {
+    uint64_t k = pass_shape_key(ex);
+    if (!k || !pass_shape_on()) return;
+    PassShape *e = &pshape[(k * 0x9E3779B97F4A7C15ull) >> 54];
+    plat_mutex_lock(&tfr_lock);
+    if (e->key != k) *e = (PassShape){k, 0, 0};
+    if (e->last != stamp) e->prev = e->last, e->last = stamp;
+    plat_mutex_unlock(&tfr_lock);
+}
+
+static int pass_shape_recent(const VkExec *ex, uint64_t stamp) {
+    uint64_t k = pass_shape_key(ex);
+    if (!k || !pass_shape_on()) return 0;
+    plat_mutex_lock_shared(&tfr_lock);
+    PassShape e = pshape[(k * 0x9E3779B97F4A7C15ull) >> 54];
+    plat_mutex_unlock_shared(&tfr_lock);
+    return e.key == k && (e.last == stamp ? e.prev : e.last) == stamp - 1;
+}
+
 // An image is gone (vk_exec_view.c vk_exec_image_gone): a new image may get its handle, and must not inherit its record.
 void vk_exec_targets_forget(VkImage image) {
     plat_mutex_lock(&tfr_lock);
@@ -327,6 +384,22 @@ int vk_exec_targets_recent(VkExec *ex, int any) {
         else if (i < 8 && !fresh && !tfr_known(t)) fresh = t;
     }
     if (any && recent > 0 && fresh && fresh_rule()) {
+        if (pass_shape_recent(ex, stamp)) {   // D-072: a pass of this shape ended last frame: per-frame, skipped
+            static volatile int32_t shaped;
+            int32_t k = plat_inc32(&shaped);
+            if (k <= 4 || !(k & (k - 1))) {
+                plat_mutex_lock_shared(&tfr_lock);
+                VkImage held = tfr_slot(fresh)->image;   // whose record sits where this target's would be
+                plat_mutex_unlock_shared(&tfr_lock);
+                rt_log("vk_exec: frame %llu: a pass with a colour target never rendered before (VkFormat %d %ux%u; its "
+                       "place in the target table holds %s) has the shape of a pass of the previous frame: its draws "
+                       "are skipped while their pipeline is built, %d so far (MKW_PIPE_SKIP_SHAPE)",
+                       (unsigned long long)stamp, (int)fresh->format, fresh->width, fresh->height,
+                       !held ? "nothing: a new image" : held == fresh->image ? "another level or layer of it"
+                       : "another image: a collision", (int)k);
+            }
+            return 1;
+        }
         static volatile int32_t said;
         if (plat_inc32(&said) <= 16)
             rt_log("vk_exec: frame %llu: a pass with a colour target never rendered before (VkFormat %d %ux%u level %u "

@@ -271,6 +271,7 @@ void vk_exec_pass_end(VkExec *ex) {
             vk_sparse_written(t->image, t->level, t->base_layer, t->layers, 0, 0, 0, 0);
         }
     if (ex->depth.image) vk_texture_gpu_written(ex->depth.tex), tfr_note(&ex->depth, stamp);
+    pass_shape_note(ex, stamp);
     if (DC.pending && ex->depth.image == DC.img)   // the pass wrote those layers: not cleared ahead any more
         DC.pending &= ~(((ex->depth.layers >= 32 ? 0u : 1u << ex->depth.layers) - 1u) << ex->depth.base_layer);
 }

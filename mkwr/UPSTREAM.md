@@ -89,6 +89,7 @@ listed here.
 | `runtime/gfx/vk/pipe/vk_pipe_keys.c` | `MKW_PIPE_LOW_MAX=<n>` (PS5 default 1, with `MKW_PIPE_WORKERS=3`): how many workers may run low-queue (optimised, prebuild) builds at once; unset keeps upstream's rule | more workers for what draws wait for without more optimised builds in memory at once (D-070) |
 | `runtime/gfx/vk/mem/vk_mem_upload.c`, `tex/vk_tex_evict.c`, `device/vk_backend.c`, `device/vk.h`, `platform/platform.h`, `platform/linux_mem.c`, `platform/win32_mem.c` | `vk_mem_relieve` calls `plat_mem_relief()` (a reclaim pass on the platform's thread) instead of `plat_mem_emergency()`; `vk_texture_pressure()` once per present gives released (and, for a waiting thread, idle) textures back while `plat_mem_short()`; both answer nothing off the PS5 | reclaim passes of 410-746 ms on the replay thread; the direct pool run dry (D-070) |
 | `runtime/core/diag/perf.c` | the frame-time report adds the frames over 50 ms by their largest part | the worst five frames alone hid the rest (D-070) |
+| `runtime/gfx/vk/exec/vk_exec_rt.c`, `exec/vk_exec.c`, `exec/vk_exec_internal.h` | `MKW_PIPE_SKIP_SHAPE` (default 1, `0` off): with `MKW_PIPE_SKIP_FRESH`, a pass whose shape (colour formats, extents, levels, layers, depth image) ended a pass in the previous frame is per-frame: its pending draws are skipped, not waited for | the fresh rule made the main scene pass wait for every new pipeline (D-072) |
 
 ## Upstream commits merged after `e3f3b99`
 

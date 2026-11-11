@@ -9,8 +9,9 @@
 // Here what is new goes to a small cache of its own, the delta: a pipeline is first asked for from the main cache with
 // VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT (a hit costs what it did; nothing new to save), and only
 // when the driver has to compile is it created with the delta cache, which then holds just the new objects. A save
-// takes the delta's data (kilobytes to a few MiB), appends it to <cache>.delta as one record, merges the delta into
-// the main cache (references, no copies) and starts an empty delta. The next start merges the file's records into the
+// swaps the delta for an empty one, merges it into the main cache (references, no copies) and, once no creation runs
+// with it any more, appends its data (kilobytes to a few MiB) to <cache>.delta as one record. All of it runs on the
+// autosave thread; a creation never waits for it beyond the merge's lock (under a millisecond). The next start merges the file's records into the
 // main cache; once the file passes MKW_PIPE_DELTA_COMPACT_MIB (32) the main file is written whole once, at that
 // start, while the game loads, and the delta file starts again.
 //
@@ -34,6 +35,7 @@ typedef struct Delta {
     VkPipelineCache cache;
     volatile int32_t users;   // creations running with this cache
     volatile int32_t made;    // creations that ran with it (compiled, or could not be answered from the main cache)
+    uint64_t swapped_ns;      // when it was swapped out
     struct Delta *next;       // the retired list (save_lock)
 } Delta;
 
@@ -41,7 +43,8 @@ static struct {
     volatile int on;                   // creations ask the main cache first and compile into the delta
     int failed;                        // turned off by delta_check: what the deltas hold goes to the main cache
     Delta *volatile cur;
-    Delta *retired;                    // save_lock: swapped out, a creation was still running with it
+    Delta *retired;                    // save_lock: swapped out, to be written once no creation runs with it
+    volatile int32_t n_retired;
     char path[PLAT_PATH_MAX * 2 + 8];
     volatile int64_t hits, misses;
     uint64_t loaded;                   // bytes of the main cache file at start
@@ -179,9 +182,48 @@ VkResult pipe_create_compute(const VkComputePipelineCreateInfo *ci, VkPipeline *
     return r;
 }
 
-// Retired deltas whose last creation has ended: what it added after the delta was saved reaches the main cache (not
-// the file: it is compiled once more at a later start), then the delta goes. save_lock held.
-static void retired_sweep(int wait) {
+// One swapped-out delta to the file: its data as a record, its objects into the main cache (again: what its last
+// creations added after the swap), then the delta goes. save_lock held, on the saving thread only.
+static void delta_write(Delta *d) {
+    uint64_t t0 = plat_now_ns();
+    size_t size = 0;
+    uint8_t *data = NULL;
+    int got = 0, wrote = 0;
+    if (vkGetPipelineCacheData(P.device, d->cache, &size, NULL) == VK_SUCCESS && size &&
+        (data = malloc(size + sizeof(RecHdr))) &&
+        vkGetPipelineCacheData(P.device, d->cache, &size, data + sizeof(RecHdr)) == VK_SUCCESS && size > 64) {
+        RecHdr h = {REC_MAGIC, (uint32_t)size, fnv64(data + sizeof h, size)};
+        memcpy(data, &h, sizeof h);
+        got = 1;
+    }
+    uint64_t t1 = plat_now_ns();
+    if (got) {
+        FILE *f = fopen(D.path, "ab");   // one write, no flush to the disk: a torn record is dropped at the next start
+        if (f) {
+            wrote = fwrite(data, 1, size + sizeof(RecHdr), f) == size + sizeof(RecHdr);
+            wrote = !fclose(f) && wrote;
+        }
+        if (!wrote) rt_log("vk_pipeline: cannot append to %s", D.path);
+    }
+    free(data);
+    uint64_t t2 = plat_now_ns();
+    vkMergePipelineCaches(P.device, P.cache, 1, &d->cache);
+    vkDestroyPipelineCache(P.device, d->cache, NULL);
+    d->cache = VK_NULL_HANDLE;   // the record itself stays: a thread may still be reading its users count
+    if (wrote) D.file_bytes += size + sizeof(RecHdr), D.file_recs++, D.saves++, D.saved_bytes += size;
+    rt_log("vk_pipeline: cache piece %llu: %d new creations, %.1f KiB %s; on the saving thread: data %.1f ms, file %.1f ms, "
+           "merge %.1f ms; written %.0f ms after the swap (its last build ended); %lld creations from the cache, %lld "
+           "compiled so far; delta file %.1f MiB in %u records", (unsigned long long)D.saves,
+           (int)__atomic_load_n(&d->made, __ATOMIC_RELAXED), size / 1024.0, wrote ? "appended" : "not written",
+           (t1 - t0) / 1e6, (t2 - t1) / 1e6, (plat_now_ns() - t2) / 1e6, (t0 - d->swapped_ns) / 1e6,
+           (long long)__atomic_load_n(&D.hits, __ATOMIC_RELAXED), (long long)__atomic_load_n(&D.misses, __ATOMIC_RELAXED),
+           D.file_bytes / 1048576.0, D.file_recs);
+}
+
+// The swapped-out deltas whose last creation has ended are written; the others wait for a later call (nothing here
+// sleeps, but with wait, at shutdown: up to 2 s for each). save_lock held. Returns how many were written.
+static int retired_flush(int wait) {
+    int n = 0;
     for (Delta **pp = &D.retired; *pp;) {
         Delta *d = *pp;
         for (int i = 0; wait && i < 400 && __atomic_load_n(&d->users, __ATOMIC_ACQUIRE); i++) plat_sleep_ms(5);
@@ -189,11 +231,23 @@ static void retired_sweep(int wait) {
             pp = &d->next;
             continue;
         }
-        vkMergePipelineCaches(P.device, P.cache, 1, &d->cache);
-        vkDestroyPipelineCache(P.device, d->cache, NULL);
-        d->cache = VK_NULL_HANDLE;   // the record itself stays: a thread may still be reading its users count
         *pp = d->next;
+        __atomic_sub_fetch(&D.n_retired, 1, __ATOMIC_RELAXED);
+        if (D.failed) {   // the mode turned itself off: its objects to the main cache, no record
+            vkMergePipelineCaches(P.device, P.cache, 1, &d->cache);
+            vkDestroyPipelineCache(P.device, d->cache, NULL);
+            d->cache = VK_NULL_HANDLE;
+        } else {
+            delta_write(d), n++;
+        }
     }
+    return n;
+}
+
+static void retire(Delta *d) {
+    d->swapped_ns = plat_now_ns();
+    d->next = D.retired, D.retired = d;
+    __atomic_add_fetch(&D.n_retired, 1, __ATOMIC_RELAXED);
 }
 
 // The main file was written whole: the delta file starts again. save_lock held.
@@ -211,60 +265,40 @@ int pipe_delta_compact_due(void) {
     return 1;
 }
 
-// What the delta holds becomes a record of the file. save_lock held (vk_pipeline.c); 1 when a record was written.
+// A save (save_lock held, vk_pipeline.c; the autosave thread or an exit path, never the replay): the delta with new
+// creations is swapped for an empty one and merged into the main cache at once (references: later lookups find its
+// objects), and written when no creation runs with it any more: now, or at a later pipe_delta_tick. Nothing waits for
+// a running build (run sh1: the first version slept up to 512 ms here for them, and what a build added after the
+// data was taken was lost to the file). Returns how many pieces were written.
 int pipe_delta_save(int last) {
     if (!D.on) {
         Delta *d = D.failed ? __atomic_exchange_n(&D.cur, NULL, __ATOMIC_ACQ_REL) : NULL;
-        if (d) d->next = D.retired, D.retired = d;
-        if (D.failed) retired_sweep(last);
-        return 0;
+        if (d) retire(d);
+        return D.failed ? retired_flush(last) : 0;
     }
-    retired_sweep(last);
     Delta *d = __atomic_load_n(&D.cur, __ATOMIC_ACQUIRE);
-    if (!d || !__atomic_load_n(&d->made, __ATOMIC_RELAXED)) return 0;
-    Delta *n = last ? NULL : delta_new();
-    if (!n && !last) return 0;   // no memory for a new one: this delta goes on
-    uint64_t t0 = plat_now_ns();
-    __atomic_store_n(&D.cur, n, __ATOMIC_RELEASE);   // last: creations go to the main cache from here on
-    // Creations running with it add their objects when they end: up to half a second for them, on this thread.
-    for (int i = 0; i < 100 && __atomic_load_n(&d->users, __ATOMIC_ACQUIRE); i++) plat_sleep_ms(5);
-    uint64_t t1 = plat_now_ns();
-    size_t size = 0;
-    uint8_t *data = NULL;
-    int wrote = 0;
-    if (vkGetPipelineCacheData(P.device, d->cache, &size, NULL) == VK_SUCCESS && size &&
-        (data = malloc(size + sizeof(RecHdr))) &&
-        vkGetPipelineCacheData(P.device, d->cache, &size, data + sizeof(RecHdr)) == VK_SUCCESS && size > 64) {
-        RecHdr h = {REC_MAGIC, (uint32_t)size, fnv64(data + sizeof h, size)};
-        memcpy(data, &h, sizeof h);
-        FILE *f = fopen(D.path, "ab");   // one write, no flush to the disk: a torn record is dropped at the next start
-        if (f) {
-            wrote = fwrite(data, 1, size + sizeof h, f) == size + sizeof h;
-            wrote = !fclose(f) && wrote;
+    if (d && __atomic_load_n(&d->made, __ATOMIC_RELAXED)) {
+        Delta *n = last ? NULL : delta_new();
+        if (n || last) {   // no memory for a new one: this delta goes on
+            __atomic_store_n(&D.cur, n, __ATOMIC_RELEASE);   // last: creations go to the main cache from here on
+            vkMergePipelineCaches(P.device, P.cache, 1, &d->cache);
+            retire(d);
         }
-        if (!wrote) rt_log("vk_pipeline: cannot append to %s", D.path);
     }
-    free(data);
-    uint64_t t2 = plat_now_ns();
-    vkMergePipelineCaches(P.device, P.cache, 1, &d->cache);
-    d->next = D.retired, D.retired = d;
-    retired_sweep(last);
-    if (wrote) D.file_bytes += size + sizeof(RecHdr), D.file_recs++, D.saves++, D.saved_bytes += size;
-    rt_log("vk_pipeline: cache piece %llu: %d new creations, %.1f KiB %s in %.1f ms (%.1f waiting for running builds, %.1f "
-           "data and file, %.1f merge); %lld creations from the cache, %lld compiled so far; delta file %.1f MiB in %u "
-           "records", (unsigned long long)D.saves, (int)__atomic_load_n(&d->made, __ATOMIC_RELAXED), size / 1024.0,
-           wrote ? "appended" : "not written", (plat_now_ns() - t0) / 1e6, (t1 - t0) / 1e6, (t2 - t1) / 1e6,
-           (plat_now_ns() - t2) / 1e6, (long long)__atomic_load_n(&D.hits, __ATOMIC_RELAXED),
-           (long long)__atomic_load_n(&D.misses, __ATOMIC_RELAXED), D.file_bytes / 1048576.0, D.file_recs);
-    return wrote;
+    return retired_flush(last);
 }
+
+// Every 500 ms from the autosave thread: 1 when a swapped-out delta is still to be written (then the caller takes the
+// save lock and calls pipe_delta_save_pending).
+int pipe_delta_pending(void) { return __atomic_load_n(&D.n_retired, __ATOMIC_RELAXED) != 0; }
+int pipe_delta_save_pending(void) { return retired_flush(0); }
 
 // Before the device goes (vk_pipeline_shutdown, after its last save): every delta cache.
 void pipe_delta_shutdown(void) {
     Delta *d = __atomic_exchange_n(&D.cur, NULL, __ATOMIC_ACQ_REL);
-    if (d) d->next = D.retired, D.retired = d;
+    if (d) retire(d);
     for (d = D.retired; d; d = d->next)
         if (d->cache) vkDestroyPipelineCache(P.device, d->cache, NULL), d->cache = VK_NULL_HANDLE;
-    D.retired = NULL;
+    D.retired = NULL, D.n_retired = 0;
     D.on = 0;
 }

@@ -1619,3 +1619,30 @@ was run on the console yet: every fix is UNVERIFIED there.
   tools/ps5/race-vs-fresh.txt 420 MKW_FPS=60 MKW_REPLAY_PAR=1`, then `fs1` with `MKW_FRAME_STEP=1`, `fs2` with
   `MKW_FRAME_STEP=game`, `fs3` with `MKW_FRAME_STEP=1 MKW_MINIMAP_3D=0`; read `game: speed`, `game: frame step` and
   `frametime: 60 s` in logs/mkwr-fsN.txt.
+
+## D-072 (2026-11-11) Run sh1: pieces written without waiting, the main pass skips again while a pipeline builds
+
+Run sh1 (the D-070 build, a new shader set, so ~1 900 pipelines compiled in the run): `MKW_PIPE_DELTA` works on the
+console (pieces of 0.2-3.8 MiB, 483-538 creations answered from the 46.5 MiB main cache, no turn-off).
+
+- **The save was never on the replay or render thread**: it runs on the "pipe autosave" thread, the 512 ms "waiting
+  for running builds" of its first version was that thread asleep, and the only lock a creation shares with it is
+  the driver's on the main cache during the merge (0.0-0.8 ms). Taking the data and writing the file cost ~64 ms a
+  MiB there (which of the two is not known: the line now has both). The save now does not wait at all: the delta is
+  swapped and merged at once, and written when its last build has ended, at a later 500 ms tick; nothing a build adds
+  late is lost to the file any more.
+- **Why a new pipeline stopped the replay** (vk_exec_draw.c `prepare_draw`): a draw whose pipeline is pending is
+  skipped only when its pass's targets were rendered in the previous frame; otherwise it counts as one-shot and waits
+  up to 30 s for its two stage libraries and the fast link, and the fast link cannot exist before the libraries are
+  compiled (5-35 ms each on a cold driver cache, 1.4-6.3 s for the largest). Our own `MKW_PIPE_SKIP_FRESH` (D-065)
+  made the main scene pass one-shot in every frame of sh1: its 2560x1440 colour target had no record ("seen 0/0" in
+  frames 873-1907) beside a depth buffer of the previous frame, so each new pipeline in it waited (frame 1349: 8
+  draws, 180 ms; frame 330: one draw, 1.4 s). Whether that target is a new image each frame or loses its record to
+  a collision in the direct-mapped table is not known; the new log line says which.
+- **Fix** (`MKW_PIPE_SKIP_SHAPE`, default 1, vk_exec_rt.c): a pass is also known by its shape (colour formats,
+  extents, levels, layers and the depth image). When the fresh rule would make a draw wait and a pass of the same
+  shape ended in the previous frame, the draw is skipped until its pipeline is ready, as upstream does. The menu
+  backdrop's capture has no such pass the frame before and still waits. Not changed: the first frame of a scene
+  (no target of the previous frame at all) still waits for each of its pipelines one after the other; with a warm
+  cache that is 1-2 ms a draw (play1: 350 waits, 1.8 ms on average), with new shaders seconds (sh1 frames 114, 187,
+  2094). UNVERIFIED on the console.

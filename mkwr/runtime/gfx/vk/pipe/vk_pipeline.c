@@ -1381,8 +1381,8 @@ void vk_pipeline_save(void) {
         plat_mutex_unlock(&save_lock);
         return;
     }
-    if (pipe_delta_on()) pipe_delta_save(0);   // what is new, as a piece (MKW_PIPE_DELTA)
-    else save_whole("no pieces");
+    pipe_delta_save(0);   // what is new, as a piece (MKW_PIPE_DELTA); nothing when the mode is off
+    if (!pipe_delta_on()) save_whole("no pieces");
     plat_mutex_unlock(&save_lock);
 }
 
@@ -1401,6 +1401,11 @@ static void autosave_once(void) {
     if (pipe_delta_compact_due()) {   // once, at the start (the game is loading): the pieces into the main file
         plat_mutex_lock(&save_lock);
         if (P.cache) save_whole("its pieces passed MKW_PIPE_DELTA_COMPACT_MIB");
+        plat_mutex_unlock(&save_lock);
+    }
+    if (pipe_delta_pending()) {   // a piece whose last build was still running at its save: written when it has ended
+        plat_mutex_lock(&save_lock);
+        if (P.cache) pipe_delta_save_pending();
         plat_mutex_unlock(&save_lock);
     }
     if (now - last_ms < period_ms) return;

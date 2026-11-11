@@ -72,6 +72,8 @@ Play session 1 (the user, 2026-11-11 evening, D-070; fixes built, NOT yet run on
 - Hitches: the pipeline cache was written whole every 20 s (0.3-1.9 s stops when memory is short): now saved in
   pieces (`MKW_PIPE_DELTA=1`, `pipeline-cache.bin.delta`); zero-reclaim passes ran on the replay thread (0.4-0.7 s):
   now on the reclaimer's thread; one pipeline worker: now three, one at most on optimised builds.
+- Run sh1 (D-072): the pieces work on the console. The main pass waited for every new pipeline because of our own
+  fresh-target rule; a pass of last frame's shape is now skipped instead (`MKW_PIPE_SKIP_SHAPE=1`, not yet run).
 - To check on the console: runs d70a-d70d in D-070's hand-over (a Grand Prix with and without `MKW_PIPE_DELTA`, the
   `cache piece` and `frames over 50 ms by their largest part` lines).
 
