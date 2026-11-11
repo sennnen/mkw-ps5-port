@@ -6,7 +6,9 @@
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform sampler2D src;
-layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D dst;
+// no format: the back end picks the intermediate's (RGBA16F, or A2B10G10R10 on the PS5 to halve its memory;
+// vk_fsr.c mid_format), which needs shaderStorageImageWriteWithoutFormat (required by vk_device.c anyway)
+layout(set = 0, binding = 1) uniform writeonly image2D dst;
 
 layout(push_constant) uniform Params {
     vec4 size;   // width, height, sharpness in stops (0 = most), unused

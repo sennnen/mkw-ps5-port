@@ -294,8 +294,15 @@ void vk_sync_start(void) {
 // The index of a command buffer the GPU no longer uses, claimed for value `fence`. Called with sub_lock held; may move
 // slots[].
 static int claim_slot(VkCtx *c, uint64_t fence) {
+    // MKW_SLOT_DONE (default 0; PS5 port, vk_exec_par.c chunk_cb): done instead of a query of the driver per claim.
+    static int slot_done = -1;
+    if (slot_done < 0) {
+        slot_done = cfg_get("MKW_SLOT_DONE") && atoi(cfg_get("MKW_SLOT_DONE")) > 0;
+        if (slot_done) rt_log("vk: command buffers reused by the completion thread's value, not the driver's (MKW_SLOT_DONE)");
+    }
     uint64_t gpu = 0;
-    vkGetSemaphoreCounterValue(c->device, c->timeline, &gpu);
+    if (slot_done) gpu = __atomic_load_n(&done, __ATOMIC_ACQUIRE);
+    else vkGetSemaphoreCounterValue(c->device, c->timeline, &gpu);
     for (int i = 0; i < nslots; i++)
         if (slots[i].fence <= gpu) {
             slots[i].fence = fence;

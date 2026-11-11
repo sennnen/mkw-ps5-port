@@ -27,6 +27,7 @@
 #include "vk.h"
 #include "vk_draw_internal.h"
 #include "vk_exec.h"
+#include "vk_rec_reuse.h"
 #include "vk_reuse.h"
 #include "platform/platform.h"
 
@@ -63,7 +64,7 @@ void vk_exec_draw_new_cb(void) {
 void vk_exec_draw_forget(void) {
     vk_exec_draw_thread();
     B.pipe[0] = B.pipe[1] = VK_NULL_HANDLE;
-    B.st_valid = B.vb_valid = B.res_valid = 0;
+    B.st_valid = B.dyn_valid = B.vb_valid = B.res_valid = 0;
     B.ds_layout = VK_NULL_HANDLE;
     B.ds_bound[0] = B.ds_bound[1] = VK_NULL_HANDLE;
     B.ds_pushed[0] = B.ds_pushed[1] = 0;
@@ -389,6 +390,17 @@ static int pipe_memo_on(void) {
     return PM.on;
 }
 
+// MKW_DYN_DIFF (default 0; "ab"): vk_exec.h VkDynRec.
+static int dyn_diff_on(void) {
+    static int mode = -1;
+    if (mode < 0) {
+        mode = rt_knob("DYN_DIFF", "0");
+        if (mode) rt_log("vk_exec: dynamic state recorded only when its value changes%s (MKW_DYN_DIFF)",
+                         mode == 2 ? " in the B blocks" : "");
+    }
+    return RT_KNOB_ON(mode);
+}
+
 // Pass, shaders, pipeline, fixed state and resources for a draw. 0: the draw is skipped.
 // mesh: a DrawMeshTasks draw, whose stages are the task (NVN 6, optional) and mesh (7) programs instead of the vertex
 // shader; VkPipeState.vs holds the first of them and .mesh the mesh program behind a task program.
@@ -537,8 +549,18 @@ int prepare_draw_ex(VkExec *ex, int prim, int32_t count, int restart, int mesh) 
     recent_note(vs, fs);
     vk_crumb_draw(ex->cb, gfx_shader_key(vs), fs ? gfx_shader_key(fs) : NULL);
     if (!B.st_valid || memcmp(&B.st, &s, sizeof s)) {
-        vk_pipeline_set_dynamic(ex->cb, &s);
-        ex->recorded++;
+        // MKW_DYN_DIFF: only the commands whose value changed. B.dyn holds across a pipeline change (bind_pipeline
+        // clears st_valid alone): every pipeline bound here lists the same dynamic states, but a native task/mesh one
+        // (mesh 1; as compute, mesh 2, it is a vertex shader's), which goes the old way and leaves B.dyn unknown. Off
+        // with MKW_REUSE, whose captured draws carry their own state packets (rec_slots_on).
+        if (dyn_diff_on() && mesh != 1 && !rec_slots_on) {
+            if (vk_pipeline_set_dynamic_diff(ex->cb, &s, &B.dyn, B.dyn_valid)) ex->recorded++;
+            B.dyn_valid = 1;
+        } else {
+            vk_pipeline_set_dynamic(ex->cb, &s);
+            ex->recorded++;
+            B.dyn_valid = 0;
+        }
         B.st = s, B.st_valid = 1;
     }
     record_fixed(ex);

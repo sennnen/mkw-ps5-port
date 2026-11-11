@@ -4,7 +4,8 @@
 // both apply at the next frame.
 //
 // Per frame: EASU reads the source through a view of its own format (the same colour conversion the blit does) and
-// writes an RGBA16F image of the swapchain size; RCAS reads that and writes a second one; a 1:1 blit converts the
+// writes an intermediate image of the swapchain size (mid_format: RGBA16F, or A2B10G10R10 on the PS5 when the source
+// is 8 or 10 bits a channel and not sRGB-decoded); RCAS reads that and writes a second one; a 1:1 blit converts the
 // result into the swapchain image, which the caller left in TRANSFER_DST. The shaders (runtime/shaders/fsr_*.comp)
 // compute AMD's constants from the push constants. Cost: two compute passes over the swapchain size and one copy per
 // present; nothing on the game's draws.
@@ -34,6 +35,7 @@ static struct {
     VmaAllocation alloc[2];
     VkImageView view[2];
     uint32_t w, h;                 // their size
+    VkFormat fmt;                  // their format (mid_format)
     VkImageView src_view[SLOTS];   // the source view each slot's last frame read
     int logged;
 } F;
@@ -97,13 +99,45 @@ static void free_images(VkCtx *c) {
     F.w = F.h = 0;
 }
 
-static int ensure_images(VkCtx *c, uint32_t w, uint32_t h) {
-    if (F.img[0] && F.w == w && F.h == h) return 1;
+// The intermediates' format. MKW_FSR_FORMAT=rgb10|rgba16f (ours, PS5; unset: rgb10 on the PS5, rgba16f elsewhere):
+// two RGBA16F images of 3840x2160 are 127 MiB of the direct pool the guest, the title heap and the textures share;
+// A2B10G10R10 halves that. Only for a source whose view hands out display-referred values (8 or 10 bits UNORM): through
+// an sRGB or a float view the values are linear and 10 bits would band the dark end, so those keep RGBA16F, as does a
+// device that cannot store into or blit from A2B10G10R10.
+static VkFormat mid_format(VkCtx *c, VkFormat src) {
+    static int want = -1;
+    if (want < 0) {
+        const char *e = cfg_get("MKW_FSR_FORMAT");
+#ifdef __PROSPERO__
+        want = !(e && !strcmp(e, "rgba16f"));
+#else
+        want = e && !strcmp(e, "rgb10");
+#endif
+        if (want) {
+            VkFormatProperties fp;
+            vkGetPhysicalDeviceFormatProperties(c->phys, VK_FORMAT_A2B10G10R10_UNORM_PACK32, &fp);
+            const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                                              VK_FORMAT_FEATURE_BLIT_SRC_BIT;
+            if ((fp.optimalTilingFeatures & need) != need) {
+                rt_log("vk: FSR: A2B10G10R10 intermediates not supported here (features %#x): RGBA16F",
+                       (unsigned)fp.optimalTilingFeatures);
+                want = 0;
+            }
+        }
+    }
+    int display = src == VK_FORMAT_R8G8B8A8_UNORM || src == VK_FORMAT_B8G8R8A8_UNORM ||
+                  src == VK_FORMAT_A8B8G8R8_UNORM_PACK32 || src == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
+                  src == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
+    return want && display ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_R16G16B16A16_SFLOAT;
+}
+
+static int ensure_images(VkCtx *c, uint32_t w, uint32_t h, VkFormat fmt) {
+    if (F.img[0] && F.w == w && F.h == h && F.fmt == fmt) return 1;
     vkDeviceWaitIdle(c->device);   // a swapchain size change: earlier presents may still read the old images
     free_images(c);
     for (int i = 0; i < 2; i++) {
         VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
-                                .format = VK_FORMAT_R16G16B16A16_SFLOAT, .extent = {w, h, 1}, .mipLevels = 1,
+                                .format = fmt, .extent = {w, h, 1}, .mipLevels = 1,
                                 .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
                                 .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                                          VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
@@ -114,7 +148,7 @@ static int ensure_images(VkCtx *c, uint32_t w, uint32_t h) {
             return 0;
         }
         VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = F.img[i],
-                                    .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = VK_FORMAT_R16G16B16A16_SFLOAT,
+                                    .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = fmt,
                                     .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
         if (vkCreateImageView(c->device, &vi, NULL, &F.view[i]) != VK_SUCCESS) {
             F.view[i] = VK_NULL_HANDLE;
@@ -124,6 +158,7 @@ static int ensure_images(VkCtx *c, uint32_t w, uint32_t h) {
     }
     F.w = w;
     F.h = h;
+    F.fmt = fmt;
     return 1;
 }
 
@@ -157,7 +192,7 @@ int vk_fsr_record(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat fmt, 
     if (strcmp(cfg_value("MKW_UPSCALER"), "fsr") || (dw <= (uint32_t)cw && dh <= (uint32_t)ch) || !fmt) return 0;
     VkCtx *c = vk_ctx();
     if (!F.tried) init(c);
-    if (!F.ok || !ensure_images(c, dw, dh)) return 0;
+    if (!F.ok || !ensure_images(c, dw, dh, mid_format(c, fmt))) return 0;
     slot %= SLOTS;
     if (F.src_view[slot]) vkDestroyImageView(c->device, F.src_view[slot], NULL);
     VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = src,
@@ -174,7 +209,9 @@ int vk_fsr_record(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat fmt, 
     if (sharp > 100) sharp = 100;
     if (!F.logged) {
         F.logged = 1;
-        rt_log("vk: FSR upscales %dx%d to %ux%u (sharpness %d)", cw, ch, dw, dh, sharp);
+        rt_log("vk: FSR upscales %dx%d to %ux%u (sharpness %d; source VkFormat %d, intermediates VkFormat %d, %u MiB)",
+               cw, ch, dw, dh, sharp, (int)fmt, (int)F.fmt,
+               (unsigned)(2ull * dw * dh * (F.fmt == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4) >> 20));
     }
     const VkPipelineStageFlags2 CS = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, XF = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
     // the game's writes to the source become visible to the compute read; the earlier frame's reads of the

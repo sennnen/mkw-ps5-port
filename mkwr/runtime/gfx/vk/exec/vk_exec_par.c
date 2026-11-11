@@ -22,6 +22,7 @@
 //   position after a drop (fix_order). Dropping the recently written regions ahead instead made the draws before the
 //   write read guest memory: black as well (img-rev2).
 // MKW_REPLAY_WALK=1 (diagnosis): the walk alone, timed, without chunks.
+#include <immintrin.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -69,6 +70,7 @@ enum { WHY_REPORT, WHY_RESET, WHY_COND, WHY_QUEUE, WHY_FEW, WHY_BUSY, WHY_N };
 
 static struct {
     int mode, walk_diag, threads, chunk_draws, first_draws, reverse, warm, depth_off;
+    int sender;                      // MKW_REPLAY_PAR_SENDER: the replay thread records no chunk, it only sends them
     int order[MAX_CHUNKS], norder;   // MKW_REPLAY_PAR_ORDER=a,b,c...: the first chunks taken in that order
     int cut, cut_op;                 // MKW_REPLAY_PAR_CUT, MKW_REPLAY_PAR_CUT_OP
     int oplog[2];                    // MKW_REPLAY_PAR_OPLOG
@@ -274,8 +276,14 @@ static VkCommandBuffer chunk_cb(int t, uint64_t fence) {
                                       .queueFamilyIndex = c->gfx_family};
         if (vkCreateCommandPool(c->device, &pi, NULL, &tc->pool) != VK_SUCCESS) rt_fatal("vk: replay chunk command pool");
     }
+    // MKW_SLOT_DONE (default 0; ours, PS5 port): the value our completion thread has finished (never ahead of the
+    // GPU's: a slot is at most reused later) instead of asking the driver at every chunk; on the PS5's RADV the query
+    // is taken to be a system call per pending submit (UNVERIFIED), ~22 us each with kstuff. vk_sync.c claim_slot too.
+    static int slot_done = -1;
+    if (slot_done < 0) slot_done = cfg_get("MKW_SLOT_DONE") && atoi(cfg_get("MKW_SLOT_DONE")) > 0;
     uint64_t gpu = 0;
-    vkGetSemaphoreCounterValue(c->device, c->timeline, &gpu);
+    if (slot_done) gpu = vk_sync_fence_done();
+    else vkGetSemaphoreCounterValue(c->device, c->timeline, &gpu);
     CbSlot *s = NULL;
     for (int i = 0; i < tc->nslot && !s; i++)
         if (tc->slot[i].fence <= gpu) s = &tc->slot[i];
@@ -408,13 +416,19 @@ static void setup(void) {
     for (const char *s = e; s && !P.reverse && *s && P.norder < MAX_CHUNKS; s += strcspn(s, ","), s += *s == ',')
         P.order[P.norder++] = atoi(s);
     if (P.threads > MAX_THREADS) P.threads = MAX_THREADS;
+    // MKW_REPLAY_PAR_SENDER=1 (default 0; ours, PS5 port; needs chunk threads): the replay thread takes no chunk and
+    // sends each one to the queue the moment it is recorded. Recording one itself, it sent the chunks ready meanwhile
+    // only once its own was done, and a send is slow on the PS5 (queue lock, the submit thread's wake, the next
+    // buffer: system calls of ~22 us with kstuff). Meant for MKW_REPLAY_PAR_THREADS of 4 or more.
+    e = cfg_get("MKW_REPLAY_PAR_SENDER");
+    P.sender = e && atoi(e) > 0 && P.threads > 0;
     if (P.walk_diag) rt_log("vk: light walk of each submission before its replay (MKW_REPLAY_WALK, a measurement)");
     if (!P.mode) return;
     plat_cond_init(&P.work), plat_cond_init(&P.finished);
     for (int t = 1; t <= P.threads; t++)
         if (!plat_thread_spawn(worker_main, (void *)(intptr_t)t, "vk chunks", 0)) rt_fatal("vk: cannot start a replay chunk thread");
-    rt_log("vk: replay in chunks of %d draws on %d threads besides the replay thread%s (MKW_REPLAY_PAR)", P.chunk_draws,
-           P.threads, P.mode == 2 ? ", in the B blocks" : "");
+    rt_log("vk: replay in chunks of %d draws on %d threads besides the replay thread%s%s (MKW_REPLAY_PAR)", P.chunk_draws,
+           P.threads, P.sender ? ", which only sends them (MKW_REPLAY_PAR_SENDER)" : "", P.mode == 2 ? ", in the B blocks" : "");
 }
 
 // A chunk that bound a uniform snapshot copy at a position after a GPU write into that region (made by an earlier
@@ -435,6 +449,9 @@ static void send_ready(int wait) {
         for (int k = from; k < P.nch; k++) {
             if (!__atomic_load_n(&P.ready[k], __ATOMIC_ACQUIRE)) {
                 if (!wait || k > from) break;
+                if (P.sender)   // nothing else to do: a short spin spares the sleep and its wake-up
+                    for (uint64_t end = plat_now_ns() + 200000; !__atomic_load_n(&P.ready[k], __ATOMIC_ACQUIRE) && plat_now_ns() < end;)
+                        _mm_pause();
                 plat_mutex_lock(&P.lock);
                 while (!__atomic_load_n(&P.ready[k], __ATOMIC_ACQUIRE)) plat_cond_wait(&P.finished, &P.lock);
                 plat_mutex_unlock(&P.lock);
@@ -482,7 +499,7 @@ int vk_exec_par(VkExec *ex, const uint64_t *handles, int n, int diag) {
     __atomic_store_n(&P.next, (uint64_t)gen << 32, __ATOMIC_RELEASE);
     plat_cond_broadcast(&P.work);
     plat_mutex_unlock(&P.lock);
-    take_chunks(0, gen);
+    if (!P.sender) take_chunks(0, gen);
     send_ready(1);
     uint64_t t2 = kern_now_ns();
     // The rest of the submission continues from the state after its last op, in the command buffer of the last send.

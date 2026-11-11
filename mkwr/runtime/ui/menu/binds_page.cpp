@@ -168,7 +168,12 @@ static void row_action(int a, const InputMap &m, int layout) {
                             a >= B_SL_LEFT ? menu_text(a <= B_SL_DOWN ? UI_PAD_LSTICK : UI_PAD_RSTICK)
                             : np           ? pad_label(p[0])
                                            : ""};
-    const bool enabled[3] = {true, true, a < B_SL_LEFT};   // the sticks stay sticks
+#ifdef __PROSPERO__
+    const bool kb = false;   // no keyboard on the PS5 (ours, D-054): its cells are shown greyed and take no cursor
+#else
+    const bool kb = true;
+#endif
+    const bool enabled[3] = {kb, kb, a < B_SL_LEFT};   // the sticks stay sticks
     char key[32];
     snprintf(key, sizeof key, "BIND_%s", input_action_name(a));
     const char *note = g_note_action == a && plat_now_ns() < g_note_until ? g_note : nullptr;

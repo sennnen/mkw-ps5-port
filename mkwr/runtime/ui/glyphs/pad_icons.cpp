@@ -59,6 +59,14 @@ static void dpad(ImDrawList *dl, ImVec2 c, float s, int dir) {
                           ImVec2(p.x - sx * k * 0.7f + sy * k, p.y - sy * k * 0.7f + sx * k), kMark);
 }
 
+// The DualSense's touchpad (ours, D-054): on the PS5 the gamepad's Back is the touchpad's click (platform/ps5_sdl.c).
+static void touchpad(ImDrawList *dl, ImVec2 c, float s) {
+    float hw = s * 0.8f, hh = s * 0.4f, e = s * 0.06f, k = s * 0.13f;
+    dl->AddRectFilled(ImVec2(c.x - hw - e, c.y - hh - e), ImVec2(c.x + hw + e, c.y + hh + e), kEdge, s * 0.2f);
+    dl->AddRectFilled(ImVec2(c.x - hw, c.y - hh), ImVec2(c.x + hw, c.y + hh), kBody, s * 0.16f);
+    dl->AddRect(ImVec2(c.x - hw + k, c.y - hh + k), ImVec2(c.x + hw - k, c.y + hh - k), kMark, s * 0.08f, 0, s * 0.06f);
+}
+
 bool pad_icon_draw(ImDrawList *dl, ImVec2 c, float s, int pad, int kind) {
     if (kind != GLYPHS_XBOX && kind != GLYPHS_PLAYSTATION) return false;
     bool ps = kind == GLYPHS_PLAYSTATION;
@@ -75,7 +83,11 @@ bool pad_icon_draw(ImDrawList *dl, ImVec2 c, float s, int pad, int kind) {
     case PAD_LSTICK: round_button(dl, c, s, ps ? "L3" : "LS"); return true;
     case PAD_RSTICK: round_button(dl, c, s, ps ? "R3" : "RS"); return true;
     case PAD_START: tab_button(dl, c, s, ps ? "OPT" : "MENU"); return true;
-    case PAD_BACK: tab_button(dl, c, s, ps ? "SHR" : "VIEW"); return true;
+    case PAD_BACK:
+#ifdef __PROSPERO__
+        if (ps) { touchpad(dl, c, s); return true; }
+#endif
+        tab_button(dl, c, s, ps ? "SHR" : "VIEW"); return true;
     case PAD_DPAD_UP: case PAD_DPAD_DOWN: case PAD_DPAD_LEFT: case PAD_DPAD_RIGHT: dpad(dl, c, s, pad); return true;
     default: return false;
     }

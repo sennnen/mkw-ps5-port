@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "cfg.h"
 #include "host.h"
 #include "vk.h"
 #include "vk_rec_diff.h"
@@ -33,7 +34,13 @@ int nlz;
 static int rec_prio;                   // the submitting thread's priority, which the recorder takes
 
 // Producer statistics, logged by rec_stats_log.
-static struct { uint64_t packets, words, drains, fallbacks, drain_ns, full_waits, full_ns, parts, parts_on; } RS_;
+static struct { uint64_t packets, words, drains, fallbacks, drain_ns, full_waits, full_ns, parts, parts_on, wakes; } RS_;
+// MKW_REC_SPIN_US (default 0: as before; ours, PS5 port): with nothing to do the recorder goes on spinning for that
+// long after its last packet before it sleeps. Asleep, the next packet costs the producer (the replay thread, the
+// frame's critical path) a wake, and the part's closing drain waits until the recorder is back: a system call of
+// ~22 us and ~70 us of wake-up on the PS5 with kstuff, where the 4096 pauses below end within the gap between two
+// parts (queue submit, next buffer). Set from rec_begin, read by the recorder.
+static uint64_t rec_spin_ns;
 
 static const char *const r_names[] = {
     "pad", "BeginQuery", "BeginRendering", "BindDescriptorSets", "BindIndexBuffer", "BindPipeline", "BindVertexBuffers2",
@@ -60,11 +67,19 @@ static void rec_main(void *arg) {
     (void)arg;
     plat_thread_priority(rec_prio);
     uint64_t t = 0;
+    int worked = 0;   // packets made since the last sleep (MKW_REC_SPIN_US)
     for (;;) {
         uint64_t h = __atomic_load_n(&head, __ATOMIC_ACQUIRE);
         if (t == h) {
             for (int i = 0; i < 4096 && t == h; i++) _mm_pause(), h = __atomic_load_n(&head, __ATOMIC_ACQUIRE);
+            uint64_t spin = __atomic_load_n(&rec_spin_ns, __ATOMIC_RELAXED);
+            if (t == h && spin && worked) {   // not after a sleep that found nothing: idle, it only sleeps
+                uint64_t end = now_ns() + spin;
+                while (t == h && now_ns() < end)
+                    for (int i = 0; i < 64 && t == h; i++) _mm_pause(), h = __atomic_load_n(&head, __ATOMIC_ACQUIRE);
+            }
             if (t == h) {
+                worked = 0;
                 __atomic_store_n(&sleeping, 1, __ATOMIC_SEQ_CST);
                 h = __atomic_load_n(&head, __ATOMIC_SEQ_CST);
                 if (t == h) plat_event_wait_ns(&wake_ev, 2000000);   // a missed wake costs at most 2 ms
@@ -80,6 +95,7 @@ static void rec_main(void *arg) {
             if ((k & 63) == 63) __atomic_store_n(&tail, t, __ATOMIC_RELEASE);
         }
         __atomic_store_n(&tail, t, __ATOMIC_RELEASE);
+        worked = 1;
     }
     return;
 }
@@ -88,7 +104,7 @@ static void rec_main(void *arg) {
 
 static void wake(void) {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&sleeping, __ATOMIC_RELAXED)) plat_event_set(&wake_ev);
+    if (__atomic_load_n(&sleeping, __ATOMIC_RELAXED)) plat_event_set(&wake_ev), RS_.wakes++;
 }
 
 static void wait_space(uint64_t need) {
@@ -131,7 +147,7 @@ void rec_pub(void) {
     }
     if (rec_slots_on) rec_slot_note((uint32_t)(ring[last_pk] & 0xffff), &ring[last_pk + 1], (uint32_t)(ring[last_pk] >> 32) - 1);
     __atomic_store_n(&head, put_h, __ATOMIC_RELEASE);
-    if (__atomic_load_n(&sleeping, __ATOMIC_RELAXED)) plat_event_set(&wake_ev);
+    if (__atomic_load_n(&sleeping, __ATOMIC_RELAXED)) plat_event_set(&wake_ev), RS_.wakes++;
 }
 
 void rec_drain(void) {
@@ -149,6 +165,11 @@ void rec_begin(VkCommandBuffer cb) {
     static int mode = -1;
     if (mode < 0) {
         mode = rt_knob("VK_RECORDER", "1");
+        const char *sp = cfg_get("MKW_REC_SPIN_US");
+        if (mode && sp && atoi(sp) > 0) {
+            __atomic_store_n(&rec_spin_ns, (uint64_t)atoi(sp) * 1000u, __ATOMIC_RELAXED);
+            rt_log("vk_rec: the recorder spins %d us after its last packet before it sleeps (MKW_REC_SPIN_US)", atoi(sp));
+        }
         if (mode) {
             plat_event_init(&wake_ev, 0, 0);
             rec_prio = plat_thread_priority_get();
@@ -180,10 +201,11 @@ void rec_end(void) {
 void rec_stats_log(void) {
     if (!(rt_trace & RT_TRACE_PERF) || !RS_.parts) return;
     rt_log("vk_rec: %llu of %llu parts recorded by the recorder: %llu packets (%.1f MiB), %llu drains (%llu for a call "
-           "without a packet) waited %.2f ms in all, ring full %llu times (%.2f ms)",
+           "without a packet) waited %.2f ms in all, ring full %llu times (%.2f ms), the recorder woken from sleep "
+           "%llu times (MKW_REC_SPIN_US)",
            (unsigned long long)RS_.parts_on, (unsigned long long)RS_.parts, (unsigned long long)RS_.packets,
            RS_.words * 8 / 1048576.0, (unsigned long long)RS_.drains, (unsigned long long)RS_.fallbacks,
-           RS_.drain_ns / 1e6, (unsigned long long)RS_.full_waits, RS_.full_ns / 1e6);
+           RS_.drain_ns / 1e6, (unsigned long long)RS_.full_waits, RS_.full_ns / 1e6, (unsigned long long)RS_.wakes);
     memset(&RS_, 0, sizeof RS_);
 }
 

@@ -170,6 +170,25 @@ static uint64_t dr_calls[DR_N], dr_waits[DR_N], dr_ns[DR_N], dr_tcalls[DR_N], dr
 // although no submission recorded a write to the texture in between, differing with the queue idle at the first read.
 static uint64_t ck_reads, ck_diff, ck_diff_unexplained, ck_diff_idle;
 
+// MKW_REPLAY_LAZY (default 0; ours, PS5 port): an item that signals nothing (a texture release, a queued registration)
+// is queued without waking the replay thread; the next submission, present or drain wakes it, or the 64th such item.
+// The order is the queue's as before. A race queues ~20 releases a frame between its submissions, each of them a wake
+// of an idle replay thread made by the game's thread: ~22 us a system call on the PS5 with kstuff, and the replay
+// thread's own sleep after each. r_owed: such items queued since the replay thread was last woken or took an item.
+#define LAZY_MAX 64
+static int r_owed;   // rl
+static int replay_lazy(void) {
+    static int on = -1;
+    if (on < 0) {
+        on = cfg_get("MKW_REPLAY_LAZY") && atoi(cfg_get("MKW_REPLAY_LAZY")) > 0;
+        if (on) rt_log("vk: releases and registrations queued without waking the replay thread (MKW_REPLAY_LAZY)");
+    }
+    return on;
+}
+static void replay_kick(void) {   // rl held, before waiting for the replay thread
+    if (r_owed) r_owed = 0, plat_cond_broadcast(&rcv);
+}
+
 int vk_replay_async(void) {
     static int on = -1;
     if (on < 0) {
@@ -278,6 +297,7 @@ static void replay_main(void *arg) {
         ReplayItem it = rq[rq_head];
         rq_head = (rq_head + 1) % RQ_CAP;
         rq_n--;
+        r_owed = 0;   // awake: it takes what is queued before it sleeps again
         r_busy = 1;
         plat_cond_broadcast(&rcv);
         plat_mutex_unlock(&rl);
@@ -364,6 +384,7 @@ static uint64_t replay_enqueue(ReplayItem *it) {
         uint64_t p0 = perf_begin();
         dr_calls[DR_FULL]++, dr_tcalls[DR_FULL]++;
         int away = core_away_unlocked();
+        replay_kick();
         while (rq_n == RQ_CAP) plat_cond_wait(&rcv, &rl);
         wait_counted(DR_FULL, p0);
         core_back_unlocked(&away);
@@ -373,7 +394,12 @@ static uint64_t replay_enqueue(ReplayItem *it) {
     if (it->kind == RI_SUBMIT) vk_tl_sub(it->value);   // before the replay thread can take it
     rq[(rq_head + rq_n) % RQ_CAP] = *it;
     rq_n++;
-    plat_cond_broadcast(&rcv);
+    if (it->kind != RI_SUBMIT && it->kind != RI_PRESENT && replay_lazy() && ++r_owed < LAZY_MAX) {
+        // no wake: replay_kick, the next submission or present, or the replay thread already at work
+    } else {
+        r_owed = 0;
+        plat_cond_broadcast(&rcv);
+    }
     plat_mutex_unlock(&rl);
     return it->value;
 }
@@ -388,6 +414,7 @@ static void replay_drain(int why) {
     if (rq_n || r_busy) {
         uint64_t p0 = perf_begin();
         int away = core_away_unlocked();
+        replay_kick();
         while (rq_n || r_busy) plat_cond_wait(&rcv, &rl);
         wait_counted(why, p0);
         core_back_unlocked(&away);
@@ -452,6 +479,7 @@ static void vk_be_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
     dr_calls[DR_FRAME]++, dr_tcalls[DR_FRAME]++;
     if (r_presents_done < r_presents_queued) {
         uint64_t p0 = perf_begin();
+        replay_kick();
         while (r_presents_done < r_presents_queued) plat_cond_wait(&rcv, &rl);
         wait_counted(DR_FRAME, p0);
     }

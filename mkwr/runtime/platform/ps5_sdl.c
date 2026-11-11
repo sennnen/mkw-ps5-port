@@ -33,6 +33,7 @@
 #include <string.h>
 
 #include "SDL3/SDL.h"
+#include "cfg.h"
 #include "input/input.h"
 #include "platform.h"
 #include "ps5_int.h"
@@ -201,7 +202,7 @@ static void logf_limited(int *count, int max, const char *fmt, ...) {
 
 // ---- the switches (read once, under pad_lock)
 static int env_int(const char *name, int def, int lo, int hi) {
-    const char *e = getenv(name);
+    const char *e = cfg_get(name);   // env.txt first, then mkw.ini
     if (!e || !*e) return def;
     char *end;
     long v = strtol(e, &end, 10);
@@ -212,7 +213,7 @@ static int env_int(const char *name, int def, int lo, int hi) {
 // PlayStation player colours by default.
 static int lightbar_rgb(int slot) {
     static const int player[MAX_PADS] = {0x0000ff, 0xff0000, 0x00ff00, 0xff00c0};
-    const char *e = getenv("MKW_PS5_LIGHTBAR");
+    const char *e = cfg_get("MKW_PS5_LIGHTBAR");   // env.txt, then mkw.ini (the settings menu)
     if (!e || !*e || !strcmp(e, "player")) return player[slot];
     if (!strcmp(e, "0") || !strcmp(e, "off")) return -1;
     char *end;
@@ -277,7 +278,7 @@ static void lightbar_set(int s, int rgb) {
 static int trig_on = -1, trig_cfg[4] = {2, 3, 2, 2};
 static int triggers_enabled(void) {
     if (trig_on < 0) {
-        const char *e = getenv("MKW_PS5_TRIGGERS");
+        const char *e = cfg_get("MKW_PS5_TRIGGERS");
         int v[4];
         if (!e || !*e || !strcmp(e, "auto")) trig_on = trigger_accel() > 0;
         else trig_on = strcmp(e, "0") != 0;

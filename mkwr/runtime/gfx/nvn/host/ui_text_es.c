@@ -323,4 +323,35 @@ const char *const text_es[UI_TEXT_COUNT] = {
     [UI_MENU_UPDATE_CHECK_DESC] = "Al arrancar, pregunta a GitHub si hay una versión más nueva del port y la ofrece en "
                                   "la pantalla de inicio (unos segundos como mucho, nada sin conexión).",
     [UI_LAUNCH_SHORTCUT_FAILED] = "No se pudo crear el acceso directo",
+    // the PS5's rows and the button hints (ours, D-054)
+    [UI_MENU_GROUP_DUALSENSE] = "DualSense",
+    [UI_MENU_LIGHTBAR] = "Barra de luz",
+    [UI_MENU_LIGHTBAR_DESC] = "Color de la barra de luz del mando. Colores de jugador: azul, rojo, verde y rosa según "
+                              "el jugador. No la deja al sistema tras reiniciar.",
+    [UI_MENU_LIGHTBAR_PLAYER] = "Color del jugador",
+    [UI_MENU_LIGHTBAR_RED] = "Rojo",
+    [UI_MENU_LIGHTBAR_BLUE] = "Azul",
+    [UI_MENU_LIGHTBAR_WHITE] = "Blanco",
+    [UI_MENU_ADAPTIVE] = "Gatillos adaptativos",
+    [UI_MENU_ADAPTIVE_DESC] = "Una resistencia ligera en L2 y R2. Automático: solo cuando R2 acelera.",
+    [UI_MENU_TRIGGER_ACCEL] = "R2 acelera, L2 frena",
+    [UI_MENU_TRIGGER_ACCEL_DESC] = "Los gatillos conducen como en otros juegos de carreras de PlayStation: R2 es A "
+                                   "(acelerar), L2 es B (frenar); L1 y R1 siguen siendo objeto y derrape. No: la "
+                                   "disposición de Switch, L2 y R2 son ZL y ZR.",
+    [UI_MENU_RUMBLE_TRIGGERS_PS5] = "Vibración de gatillos",
+    [UI_MENU_RUMBLE_TRIGGERS_PS5_DESC] = "La vibración también llega a L2 y R2. Necesita los gatillos adaptativos "
+                                         "activados.",
+    [UI_MENU_MENU_HOLD] = "Mantener el panel táctil: menú",
+    [UI_MENU_MENU_HOLD_DESC] = "Cuánto mantener pulsado el panel táctil para abrir y cerrar este menú; 0 lo desactiva. "
+                               "Una pulsación más corta llega al juego. Options junto con el panel táctil, o un toque "
+                               "con dos dedos, lo abren siempre.",
+    [UI_MENU_FPS_PS5_DESC] = "Fotogramas por segundo que busca el juego. En PS5 aún no llega a 60 (unos 35 a 39 en "
+                             "carrera), así que 30 va más regular.",
+    [UI_MENU_RESOLUTION_PS5_DESC] = "Líneas a las que el juego dibuja la escena, luego escaladas a la tele con FSR. "
+                                    "1440 es el tamaño propio de Switch 2 en el dock; con 2160 puede faltar memoria en "
+                                    "sesiones largas.",
+    [UI_MENU_HINT_SELECT] = "Elegir",
+    [UI_MENU_HINT_BACK] = "Atrás",
+    [UI_MENU_HINT_TABS] = "Pestañas",
+    [UI_MENU_HINT_CHANGE] = "Cambiar",
 };

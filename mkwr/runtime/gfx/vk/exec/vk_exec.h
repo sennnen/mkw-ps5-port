@@ -135,6 +135,28 @@ void vk_exec_inline_end(int reopen);
 // buffers): the replay continues in a new one (vk_sync_split).
 void vk_exec_draw_new_cb(void);
 void vk_exec_draw_forget(void);   // forgets what is bound (pipeline, state, vertex buffers, sets), keeps transient memos
+// MKW_DYN_DIFF (default 0; "ab"), ours (PS5 port; the idea is totk-pc-recomp's, MIT: dynamic state recorded
+// only when it changes; no code of theirs): what the command buffer being recorded holds of the state vk_pipeline_set_dynamic sets, as
+// the values last handed to Vulkan. vk_pipeline_set_dynamic_diff (vk_pipeline.c) records only the commands whose
+// value differs and returns how many it recorded; valid 0: r holds nothing (a new command buffer, packets emitted
+// behind the replay's back, a task/mesh pipeline bound: it lists fewer dynamic states), everything is recorded.
+enum { VK_DYN_CULL, VK_DYN_FRONT, VK_DYN_TOPO, VK_DYN_DT, VK_DYN_DW, VK_DYN_DF, VK_DYN_ST, VK_DYN_SOP_F, VK_DYN_SOP_B,
+       VK_DYN_BIAS_EN, VK_DYN_DISCARD, VK_DYN_RESTART, VK_DYN_CLAMP, VK_DYN_POLY, VK_DYN_A2C, VK_DYN_SCALARS };
+typedef struct {
+    uint32_t u[VK_DYN_SCALARS];
+    int vi_valid;                    // vi holds the vertex input last recorded, from vi_vs, vi_attr and vi_stream
+    const void *vi_vs;
+    uint32_t vi_attr[16];
+    vs_st vi_stream[16];
+    uint32_t vi_n[2];                // attributes, bindings
+    VkVertexInputAttributeDescription2EXT vi_a[32];
+    VkVertexInputBindingDescription2EXT vi_b[17];
+    uint32_t n_en, n_eq, n_wm;       // targets [0, n) hold en, eq, wm
+    VkBool32 en[8];
+    VkColorBlendEquationEXT eq[8];
+    VkColorComponentFlags wm[8];
+} VkDynRec;
+int vk_pipeline_set_dynamic_diff(VkCommandBuffer cb, const VkPipeState *s, VkDynRec *r, int valid);
 // vk_exec_draw.c: the calling thread's recording state (made once per thread; vk_exec_op_draw makes it too).
 void vk_exec_draw_thread(void);
 VkBuffer vk_exec_inline_buffer(VkDeviceSize size);

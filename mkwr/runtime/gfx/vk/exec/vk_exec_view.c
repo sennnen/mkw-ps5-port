@@ -387,6 +387,35 @@ void vk_exec_image_gone(VkImage image) {
     }
 }
 
+// MKW_SLOT_FOLLOW_LOG (ours, PS5, D-059 follow-up; on unless "0"): a sampled slot whose registered NVN format is not the format of
+// the image it resolved to. vk_tex_slots.c slot_resolve lets a slot whose own texture was finalized follow any live
+// texture at its storage; MKW's transient pool hands one address to R11G11B10F, RGBA8 and RG16F targets in turn, so
+// the followed image can be another format's (the purple / teal / yellow menu backdrops are R11G11B10F bit patterns
+// shown through an RGBA8 image: logs/PPSA99203/shots/r78-sheet.jpg, r79-sheet.jpg). Render targets only (ASTC and
+// depth substitutes never match their NVN format), the first 24 (slot format, image format, size) cases.
+static void slot_follow_note(int id, const VkTexImage *img) {
+    static int on = -1, nseen;
+    static struct { uint32_t nvn; VkFormat vk; uint32_t w, h; } seen[24];
+    if (on < 0) {
+        const char *e = cfg_get("MKW_SLOT_FOLLOW_LOG");
+        on = !(e && *e && !atoi(e));
+    }
+    if (!on || nseen >= 24) return;
+    uint64_t addr = 0;
+    uint32_t nf = vk_texture_slot_format(id, &addr);   // the texture lock is recursive (held here)
+    TexVkFormat tf;
+    if (!nf || !tex_vk_format((int32_t)nf, &tf) || tf.vk != tf.ideal || tf.depth || tf.stencil) return;
+    if (tf.vk == img->format || tf.vk == vk_srgb_twin(img->format)) return;
+    for (int i = 0; i < nseen; i++)
+        if (seen[i].nvn == nf && seen[i].vk == img->format && seen[i].w == img->width && seen[i].h == img->height) return;
+    seen[nseen].nvn = nf, seen[nseen].vk = img->format, seen[nseen].w = img->width, seen[nseen].h = img->height;
+    nseen++;
+    rt_log("vk: slot %d registered as NVN format %#x (VkFormat %d) at %#llx samples another descriptor's image there: "
+           "VkFormat %d %ux%u at %#llx, frame %llu (a finalized slot followed a texture of another format)", id, nf,
+           (int)tf.vk, (unsigned long long)addr, (int)img->format, img->width, img->height, (unsigned long long)img->addr,
+           (unsigned long long)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1);
+}
+
 void tex_info_full(VkExec *ex, const GfxShaderRes *r, uint64_t h, int storage, int separate,
                           VkDescriptorImageInfo *out, VkImage *image) {
     int ms = (r->type & 0x200) != 0;
@@ -399,6 +428,8 @@ void tex_info_full(VkExec *ex, const GfxShaderRes *r, uint64_t h, int storage, i
         int hv;
         const VkTexImage *img = vk_texture_by_id_locked((int)(h & 0xfffff), &v, &hv);
         if (img) view = get_view(ex, img, &v, hv, r->type, storage, r->format), *image = img->image;
+        if (img && !storage && (img->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && !img->block_views)
+            slot_follow_note((int)(h & 0xfffff), img);
         if (img && storage) vk_texture_storage_bound_locked(img);
         if (img && !storage && ex->nfbl && in_fbl(ex, img->image)) layout = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
         if (!storage && !separate) {

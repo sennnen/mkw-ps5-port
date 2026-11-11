@@ -19,6 +19,7 @@
 #include "imgui.h"
 #include "imgui_internal.h"   // SetFocusID, NavCursorVisible
 #include "backends/imgui_impl_vulkan.h"
+#include "ui/glyphs/pad_icons.h"
 #include "ui/menu/binds_page.h"
 #include "ui/menu/menu_look.h"
 #include "ui/menu/settings_tabs.h"
@@ -32,8 +33,12 @@ extern "C" {
 #include "perfmon.h"
 #include "platform/platform.h"
 #include "sysinfo.h"
+#include "ui/glyphs/glyphs.h"
 #include "ui/menu/menu.h"
 #include "ui_text.h"
+#ifdef __PROSPERO__
+#include "SDL3/SDL.h"   // platform/ps5's: the light bar (pad_lightbar_tick)
+#endif
 // host.h and vk.h pull in cpu.h, which is C only: the functions the menu needs from them, as declared there.
 void rt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void vk_queue_lock(void);
@@ -70,6 +75,55 @@ static int g_failed_flag();
 extern "C" int menu_is_open(void) { return g_open.load(std::memory_order_relaxed); }
 extern "C" void menu_toggle(void) {
     if (!g_failed_flag()) change_open(-1);
+}
+
+// ---- Minus held opens or closes the menu (menu.h; ours, D-054). The polling thread only.
+extern "C" int menu_hold_gate(uint64_t raw, uint64_t *buttons, int combo_held, uint64_t now_ns) {
+    enum { IDLE, WAIT, USED, TAP };
+    static const uint64_t TAP_NS = 100000000ull, M = 1ull << B_MINUS;
+    static int state = IDLE;
+    static uint64_t t0, hold_ns;
+    static unsigned seen = ~0u;
+    unsigned v = cfg_version();
+    if (v != seen) {
+        seen = v;
+        int ms = cfg_int("MKW_MENU_HOLD_MS");
+        hold_ns = ms > 0 ? (uint64_t)ms * 1000000ull : 0;
+    }
+    bool down = (raw & M) != 0;
+    switch (state) {
+    case TAP:   // a short press, handed to the game after its release
+        if (now_ns - t0 < TAP_NS) {
+            if (!menu_is_open()) *buttons |= M;
+            return 0;
+        }
+        state = IDLE;
+        [[fallthrough]];
+    case IDLE:
+        if (!down || combo_held || !hold_ns) return 0;
+        state = WAIT;
+        t0 = now_ns;
+        [[fallthrough]];
+    case WAIT:
+        if (combo_held || !hold_ns) {   // Minus+Plus took it (or the hold was turned off meanwhile)
+            state = down ? USED : IDLE;
+            return 0;
+        }
+        if (!down) {
+            state = TAP;
+            t0 = now_ns;
+            if (!menu_is_open()) *buttons |= M;
+            return 0;
+        }
+        *buttons &= ~M;
+        if (now_ns - t0 < hold_ns) return 0;
+        state = USED;
+        return !g_failed_flag();
+    default:   // USED: held past the time; nothing reaches the game until it is released
+        *buttons &= ~M;
+        if (!down) state = IDLE;
+        return 0;
+    }
 }
 
 // ---- events from the window adapter, queued while the menu is open; the present path hands them to ImGui
@@ -293,16 +347,53 @@ static void test_apply_sets(uint64_t frame) {
 }
 
 
+// ---- the button hints on the bottom row's left (ours, D-054): the controller's own icons (pad_icons.h) when the icons
+// in use are a controller's (Xbox, PlayStation). Confirm and back follow the button layout: Switch A activates
+// (pad_keys), which is south in the Xbox layout (Cross on a DualSense) and east in the Nintendo one.
+static void hints_draw(float y) {
+    int kind = glyphs_kind();
+    if (kind != GLYPHS_XBOX && kind != GLYPHS_PLAYSTATION) return;
+    bool nintendo = input_pad_layout() == PAD_LAYOUT_NINTENDO;
+    static const int kNone = PAD_NONE;
+    const struct { int pad[2]; UiTextId text; } hints[] = {
+        {{nintendo ? PAD_EAST : PAD_SOUTH, kNone}, UI_MENU_HINT_SELECT},
+        {{nintendo ? PAD_SOUTH : PAD_EAST, kNone}, UI_MENU_HINT_BACK},
+        {{PAD_DPAD_LEFT, PAD_DPAD_RIGHT}, UI_MENU_HINT_CHANGE},
+        {{PAD_L, PAD_R}, UI_MENU_HINT_TABS},
+    };
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    ImVec2 wp = ImGui::GetWindowPos();
+    const ImGuiStyle &st = ImGui::GetStyle();
+    float fs = ImGui::GetFontSize(), s = fs * 1.05f, cy = wp.y + y + ImGui::GetFrameHeight() * 0.5f;
+    float x = wp.x + st.WindowPadding.x;
+    for (const auto &h : hints) {
+        for (int p : h.pad) {
+            if (p == PAD_NONE) continue;
+            float half = p == PAD_L || p == PAD_R || p == PAD_BACK ? s * 0.8f : s * 0.55f;   // the wide icons
+            if (!pad_icon_draw(dl, ImVec2(x + half, cy), s, p, kind)) return;
+            x += half * 2 + fs * 0.2f;
+        }
+        const char *t = menu_text(h.text);
+        dl->AddText(ImVec2(x + fs * 0.15f, cy - fs * 0.5f), MENU_RGBA(MENU_TEXT_RGB, 235), t);
+        x += fs * 0.15f + ImGui::CalcTextSize(t).x + fs * 1.1f;
+    }
+}
+
 // ---- the window: title, tabs (L / R or Q / E switch), the page, and the bottom row with "Continue" and "Quit game".
 // B on the gamepad and Esc close it.
 static void layout_menu(uint32_t w, uint32_t h, float scale) {
-    ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), ImVec2((float)w, (float)h), IM_COL32(0, 0, 0, 120));
+#ifdef __PROSPERO__
+    const int dim = 150;   // the PS5's own overlays dim the game more
+#else
+    const int dim = 120;
+#endif
+    ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), ImVec2((float)w, (float)h), IM_COL32(0, 0, 0, dim));
     float ww = fminf(w * 0.88f, 1400 * scale), wh = fminf(h * 0.86f, 820 * scale);
     ImGui::SetNextWindowPos(ImVec2(w * 0.5f, h * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(ImVec2(ww, wh), ImGuiCond_Always);
     ImGui::Begin("##menu", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                                         ImGuiWindowFlags_NoSavedSettings);
-    ImGui::TextColored(ImVec4(0.93f, 0.76f, 0.33f, 1), "%s", menu_text(UI_MENU_TITLE));
+    ImGui::TextColored(MENU_VEC4(MENU_ACCENT_RGB), "%s", menu_text(UI_MENU_TITLE));
     // the port version and the game update, right-aligned on the title line: what a bug report needs first
     char game[16], version[96];
     int gv = rt_game_version();
@@ -321,6 +412,8 @@ static void layout_menu(uint32_t w, uint32_t h, float scale) {
     if (!cfg_last_save_ok()) {   // stays until a save succeeds; the settings hold for the session
         ImGui::SetCursorPosY(y + st.FramePadding.y);
         ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.35f, 1), "%s", menu_text(UI_MENU_SAVE_FAILED));
+    } else {
+        hints_draw(y);
     }
     const char *cont = menu_text(UI_MENU_CONTINUE), *quit = menu_text(UI_MENU_QUIT);
     float bw = fmaxf(ImGui::CalcTextSize(cont).x, ImGui::CalcTextSize(quit).x) + st.FramePadding.x * 4;
@@ -583,8 +676,47 @@ static void perf_draw(const MenuTarget *t, float scale) {
     dl->AddText(ImVec2(p.x + pad, p.y + pad), IM_COL32(255, 255, 255, 235), g_perf_text);
 }
 
+#ifdef __PROSPERO__
+// The DualSense light bar from MKW_PS5_LIGHTBAR as mkw.ini or the Controls tab set it (ours, D-054): platform/ps5_sdl.c
+// sets the environment's colour (or the player colours) as a pad opens; this sends the setting's colour once a second
+// when the setting or the set of gamepads changed. "player": blue, red, green, pink by slot (id - 1) % 4, as there;
+// "off" cannot hand the bar back to the system (that takes a restart with the platform reading the setting). Skipped
+// while the environment sets the key: the platform already follows it. Present path.
+static void pad_lightbar_tick(uint64_t now) {
+    static uint64_t next;
+    static unsigned seen_ver = ~0u;
+    static uint64_t seen_pads = ~0ull;
+    if (now < next) return;
+    next = now + 1000000000ull;
+    const char *v = cfg_get("MKW_PS5_LIGHTBAR");
+    if (!v || cfg_from_env("MKW_PS5_LIGHTBAR") || !strcmp(v, "off") || !strcmp(v, "0")) return;
+    int n = 0;
+    SDL_JoystickID *ids = SDL_GetGamepads(&n);
+    uint64_t pads = 0;
+    for (int i = 0; ids && i < n; i++) pads = pads * 31 + ids[i];
+    if (cfg_version() == seen_ver && pads == seen_pads) {
+        SDL_free(ids);
+        return;
+    }
+    seen_ver = cfg_version(), seen_pads = pads;
+    static const int player[4] = {0x0000ff, 0xff0000, 0x00ff00, 0xff00c0};
+    char *end;
+    long rgb = strtol(v[0] == '#' ? v + 1 : v, &end, 16);
+    bool fixed = strcmp(v, "player") && !*end && rgb >= 0 && rgb <= 0xffffff;
+    for (int i = 0; ids && i < n; i++) {
+        int c = fixed ? (int)rgb : player[(ids[i] - 1) % 4];
+        if (SDL_Gamepad *g = SDL_OpenGamepad(ids[i])) SDL_SetGamepadLED(g, (Uint8)(c >> 16), (Uint8)(c >> 8), (Uint8)c);
+    }
+    rt_log("menu: light bar %s on %d gamepads", v, n);
+    SDL_free(ids);
+}
+#endif
+
 extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const char **shot) {
     *shot = NULL;
+#ifdef __PROSPERO__
+    pad_lightbar_tick(plat_now_ns());
+#endif
     if (!g_test.parsed) test_parse();
     if (g_test.next_set < g_test.n_sets && frame >= g_test.sets[g_test.next_set].frame) test_apply_sets(frame);
     if (g_perf_save.exchange(0)) cfg_save();

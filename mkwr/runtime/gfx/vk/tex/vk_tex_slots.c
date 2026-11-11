@@ -50,6 +50,33 @@ void vk_texture_register(int id, const tex_t *t, const view_t *v) {
     unlock();
 }
 
+// MKW_SLOT_FOLLOW (ours, PS5, D-059 follow-up; "like" by default, "any" restores upstream): which live texture a
+// finalized slot may follow. MKW's transient pool gives one address to R11G11B10F, RGBA8 and RG16F targets in turn
+// (0x8000f00200: 640x360 R11G11B10F blur targets, the 640x360 RGBA8 movie / capture targets, 2560x1440 targets). The
+// menus' backdrop blur renders R11G11B10F there and finalizes the texture before the UI samples its slot; the slot
+// then followed the live RGBA8 texture at that address, whose image holds R11G11B10F bit patterns (alias_copy, or the
+// pool memory both are bound into) or stale texels: purple / teal / yellow backdrops. The console reads the bytes
+// through the slot's own descriptor, so a live texture of another format or size is never what the slot means: its
+// own finalized entry still holds what the game rendered through that descriptor.
+static int follow_like_only(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = cfg_get("MKW_SLOT_FOLLOW");
+        v = !(e && !strcmp(e, "any"));
+        rt_log("vk: a finalized texture slot follows %s (MKW_SLOT_FOLLOW)",
+               v ? "a live texture of its own format and size, else its own image" : "any live texture at its storage");
+    }
+    return v;
+}
+
+// p can stand in for a slot descriptor k of Vulkan format vk: the same level-0 geometry and the same format or its
+// sRGB / UNORM twin (the cup movies: rendered into RGBA8, sampled through an RGBA8_SRGB descriptor).
+static int follow_like(const Tex *p, const TexKey *k, VkFormat vk) {
+    const nvn_texdesc *a = &p->key.d, *b = &k->d;
+    if (a->target != b->target || a->width != b->width || a->height != b->height || a->depth != b->depth) return 0;
+    return p->f.vk == vk || (vk_srgb_twin(vk) != VK_FORMAT_UNDEFINED && p->f.vk == vk_srgb_twin(vk));
+}
+
 // The entry slot s resolves to, and the view and has_view a caller gets with it (the slot's, with the descriptor's
 // swizzle when the entry is another descriptor at the same storage). NULL when the slot names no texture.
 static Tex *slot_resolve(TexSlot *s, view_t *view, int *has_view) {
@@ -62,14 +89,18 @@ static Tex *slot_resolve(TexSlot *s, view_t *view, int *has_view) {
         // Prefer the live entry that differs from the slot descriptor only in its swizzle: transient render targets
         // share storage, and the newest one at the address is usually another size. The map screen samples its
         // 2250x1080 map target through an (R,G,B,1) descriptor and followed a 960x60 target at the same address.
-        Tex *own = e, *any = NULL;
+        Tex *own = e, *any = NULL, *like = NULL;
         e = NULL;
+        TexVkFormat sf;
+        int strict = follow_like_only() && tex_vk_format(s->t.d.format, &sf);
         for (Tex *p = nvn_hm_get(&by_addr, &k.addr); p; p = p->next_at) {
             if (p->released) continue;
             if (!any) any = p;
             if (same_but_swizzle(&p->key, &k)) { e = p; break; }
+            if (strict && !like && follow_like(p, &k, sf.vk)) like = p;
         }
-        if (!e) e = any ? any : own;
+        // A live texture of another format or size is followed only when the slot has no image of its own left.
+        if (!e) e = !strict ? (any ? any : own) : like ? like : own ? own : any;
     }
     if (!e) e = s->t.mem ? entry_of(&s->t) : NULL;
     // A followed texture is another descriptor at the same storage: its image holds the content, but sampling takes the

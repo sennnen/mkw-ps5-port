@@ -301,4 +301,33 @@ const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_UPDATE_CHECK] = "Check for updates",
     [UI_MENU_UPDATE_CHECK_DESC] = "At start, ask GitHub for a newer release of the port and offer it on the start "
                                   "screen (a few seconds at most, nothing offline).",
+    // the PS5's rows and the button hints (ours, D-054)
+    [UI_MENU_GROUP_DUALSENSE] = "DualSense",
+    [UI_MENU_LIGHTBAR] = "Light bar",
+    [UI_MENU_LIGHTBAR_DESC] = "Colour of the controller’s light bar. Player colours: blue, red, green and pink by "
+                              "player. Off leaves it to the system after a restart.",
+    [UI_MENU_LIGHTBAR_PLAYER] = "Player colour",
+    [UI_MENU_LIGHTBAR_RED] = "Red",
+    [UI_MENU_LIGHTBAR_BLUE] = "Blue",
+    [UI_MENU_LIGHTBAR_WHITE] = "White",
+    [UI_MENU_ADAPTIVE] = "Adaptive triggers",
+    [UI_MENU_ADAPTIVE_DESC] = "A light resistance on L2 and R2. Automatic: on only when R2 accelerates.",
+    [UI_MENU_TRIGGER_ACCEL] = "R2 accelerates, L2 brakes",
+    [UI_MENU_TRIGGER_ACCEL_DESC] = "The triggers drive as in other PlayStation racers: R2 is A (accelerate), L2 is B "
+                                   "(brake); L1 and R1 stay item and drift. Off: the Switch layout, L2 and R2 are ZL "
+                                   "and ZR.",
+    [UI_MENU_RUMBLE_TRIGGERS_PS5] = "Trigger vibration",
+    [UI_MENU_RUMBLE_TRIGGERS_PS5_DESC] = "The rumble also buzzes L2 and R2. Needs the adaptive triggers on.",
+    [UI_MENU_MENU_HOLD] = "Hold the touchpad for this menu",
+    [UI_MENU_MENU_HOLD_DESC] = "How long a press of the touchpad opens and closes this menu; 0 turns it off. A shorter "
+                               "press still reaches the game. Options and the touchpad together, or a two-finger tap on "
+                               "the touchpad, always open it.",
+    [UI_MENU_FPS_PS5_DESC] = "Frames per second the game aims for. 60 is not reached on the PS5 yet (about 35 to 39 in "
+                             "a race), so 30 runs more evenly.",
+    [UI_MENU_RESOLUTION_PS5_DESC] = "Lines the game renders at, then scaled to the TV with FSR. 1440 is the Switch 2’s "
+                                    "own docked size; 2160 may run short of memory in long sessions.",
+    [UI_MENU_HINT_SELECT] = "Select",
+    [UI_MENU_HINT_BACK] = "Back",
+    [UI_MENU_HINT_TABS] = "Tabs",
+    [UI_MENU_HINT_CHANGE] = "Change",
 };

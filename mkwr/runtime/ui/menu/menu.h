@@ -3,7 +3,8 @@
 // (gfx_present.c). The menu core calls no window system: events come in through menu_event_*, the drawing happens in the
 // present path's command buffer.
 //
-// F1 or Esc on the keyboard and Minus and Plus held together (consumed in poll_merged, input_menu_gate in input.h) open it;
+// F1 or Esc on the keyboard and Minus and Plus held together (consumed in poll_merged, input_menu_gate in input.h) open it
+// (on a DualSense Minus is the touchpad's click and Plus is Options), as does Minus held (menu_hold_gate);
 // F1, Esc, B or "Continue" close it. While it is open the game gets no input (input_menu, input.h) and keeps running; the
 // cursor is released from the mouse camera. Tabs Screen, Game, Sound, Controls and Menu (L / R or Q / E switch them) hold
 // option rows (ui/menu/option_rows.h) over the cfg settings; the bottom row has "Continue" and "Quit game".
@@ -25,6 +26,12 @@ extern "C" {
 int menu_is_open(void);
 void menu_toggle(void);                   // F1 / Esc on the keyboard, Minus+Plus on the pad
 void menu_perf_cycle(void);               // F10: the performance overlay off, fps, full
+// Holding Minus (the touchpad's click on the PS5) for MKW_MENU_HOLD_MS (PS5 default 1000, elsewhere 0 = off) opens or
+// closes the menu too (ours, D-054). Called by input.c's poll after input_menu_gate, on the polling thread only: raw is
+// the poll's buttons before that gate, *buttons what goes on to the game, combo_held the gate's latch. Minus is held
+// back while it is down; released before the time, the game gets it then (a 100 ms press); held to the time, never.
+// Returns 1 in the poll where the hold reaches the time (toggle the menu once).
+int menu_hold_gate(uint64_t raw, uint64_t *buttons, int combo_held, uint64_t now_ns);
 
 // ---- events from the window adapter, used only while the menu is open. key: an ImGuiKey; coordinates in pixels of the
 // window's client area, which is the swapchain image.

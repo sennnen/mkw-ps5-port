@@ -36,6 +36,8 @@ typedef struct {
     VkPipeline pipe[2];                  // bound per bind point: 0 graphics, 1 compute
     VkPipeState st;                      // the state vk_pipeline_set_dynamic last recorded
     int st_valid;
+    VkDynRec dyn;                        // MKW_DYN_DIFF: the dynamic state the command buffer holds, value by value;
+    int dyn_valid;                       // unlike st_valid, it outlives a pipeline change (vk_exec_draw.c)
     VkBuffer vb[17];                     // vertex buffers last bound
     VkDeviceSize vo[17], vsz[17], vstr[17];
     int vcls[17];                        // their pool class and pool record, for the census

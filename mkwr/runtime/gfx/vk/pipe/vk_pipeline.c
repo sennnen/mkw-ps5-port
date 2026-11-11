@@ -1176,6 +1176,121 @@ void vk_pipeline_set_dynamic(VkCommandBuffer cb, const VkPipeState *s) {
     if (P.dyn_wmask) rec_write_mask(P.set_wmask, cb, 0, (uint32_t)n, wm);
 }
 
+// MKW_DYN_DIFF (vk_exec.h VkDynRec; ours, PS5 port): vk_pipeline_set_dynamic's commands, each recorded only when its
+// value is not the one the command buffer holds. A race frame changes program at most draws and the full set is ~18
+// commands a change, nearly all with the value already set: the driver drops them, but each still costs a packet on
+// the recorder ring and a call on the recorder thread. Every graphics pipeline but a task/mesh one lists the same
+// dynamic states (P.dyn), so binding another leaves them as set; the caller passes valid 0 after anything else.
+// One line every 2^19 calls: how many commands were left out.
+int vk_pipeline_set_dynamic_diff(VkCommandBuffer cb, const VkPipeState *s, VkDynRec *r, int valid) {
+    if (!ensure_init()) return 0;
+    static uint64_t st_calls, st_made, st_out;   // relaxed: a census
+    const poly_st *pl = &s->poly;
+    const ds_st *d = &s->ds;
+    int made = 0, all = VK_DYN_RESTART + 1;
+    if (!valid) memset(r, 0, sizeof *r);
+#define DYN(i, val, call)                                                                                              \
+    do {                                                                                                               \
+        uint32_t v_ = (uint32_t)(val);                                                                                 \
+        if (!valid || r->u[i] != v_) { call; r->u[i] = v_; made++; }                                                   \
+    } while (0)
+    DYN(VK_DYN_CULL, pl->cull & 3, vkCmdSetCullMode(cb, (VkCullModeFlags)v_));
+    DYN(VK_DYN_FRONT, pl->front == NVN_FRONT_FACE_CW ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE,
+        vkCmdSetFrontFace(cb, (VkFrontFace)v_));
+    DYN(VK_DYN_TOPO, vk_pipeline_topology(s->prim), vkCmdSetPrimitiveTopology(cb, (VkPrimitiveTopology)v_));
+    DYN(VK_DYN_DT, d->dt, vkCmdSetDepthTestEnable(cb, v_));
+    DYN(VK_DYN_DW, d->dw, vkCmdSetDepthWriteEnable(cb, v_));
+    DYN(VK_DYN_DF, compare_op(d->df), vkCmdSetDepthCompareOp(cb, (VkCompareOp)v_));
+    DYN(VK_DYN_ST, d->st, vkCmdSetStencilTestEnable(cb, v_));
+    // fail, pass, depth fail, compare: each under 8
+    DYN(VK_DYN_SOP_F, stencil_op(d->fail_f) | stencil_op(d->zpass_f) << 8 | stencil_op(d->zfail_f) << 16 | compare_op(d->sf_f) << 24,
+        vkCmdSetStencilOp(cb, VK_STENCIL_FACE_FRONT_BIT, (VkStencilOp)(v_ & 0xff), (VkStencilOp)(v_ >> 8 & 0xff),
+                          (VkStencilOp)(v_ >> 16 & 0xff), (VkCompareOp)(v_ >> 24)));
+    DYN(VK_DYN_SOP_B, stencil_op(d->fail_b) | stencil_op(d->zpass_b) << 8 | stencil_op(d->zfail_b) << 16 | compare_op(d->sf_b) << 24,
+        vkCmdSetStencilOp(cb, VK_STENCIL_FACE_BACK_BIT, (VkStencilOp)(v_ & 0xff), (VkStencilOp)(v_ >> 8 & 0xff),
+                          (VkStencilOp)(v_ >> 16 & 0xff), (VkCompareOp)(v_ >> 24)));
+    unsigned mode = pl->mode <= NVN_POLYGON_MODE_FILL ? pl->mode : NVN_POLYGON_MODE_FILL;
+    DYN(VK_DYN_BIAS_EN, (pl->offset_en >> mode & 1) != 0, vkCmdSetDepthBiasEnable(cb, v_));
+    DYN(VK_DYN_DISCARD, s->raster_discard != 0, vkCmdSetRasterizerDiscardEnable(cb, v_));
+    DYN(VK_DYN_RESTART, s->prim_restart != 0, vkCmdSetPrimitiveRestartEnable(cb, v_));
+    if (P.dyn_vi && s->vs) {
+        all++;
+        // The same shader, attributes and streams give the same vertex input; others may too (programs share layouts).
+        if (!valid || !r->vi_valid || r->vi_vs != s->vs || memcmp(r->vi_attr, s->vattr, sizeof r->vi_attr) ||
+            memcmp(r->vi_stream, s->vstream, sizeof r->vi_stream)) {
+            VtxInput v;
+            vertex_input(s, &v);   // zeroed past its counts
+            if (!valid || !r->vi_valid || r->vi_n[0] != v.n_attr || r->vi_n[1] != v.n_bind ||
+                memcmp(r->vi_a, v.a, sizeof v.a) || memcmp(r->vi_b, v.b, sizeof v.b)) {
+                rec_vertex_input(P.set_vi, cb, v.n_bind, v.b, v.n_attr, v.a);
+                made++;
+                r->vi_n[0] = v.n_attr, r->vi_n[1] = v.n_bind;
+                memcpy(r->vi_a, v.a, sizeof v.a), memcpy(r->vi_b, v.b, sizeof v.b);
+            }
+            r->vi_vs = s->vs, r->vi_valid = 1;
+            memcpy(r->vi_attr, s->vattr, sizeof r->vi_attr), memcpy(r->vi_stream, s->vstream, sizeof r->vi_stream);
+        }
+    }
+    if (P.dyn_clamp) {
+        all++;
+        DYN(VK_DYN_CLAMP, s->depth_clamp != 0, rec_bool(P.set_clamp, cb, v_));
+    }
+    if (P.dyn_poly) {
+        all++;
+        DYN(VK_DYN_POLY, polygon_mode(pl->mode), rec_polygon_mode(P.set_poly, cb, (VkPolygonMode)v_));
+    }
+    if (P.dyn_a2c) {   // the same signature as the depth clamp's
+        all++;
+        DYN(VK_DYN_A2C, s->ms.a2c != 0, rec_bool((PFN_vkCmdSetDepthClampEnableEXT)P.set_a2c, cb, v_));
+    }
+#undef DYN
+    int n = target_count(s);
+    if (n) {
+        VkBool32 en[8];
+        VkColorBlendEquationEXT eq[8];
+        VkColorComponentFlags wm[8];
+        for (int i = 0; i < n; i++) {
+            const blend_st *b = &s->blend[i];
+            en[i] = (s->color.blend_en >> i & 1) && blendable(target_format(s->color_fmt[i], NULL, NULL));
+            eq[i] = (VkColorBlendEquationEXT){blend_factor(b->src_rgb), blend_factor(b->dst_rgb), blend_op(b->eq_rgb),
+                                              blend_factor(b->src_a), blend_factor(b->dst_a), blend_op(b->eq_a)};
+            wm[i] = target_wmask(s, i);
+        }
+        // A command sets targets [0, n): the ones past it keep what an earlier, wider command set (r->n_*).
+        if (P.dyn_blend_en) {
+            all++;
+            if ((uint32_t)n > r->n_en || memcmp(r->en, en, sizeof *en * (size_t)n)) {
+                rec_blend_enable(P.set_blend_en, cb, 0, (uint32_t)n, en);
+                memcpy(r->en, en, sizeof *en * (size_t)n), made++;
+                if ((uint32_t)n > r->n_en) r->n_en = (uint32_t)n;
+            }
+        }
+        if (P.dyn_blend_eq) {
+            all++;
+            if ((uint32_t)n > r->n_eq || memcmp(r->eq, eq, sizeof *eq * (size_t)n)) {
+                rec_blend_equation(P.set_blend_eq, cb, 0, (uint32_t)n, eq);
+                memcpy(r->eq, eq, sizeof *eq * (size_t)n), made++;
+                if ((uint32_t)n > r->n_eq) r->n_eq = (uint32_t)n;
+            }
+        }
+        if (P.dyn_wmask) {
+            all++;
+            if ((uint32_t)n > r->n_wm || memcmp(r->wm, wm, sizeof *wm * (size_t)n)) {
+                rec_write_mask(P.set_wmask, cb, 0, (uint32_t)n, wm);
+                memcpy(r->wm, wm, sizeof *wm * (size_t)n), made++;
+                if ((uint32_t)n > r->n_wm) r->n_wm = (uint32_t)n;
+            }
+        }
+    }
+    __atomic_fetch_add(&st_made, (uint64_t)made, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&st_out, (uint64_t)(all - made), __ATOMIC_RELAXED);
+    if (!(__atomic_add_fetch(&st_calls, 1, __ATOMIC_RELAXED) & ((1u << 19) - 1)))
+        rt_log("vk_pipeline: dynamic state over 524288 changes: %llu commands recorded, %llu left out as already set "
+               "(MKW_DYN_DIFF)", (unsigned long long)__atomic_exchange_n(&st_made, 0, __ATOMIC_RELAXED),
+               (unsigned long long)__atomic_exchange_n(&st_out, 0, __ATOMIC_RELAXED));
+    return made;
+}
+
 // ---- statistics, persistence, teardown
 
 void vk_pipeline_stats(VkPipeStats *s) {

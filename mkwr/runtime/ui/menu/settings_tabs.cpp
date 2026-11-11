@@ -132,17 +132,32 @@ static const char *present_note(void) {
     return note;
 }
 
+// On the PS5 (ours, D-054) the rows a console has no use for are left out: the window (fullscreen, size), the GPU, the
+// mouse, the update check, the keyboard's binding cells, the log folder, the clipboard and the validation layer; the
+// resolution and frame rate offer what the console runs; the Controls tab has the DualSense's own rows.
+#ifdef __PROSPERO__
+static const bool kPS5 = true;
+#else
+static const bool kPS5 = false;
+#endif
+
 // ---- the tabs
 static void tab_screen(float scale) {
     opt_begin("##screen", scale);
-    opt_toggle("MKW_FULLSCREEN", UI_MENU_FULLSCREEN, UI_MENU_FULLSCREEN_DESC);
-    row_window_size();
+    if (!kPS5) {
+        opt_toggle("MKW_FULLSCREEN", UI_MENU_FULLSCREEN, UI_MENU_FULLSCREEN_DESC);
+        row_window_size();
+    }
     static const UiTextId present[] = {UI_MENU_PRESENT_MAILBOX, UI_MENU_PRESENT_VSYNC, UI_MENU_PRESENT_IMMEDIATE};
     opt_choice("MKW_VK_PRESENT", UI_MENU_PRESENT, present, 3, UI_MENU_PRESENT_DESC, present_note());
-    row_gpu();
+    if (!kPS5) row_gpu();
     static const UiTextId perf[] = {UI_MENU_PERF_OFF, UI_MENU_PERF_FPS, UI_MENU_PERF_FULL};
     opt_choice("MKW_PERF_OVERLAY", UI_MENU_PERF_OVERLAY, perf, 3, UI_MENU_PERF_OVERLAY_DESC);
-    {   // the game's present interval (core/boot/game.c), live
+    if (kPS5) {   // 30 or 60: the console's own frame rates
+        static const char *const vals[] = {"30", "60"};
+        const char *names[2] = {"30", "60"};
+        opt_choice_list("MKW_FPS", UI_MENU_FPS, vals, names, 2, UI_MENU_FPS_PS5_DESC);
+    } else {   // the game's present interval (core/boot/game.c), live
         static const char *const vals[] = {"auto", "30", "60"};
         const char *names[3] = {menu_text(UI_MENU_FPS_AUTO), "30", "60"};
         opt_choice_list("MKW_FPS", UI_MENU_FPS, vals, names, 3, UI_MENU_FPS_DESC);
@@ -192,7 +207,11 @@ static void row_quality(void) {
 // What the graphics card draws and how much: each row defaults to the console's.
 static void tab_graphics(float scale) {
     opt_begin("##graphics", scale);
-    {   // the game's internal render resolution (sdk/fs/romfs_res.c), read at start
+    if (kPS5) {   // the TV's sizes; 1440 the Switch 2's docked one
+        static const char *const vals[] = {"1080", "1440", "2160"};
+        const char *names[3] = {"1080p", "1440p", "2160p (4K)"};
+        opt_choice_list("MKW_RESOLUTION", UI_MENU_RESOLUTION, vals, names, 3, UI_MENU_RESOLUTION_PS5_DESC);
+    } else {   // the game's internal render resolution (sdk/fs/romfs_res.c), read at start
         static const char *const vals[] = {"original", "540", "720", "900", "1080", "1440", "2160"};   // 2160: issue #55
         const char *names[7] = {menu_text(UI_MENU_RESOLUTION_ORIGINAL), "540p", "720p", "900p", "1080p", "1440p", "2160p"};
         opt_choice_list("MKW_RESOLUTION", UI_MENU_RESOLUTION, vals, names, 7, UI_MENU_RESOLUTION_DESC);
@@ -257,6 +276,23 @@ static const char *button_icons_note(void) {
     return note;
 }
 
+// The DualSense's own rows (PS5): the light bar (live, menu.cpp pad_lightbar_tick), the triggers (platform/ps5_sdl.c, at
+// start) and the touchpad hold that opens this menu (menu.cpp menu_hold_gate).
+static void tab_dualsense(void) {
+    opt_group(UI_MENU_GROUP_DUALSENSE);
+    {
+        static const char *const vals[] = {"player", "e60012", "0070d1", "ffffff", "off"};
+        const char *names[5] = {menu_text(UI_MENU_LIGHTBAR_PLAYER), menu_text(UI_MENU_LIGHTBAR_RED),
+                                menu_text(UI_MENU_LIGHTBAR_BLUE), menu_text(UI_MENU_LIGHTBAR_WHITE),
+                                menu_text(UI_MENU_OFF)};
+        opt_choice_list("MKW_PS5_LIGHTBAR", UI_MENU_LIGHTBAR, vals, names, 5, UI_MENU_LIGHTBAR_DESC);
+    }
+    static const UiTextId adaptive[] = {UI_MENU_AUTO, UI_MENU_OFF, UI_MENU_ON};   // auto|0|1
+    opt_choice("MKW_PS5_TRIGGERS", UI_MENU_ADAPTIVE, adaptive, 3, UI_MENU_ADAPTIVE_DESC);
+    opt_toggle("MKW_PS5_TRIGGER_ACCEL", UI_MENU_TRIGGER_ACCEL, UI_MENU_TRIGGER_ACCEL_DESC);
+    opt_slider("MKW_MENU_HOLD_MS", UI_MENU_MENU_HOLD, 0, 3000, UI_MENU_MENU_HOLD_DESC, 250, "%.0f ms");
+}
+
 static void tab_controls(float scale) {
     opt_begin("##controls", scale);
     static const UiTextId layout[] = {UI_MENU_PAD_LAYOUT_AUTO, UI_MENU_PAD_LAYOUT_NINTENDO, UI_MENU_PAD_LAYOUT_XBOX};
@@ -267,8 +303,13 @@ static void tab_controls(float scale) {
     opt_toggle("MKW_MOTION", UI_MENU_MOTION, UI_MENU_MOTION_DESC);
     opt_slider("MKW_RUMBLE_STRENGTH", UI_MENU_RUMBLE_STRENGTH, 0, 300, UI_MENU_RUMBLE_STRENGTH_DESC, 10, "%.0f %%");
     opt_slider("MKW_RUMBLE_CURVE", UI_MENU_RUMBLE_CURVE, 0.2f, 1.5f, UI_MENU_RUMBLE_CURVE_DESC, 0.05f, "%.2f");
-    opt_toggle("MKW_RUMBLE_TRIGGERS", UI_MENU_RUMBLE_TRIGGERS, UI_MENU_RUMBLE_TRIGGERS_DESC);
-    opt_slider("MKW_MOUSE_SENS", UI_MENU_MOUSE_SENS, 0, 10, UI_MENU_MOUSE_SENS_DESC, 0.1f, "%.1f");
+    if (kPS5) {
+        opt_toggle("MKW_RUMBLE_TRIGGERS", UI_MENU_RUMBLE_TRIGGERS_PS5, UI_MENU_RUMBLE_TRIGGERS_PS5_DESC);
+        tab_dualsense();
+    } else {
+        opt_toggle("MKW_RUMBLE_TRIGGERS", UI_MENU_RUMBLE_TRIGGERS, UI_MENU_RUMBLE_TRIGGERS_DESC);
+        opt_slider("MKW_MOUSE_SENS", UI_MENU_MOUSE_SENS, 0, 10, UI_MENU_MOUSE_SENS_DESC, 0.1f, "%.1f");
+    }
     binds_rows(scale);
     opt_end();
     binds_after_page();
@@ -279,7 +320,7 @@ static void tab_menu(float scale) {
     static const UiTextId langs[] = {UI_MENU_MENU_LANG_AUTO, UI_MENU_LANGNAME_EN, UI_MENU_LANGNAME_RU,
                                      UI_MENU_LANGNAME_ES};
     opt_choice("MKW_MENU_LANG", UI_MENU_MENU_LANG, langs, 4, UI_MENU_MENU_LANG_DESC);
-    opt_toggle("MKW_UPDATE_CHECK", UI_MENU_UPDATE_CHECK, UI_MENU_UPDATE_CHECK_DESC);   // ui/launcher/launcher_update.cpp
+    if (!kPS5) opt_toggle("MKW_UPDATE_CHECK", UI_MENU_UPDATE_CHECK, UI_MENU_UPDATE_CHECK_DESC);   // ui/launcher/launcher_update.cpp
     opt_end();
 }
 
@@ -366,8 +407,10 @@ static void tab_advanced(float scale) {
     opt_slider("MKW_SPLIT_DRAWS", UI_MENU_SPLIT_DRAWS, 0, 1000, UI_MENU_SPLIT_DRAWS_DESC, 8, "%.0f");
 
     opt_group(UI_MENU_GROUP_VULKAN);
-    if (!validation_layer_present() && !cfg_bool("MKW_VK_VALIDATION")) opt_disable_next(UI_MENU_VK_VALIDATION_MISSING);
-    opt_toggle("MKW_VK_VALIDATION", UI_MENU_VK_VALIDATION, UI_MENU_VK_VALIDATION_DESC);
+    if (!kPS5) {
+        if (!validation_layer_present() && !cfg_bool("MKW_VK_VALIDATION")) opt_disable_next(UI_MENU_VK_VALIDATION_MISSING);
+        opt_toggle("MKW_VK_VALIDATION", UI_MENU_VK_VALIDATION, UI_MENU_VK_VALIDATION_DESC);
+    }
     static const UiTextId dyn[] = {UI_MENU_AUTO, UI_MENU_OFF, UI_MENU_ON};   // unset, 0, 1
     opt_choice("MKW_VK_DYN_VERTEX", UI_MENU_VK_DYN_VERTEX, dyn, 3, UI_MENU_VK_DYN_VERTEX_DESC);
     opt_toggle("MKW_VK_SUBGROUP_PIN", UI_MENU_VK_SUBGROUP_PIN, UI_MENU_VK_SUBGROUP_PIN_DESC);
@@ -382,13 +425,13 @@ static void tab_advanced(float scale) {
         snprintf(rec_path, sizeof rec_path, "%s/input-record.txt", sysinfo_log_folder(dir, sizeof dir) ? dir : ".");
     }
     row_set_or_not("MKW_INPUT_RECORD", UI_MENU_INPUT_RECORD, UI_MENU_INPUT_RECORD_DESC, rec_path);
-    if (opt_button("##open_log", UI_MENU_OPEN_LOG, UI_MENU_OPEN_LOG_DESC, action_value(log_note, UI_MENU_OPEN_LOG))) {
+    if (!kPS5 && opt_button("##open_log", UI_MENU_OPEN_LOG, UI_MENU_OPEN_LOG_DESC, action_value(log_note, UI_MENU_OPEN_LOG))) {
         char dir[512];
         bool ok = sysinfo_log_folder(dir, sizeof dir) && plat_open_folder(dir);
         if (!ok) action_done(log_note, false);   // success shows as the opened folder
     }
-    if (opt_button("##copy_info", UI_MENU_COPY_INFO, UI_MENU_COPY_INFO_DESC,
-                   action_value(copy_note, UI_MENU_COPY_INFO_DONE))) {
+    if (!kPS5 && opt_button("##copy_info", UI_MENU_COPY_INFO, UI_MENU_COPY_INFO_DESC,
+                            action_value(copy_note, UI_MENU_COPY_INFO_DONE))) {
         static char text[16384];
         action_done(copy_note, sysinfo_text(text, sizeof text) > 0 && plat_clipboard_set(text));
     }

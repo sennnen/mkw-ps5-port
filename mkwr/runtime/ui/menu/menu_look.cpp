@@ -48,10 +48,38 @@ void menu_look_style(ImGuiStyle &s) {
     c[ImGuiCol_TabSelectedOverline] = gold;
     c[ImGuiCol_NavCursor] = gold;
     c[ImGuiCol_Separator] = ImVec4(0.30f, 0.36f, 0.30f, 1);
+#ifdef __PROSPERO__
+    // The PS5's own menus (ours, D-054): near-black blue-grey panels, PlayStation blue for the chosen tab and buttons,
+    // a white focus frame; rounder corners, more room on a TV seen from the sofa.
+    s.WindowRounding = 18; s.FrameRounding = 12; s.TabRounding = 12; s.ChildRounding = 12; s.GrabRounding = 12;
+    s.WindowPadding = ImVec2(36, 28); s.FramePadding = ImVec2(18, 10);
+    ImVec4 blue(0.0f, 0.44f, 0.82f, 1), white(1, 1, 1, 1);
+    c[ImGuiCol_WindowBg] = ImVec4(0.04f, 0.05f, 0.08f, 0.95f);
+    c[ImGuiCol_PopupBg] = ImVec4(0.07f, 0.08f, 0.12f, 0.98f);
+    c[ImGuiCol_ModalWindowDimBg] = ImVec4(0, 0, 0, 0.55f);
+    c[ImGuiCol_Text] = ImVec4(0.96f, 0.97f, 0.98f, 1);
+    c[ImGuiCol_TextDisabled] = ImVec4(0.59f, 0.62f, 0.69f, 1);
+    c[ImGuiCol_Button] = ImVec4(0.12f, 0.14f, 0.20f, 1);
+    c[ImGuiCol_ButtonHovered] = blue;
+    c[ImGuiCol_ButtonActive] = ImVec4(0.0f, 0.36f, 0.70f, 1);
+    c[ImGuiCol_Tab] = ImVec4(0.10f, 0.12f, 0.17f, 1);
+    c[ImGuiCol_TabHovered] = ImVec4(0.16f, 0.21f, 0.30f, 1);
+    c[ImGuiCol_TabSelected] = blue;
+    c[ImGuiCol_TabSelectedOverline] = white;
+    c[ImGuiCol_TabDimmedSelected] = blue;
+    c[ImGuiCol_NavCursor] = white;
+    c[ImGuiCol_Separator] = ImVec4(0.24f, 0.27f, 0.35f, 1);
+    c[ImGuiCol_ScrollbarGrab] = ImVec4(0.30f, 0.34f, 0.44f, 1);
+#endif
 }
 
-// Roboto Medium (Latin, Cyrillic, dashes and quotes) at 26 px per 1080 lines, with the glyphs of the Japanese, Korean
+// Roboto Medium (Latin, Cyrillic, dashes and quotes) at 26 px per 1080 lines (30 on the PS5), with the glyphs of the Japanese, Korean
 // and Chinese language names merged in from a system font when there is one (each language is named in its own script).
+#ifdef __PROSPERO__
+static const float kFontPx = 30;   // a TV across the room (ours, D-054)
+#else
+static const float kFontPx = 26;
+#endif
 static const ImWchar kRanges[] = {0x0020, 0x00FF, 0x0400, 0x052F, 0x2010, 0x2027, 0};
 static const struct { const char *lang; UiTextId name; } kCjk[] = {
     {"ja", UI_MENU_LANGNAME_JA}, {"ko", UI_MENU_LANGNAME_KO}, {"zh-Hans", UI_MENU_LANGNAME_ZH_HANS},
@@ -65,7 +93,7 @@ void menu_look_fonts(float scale) {
     fa->Clear();
     ImFontConfig fc;
     fc.FontDataOwnedByAtlas = false;
-    fa->AddFontFromMemoryTTF((void *)roboto_ttf, (int)sizeof roboto_ttf, 26.0f * scale, &fc, kRanges);
+    fa->AddFontFromMemoryTTF((void *)roboto_ttf, (int)sizeof roboto_ttf, kFontPx * scale, &fc, kRanges);
     int merged = 0;
     for (int i = 0; i < N; i++) {
         char path[512];
@@ -79,9 +107,9 @@ void menu_look_fonts(float scale) {
         b.BuildRanges(&ranges[i]);
         ImFontConfig mc;
         mc.MergeMode = true;   // the atlas frees data (IM_FREE is free by default)
-        fa->AddFontFromMemoryTTF(data, (int)size, 26.0f * scale, &mc, ranges[i].Data);
+        fa->AddFontFromMemoryTTF(data, (int)size, kFontPx * scale, &mc, ranges[i].Data);
     }
-    rt_log("menu: font atlas at %.1f px, language names from %d of %d system fonts", 26.0f * scale, merged, (int)N);
+    rt_log("menu: font atlas at %.1f px, language names from %d of %d system fonts", kFontPx * scale, merged, (int)N);
 }
 
 ImFont *menu_look_font_big(float scale) {

@@ -2,6 +2,11 @@
 
 The in-game menu (F1) and what it shares with the start screen: look, settings tabs and rows, control remapping.
 
+On the PS5 (ours, D-054) it opens with Options and the touchpad's click together, the touchpad held a second
+(`MKW_MENU_HOLD_MS`) or, with the platform's default, a two-finger tap on the touchpad; Cross selects, Circle goes back,
+L1 / R1 switch tabs, the D-pad or the left stick moves and changes values. It has the PS5's look (`menu_look.cpp`), leaves
+out the rows a console has no use for and adds the DualSense's (`settings_tabs.cpp`).
+
 | File | What it is |
 |---|---|
 | `menu.cpp`, `menu.h` | Menu core: ImGui state, event queue, controller navigation, Vulkan back end and pages; no window system |

@@ -30,7 +30,9 @@ fi
 [ -f "$OBJ/link.txt" ] || { echo "no $OBJ/link.txt: the compile did not finish" >&2; exit 1; }
 mkdir -p "$OUT"
 colima status >/dev/null 2>&1 || colima start --memory 4
-docker run --rm -v "$MKW_VOLUME:/work" -v "$MKW_ROOT:/mkw:ro" -v "$OBJ:$OBJ:ro" -v "$DEPS:/deps:ro" -v "$OUT:/out" \
+art=()   # home-screen art from tools/ps5/make-art.sh (game-derived, in $MKW_WORK_DIR), when it has been made
+[ -d "$MKW_WORK_DIR/mkwr/art" ] && art=(-v "$MKW_WORK_DIR/mkwr/art:/art:ro")
+docker run --rm -v "$MKW_VOLUME:/work" -v "$MKW_ROOT:/mkw:ro" -v "$OBJ:$OBJ:ro" -v "$DEPS:/deps:ro" -v "$OUT:/out" ${art[@]+"${art[@]}"} \
     -e OBJ="$OBJ" -w /work/PS5_Vulkan "$MKW_IMAGE" bash -euo pipefail -c '
 root=$PWD
 sdk_root=$root/.deps/native/ps5-payload-sdk
@@ -68,6 +70,7 @@ rm -rf "$app"; mkdir -p "$app/sce_sys" "$app/sce_module"
 "$tool" self --sign --in "$work/eboot.elf" --out "$app/eboot.bin" --magic 0x1D3D154F
 cp "$param" "$app/sce_sys/param.json"
 cp "$root/sce_sys/icon0.png" "$app/sce_sys/" 2>/dev/null || true
+for f in icon0.png pic0.png pic1.png save_data.png; do [ ! -f "/art/$f" ] || cp "/art/$f" "$app/sce_sys/"; done
 cp "$root/runtime/libc.prx" "$app/sce_module/libc.prx"
 cp "$work/llvm-pie.elf" /out/llvm-pie.elf   # symbols for the stack report (MKW_PS5_STACKS)
 "$tool" self --inspect --file "$app/eboot.bin" > /dev/null

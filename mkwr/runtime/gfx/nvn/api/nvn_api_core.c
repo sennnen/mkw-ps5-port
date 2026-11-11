@@ -764,6 +764,13 @@ NVN_API(nvnQueueSubmitCommands) {
     // MKW_SUBMIT_CATCHUP=report: only submits that report a samples-passed count wait (occlusion queries, whose results
     // the CPU reads back: here they reach memory at the fence, a frame later than on the console). One census line every
     // 1,500 submits.
+    // MKW_SUBMIT_CATCHUP=prev (ours, PS5 port): the submit returns once the submit before it is done, not itself: what
+    // the CPU reads right after submit N is N-1's results, as on the console where the GPU has only begun N
+    // (memory_early.c, MKW_EARLY_READ=3, says the same of one page), and the game builds N+1 while N is replayed and
+    // run. For hosts without read traps (the PS5, Windows), where the full wait is the default and puts every hand-off
+    // of every submit on the frame's critical path. A held submit neither waits nor is waited for.
+    static int only_prev;
+    static uint64_t prev_plain;   // the newest fence of a submit that was not held
     static int catchup = -1, last = -1, only_reports;
     static uint64_t cs_n, cs_sp, cs_rep, cs_ev, cs_sp_n;
     cs_n++, cs_sp += nvn_sub_sp_reports, cs_rep += nvn_sub_reports, cs_ev += nvn_sub_events, cs_sp_n += nvn_sub_sp_reports != 0;
@@ -776,7 +783,10 @@ NVN_API(nvnQueueSubmitCommands) {
     if (catchup < 0) {
         const char *e = cfg_get("MKW_SUBMIT_CATCHUP");
         only_reports = e && !strcmp(e, "report");
-        catchup = only_reports ? 1 : rt_knob("SUBMIT_CATCHUP", mem_early_waits() ? "0" : "1");
+        only_prev = e && !strcmp(e, "prev");
+        catchup = only_reports || only_prev ? 1 : rt_knob("SUBMIT_CATCHUP", mem_early_waits() ? "0" : "1");
+        if (only_prev) rt_log("nvn: submits wait for the replay and GPU work of the submit before them (MKW_SUBMIT_CATCHUP=prev)");
+        else
         rt_log("nvn: submits wait for their replay and GPU work%s (MKW_SUBMIT_CATCHUP)",
                !catchup ? ": off" : catchup == 2 ? " in the B blocks" : only_reports ? " when they report samples passed" : "");
     }
@@ -786,8 +796,14 @@ NVN_API(nvnQueueSubmitCommands) {
                                            last ? "on" : "off");
     ev_note_submit(f);
     // (not a held one: the console's GPU stops at its wait too, until the other queue's submit; that one waits for both)
-    if (catchup && RT_KNOB_ON(catchup) && gfx_replay_async() && !held && (!only_reports || nvn_sub_sp_reports))
-        gfx_backend()->fence_wait(f, 500000000ull);
+    if (catchup && RT_KNOB_ON(catchup) && gfx_replay_async() && !held && (!only_reports || nvn_sub_sp_reports)) {
+        uint64_t w = only_prev ? __atomic_load_n(&prev_plain, __ATOMIC_RELAXED) : f;
+        if (w && w <= f && gfx_backend()->fence_done() < w) gfx_backend()->fence_wait(w, 500000000ull);
+    }
+    if (!held) {
+        uint64_t pp = __atomic_load_n(&prev_plain, __ATOMIC_RELAXED);
+        while (f > pp && !__atomic_compare_exchange_n(&prev_plain, &pp, f, 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+    }
     uint64_t prev = __atomic_load_n(&last_fence, __ATOMIC_RELAXED);
     while (f > prev && !__atomic_compare_exchange_n(&last_fence, &prev, f, 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
 }
