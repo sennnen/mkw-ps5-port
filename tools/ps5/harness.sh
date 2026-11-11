@@ -10,6 +10,8 @@ set -euo pipefail
 name="$1" script="$2" secs="$3"
 shift 3
 ftp="ftp://$PS5_HOST:$PS5_FTP_PORT"
+# The console's control service (run-title.py's) can drop during long sweeps: bring the services back first.
+nc -z -G 3 "$PS5_HOST" 9111 2>/dev/null || "$MKW_ROOT/tools/ps5/up.sh" > /dev/null 2>&1 || true
 game=/data/homebrew/PPSA99203/game
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
