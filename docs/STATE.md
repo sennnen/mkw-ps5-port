@@ -14,12 +14,15 @@ What works on the console (PPSA99203, `tools/ps5/build-mkwr.sh` then `run-title.
 - Automatic menu presses: `game/race.txt` (MKW_INPUT_SCRIPT: the quick-race presses, then A held from
   ReadyRace+300) with `MKW_SEQ_NODES=/app0/game/seq_nodes.tsv` (made by `uv run tools/analisis/bindb.py` and
   `MKW_GAME=$MKW_DUMP_DIR/base uv run tools/analisis/seq_nodes.py` in mkwr/, uploaded to game/).
-- Speed (runs 33-51, 2026-11-11): boot to race in ~40-47 s; races at a locked 30 fps (MKW_FPS=30) run 0.65-0.95x
-  game speed (VS Race with 24 racers about the same as time trials); menus ~0.75-0.95x.
+- **Speed (runs 54-55, 2026-11-11): full game speed at the locked 30 fps** in a 24-racer VS race (~1.00x) once the
+  diagnostics are off: the stack report (MKW_PS5_STACKS) and full-size screenshots (MKW_SHOTS, ~650 ms each) caused
+  the dips seen before. Use `MKW_PS5_STATS=30` for the cheap numbers. 60 fps is not reachable yet: 35-39 fps, with
+  the command replay at ~25 ms a frame (run 56). Boot to race ~45 s.
 - **VS Race with Smart Steering** (run 47 on): `game/race.txt` goes Title -> VS Race -> character -> kart select
   Settings (X), Smart Steering on (RIGHT), B, kart A -> rules A -> world map A -> course A -> confirm A, then A held.
-  Mario follows the course for all 3 laps with 23 CPU racers and items. The script is in the scratchpad notes of
-  2026-11-11 and on the console; Smart Steering is locked off in Time Trials.
+  Mario follows the course for all 3 laps with 23 CPU racers and items, and won one (run 55: FINISH 1st, results).
+  Scripts: `tools/ps5/race-vs.txt` (the Smart Steering toggle is saved with the game: its "#once" lines only once),
+  `tools/ps5/race-cup.txt` (A every 5 s: keeps a cup going), `tools/ps5/race-tt.txt` (time trial).
 - The console's run settings are built-in defaults since 2026-11-11 (ps5_sys.c `ps5_defaults`, below env.txt):
   MESH_COMPUTE=1, PIPE_PREBUILD=0, VRAM_HEADROOM=0, ASYNC_PREEMPT=2, FPS=30, SPARSE_MIB=1536, GPU_MEM_LIMIT=6144
   (VS races need MKW_GPU_MEM_LIMIT=5120 in env.txt: at 6144 the host heap ran out after 40 s, run 46).
@@ -38,7 +41,9 @@ Broken / to do:
   game's own animated backdrop: UNVERIFIED, needs a Switch 2 capture of kart select to compare.
 - Soft close-up textures: the 8192x8192x68 material arrays (4 x 1450 MiB BC7, 2 x 5802 MiB BC6H) still leave out
   their top level (MKW_SPARSE_SKIP; only images of 512 MiB or more since D-058, so no renders are dropped any more).
-  Keeping the BC7 arrays whole (MKW_SPARSE_SKIP_MIB=2048) hits the 32 GiB mapping limit (run 49).
+  Keeping the BC7 arrays whole (MKW_SPARSE_SKIP_MIB=2048) hits the 32 GiB mapping limit (runs 49, 57): RADV's zero
+  views cover each array's whole Vulkan size (~5.8 GiB at full size, ~1.45 GiB one level down), so one array whole
+  costs ~4.4 GiB of mappings. Not fixable without changing RADV's sparse residency on the PS5.
 - Water reflections look blocky in places (run 47 frames); not looked at yet.
 - Fixed 2026-11-11 (D-058): the intermittent early-menu crash (`Relocate` on null, runs 20, 23, 39) was our lazy
   backing clearing fresh memory after mapping it, wiping writes made meanwhile; it now clears through a window first.
@@ -52,9 +57,8 @@ Diagnostics: `MKW_PS5_PROF=100` (profiler; see the crash note), `MKW_PS5_STACKS=
 cost, futex rates and CPU split every s seconds).
 
 Next three steps:
-1. Race speed: with the user's OK pause kstuff while the title runs and re-measure. Each blocking futex call costs
-   ~70 us of kernel CPU here (1.8 cores in the kernel for ~26 000 calls a second, run 51); the game uses ~5 of 13
-   CPUs, so it waits on hand-offs, not on CPU. Without kstuff changes: spin longer before sleeping (MKW_PS5_CV_SPIN_US).
+1. 60 fps: the command replay (~25 ms a frame) and the guest hand-offs (each blocking futex call ~70 us of kernel
+   CPU here, ~13 000 a second). With the user's OK, pause kstuff while the title runs and re-measure.
 2. Compare the menu backdrops with a Switch 2 capture; the blocky water reflections; the soft material arrays.
 3. PS5_NATIVE.md on this base (light bar done, adaptive triggers behind MKW_PS5_TRIGGERS, unverified).
 
