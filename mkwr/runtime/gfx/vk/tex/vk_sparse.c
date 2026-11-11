@@ -451,6 +451,14 @@ static uint32_t skip_for(const VkImageCreateInfo *ci, uint32_t tiled, uint64_t s
         min_mib = e && *e ? atoll(e) : 512;
     }
     if (size < (uint64_t)min_mib << 20) return 0;
+    // MKW_SPARSE_SKIP2_MIB (ours, default off): images at least this big leave out one level more (the 5.8 GiB BC6H
+    // arrays at 2 levels make room in the mapping limit for the BC7 colour arrays at full size).
+    static int64_t two_mib = -1;
+    if (two_mib < 0) {
+        const char *e = cfg_get("MKW_SPARSE_SKIP2_MIB");
+        two_mib = e && *e ? atoll(e) : 0;
+    }
+    if (two_mib > 0 && size >= (uint64_t)two_mib << 20) n++;
     while (n && (n >= ci->mipLevels || n > tiled || (side >> n) < 2048)) n--;
     return n;
 }
