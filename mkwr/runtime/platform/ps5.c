@@ -199,6 +199,23 @@ void ps5_syscall_cost_log(const char *when) {
     last_u = u, last_s = k, last_t = t;
 }
 
+// MKW_PS5_STATS=<s> (ours): the system-call cost, futex calls and the CPU split every s seconds without the stack
+// report, whose signals to every thread cost the game ~25% of its speed for a moment (the 0.76x dips of run 52).
+static void stats_main(void *arg) {
+    unsigned period = (unsigned)(uintptr_t)arg;
+    for (;;) {
+        plat_sleep_ns((uint64_t)period * 1000000000ull);
+        ps5_syscall_cost_log("stats");
+        ps5_futex_log();
+    }
+}
+
+void ps5_stats_start(void) {
+    const char *e = getenv("MKW_PS5_STATS");
+    unsigned period = e ? (unsigned)atoi(e) : 0;
+    if (period) plat_thread_spawn(stats_main, (void *)(uintptr_t)period, "ps5 stats", 0);
+}
+
 static void stacks_main(void *arg) {
     unsigned period = (unsigned)(uintptr_t)arg;
     for (;;) {

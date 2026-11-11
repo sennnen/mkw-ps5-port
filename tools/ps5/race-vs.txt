@@ -1,4 +1,6 @@
-# MKW_INPUT_SCRIPT for a VS Race with Smart Steering (MKW_SEQ_WATCH=1, MKW_SEQ_NODES): upload as game/race.txt
+# MKW_INPUT_SCRIPT for a VS Race (MKW_SEQ_WATCH=1, MKW_SEQ_NODES): upload as game/race.txt.
+# Smart Steering is saved with the game: turn it on once with the lines below that start with "#once", then leave
+# them out (each RIGHT flips it: runs 52/53).
 TitleWait+40 A 6
 TitleMenuMain+40 A 6
 TitleMenuMain+160 DOWN 6
@@ -6,9 +8,9 @@ TitleMenuMain+190 DOWN 6
 TitleMenuMain+220 DOWN 6
 TitleMenuMain+260 A 6
 PartsSelectEx+60 A 6
-PartsSelectEx+160 X 6
-PartsSelectEx+230 RIGHT 12
-PartsSelectEx+300 B 6
+#once PartsSelectEx+160 X 6
+#once PartsSelectEx+230 RIGHT 12
+#once PartsSelectEx+300 B 6
 PartsSelectEx+370 A 6
 RuleSetting+90 A 6
 RuleSetting+200 A 6
