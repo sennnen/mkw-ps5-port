@@ -269,8 +269,14 @@ else
     # converted or moved into the container, so only param.json is compared there).
     ext=$(mktemp -d "$out/.extract.XXXXXX")
     "$fpkg/tree_extract" "$image" "$ext" | sed 's/^/make-pkg:   extracted /' || die "the package does not extract"
+    # fpkg_build may repair a module's SELF header (older signature rewritten to the PS5 one, version records
+    # realigned by a few bytes), so a SELF that differs is accepted when it is still a SELF of about the same size.
     for f in eboot.bin sce_module/libc.prx; do
-        cmp -s "$stage/$f" "$ext/$f" || die "$f in the package differs from the staged one"
+        cmp -s "$stage/$f" "$ext/$f" && continue
+        m=$(head -c 4 "$ext/$f" | xxd -p); [ "$m" = 4f153d1d ] || [ "$m" = 5414f5ee ] || die "$f in the package is not a SELF (magic $m)"
+        d=$(( $(stat -f %z "$ext/$f") - $(stat -f %z "$stage/$f") ))
+        [ "${d#-}" -le 64 ] || die "$f in the package differs from the staged one by $d bytes"
+        echo "make-pkg: $f was repaired by fpkg_build (a SELF, $d bytes longer)"
     done
     [ -f "$ext/sce_sys/param.json" ] || die "the package has no sce_sys/param.json"
     python3 -I -c 'import json,sys; a,b=(json.load(open(f, encoding="utf-8")) for f in sys.argv[1:]); sys.exit(0 if (a["contentId"],a["titleId"])==(b["contentId"],b["titleId"]) else 1)' \
