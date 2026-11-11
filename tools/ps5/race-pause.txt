@@ -1,0 +1,18 @@
+# MKW_INPUT_SCRIPT for tools/ps5/harness.sh (fresh profile): race-vs-fresh.txt's VS Race start, then PLUS once the race runs: the pause menu with its controller guide (D-068), left open
+TitleWait+40 A 6
+TitleMenuMain+40 A 6
+TitleMenuMain+160 DOWN 6
+TitleMenuMain+190 DOWN 6
+TitleMenuMain+220 DOWN 6
+TitleMenuMain+260 A 6
+PartsSelectEx+60 A 6
+PartsSelectEx+160 X 6
+PartsSelectEx+230 DOWN 6
+PartsSelectEx+270 RIGHT 12
+PartsSelectEx+330 B 6
+PartsSelectEx+400 A 6
+RuleSetting+90 A 6
+RuleSetting+200 A 6
+RuleSetting+320 A 6
+SimpleConfirm+40 A 6
+ReadyRace+450 PLUS 6

@@ -132,6 +132,7 @@ art_check pic0.png "$pic0" 1920 1080
 # The image's tree, as (source, destination) pairs; romfs.img is streamed separately.
 items=("$title/eboot.bin|eboot.bin" "$title/sce_sys|sce_sys" "$title/sce_module|sce_module" "$exefs|game/exefs")
 [ "$layout" = full ] && items+=("$spirv|game/spirv")
+[ -d "$title/game/padart" ] && items+=("$title/game/padart|game/padart")   # DualSense guide pictures (pad_art.py)
 
 # ---- size: every file rounded up to the cluster, the exFAT tables, directory entries, headroom
 sizes=$(for it in "${items[@]}"; do find -L "${it%%|*}" -type f -print0 | xargs -0 stat -f %z; done)
@@ -195,7 +196,8 @@ verify() {   # root
     [ -f "$root/eboot.bin" ] && [ -f "$root/sce_sys/param.json" ] && [ -f "$root/game/packaged.txt" ] \
         || die "image misses eboot.bin, sce_sys/param.json or game/packaged.txt"
     got=$(find "$root" -type f \( -path "$root/eboot.bin" -o -path "$root/sce_sys/param.json" -o -path "$root/sce_module/*" \
-        -o -path "$root/game/exefs/*" -o -path "$root/game/spirv/*" -o -path "$root/game/romfs.img" \) -print0 \
+        -o -path "$root/game/exefs/*" -o -path "$root/game/spirv/*" -o -path "$root/game/romfs.img" \
+        -o -path "$root/game/padart/*" \) -print0 \
         | xargs -0 stat -f %z | awk '{s += $1} END {printf "%d", s}')
     local want=$(( raw - $(for f in "$title/sce_sys"/*; do [ "$(basename "$f")" = param.json ] || stat -f %z "$f"; done \
         | awk '{s += $1} END {printf "%d", s}') ))

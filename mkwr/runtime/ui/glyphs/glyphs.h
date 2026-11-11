@@ -19,6 +19,10 @@ int glyphs_kind(void);
 // Changes whenever the icons to draw change (device, controller, bindings, setting); polled by the upload path.
 uint32_t glyphs_generation(void);
 
+// The label (input.h PAD_LABEL_*) of the face button bound to action (input_map.h B_*) on the open gamepad: PAD_LABEL_NONE
+// when none is open, -1 when the action is not on a face button. Any thread.
+int glyphs_action_label(int action);
+
 #ifdef __cplusplus
 }
 #endif

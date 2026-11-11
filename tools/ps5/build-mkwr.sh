@@ -76,3 +76,12 @@ cp "$work/llvm-pie.elf" /out/llvm-pie.elf   # symbols for the stack report (MKW_
 "$tool" self --inspect --file "$app/eboot.bin" > /dev/null
 echo "title $title_id: $(stat -c %s "$app/eboot.bin") bytes"
 '
+# The controller guide's DualSense pictures (ours, not game-derived: tools/ps5/pad_art.py, D-068), drawn again when the
+# drawing changed, into the title's game/padart/ (MKW_PS5_PAD_ART; the runtime reads them from <exe dir>/padart).
+pad="$MKW_WORK_DIR/mkwr/padart-out"
+if [ ! -f "$pad/tilt_circle.astc" ] || [ "$MKW_ROOT/tools/ps5/pad_art.py" -nt "$pad/tilt_circle.astc" ]; then
+    (cd "$M" && uv run --quiet python "$MKW_ROOT/tools/ps5/pad_art.py" "$pad")
+fi
+title_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["titleId"])' "$MKW_ROOT/titles/mkw/param.json")
+mkdir -p "$OUT/$title_id/game/padart"
+cp "$pad"/*.astc "$OUT/$title_id/game/padart/"

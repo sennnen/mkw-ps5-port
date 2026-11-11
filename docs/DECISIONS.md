@@ -1479,3 +1479,25 @@ How the port of D-054 is put together (file by file in `mkwr/UPSTREAM.md`):
 - `MKW_DEPTH_EXPAND` (depth tiles written out after clears) is off by default: the backdrop tint it was meant to cure
   is not a depth-compression problem (`MKW_DEPTH_HTILE=0` left the tint as it was).
 - `MKW_DUMP_PASSES=a-b,c,...` dumps only the listed passes of the dumped frame (dump d2: kart select, 162 files).
+
+## D-068 (2026-11-11) DualSense pictures in the controller guide
+
+- The pause menu's "how to drive" picture is a texture per controller style: romfs `Layout/GuideController_00..09`
+  (1263x660 ASTC 4x4 sRGB, one level; 00/01 handheld, 02/03 Joy-Con grip, 04-07 one Joy-Con sideways with a wheel,
+  08/09 Pro Controller; even: stick steering, odd: tilt). The PS5 port reports a Pro Controller, so 08/09 showed.
+  No other controller pictures in the romfs textures: the manuals (ManualTechnic/FreeRun/Rule) are game scenes, the
+  button prompts are the PicFont sheet (already redrawn, ui/glyphs/glyphs.c), KeyAssign has no textures.
+- `tools/ps5/pad_art.py` (ours) draws a DualSense in the game's style from its own geometry (numpy signed distances,
+  in mkwr's uv environment): grey gradient body with a 3.5 px black outline, darker centre, touchpad and light bars,
+  PlayStation face symbols as plain outlines, no PS logo; L1/R1, the left stick and the A button in #F4B71F with 3 px
+  callouts to white tags (75 % black border). Only colours and sizes were read off the game's picture, as numbers.
+  Four pictures: stick or tilt steering x A on Cross or Circle. ASTC 4x4 by macOS ImageIO (`sips`; it writes rows
+  bottom-up, so it is fed the picture flipped). Checked on the Mac with the runtime's own code: its deswizzle of
+  GuideController_08 gives the hash the table expects, and its ASTC decoder reads our file upright (53 dB vs the PNG).
+- Runtime (`ui/glyphs/pad_art.c`): the upload path hands it level 0 as linear blocks before any decode
+  (vk_tex_upload.c); a 1263x660 4x4 texture whose FNV-1a matches 00-03/08/09 gets our blocks from
+  `<exe dir>/padart/<kind>_<face>.astc` (game/padart/ in the title, put there by build-mkwr.sh; make-pkg.sh packs it).
+  04-07 stay the game's. The face follows the button A is bound to (its label; before a pad is open, the console's
+  enter button). Such textures skip the precomputed-BC7 shortcut (MKW_TEXPRE). `MKW_PS5_PAD_ART=0` turns it off
+  (default on on the PS5, off elsewhere). The picture is chosen at upload: changing the enter button setting while
+  the texture is loaded shows the old one until the game loads it again. UNVERIFIED on the console.

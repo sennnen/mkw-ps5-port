@@ -82,6 +82,13 @@ static int key_of(const InputMap *m, int action) {
     return KEY_NONE;
 }
 
+int glyphs_action_label(int action) {
+    InputMap m;
+    input_map_snapshot(&m);
+    int pad = pad_of(&m, action);
+    return pad >= PAD_SOUTH && pad <= PAD_NORTH ? input_pad_label(pad) : -1;
+}
+
 uint32_t glyphs_generation(void) {
     int kind = glyphs_kind();
     InputMap m;

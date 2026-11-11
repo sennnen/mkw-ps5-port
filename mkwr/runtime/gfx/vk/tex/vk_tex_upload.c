@@ -15,6 +15,7 @@
 #include "vk_exec.h"
 #include "vk_tex_internal.h"
 #include "ui/glyphs/glyphs.h"
+#include "ui/glyphs/pad_art.h"
 #include "platform/platform.h"
 
 // ---------------------------------------------------------------- uploads
@@ -189,7 +190,9 @@ static void upload(Tex *e) {
     int agpu = astc && vk_astc_gpu(),
         acheck = agpu && vk_astc_mode() == VK_ASTC_CHECK && (uint64_t)e->pub.width * e->pub.height * e->pub.layers * 4 <= (16ull << 20);
     uint32_t n = levels * layers, k = 0;
-    if (agpu && e->f.astc_bc7 == 1 && !acheck && !linear && vk_texpre_on() && upload_texpre(e, levels, layers)) goto counted;
+    if (agpu && e->f.astc_bc7 == 1 && !acheck && !linear && !pad_art_candidate(d->width, d->height, bw, bh, bpb) &&
+        vk_texpre_on() && upload_texpre(e, levels, layers))
+        goto counted;
     // The upload in pieces (ours, D-064): a whole level and layer, or, where MKW_STAGING_MAX_MIB says so and the level
     // is larger than it (or its RGBA8 than one chunk of the ASTC decoder), bands of block rows of it. Pieces gather
     // into chunks of at most that much staging, each recorded on its own with the batch sent in between when it is
@@ -258,6 +261,9 @@ static void upload(Tex *e) {
                             (unsigned long long)e->pub.addr, d->format, d->target, lv, ly);
                 memset(tmp ? tmp : dst, 0, raw);
             }
+            // the controller guide pictures: a DualSense instead (ui/glyphs/pad_art.c), as blocks, before any decode
+            if (!bad && !p->band && lv == 0 && ly == 0 && sl == 1)
+                pad_art_apply(e->pub.addr, w, h, bw, bh, bpb, tmp ? tmp : dst, rb);
             rg[k] = (VkBufferImageCopy){.bufferOffset = p->off, .imageSubresource = {e->pub.aspect, lv, ly, 1},
                                         .imageOffset = {0, (int32_t)(p->y0 * (uint32_t)bh), 0}, .imageExtent = {w, h, sl}};
             if (agpu) {
