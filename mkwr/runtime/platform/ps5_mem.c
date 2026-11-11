@@ -18,6 +18,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <pthread.h>
+#include <pthread_np.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -166,15 +167,20 @@ static int apply_prot(uint64_t a, uint64_t n) {
 // could fault on an armed page and spin on the lock forever. The futex stand-in's flag makes the interruption skip it.
 extern _Thread_local volatile int ps5_in_futex;
 static _Thread_local int back_saved;
+// The owner's thread id: a fault on the thread that holds back_lock must not wait for it (it would spin forever,
+// run 28's hang); the handler sends such a fault straight to the crash report.
+static volatile int32_t back_owner;
 static void lock_back(void) {
     int s = ps5_in_futex;
     ps5_in_futex = 1;
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     while (__atomic_exchange_n(&back_lock, 1, __ATOMIC_ACQUIRE)) plat_pause();
+    __atomic_store_n(&back_owner, (int32_t)pthread_getthreadid_np(), __ATOMIC_RELAXED);
     back_saved = s;
 }
 static void unlock_back(void) {
     int s = back_saved;
+    __atomic_store_n(&back_owner, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&back_lock, 0, __ATOMIC_RELEASE);
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     ps5_in_futex = s;
@@ -798,7 +804,9 @@ static void fault_handler(int sig, siginfo_t *si, void *uc) {
     long err = (long)u->uc_mcontext.mc_err;
     int write = (err & 2) != 0;
     uintptr_t rip = (uintptr_t)u->uc_mcontext.mc_rip;
-    if (sig == SIGSEGV || sig == SIGBUS) {
+    int own_lock = __atomic_load_n(&back_owner, __ATOMIC_RELAXED) == (int32_t)pthread_getthreadid_np();
+    if (own_lock) ps5_log("platform: a fault while this thread holds the backing lock: reported, not retried");
+    if ((sig == SIGSEGV || sig == SIGBUS) && !own_lock) {
         if (is_allowed(a) && !is_backed(a)) {
             uint64_t lo = a & ~(CHUNK - 1);
             if (back(lo, CHUNK)) {
