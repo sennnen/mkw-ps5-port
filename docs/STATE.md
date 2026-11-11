@@ -1,6 +1,6 @@
 # State
 
-Last updated: 2026-11-11 05:10 (full-speed races, VS cups, Free Roam at 1440p; D-054 to D-059). Read this and DECISIONS.md first.
+Last updated: 2026-11-11 afternoon (PS5-native features, memory fixes, 60 fps work; D-054 to D-066). Read this and DECISIONS.md first.
 
 ## Now: mkw-recomp on the PS5 (2026-11-10, D-054, D-055)
 
@@ -44,6 +44,19 @@ What works on the console (PPSA99203, `tools/ps5/build-mkwr.sh` then `run-title.
 - DualSense light bar set red at pad open (MKW_PS5_LIGHTBAR; the call returns 0; the colour is UNVERIFIED by eye).
 - The platform layer, checked piece by piece by `titles/platprobe` (DECISIONS D-055).
 
+PS5-native features (D-064 to D-066; each has a switch, see DECISIONS):
+- DualSense: per-player light bar, two-motor vibration, gyro, touchpad (hold 1 s or a two-finger tap opens the port's
+  settings menu, styled for the PS5), optional R2/L2 accelerate/brake (`MKW_PS5_TRIGGER_ACCEL=1`), Circle-confirm swap.
+- System: the PS button / home screen pause the game and fade audio; rest-mode resume; the PS5 user's name is the
+  game's nickname; language mapping. Off until seen working: PS5 keyboard (`MKW_PS5_IME`), PS5 save data
+  (`MKW_PS5_SAVEDATA`, copies the old save, never deletes it).
+- Audio: 5.1 through an 8-channel port (stereo fallback), adaptive prefill, per-minute stats (run i2: no late grains).
+- Picture: SMAA works (pushed constants reach constant bank 24), FSR 1 from 1440p to the 4K swapchain, 16x
+  anisotropy, depth tiles written out after clears (GFX1013 HTILE bug).
+- Packaging: `tools/ps5/make-pkg.sh` makes a ShadowMountPlus exFAT image (a real .pkg needs tools/keys from the user);
+  home-screen art from the user's dump at build time (`tools/ps5/make-art.sh`).
+- 60 fps: `MKW_SUBMIT_CATCHUP=prev` (PS5 default) + `MKW_REPLAY_PAR=1`: 42-44 fps at MKW_FPS=60 (was 32-35).
+
 Broken / to do:
 - Since D-061 the zero-unit reclaimer gives back all-zero guest memory when less than 1 GiB is free: Knockout Tour
   lasted 12 min with three rallies (h4). Free memory still runs as low as ~110 MiB there.
@@ -58,9 +71,9 @@ Broken / to do:
   calls a second`, run 40). etaHEN's `/data/etaHEN/config.ini` has `pause_kstuff_on_open=0`; setting it to 1 (and
   `enable_kstuff_on_close=1`) or the kstuff-toggle payload would pause kstuff while the title runs: **needs the
   user's OK** (persistent console configuration), not done.
-- The menus' blurred backdrops (mode select, character and kart select) show strong purple/teal tints. Not the BC7/BC1
-  re-encoding, not stale aliases (MKW_TEX_ALIAS_SYNC=1 the same, D-059); may be the game's own styling: UNVERIFIED,
-  needs a Switch 2 capture of the mode-select menu to compare.
+- The menus' blurred backdrops (mode select, character and kart select) are tinted: a known upstream bug. The dump
+  (D-065) shows the tone-map grades the UI wallpaper as scene because the depth it samples is wrong there; the depth
+  write-out after clears did not cure it yet (run i2). Being worked on.
 - Knockout Tour runs the 12 GiB direct pool dry after its rally (back in the menus, ~7-8 min): D-059. Free Roam for
   20 min reaches 5.8 GiB of guest memory and the title heap falls back to libc a few times (run 92): long sessions
   sit near the same limit.

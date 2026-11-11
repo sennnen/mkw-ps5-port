@@ -1456,3 +1456,16 @@ How the port of D-054 is put together (file by file in `mkwr/UPSTREAM.md`):
 - 60 fps switches from the recording work, all off pending A/B: `MKW_SUBMIT_CATCHUP=prev` (a submit waits for the
   previous one, not itself), `MKW_DYN_DIFF`, `MKW_REC_SPIN_US`, `MKW_REPLAY_LAZY`, `MKW_SLOT_DONE`,
   `MKW_REPLAY_PAR_SENDER`.
+
+## D-066 (2026-11-11) Audio, save data, submit catch-up, SMAA
+
+- Audio: the game mixes 6 channels when told the device has 6; the PS5 opens an 8-channel float port (stereo
+  fallback; the system downmixes), adaptive prefill up to 80 ms, latency trim above 60 ms, no system-call sleeps in
+  the output thread, ramped volume steps (focus fades). Console run i2: 5.1 open, 0 late grains over 4 minutes.
+- PS5 save data (libSceSaveData loaded at first use, Mount2/Mount3 layouts from reading shadPS4 and AnyPS5, GPL, no
+  code copied) behind MKW_PS5_SAVEDATA, off until tried: it migrates by copying and leaves the old files alone.
+- MKW_SUBMIT_CATCHUP=prev is the PS5 default: a submit waits for the previous one, so the game builds the next part
+  while one is replayed: 42-44 fps at a 60 fps target (=0: 42-47; with MKW_DYN_DIFF: worse; with REPLAY_LAZY +
+  SLOT_DONE + DYN_DIFF + TEX_HASH=32 the boot hung once: those stay off).
+- SMAA: NVN2 PushGraphicsConstants now record an op whose bytes bind as constant bank 24 for later draws
+  (MKW_PUSH_CONSTANTS, default on); the log shows SMAA's metrics 1/2560 1/1440 2560 1440.
