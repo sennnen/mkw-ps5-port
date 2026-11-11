@@ -1469,3 +1469,13 @@ How the port of D-054 is put together (file by file in `mkwr/UPSTREAM.md`):
   SLOT_DONE + DYN_DIFF + TEX_HASH=32 the boot hung once: those stay off).
 - SMAA: NVN2 PushGraphicsConstants now record an op whose bytes bind as constant bank 24 for later draws
   (MKW_PUSH_CONSTANTS, default on); the log shows SMAA's metrics 1/2560 1/1440 2560 1440.
+
+## D-067 (2026-11-11) Swap file, depth write-out off, targeted dumps
+
+- PS5 swap (`MKW_PS5_SWAP`, off): cold guest units are written to /data/mkw/swap.bin in 16 MiB batches, only while
+  less than 1 GiB of the direct pool is free and at most 128 MiB a pass; no file I/O under the backing lock. Run sw1
+  (Grand Prix cup 0): no crash through three races with 1.1 GiB paged out, but 0.65x: the console's /data writes
+  ran at ~2 MiB/s and page-in at ~0.8 MiB/s. Without swap the same cup dies in race 4 at 0 free (gpe0). Being reworked.
+- `MKW_DEPTH_EXPAND` (depth tiles written out after clears) is off by default: the backdrop tint it was meant to cure
+  is not a depth-compression problem (`MKW_DEPTH_HTILE=0` left the tint as it was).
+- `MKW_DUMP_PASSES=a-b,c,...` dumps only the listed passes of the dumped frame (dump d2: kart select, 162 files).
