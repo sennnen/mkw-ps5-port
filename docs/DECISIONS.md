@@ -1646,3 +1646,39 @@ console (pieces of 0.2-3.8 MiB, 483-538 creations answered from the 46.5 MiB mai
   (no target of the previous frame at all) still waits for each of its pipelines one after the other; with a warm
   cache that is 1-2 ms a draw (play1: 350 waits, 1.8 ms on average), with new shaders seconds (sh1 frames 114, 187,
   2094). UNVERIFIED on the console.
+
+## D-073 (2026-11-11) The controller guide's DualSense redrawn as vector art (previews; still off)
+
+The user judged D-068's picture "absolutely horrible" and wants it accurate. The mechanism (D-068) is unchanged; the
+drawing is new and `MKW_PS5_PAD_ART` stays off until the user has seen the previews.
+
+- **Generator**: `tools/ps5/pad_art.swift` replaces `pad_art.py` (deleted). Core Graphics paths (cubic Beziers) drawn
+  at 4x and averaged down in premultiplied space, then grain (sigma 2.1 on the greys, as the game's body has), straight
+  alpha and the colours bled 6 px into the transparent pixels (the game's picture has them so; ImageIO keeps them in
+  the PNG and in the ASTC blocks). `build-mkwr.sh` compiles it with the Mac's `swiftc` (6 s) and runs it (1 s) when it
+  is newer than the pictures; ASTC 4x4 by `sips` as before, rows flipped (53.9 dB against the PNG, decoded by `sips`).
+- **The DualSense**: a CFI-ZCT1 from the front in millimetres (160 x 106) at 3.2 px/mm, true proportions (D-068's was
+  narrowed to 0.95), from knowledge of its shape, not from a photo or Sony's art (UNVERIFIED against a real pad by
+  measurement): the shell's silhouette with grips that turn inwards, the touchpad across the top (66 mm, narrower at
+  the bottom), the light bars as light slits beside it, the black centre piece under the touchpad around both sticks
+  and down the inner faces of the grips, Create/Options as leaning pills, four separate d-pad keys pointing at the
+  centre in a cross-shaped well, face buttons with the four symbols as line figures, sticks with rim and dish, the PS
+  button as a plain round button (no logo), the mute button, the speaker holes, L1/R1 above the shoulders.
+- **Look**: the game's, read off GuideController_08 as numbers: 3.3 px black silhouette, 1.5 px inner lines, 1.8 px
+  button outlines, dark buttons (68 to 58) with symbols at 176, #F4B71F for the called-out controls (no outline on the
+  lit face button and stick, a thin black symbol, as the game's A), 3 px callouts with hard edges, white tags with 4 px
+  of black at 75 %. The body is light (210 to 142) over the near-black centre (66 to 40), as the game draws the Joy-Con
+  grip two-tone: it reads at once as the white DualSense. The game's own grey (140 to 78) is `--body 140,78`; both are
+  in the previews.
+- **Tags** where the game's are, to the pixel (D-068's numbers), since the game writes its labels beside them: shoulder
+  tags say L1/R1 (the pad's names; our own heavy letters as paths, no font), the face tag has a heavy cross or ring,
+  the stick icon and the tilt arrows are redrawn. The face buttons' centre is on the A tag's row, so the callout to
+  Circle is one level line as the game's; to Cross and to the left stick (which on a DualSense is below the d-pad the
+  tag's row runs through) the callout turns 45 degrees once, the one departure from the game's straight lines.
+- **Previews** (game-derived, outside the repository): `$MKW_WORK_DIR/mkwr/padart/v3-compare.png` (the game's 08/09
+  beside the four pictures and the grey alternative) and `v3-ingame.png` (the pause dialog of run pad1 at 1440p with
+  the old picture painted out and ours at the game's place and scale, 0.34 of the texture at 960 wide, estimated from
+  the labels; the first run's own frame below it).
+- The title is built with it (game/padart/). UNVERIFIED on the console. To judge it there: `MKW_PS5_PAD_ART=1`, pause a
+  race.
+

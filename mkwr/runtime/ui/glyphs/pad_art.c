@@ -8,12 +8,12 @@
 // as linear ASTC blocks (computed from the 1.0.0 romfs; numbers only), and as one is uploaded its blocks are replaced by
 // ours before the decoder sees them: every path after that (GPU decode, BC7/BC1 re-encode, the CPU decoder) is the same.
 //
-// Ours are drawn by tools/ps5/pad_art.py from our own geometry in the game's style (no Sony or Nintendo art) and encoded
-// to ASTC 4x4 at build time; the title carries them in game/padart/ (<exe dir>/padart). Four pictures: stick or tilt
+// Ours are drawn by tools/ps5/pad_art.swift (Core Graphics; D-073) from our own geometry in the game's style (no Sony or
+// Nintendo art) and encoded to ASTC 4x4 at build time; the title carries them in game/padart/ (<exe dir>/padart). Four pictures: stick or tilt
 // steering, each with A on Cross or on Circle (the face button A is bound to: MKW_PS5_ENTER_BUTTON, the system setting
 // or the remapping). The one-Joy-Con pictures (04-07) stay the game's: the PS5 never reports that style.
 //
-// MKW_PS5_PAD_ART=0|1: off / on (default: off until the art is redone).
+// MKW_PS5_PAD_ART=0|1: off / on (default: off until the redrawn art, D-073, is approved).
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -98,7 +98,7 @@ static const uint8_t *art(int i) {
     int ok = f && size == 16 + ART_BYTES && f[0] == 0x13 && f[1] == 0xab && f[2] == 0xa1 && f[3] == 0x5c && f[4] == 4 &&
              f[5] == 4 && f[6] == 1 && (f[7] | f[8] << 8 | f[9] << 16) == ART_W && (f[10] | f[11] << 8 | f[12] << 16) == ART_H;
     if (!ok) {
-        rt_log("pad_art: %s: %s", path, f ? "not a 1263x660 ASTC 4x4 picture" : "missing (tools/ps5/pad_art.py makes it)");
+        rt_log("pad_art: %s: %s", path, f ? "not a 1263x660 ASTC 4x4 picture" : "missing (tools/ps5/pad_art.swift makes it)");
         free(f);
         return NULL;
     }

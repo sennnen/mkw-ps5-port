@@ -45,8 +45,10 @@ What works on the console (PPSA99203, `tools/ps5/build-mkwr.sh` then `run-title.
 - The platform layer, checked piece by piece by `titles/platprobe` (DECISIONS D-055).
 
 PS5-native features (D-064 to D-066; each has a switch, see DECISIONS):
-- Controller guide (pause menu): a DualSense picture in the game's style in place of the Pro Controller (D-068,
-  `MKW_PS5_PAD_ART`, `tools/ps5/pad_art.py`, files in game/padart/); UNVERIFIED on the console.
+- Controller guide (pause menu): a DualSense picture in the game's style in place of the Pro Controller (D-068;
+  the mechanism works on the console, run pad1). The art is redrawn as vector art (D-073, `tools/ps5/pad_art.swift`,
+  files in game/padart/); `MKW_PS5_PAD_ART` is off by default until the user approves the previews
+  (`$MKW_WORK_DIR/mkwr/padart/v3-compare.png`, `v3-ingame.png`); the new art is UNVERIFIED on the console.
 - DualSense: per-player light bar, two-motor vibration, gyro, touchpad (hold 1 s or a two-finger tap opens the port's
   settings menu, styled for the PS5), optional R2/L2 accelerate/brake (`MKW_PS5_TRIGGER_ACCEL=1`), Circle-confirm swap.
 - System: the PS button / home screen pause the game and fade audio; rest-mode resume; the PS5 user's name is the

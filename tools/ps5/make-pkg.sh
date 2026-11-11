@@ -132,7 +132,7 @@ art_check pic0.png "$pic0" 1920 1080
 # The image's tree, as (source, destination) pairs; romfs.img is streamed separately.
 items=("$title/eboot.bin|eboot.bin" "$title/sce_sys|sce_sys" "$title/sce_module|sce_module" "$exefs|game/exefs")
 [ "$layout" = full ] && items+=("$spirv|game/spirv")
-[ -d "$title/game/padart" ] && items+=("$title/game/padart|game/padart")   # DualSense guide pictures (pad_art.py)
+[ -d "$title/game/padart" ] && items+=("$title/game/padart|game/padart")   # DualSense guide pictures (pad_art.swift)
 
 # ---- size: every file rounded up to the cluster, the exFAT tables, directory entries, headroom
 sizes=$(for it in "${items[@]}"; do find -L "${it%%|*}" -type f -print0 | xargs -0 stat -f %z; done)
