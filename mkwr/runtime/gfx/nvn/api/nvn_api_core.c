@@ -782,6 +782,9 @@ NVN_API(nvnQueueSubmitCommands) {
     }
     if (catchup < 0) {
         const char *e = cfg_get("MKW_SUBMIT_CATCHUP");
+#ifdef __PROSPERO__
+        if (!e || !*e) e = "prev";   // the PS5's default (D-066): 36-38 -> 42-44 fps at MKW_FPS=60, no visible change
+#endif
         only_reports = e && !strcmp(e, "report");
         only_prev = e && !strcmp(e, "prev");
         catchup = only_reports || only_prev ? 1 : rt_knob("SUBMIT_CATCHUP", mem_early_waits() ? "0" : "1");
