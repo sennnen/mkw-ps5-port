@@ -215,6 +215,7 @@ static void stats_main(void *arg) {
         ps5_syscall_cost_log("stats");
         ps5_futex_log();
         ps5_mem_probe_log();
+        ps5_mem_zero_census_log();
     }
 }
 

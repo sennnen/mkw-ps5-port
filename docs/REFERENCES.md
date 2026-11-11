@@ -133,6 +133,29 @@ against the binary or hardware.
   byte, two-tap prediction with 11 fractional bits): long-standing public knowledge. The first
   session of this work was interrupted and left code but no notes; its layouts were checked again
   against the dumps before being documented.
+- PS5 user name as the game's nickname (mkwr ov_system.c, platform/ps5_sdl.c `ps5_user`):
+  `sceUserServiceGetUserName(user, char *name, size)` from the payload SDK's libSceUserService stub
+  (`llvm-nm -D`, no header); the prototype is the PS4 homebrew one, confirmed on this console by the
+  earlier runtime (klog `acc: nickname "User1" (host user)`, D-044).
+- PS5 on-screen keyboard (mkwr `sdk/swkbd/swkbd_ps5.c`, `MKW_PS5_IME`, off by default): the
+  `sceImeDialogInit/GetStatus/GetResult/Term` names from the payload SDK's libSceImeDialog stub
+  (`llvm-nm -D`, no header). The parameter layout (SceImeDialogParam, 0x60 bytes: user id, type,
+  64-bit languages, enter label, input method, filter pointer, option bits (4 password), max length,
+  UTF-16 buffer, float x/y, alignments, placeholder, title, 16 reserved bytes), the result
+  {u32 end status (0 ok, 1 cancelled, 2 aborted), 12 reserved} and the status values (0 none,
+  1 running, 2 finished) were read from the shadPS4 emulator's `src/core/libraries/ime/ime_common.h`
+  and `ime_dialog.h` (GPL-2.0-or-later, fetched 2026-11-11): read, not copied; our struct is written
+  from the field list. That is the PS4 library's layout; the PS5's is UNVERIFIED. The library is
+  loaded with `sceKernelLoadStartModule("/system/common/lib/libSceImeDialog.sprx")` (path
+  UNVERIFIED on the PS5) so an unloadable module cannot stop the title at start.
+- 120 Hz output (mkwr gfx_window_ps5.c `MKW_PS5_REFRESH`): PS5_Vulkan `docs/HARDWARE_FINDINGS.md`
+  (R92: VideoOut output modes 1 = 59.94 Hz and 15 = 119.88 Hz; 15 refused with 0x80290016 unless
+  param.json `attribute3` holds 0x80040) and `docs/M5_PHASE_C.md` (R93: an accepted 120 Hz mode is
+  checked by timing vblanks), `driver/ps5vk_wsi.c` (the 120 Hz mode listed first when declared) and
+  `docs/RADV_PHASE.md` (vkQuake on RADV's VideoOut swapchain "taking the 120 Hz mode the title
+  declares"). How RADV's own WSI orders the modes: UNVERIFIED (its source is in the build volume).
+  The SDK's libSceVideoOut stub exports no title-level VRR call (`llvm-nm -D`: no *Vrr*); the
+  PS5_Vulkan README reports VRR behaviour (48-120 Hz) on a VRR display in the 120 Hz mode.
 - **NX2navi** (a static recompilation of another Switch 2 NVN2 title; its additions are "all rights
   reserved": read for facts only, no code or comments copied; user's pointer, 2026-11-09). From
   its `runtime/input.c` / `motion_fusion.c` comments (D-044): the Switch six-axis frame (x right,

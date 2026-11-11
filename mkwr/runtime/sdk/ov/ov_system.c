@@ -13,6 +13,9 @@
 //                                      window opens without taking focus (gfx_window_sdl.c), for scripted runs
 //   MKW_SHARED_FONTS=<dir>            nn::pl shared fonts (tools/extract_fonts.py output), default
 //                                      <romfs>/../../firmware/shared-fonts
+//   MKW_NICKNAME=<text>               the account's nickname (UTF-8; at most 10 characters and 32 bytes, as a
+//                                      Switch nickname), default "Local", on the PS5 the PS5 user's name (ours)
+//   MKW_PS5_USER_NAME=0               PS5: keep "Local" instead of the name of the PS5 user who started the title
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,6 +28,10 @@
 #include "host.h"
 #include "ov.h"
 #include "platform/platform.h"
+#include "swkbd.h"
+#ifdef __PROSPERO__
+#include "platform/ps5_int.h"
+#endif
 
 #define NFP_R_DEVICE_NOT_FOUND 0x8073u     // nfp: no NFC reader on the host
 #define ACCOUNT_R_INVALID 0x7c67u          // MacNativeGames' result for an unknown user handle or uid
@@ -428,17 +435,41 @@ static void ov_user_existence(Cpu *c) {
     ret_x(c, 0);
 }
 
+// The local user's nickname (ours): MKW_NICKNAME, else on the PS5 the name of the user who started the title (player 1;
+// the game asks for no other user's: one account, ListAllUsers lists one), else "Local". Made valid UTF-8 and cut, as a
+// Switch nickname can be, to 10 characters and 32 bytes (Nickname is 33 bytes with the terminator). Holding account_lock.
+static const char *nickname(void) {
+    static char nick[33];
+    if (nick[0]) return nick;
+    const char *e = cfg_get("MKW_NICKNAME"), *from = "MKW_NICKNAME";
+    char name[80] = "";
+    if (e && *e) snprintf(name, sizeof name, "%s", e);
+#ifdef __PROSPERO__
+    const char *use = cfg_get("MKW_PS5_USER_NAME");
+    int32_t user = -1;
+    if (!name[0] && !(use && !strcmp(use, "0")) && ps5_user(0, &user, name, sizeof name) && name[0]) from = "the PS5 user";
+#endif
+    if (!name[0]) snprintf(name, sizeof name, "Local"), from = "default";
+    uint16_t u[40];
+    size_t n = swkbd_utf8_to_utf16(name, u, 40), k = 0, chars = 0;
+    while (k < n && chars < 10) k += (u[k] >= 0xd800 && u[k] < 0xdc00 && k + 1 < n) ? 2 : 1, chars++;
+    swkbd_utf16_to_utf8(u, k, nick, sizeof nick);
+    if (!nick[0]) snprintf(nick, sizeof nick, "Local");
+    rt_log("account: nickname \"%s\" (%s)", nick, from);
+    return nick;
+}
+
 // Result GetNickname(Nickname *out, const Uid &): 33 bytes, NUL-terminated UTF-8
 static void ov_nickname(Cpu *c) {
     char *out = arg_p(c, 0);
     plat_mutex_lock(&account_lock);
     load_uid();
     int ok = out && same_uid(arg_p(c, 1));
-    plat_mutex_unlock(&account_lock);
     if (ok) {
         memset(out, 0, 33);
-        memcpy(out, "Local", 5);
+        snprintf(out, 33, "%s", nickname());
     }
+    plat_mutex_unlock(&account_lock);
     ret_x(c, ok ? 0 : ACCOUNT_R_INVALID);
 }
 

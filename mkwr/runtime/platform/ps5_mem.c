@@ -52,6 +52,7 @@ typedef struct {
     uint8_t backed[UNITS_PER_GIB / 8];
     uint8_t pinned[UNITS_PER_GIB / 8];  // imported by the GPU (ps5_mem_pin): never given back
     uint8_t watched[UNITS_PER_GIB / 8]; // in a watched reservation, write watch on (D-055)
+    uint8_t zseen[UNITS_PER_GIB / 8];   // all zeroes at the reclaimer's last pass (MKW_PS5_ZERO_RECLAIM)
     uint32_t phys[UNITS_PER_GIB];       // the backing's direct memory offset >> 16, for giving it back
     uint8_t hprot[HPS_PER_GIB];         // per host page, the protection we last gave it (the protection cache below)
     uint8_t tracked;                    // a guest reservation (below PS_LIMIT, pstate applies)
@@ -323,6 +324,7 @@ static volatile uint64_t zero_win;   // 0: no window, clear in place
 // MKW_PS5_FAULT_KB (default 2048, ours): what one fault backs, a power of two from 64 KiB; smaller wastes less direct
 // memory on scattered touches (Knockout Tour ran the 12 GiB pool dry at ~5.7 GiB backed, run 70), at more faults.
 static volatile uint64_t fault_chunk = CHUNK;
+static volatile uint64_t reclaim_addr;   // the unit the zero reclaimer holds read-only now (back_lock held), 0 none
 static uint64_t zero_win_bytes, zero_place_bytes;   // back_lock
 static int zero_phys(int64_t phys, uint64_t n) {
     uint64_t w = __atomic_load_n(&zero_win, __ATOMIC_RELAXED);
@@ -935,6 +937,12 @@ static void fault_handler_in(int sig, siginfo_t *si, void *uc) {
     int own_lock = __atomic_load_n(&back_owner, __ATOMIC_RELAXED) == (int32_t)pthread_getthreadid_np();
     if (own_lock) ps5_log("platform: a fault while this thread holds the backing lock: reported, not retried");
     if ((sig == SIGSEGV || sig == SIGBUS) && !own_lock) {
+        uint64_t ru = __atomic_load_n(&reclaim_addr, __ATOMIC_ACQUIRE);
+        if (ru && (a & ~(UNIT - 1)) == ru) {   // the reclaimer has it read-only for a moment: wait, then retry
+            lock_back();
+            unlock_back();
+            return;
+        }
         if (is_allowed(a) && !is_backed(a)) {
             uint64_t fc = __atomic_load_n(&fault_chunk, __ATOMIC_RELAXED), lo = a & ~(fc - 1);
             if (back(lo, fc)) {
@@ -1087,4 +1095,150 @@ void ps5_mem_probe_log(void) {
     snprintf(line, sizeof line, "platform: map probe: %llu MiB more could be mapped%s; direct memory largest free block %zu MiB",
              (unsigned long long)(n * CHUNK >> 20), rm ? "" : " (or more: the probe stops at 12 GiB)", avail >> 20);
     ps5_log(line);
+}
+
+// MKW_PS5_ZERO_SCAN=1 (ours, diagnostics): with each stats line, how much of the guest memory we back is in 64 KiB
+// units that hold only zeroes and are not pinned for the GPU: what giving back zero units could save (long sessions
+// ran the direct pool dry, run 94). Reads every backed unit under back_lock, one at a time; costs ~0.5 s a scan.
+void ps5_mem_zero_census_log(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("MKW_PS5_ZERO_SCAN"); on = e && atoi(e) > 0; }
+    if (!on) return;
+    uint64_t backed = 0, zero = 0, pinned = 0, unreadable = 0, heap_zero = 0;
+    uint64_t t0 = plat_now_ns();
+    for (uint64_t g = 0; g < (PS_LIMIT >> GIB_SHIFT); g++) {
+        GibMap *m = gib[g];
+        if (!m) continue;
+        for (uint64_t u = 0; u < UNITS_PER_GIB; u++) {
+            if (!(m->backed[u >> 3] >> (u & 7) & 1)) continue;
+            uint64_t a = (g << GIB_SHIFT) | (u << 16);
+            if (m->pinned[u >> 3] >> (u & 7) & 1) { pinned += UNIT; continue; }
+            lock_back();
+            int ok = unit_bit(m->backed, a), readable = 1;
+            for (uint64_t h = a; h < a + UNIT && ok; h += HPG) {
+                uint8_t p = __atomic_load_n(hp_at(h), __ATOMIC_RELAXED);
+                if (!(p & HP_KNOWN) || !(p & PS5_KERNEL_PROT_CPU_READ)) readable = 0;
+            }
+            int z = 0;
+            if (ok && readable) {
+                const volatile uint64_t *w = (const volatile uint64_t *)(uintptr_t)a;
+                uint64_t acc = 0;
+                for (int i = 0; i < (int)(UNIT / 8); i += 8)
+                    acc |= w[i] | w[i + 1] | w[i + 2] | w[i + 3] | w[i + 4] | w[i + 5] | w[i + 6] | w[i + 7];
+                z = acc == 0;
+            }
+            unlock_back();
+            if (!ok) continue;
+            backed += UNIT;
+            if (!readable) unreadable += UNIT;
+            if (z) {
+                zero += UNIT;
+                if (a >= 0x270000000ull && a < 0x470000000ull) heap_zero += UNIT;   // the game's heap (8 GiB at 0x270000000)
+            }
+        }
+    }
+    char line[220];
+    snprintf(line, sizeof line, "platform: zero scan: %llu MiB backed (%llu pinned), %llu MiB all-zero units (%llu in the "
+             "heap), %llu MiB unreadable, %.0f ms", (unsigned long long)(backed >> 20), (unsigned long long)(pinned >> 20),
+             (unsigned long long)(zero >> 20), (unsigned long long)(heap_zero >> 20), (unsigned long long)(unreadable >> 20),
+             (plat_now_ns() - t0) / 1e6);
+    ps5_log(line);
+}
+
+// MKW_PS5_ZERO_RECLAIM=<seconds> (ours, D-061; default 10, only while less than MKW_PS5_ZERO_RECLAIM_MIB=1024 of
+// direct memory is free): give back guest memory the game left all zeroes. The game's 8 GiB heap
+// is backed wherever it was ever touched (a fault backs the 2 MiB around it), never given back while the game reuses it
+// internally, so long sessions ran the 12 GiB direct pool dry (run 94); ~0.5 GiB of backed 64 KiB units hold only
+// zeroes at any time (MKW_PS5_ZERO_SCAN, run h2). Every <seconds>, a unit that was all zeroes at two passes in a row,
+// not pinned for the GPU, not watched and read-write is made read-only under back_lock, checked again and, still
+// zero, released (a reservation again); otherwise its protection comes back. A thread touching it meanwhile waits in
+// the fault handler for back_lock and retries: the unit is then either as before or unbacked, and the next touch backs
+// fresh zeroes, which is what it held. Kernel writes into it get EFAULT once and retry (plat_file_pread).
+static int unit_zero(uint64_t a) {
+    const volatile uint64_t *w = (const volatile uint64_t *)(uintptr_t)a;
+    uint64_t acc = 0;
+    for (int i = 0; i < (int)(UNIT / 8); i += 8)
+        acc |= w[i] | w[i + 1] | w[i + 2] | w[i + 3] | w[i + 4] | w[i + 5] | w[i + 6] | w[i + 7];
+    return acc == 0;
+}
+
+static uint64_t reclaimed_total;
+
+static uint64_t reclaim_below_mib = 1024;   // MKW_PS5_ZERO_RECLAIM_MIB: passes run only below this much free memory
+
+static void reclaim_pass(void) {
+    int64_t st = 0;
+    size_t avail = 0;
+    sceKernelAvailableDirectMemorySize(0, dmem_end, UNIT, &st, &avail);
+    if ((uint64_t)avail >> 20 >= reclaim_below_mib) return;   // not short of memory: the game would only touch it again
+    uint64_t freed = 0, kept = 0, t0 = plat_now_ns();
+    for (uint64_t g = 0; g < (PS_LIMIT >> GIB_SHIFT); g++) {
+        GibMap *m = gib[g];
+        if (!m) continue;
+        for (uint64_t u = 0; u < UNITS_PER_GIB; u++) {
+            uint8_t bit = (uint8_t)(1u << (u & 7));
+            if (!(m->backed[u >> 3] & bit) || (m->pinned[u >> 3] & bit) || (m->watched[u >> 3] & bit)) {
+                m->zseen[u >> 3] &= (uint8_t)~bit;
+                continue;
+            }
+            uint64_t a = (g << GIB_SHIFT) | (u << 16);
+            int rw = 1;
+            for (uint64_t h = a; h < a + UNIT; h += HPG) {
+                uint8_t p = __atomic_load_n(hp_at(h), __ATOMIC_RELAXED);
+                if (!(p & HP_KNOWN) || (p & 0x7f) != (PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE)) rw = 0;
+            }
+            if (!rw) { m->zseen[u >> 3] &= (uint8_t)~bit; continue; }
+            lock_back();   // the unit stays backed and mapped while it is read
+            int z = unit_bit(m->backed, a) && unit_zero(a);
+            unlock_back();
+            if (!z) { m->zseen[u >> 3] &= (uint8_t)~bit; continue; }
+            if (!(m->zseen[u >> 3] & bit)) { m->zseen[u >> 3] |= bit; continue; }   // zero twice in a row first
+            lock_back();
+            if (!unit_bit(m->backed, a) || unit_bit(m->pinned, a)) { unlock_back(); continue; }
+            __atomic_store_n(&reclaim_addr, a, __ATOMIC_RELEASE);
+            int done = 0;
+            if (!sceKernelMprotect((void *)(uintptr_t)a, UNIT, PS5_KERNEL_PROT_CPU_READ)) {
+                if (unit_zero(a)) {
+                    void *at = (void *)(uintptr_t)a;
+                    if (!sceKernelReserveVirtualRange(&at, UNIT, PS5_KERNEL_MAP_FIXED, UNIT) && at == (void *)(uintptr_t)a) {
+                        sceKernelReleaseDirectMemory((int64_t)*unit_phys(a) << 16, UNIT);
+                        unit_clear(m->backed, a);
+                        hp_set(a, a + UNIT, -1);
+                        __atomic_sub_fetch(&backed_bytes, (int64_t)UNIT, __ATOMIC_RELAXED);
+                        released_bytes += UNIT;
+                        done = 1;
+                    }
+                }
+                if (!done)   // written in between, or the reservation was refused: read-write again
+                    sceKernelMprotect((void *)(uintptr_t)a, UNIT, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE);
+            }
+            __atomic_store_n(&reclaim_addr, 0, __ATOMIC_RELEASE);
+            unlock_back();
+            m->zseen[u >> 3] &= (uint8_t)~bit;
+            if (done) freed += UNIT; else kept += UNIT;
+        }
+    }
+    reclaimed_total += freed;
+    char line[200];
+    snprintf(line, sizeof line, "platform: zero reclaim: %llu MiB given back this pass (%llu MiB in all), %llu MiB changed "
+             "meanwhile, %lld MiB backed now (%zu MiB free before), %.0f ms", (unsigned long long)(freed >> 20), (unsigned long long)(reclaimed_total >> 20),
+             (unsigned long long)(kept >> 20), (long long)(__atomic_load_n(&backed_bytes, __ATOMIC_RELAXED) >> 20),
+             avail >> 20, (plat_now_ns() - t0) / 1e6);
+    ps5_log(line);
+}
+
+static void reclaim_main(void *arg) {
+    unsigned period = (unsigned)(uintptr_t)arg;
+    for (;;) {
+        plat_sleep_ns((uint64_t)period * 1000000000ull);
+        reclaim_pass();
+    }
+}
+
+// Default on (every 10 s, below 1 GiB of free direct memory): a reserve for long sessions (D-061); "0" off.
+void ps5_mem_reclaim_start(void) {
+    const char *e = getenv("MKW_PS5_ZERO_RECLAIM"), *b = getenv("MKW_PS5_ZERO_RECLAIM_MIB");
+    unsigned period = e && *e ? (unsigned)atoi(e) : 10;
+    if (b && *b) reclaim_below_mib = (uint64_t)atoll(b);
+    if (period) plat_thread_spawn(reclaim_main, (void *)(uintptr_t)period, "ps5 reclaim", 0);
 }

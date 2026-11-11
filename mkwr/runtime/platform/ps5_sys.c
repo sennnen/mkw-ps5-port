@@ -94,6 +94,7 @@ __attribute__((constructor)) static void ps5_start(void) {
     ps5_syscall_cost_log("start");
     ps5_stacks_start();
     ps5_stats_start();
+    ps5_mem_reclaim_start();
     ps5_prof_start();
 }
 

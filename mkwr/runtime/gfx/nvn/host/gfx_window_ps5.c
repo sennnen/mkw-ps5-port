@@ -3,7 +3,13 @@
 // is taken (the console's output resolution and rate); the game renders at its own size and gfx_present.c scales.
 // Focus never changes, nothing minimises, and the settings of size and fullscreen have nothing to change. Ours
 // (D-054).
+//
+// MKW_PS5_REFRESH=60 (default) | 120 | first: which of the display's modes to take. RADV's VideoOut swapchain lists a
+// 119.88 Hz mode (first) only when the title's param.json declares high-frame-rate output (attribute3 0x80040) and the
+// display takes it (PS5_Vulkan docs/HARDWARE_FINDINGS.md R92, R93; UNVERIFIED for this title); without it the one
+// 59.94 Hz mode is taken whatever this says. 60 takes the mode nearest 60 Hz, 120 the fastest, first the first listed.
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "cfg.h"
@@ -41,9 +47,22 @@ static int display_mode(VkInstance inst, VkPhysicalDevice *pd_out) {
     for (uint32_t i = 0; i < nm; i++)
         rt_log("gfx: display mode %u: %ux%u at %.2f Hz", i, modes[i].parameters.visibleRegion.width,
                modes[i].parameters.visibleRegion.height, modes[i].parameters.refreshRate / 1000.0);
-    g_mode = modes[0].displayMode;
-    g_extent = modes[0].parameters.visibleRegion;
-    g_hz = modes[0].parameters.refreshRate / 1000.0;
+    const char *want = cfg_get("MKW_PS5_REFRESH");
+    uint32_t pick = 0;
+    if (!want || !*want || !strcmp(want, "60")) {
+        for (uint32_t i = 1; i < nm; i++) {
+            long d = labs((long)modes[i].parameters.refreshRate - 60000), b = labs((long)modes[pick].parameters.refreshRate - 60000);
+            if (d < b) pick = i;
+        }
+    } else if (!strcmp(want, "120")) {
+        for (uint32_t i = 1; i < nm; i++)
+            if (modes[i].parameters.refreshRate > modes[pick].parameters.refreshRate) pick = i;
+    } else if (strcmp(want, "first"))
+        rt_log("gfx: MKW_PS5_REFRESH must be 60, 120 or first, not '%s': the first mode is taken", want);
+    g_mode = modes[pick].displayMode;
+    g_extent = modes[pick].parameters.visibleRegion;
+    g_hz = modes[pick].parameters.refreshRate / 1000.0;
+    rt_log("gfx: display mode %u taken (MKW_PS5_REFRESH=%s)", pick, want && *want ? want : "60");
     rt_log("gfx: display %s %ux%u, using %ux%u at %.2f Hz", disp.displayName ? disp.displayName : "?",
            disp.physicalResolution.width, disp.physicalResolution.height, g_extent.width, g_extent.height, g_hz);
     *pd_out = pd;

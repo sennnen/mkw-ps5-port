@@ -57,9 +57,11 @@ void plat_file_mkdir_p(const char *path) {
 
 static int write_all(int fd, const void *data, size_t n) {
     const uint8_t *p = data;
+    int efault = 0;
     while (n) {
         ssize_t k = write(fd, p, n);
         if (k < 0 && errno == EINTR) continue;
+        if (k < 0 && errno == EFAULT && efault++ < 4) { ps5_mem_touch(p, n); continue; }   // a unit given back (D-061)
         if (k <= 0) return 0;
         p += k, n -= (size_t)k;
     }
@@ -109,8 +111,9 @@ PlatAppend *plat_append_open(const char *path) {
 int plat_append_write(PlatAppend *f, const void *data, size_t n) {
     int fd = (int)(intptr_t)f - 1;
     ssize_t k;
+    int efault = 0;
     do k = write(fd, data, n);
-    while (k < 0 && errno == EINTR);
+    while (k < 0 && (errno == EINTR || (errno == EFAULT && efault++ < 4 && (ps5_mem_touch(data, n), 1))));
     return k == (ssize_t)n;
 }
 
@@ -202,9 +205,11 @@ void plat_file_close(PlatFile *f) {
 
 int64_t plat_file_pread(PlatFile *f, void *buf, uint32_t n, uint64_t off) {
     ssize_t k;
-    ps5_mem_touch(buf, n);
-    do k = pread(fd_of(f), buf, n, (off_t)off);
-    while (k < 0 && errno == EINTR);
+    int efault = 0;
+    do {
+        ps5_mem_touch(buf, n);   // again after an EFAULT: the zero reclaimer may have given a unit back (D-061)
+        k = pread(fd_of(f), buf, n, (off_t)off);
+    } while (k < 0 && (errno == EINTR || (errno == EFAULT && ++efault <= 4)));
     return k >= 0 ? k : errno == EFAULT ? -2 : -1;
 }
 
@@ -317,8 +322,9 @@ PlatFile *plat_fs_create(const char *path, int *err) {
 
 int64_t plat_file_pwrite(PlatFile *f, const void *buf, uint32_t n, uint64_t off) {
     ssize_t k;
+    int efault = 0;
     do k = pwrite(fd_of(f), buf, n, (off_t)off);
-    while (k < 0 && errno == EINTR);
+    while (k < 0 && (errno == EINTR || (errno == EFAULT && efault++ < 4 && (ps5_mem_touch(buf, n), 1))));
     return k;
 }
 

@@ -21,6 +21,7 @@ like the rest of the repository, except volk):
 | `runtime/platform/ps5_int.h` | What the PS5 files share |
 | `runtime/gfx/nvn/host/gfx_window_ps5.c` | The window back end: the TV through `VK_KHR_display` |
 | `runtime/input/input_ps5.c` | No keyboard or mouse |
+| `runtime/sdk/swkbd/swkbd_ps5.c` | The software keyboard's front end: the PS5 system keyboard (libSceImeDialog, loaded at first use) with `MKW_PS5_IME=1`, else the starting text as `swkbd_sdl.c` |
 | `runtime/ui/launcher/launcher_ps5.c` | No start screen: straight to the game |
 | `runtime/third_party/volk/` | [zeux/volk](https://github.com/zeux/volk) at `b8f91c0` (MIT, `LICENSE.md`): Vulkan entry points from RADV's ICD |
 | `../tools/ps5/build-mkwr.sh`, `../tools/ps5/deps-mkwr.sh` | The PS5 build and its libraries |
@@ -46,3 +47,5 @@ listed here.
 | `runtime/sdk/ov/ov_net.c` | nn::socket initialization (`detail::Initialize(int)` and the public `Initialize` entry points) answered as unavailable | it opens the bsd service over IPC (SVC 0x1F), which the runtime does not serve: choosing Online Play stopped the game (PS5 run 81); now it returns to the title menu (run 82) |
 | `runtime/sdk/ov/ov_system.c` | the other nn::err error dialogs (ShowError of an ErrorCode, a variant or with a context, ShowApplicationError, ShowSystemError, ShowErrorViewer) logged and dismissed like ShowError(Result) | Wireless Play showed one after local wireless reported disabled and stopped the game in the applet call (PS5 run 83); it now stays in the menus (run 85) |
 | `runtime/core/base/cfg.c` | `PS5_OR`: on the PS5 the settings table defaults FPS to 30, RESOLUTION to 1440, ASYNC_PREEMPT to 2 and PIPE_PREBUILD to 0 | what the console runs well with (D-057, D-059); in the table, the settings menu keeps them editable and mkw.ini overrides them |
+| `tools/build/build.py` | `swkbd_sdl` in `PS5_SKIP` | `swkbd_ps5.c` is the PS5's front end |
+| `runtime/sdk/ov/ov_system.c` | `GetNickname`: `MKW_NICKNAME`, else on the PS5 the name of the user who started the title (`ps5_user`, `MKW_PS5_USER_NAME=0` keeps "Local"), cut to 10 characters / 32 bytes | the PS5 user's name in the game, as a Switch nickname |

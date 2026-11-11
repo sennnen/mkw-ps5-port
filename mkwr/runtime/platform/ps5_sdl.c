@@ -56,6 +56,7 @@ int scePadSetTriggerEffect(int32_t handle, const ScePadTriggerEffectParam *param
 int sceUserServiceInitialize(const void *params);
 int sceUserServiceGetInitialUser(int32_t *user_id);
 int sceUserServiceGetLoginUserIdList(int32_t *list);
+int sceUserServiceGetUserName(int32_t user_id, char *name, size_t size);   // UTF-8; verified on the console (D-044: "User1")
 int sceAudioOutInit(void);
 int sceAudioOutOpen(int32_t user_id, int32_t type, int32_t index, uint32_t len, uint32_t freq, uint32_t param);
 int sceAudioOutOutput(int32_t handle, const void *ptr);
@@ -75,6 +76,41 @@ SDL_JoystickID SDL_AttachVirtualJoystick(const SDL_VirtualJoystickDesc *desc) {
 static void user_service(void) {
     static PlatOnce once = PLAT_ONCE_INIT;
     plat_once(&once, (void (*)(void *))sceUserServiceInitialize, NULL);
+}
+
+// The logged-in users in player order: the user who started the title first (sceUserServiceGetInitialUser), the
+// others in the order the system lists them. The pads' slots and ps5_user follow it. Returns the count (at most max).
+static int login_order(int32_t *users, int max) {
+    int32_t initial = -1, list[16];
+    for (int i = 0; i < 16; i++) list[i] = -1;
+    sceUserServiceGetInitialUser(&initial);
+    sceUserServiceGetLoginUserIdList(list);
+    int n = 0;
+    if (initial != -1 && n < max) users[n++] = initial;
+    for (int i = 0; i < 4 && n < max; i++)
+        if (list[i] != -1 && list[i] != initial) users[n++] = list[i];
+    return n;
+}
+
+// ps5_int.h: the PS5 user behind game player `player` (0 = the user who started the title).
+int ps5_user(int player, int32_t *id, char *name, size_t cap) {
+    int32_t users[8];
+    user_service();
+    int n = login_order(users, 8);
+    if (name && cap) name[0] = 0;
+    if (player < 0 || player >= n) return 0;
+    if (id) *id = users[player];
+    if (name && cap) {
+        char buf[80] = "";
+        int r = sceUserServiceGetUserName(users[player], buf, sizeof buf - 1);
+        buf[sizeof buf - 1] = 0;
+        if (r == 0) snprintf(name, cap, "%s", buf);
+        char line[160];
+        snprintf(line, sizeof line, "sdl: player %d is the PS5 user %#x, sceUserServiceGetUserName -> %#x \"%s\"", player + 1,
+                 users[player], r, r == 0 ? buf : "");
+        ps5_log(line);
+    }
+    return 1;
 }
 
 // ---- gamepads
@@ -181,15 +217,10 @@ static void pad_open(int s, int32_t user) {
 }
 
 static void scan(void) {   // pad_lock held: each logged-in user's pad keeps its slot; the first user gets slot 0
-    int32_t initial = -1, list[16];
-    for (int i = 0; i < 16; i++) list[i] = -1;
+    int32_t initial = -1;
     sceUserServiceGetInitialUser(&initial);
-    sceUserServiceGetLoginUserIdList(list);
     int32_t users[MAX_PADS];
-    int n = 0;
-    if (initial != -1) users[n++] = initial;
-    for (int i = 0; i < 4 && n < MAX_PADS; i++)
-        if (list[i] != -1 && list[i] != initial) users[n++] = list[i];
+    int n = login_order(users, MAX_PADS);
     for (int s = 0; s < MAX_PADS; s++) {
         if (pads[s].handle < 0) continue;
         int found = 0;

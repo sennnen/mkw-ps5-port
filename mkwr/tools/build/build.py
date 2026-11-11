@@ -103,9 +103,10 @@ def ps5_only(p: Path) -> bool:
     return p.stem.startswith("ps5") or p.stem.endswith("_ps5") or "volk" in p.parts or p.parent.name == "ps5"
 
 
-# Not on the PS5: SDL's window, keyboard, menu events and start screen (replaced by *_ps5.*), ImGui's SDL back ends,
-# and the probe that encodes VP8 (no encoder in its libvpx).
-PS5_SKIP = {"gfx_window_sdl", "input_sdl", "menu_sdl", "imgui_impl_sdl3", "imgui_impl_sdlrenderer3", "ov_mkw_probe"}
+# Not on the PS5: SDL's window, keyboard, menu events, software keyboard and start screen (replaced by *_ps5.*), ImGui's
+# SDL back ends, and the probe that encodes VP8 (no encoder in its libvpx).
+PS5_SKIP = {"gfx_window_sdl", "input_sdl", "menu_sdl", "swkbd_sdl", "imgui_impl_sdl3", "imgui_impl_sdlrenderer3",
+            "ov_mkw_probe"}
 
 
 def runtime_sources(target: Target) -> list[Path]:

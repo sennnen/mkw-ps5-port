@@ -21,4 +21,10 @@ void ps5_mem_tls_touch(void);                 // ps5_mem.c: its handlers' thread
 void ps5_futex_log(void);
 void ps5_stats_start(void);   // ps5.c: MKW_PS5_STATS
 void ps5_mem_probe_log(void);   // ps5_mem.c: MKW_PS5_MAP_PROBE
+void ps5_mem_zero_census_log(void);
+void ps5_mem_reclaim_start(void);   // ps5_mem.c: MKW_PS5_ZERO_RECLAIM
 void ps5_syscall_cost_log(const char *when);  // ps5.c: logs what a system call costs now
+// ps5_sdl.c: the PS5 user behind game player `player` (0 = the user who started the title, then the others in the
+// system's login order, as the pads' slots): 1 with its user id and, when name is given, its name (UTF-8 as the system
+// gives it; "" when the call fails); 0 when fewer users are logged in.
+int ps5_user(int player, int32_t *id, char *name, size_t cap);
