@@ -1,6 +1,6 @@
 # State
 
-Last updated: 2026-11-11 (mkw-recomp on the PS5 reaches races, D-054/D-055/D-056). Read this and DECISIONS.md first.
+Last updated: 2026-11-11 05:10 (full-speed races, VS cups, Free Roam at 1440p; D-054 to D-059). Read this and DECISIONS.md first.
 
 ## Now: mkw-recomp on the PS5 (2026-11-10, D-054, D-055)
 
@@ -64,6 +64,12 @@ Broken / to do:
   (a malloc fails: "codec: out of memory"). Mappings: 11.4 GiB of sparse images stay alive (eight 4096x4096x68
   arrays after the level skip, plus 8192/16384 single layers), each zero-mapped whole by RADV; 1.3-3 GiB of the 32 GiB
   were left (MKW_PS5_MAP_PROBE). MKW_PS5_FAULT_KB=64 saved only ~300 MiB and doubled the boot (title at 40 s).
+- Online Play and Wireless Play: no network on the PS5 port. Both used to stop the game (an unserved IPC call for
+  sockets; an error applet for local wireless); now Online Play returns to the title menu and Wireless Play's error
+  dialog is dismissed (runs 82, 85; ov_net.c, ov_system.c). Battle and Multiplayer were not reached in tests yet.
+- With MKW_GPU_MEM_LIMIT 5632 the GPU stops evicting (3 trims instead of 24 in a 1440p cup) but the title heap falls
+  back to libc twice (direct memory momentarily gone): 5120 stays. Some courses at 1440p dip to ~0.85x from
+  evictions (run 80); others hold 0.98x (run 68).
 - Native mesh shaders hang the GPU: `MKW_MESH_COMPUTE=1`. The pipeline prewarm stalls: `MKW_PIPE_PREBUILD=0`.
 - Write watch by page protection exists but is off (a fault costs ~170 us here); textures are hashed instead.
 
