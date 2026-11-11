@@ -1500,7 +1500,13 @@ How the port of D-054 is put together (file by file in `mkwr/UPSTREAM.md`):
   04-07 stay the game's. The face follows the button A is bound to (its label; before a pad is open, the console's
   enter button). Such textures skip the precomputed-BC7 shortcut (MKW_TEXPRE). `MKW_PS5_PAD_ART=0` turns it off
   (default on on the PS5, off elsewhere). The picture is chosen at upload: changing the enter button setting while
-  the texture is loaded shows the old one until the game loads it again. UNVERIFIED on the console.
+  the texture is loaded shows the old one until the game loads it again.
+- Run pad1: the pause dialog showed our picture (GuideController_08, A on Cross). The game writes its labels ("Use
+  item", "Drift", "Steer", "Accelerate") at fixed places beside the tags, so every tag now has the original's centre
+  and outer size to the pixel (L/R [451,542)/[722,813) x [60,125), A circle 80 across at 965 or 1049, y 315; stick icon
+  [256,337) x [277,355); tilt arrows [285,356) and [907,978) x [225,531)); the body is narrowed (x 0.95) to sit
+  between them like the Pro Controller's, and the callouts leave the tags level as the game's, turning 45 degrees
+  outside the body to reach the DualSense's lower stick and its face button.
 
 ## D-069 (2026-11-11) Upstream's translator fixes merged, shaders translated again
 

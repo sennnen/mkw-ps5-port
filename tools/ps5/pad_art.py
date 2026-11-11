@@ -129,8 +129,9 @@ def mirror(pts, cx):
 
 
 def symmetric(cx, half):
-    """A closed outline from its right half (top centre to bottom centre, clockwise) mirrored about x = cx."""
-    right = [(cx + x, y) for x, y in half]
+    """A closed outline from its right half (top centre to bottom centre, clockwise) mirrored about x = cx, the half's
+    x scaled by SX."""
+    right = [(cx + x * SX, y) for x, y in half]
     left = mirror(right, cx)[::-1]
     return right + left[1:-1]
 
@@ -247,6 +248,7 @@ def ps_symbol(cv, kind, cx, cy, s, width, rgb):
 
 # ---- the controller
 CX = 632.0   # the game's pictures are centred here
+SX = 0.95    # the body's outlines narrowed to fit between the game's tags as its Pro Controller does (x 370-899)
 
 
 def body_outline():
@@ -289,13 +291,9 @@ def touchpad_outline():
 
 def bumper(side):
     s = 1 if side > 0 else -1
-    pts = path((CX + s * 96, 224), [
-        ((CX + s * 108, 212), (CX + s * 132, 206), (CX + s * 168, 206)),
-        ((CX + s * 200, 206), (CX + s * 226, 213), (CX + s * 243, 234)),
-        ((CX + s * 250, 244), (CX + s * 252, 254), (CX + s * 250, 260)),
-        (CX + s * 180, 238),
-    ])
-    return pts
+    pts = path((96, 224), [((108, 212), (132, 206), (168, 206)), ((200, 206), (226, 213), (243, 234)),
+                           ((250, 244), (252, 254), (250, 260)), (180, 238)])
+    return [(CX + s * SX * x, y) for x, y in pts]
 
 
 def dpad(cv, cx, cy):
@@ -307,13 +305,13 @@ def dpad(cv, cx, cy):
         def rot(u, v):
             return (cx + u * ca - v * sa, cy + u * sa + v * ca)
         # in local coordinates: u outwards from the centre, v across
-        loc = [(8, 0), (16, -11.5), (41, -11.5), (41, 11.5), (16, 11.5)]
+        loc = [(8, 0), (16, -11), (39, -11), (39, 11), (16, 11)]
         pts = [rot(u, v) for u, v in loc]
         g = Grid(*bbox(pts, 6))
         d = poly_sdf(g, pts) - 2.5
         fill(cv, g, d, KEY)
         stroke(cv, g, d, LINE, (0, 0, 0))
-        tri = [rot(34.5, 0), rot(26.5, -5), rot(26.5, 5)]   # a small arrow, pointing out
+        tri = [rot(33, 0), rot(25, -5), rot(25, 5)]   # a small arrow, pointing out
         g = Grid(*bbox(tri, 3))
         fill(cv, g, poly_sdf(g, tri), SYMBOL)
 
@@ -340,13 +338,16 @@ def stick(cv, cx, cy, lit):
         stroke(cv, g, top, LINE, (0, 0, 0))
 
 
+FACE_R = 18.0
+
+
 def face_buttons(cv, cx, cy, lit):
     """Triangle, circle, cross, square; lit: the one in yellow (its callout goes from it)."""
-    pos = {"triangle": (0, -38), "circle": (38, 0), "cross": (0, 38), "square": (-38, 0)}
+    pos = {"triangle": (0, -37), "circle": (37, 0), "cross": (0, 37), "square": (-37, 0)}
     for kind, (dx, dy) in pos.items():
         x, y = cx + dx, cy + dy
         g = Grid(x - 24, y - 24, x + 24, y + 24)
-        d = circle_sdf(g, x, y, 18.5)
+        d = circle_sdf(g, x, y, FACE_R)
         on = kind == lit
         fill(cv, g, d, YELLOW if on else BUTTON)
         if not on:
@@ -368,7 +369,7 @@ def controller(cv, lit_stick, lit_face, lit_bumpers=True):
     db = poly_sdf(gb, body)
     fill(cv, gb, db, vgrad(gb, 222, (140, 140, 140), 572, (84, 84, 84)))
     # a light rim under the top edge, as the game's pictures have
-    rim = path((CX - 216, 234), [((CX - 130, 228), (CX + 130, 228), (CX + 216, 234))])
+    rim = path((CX - 205, 234), [((CX - 124, 228), (CX + 124, 228), (CX + 205, 234))])
     g = Grid(*bbox(rim, 4))
     stroke(cv, g, np.maximum(polyline_dist(g, rim), 0), 2.0, (168, 168, 168), 0.8)
     # the dark centre, inside the body
@@ -383,19 +384,19 @@ def controller(cv, lit_stick, lit_face, lit_bumpers=True):
     fill(cv, g, d, vgrad(g, 224, (156, 156, 156), 318, (128, 128, 128)))
     stroke(cv, g, d, LINE, (0, 0, 0))
     for s in (-1, 1):
-        bar = path((CX + s * 113, 246), [((CX + s * 113, 278), (CX + s * 110, 302), (CX + s * 102, 324))])
+        bar = path((CX + s * 107, 246), [((CX + s * 107, 278), (CX + s * 104.5, 302), (CX + s * 97, 324))])
         g = Grid(*bbox(bar, 5))
         dd = polyline_dist(g, bar)
         stroke(cv, g, dd - 1.6, 1.4, (0, 0, 0))
         fill(cv, g, dd - 1.6, (196, 196, 196))
     # create / options
     for s in (-1, 1):
-        small_button(cv, [(CX + s * 125, 236), (CX + s * 130, 254)], 5.0)
+        small_button(cv, [(CX + s * 118, 236), (CX + s * 123, 254)], 5.0)
     # d-pad, face buttons, sticks, PS and mute buttons
-    dpad(cv, CX - 174, 298)
-    faces = face_buttons(cv, CX + 174, 298, lit_face)
-    stick(cv, CX - 80, 382, lit_stick)
-    stick(cv, CX + 80, 382, False)
+    dpad(cv, CX - 168, 298)
+    faces = face_buttons(cv, CX + 168, 298, lit_face)
+    stick(cv, CX - 78, 382, lit_stick)
+    stick(cv, CX + 78, 382, False)
     g = Grid(CX - 16, 368, CX + 16, 400)
     d = circle_sdf(g, CX, 384, 10)
     fill(cv, g, d, KEY)
@@ -403,85 +404,106 @@ def controller(cv, lit_stick, lit_face, lit_bumpers=True):
     small_button(cv, [(CX - 9, 418), (CX + 9, 418)], 4.5)
     # the outline last, over everything at the edge
     stroke(cv, gb, db, OUTLINE, (0, 0, 0))
-    return {"faces": faces, "lstick": (CX - 80, 382), "bumpers": [(CX - 125, 207), (CX + 125, 207)]}
+    return {"faces": faces, "lstick": (CX - 78, 382)}
 
 
-# ---- callouts and tags
-def callout(cv, a, b):
-    """A 3 px yellow line, kept on whole pixels so it stays crisp as the game's."""
-    (ax, ay), (bx, by) = a, b
-    if ax == bx:
-        ax = bx = math.floor(ax) + 0.5
-    if ay == by:
-        ay = by = math.floor(ay) + 0.5
-    g = Grid(min(ax, bx) - 4, min(ay, by) - 4, max(ax, bx) + 4, max(ay, by) + 4)
-    d = seg_dist(g, ax, ay, bx, by)
-    # square ends: no round caps past the ends, along the line
-    if ax == bx:
-        d = np.where((g.y < min(ay, by)) | (g.y > max(ay, by)), 99, d)
-    elif ay == by:
-        d = np.where((g.x < min(ax, bx)) | (g.x > max(ax, bx)), 99, d)
-    fill(cv, g, d - CALLOUT / 2, YELLOW)
+# ---- callouts and tags, where the game's are: the game writes its own labels ("Use item", "Steer", ...) beside them
+# at fixed places, so every tag has the original's centre and outer size (border included), read off its pictures
+TAG_L = (496.5, 92.5, 91, 65)     # centre x, y, outer width, height: [451, 542) x [60, 125)
+TAG_R = (767.5, 92.5, 91, 65)
+TAG_A = {"stick": (965.0, 315.0), "tilt": (1049.0, 315.0)}   # circles 80 across
+TAG_A_D = 80
+TAG_STICK = (296.5, 316.0, 81, 78)   # the stick icon: [256, 337) x [277, 355)
+LINE_LR_Y = (137, 210)            # L / R callouts: from under the tag down into the bumper
+LINE_A_Y = 315                    # the A callout's rows 314-316
+LINE_STICK_Y = 316                # the stick callout's rows 315-317
+LINE_GAP = 13                     # the game's callouts stop this far short of a round tag
+BORDER = 2.35                     # how far a tag's border reaches past its shape (all of it)
+BORDER_HALF = 1.4                 # ... where it is half opaque: the box edges measured on the game's tags
 
 
-def tag_box(cv, cx, cy, w, h, label=None, tilt=0.0):
-    """A white tag with slightly uneven sides (hand-placed, as the game's) and a translucent black border."""
-    hw, hh = w / 2 - 12, h / 2 - 12
-    t = math.radians(tilt)
-    quad = [(-hw, -hh - 1.5), (hw + 1.5, -hh + 1), (hw, hh), (-hw - 1, hh - 0.5)]
-    pts = [(cx + x * math.cos(t) - y * math.sin(t), cy + x * math.sin(t) + y * math.cos(t)) for x, y in quad]
+def callout(cv, pts):
+    """A 3 px yellow line through pts; horizontal and vertical runs sit on whole pixels so they stay crisp as the
+    game's (a run at x or y = n covers pixels n-1..n+1), turns are 45 degrees."""
+    pts = [(x + 0.5, y + 0.5) for x, y in pts]
+    g = Grid(*bbox(pts, 4))
+    fill(cv, g, polyline_dist(g, pts) - CALLOUT / 2, YELLOW)
+
+
+def tag_box(cv, tag, label):
+    """A white tag with slightly uneven sides (hand-placed, as the game's, but inside the original's box) and a
+    translucent black border."""
+    cx, cy, w, h = tag
+    hw, hh = w / 2 - BORDER_HALF - 12, h / 2 - BORDER_HALF - 12
+    quad = [(-hw, -hh), (hw, -hh + 1.5), (hw - 1, hh), (-hw, hh - 1)]
+    pts = [(cx + x, cy + y) for x, y in quad]
     g = Grid(*bbox(pts, 20))
     d = poly_sdf(g, pts) - 12
     fill(cv, g, d, radial(g, cx, cy, max(w, h) * 0.62, (253, 253, 253), (236, 236, 236)))
     stroke(cv, g, d + 0.25, 4.2, (0, 0, 0), TAG_BORDER_A)
-    if label:
-        text(cv, label, cx + 1, cy + 1, 30, 9.5, INK)
+    text(cv, label, cx + 0.5, cy + 0.5, 30, 9.5, INK)
 
 
 def tag_circle(cv, cx, cy, symbol):
-    g = Grid(cx - 44, cy - 44, cx + 44, cy + 44)
-    d = circle_sdf(g, cx, cy, 36)
-    fill(cv, g, d, radial(g, cx, cy, 40, (253, 253, 253), (236, 236, 236)))
+    g = Grid(cx - 46, cy - 46, cx + 46, cy + 46)
+    d = circle_sdf(g, cx, cy, TAG_A_D / 2 - BORDER_HALF)
+    fill(cv, g, d, radial(g, cx, cy, 42, (253, 253, 253), (236, 236, 236)))
     stroke(cv, g, d + 0.25, 4.2, (0, 0, 0), TAG_BORDER_A)
     if symbol == "cross":
-        ps_symbol(cv, "cross", cx, cy, 44, 9.5, INK)
+        ps_symbol(cv, "cross", cx, cy, 46, 10, INK)
     else:
         g = Grid(cx - 30, cy - 30, cx + 30, cy + 30)
-        stroke(cv, g, circle_sdf(g, cx, cy, 16), 8.5, INK)
+        stroke(cv, g, circle_sdf(g, cx, cy, 17), 9, INK)
 
 
-def stick_icon(cv, cx, cy):
-    """The 'move the stick' icon: a round cap on a short stem, white with a dark border."""
-    g = Grid(cx - 46, cy - 36, cx + 46, cy + 50)
-    stem = ellipse_sdf(g, cx, cy + 27, 18, 13)
-    stroke(cv, g, stem, 4.0, (0, 0, 0), TAG_BORDER_A)
+def stick_icon(cv, tag):
+    """The 'move the stick' icon: a round cap on a short stem, white with a dark border, filling the original's box."""
+    cx, cy0, w, h = tag
+    rx = w / 2 - BORDER
+    top = cy0 - h / 2 + BORDER
+    cap_ry, stem_ry = 26.0, 14.0
+    cy = top + cap_ry                          # the cap's centre
+    sy = cy0 + h / 2 - BORDER - stem_ry        # the stem's
+    g = Grid(cx - w / 2 - 4, cy0 - h / 2 - 4, cx + w / 2 + 4, cy0 + h / 2 + 4)
+    stem = ellipse_sdf(g, cx, sy, 18, stem_ry)
     fill(cv, g, stem, (240, 240, 240))
-    cap = ellipse_sdf(g, cx, cy, 38, 26)
+    stroke(cv, g, stem + 0.25, 4.2, (0, 0, 0), TAG_BORDER_A)
+    cap = ellipse_sdf(g, cx, cy, rx, cap_ry)
     fill(cv, g, cap, radial(g, cx, cy - 4, 40, (253, 253, 253), (236, 236, 236)))
     stroke(cv, g, cap + 0.25, 4.2, (0, 0, 0), TAG_BORDER_A)
 
 
+# The tilt arrows: the left one fills the original's box [285, 356) x [225, 531), 18 px thick; the right one is its
+# mirror image (the original's is at [907, 978): mirrored about x = 631.5)
+ARROW = {"outer_x": 285.0, "top": 226.0, "bottom": 530.0, "thick": 18.0, "head_back": 42.0, "head_half": 21.0}
+
+
 def tilt_arrow(cv, side):
     """A thick white double-headed arc beside the controller: tilt to steer."""
-    s = -1 if side < 0 else 1
-    apex_x = CX + s * 372
-    r = 200.0
-    ccx = apex_x - s * r
-    half = math.asin(140 / r)
-    a_mid = 0.0 if s > 0 else math.pi
-    pts = arc(ccx, 380, r, a_mid - half * 0.86, a_mid + half * 0.86, 64)
-    g = Grid(*bbox(pts, 40))
-    fill(cv, g, polyline_dist(g, pts) - 8.0, (255, 255, 255))
-    for end, sgn in ((a_mid - half, -1), (a_mid + half, 1)):
-        tip = (ccx + r * math.cos(end), 380 + r * math.sin(end))
-        # tangent at the tip, pointing away from the arc
+    a = ARROW
+    cy = (a["top"] + a["bottom"]) / 2
+    chord = (a["bottom"] - a["top"]) / 2
+    apex = a["outer_x"] + a["thick"] / 2     # the arc's centre line at its middle
+    r = 222.0
+    half = math.asin(chord / r)
+    ccx = apex + r
+    pts = arc(ccx, cy, r, math.pi - half * 0.84, math.pi + half * 0.84, 64)
+    heads = []
+    for end, sgn in ((math.pi - half, -1), (math.pi + half, 1)):
+        tip = (ccx + r * math.cos(end), cy + r * math.sin(end))
         tx, ty = -math.sin(end) * sgn, math.cos(end) * sgn
         nx, ny = math.cos(end), math.sin(end)
-        back = 44
-        head = [tip, (tip[0] - tx * back + nx * 25, tip[1] - ty * back + ny * 25),
-                (tip[0] - tx * back - nx * 25, tip[1] - ty * back - ny * 25)]
-        g = Grid(*bbox(head, 4))
-        fill(cv, g, poly_sdf(g, head) - 2.0, (255, 255, 255))
+        b, w = a["head_back"], a["head_half"]
+        heads.append([tip, (tip[0] - tx * b + nx * w, tip[1] - ty * b + ny * w),
+                      (tip[0] - tx * b - nx * w, tip[1] - ty * b - ny * w)])
+    if side > 0:
+        pts = [(W - x, y) for x, y in pts]
+        heads = [[(W - x, y) for x, y in h] for h in heads]
+    g = Grid(*bbox(pts, 40))
+    fill(cv, g, polyline_dist(g, pts) - a["thick"] / 2, (255, 255, 255))
+    for h in heads:
+        g = Grid(*bbox(h, 4))
+        fill(cv, g, poly_sdf(g, h) - 1.5, (255, 255, 255))
 
 
 def picture(kind, face):
@@ -491,21 +513,29 @@ def picture(kind, face):
         for side in (-1, 1):
             tilt_arrow(cv, side)
     parts = controller(cv, lit_stick=not tilt, lit_face=face)
-    # L1 / R1
-    for (bx, by), label, dx in zip(parts["bumpers"], ("L1", "R1"), (-0.0, 0.0)):
-        x = math.floor(bx) + 0.5
-        callout(cv, (x, 137), (x, by + 2))
-        tag_box(cv, x, 96, 108, 62, label, tilt=-1.2 if label == "L1" else 1.0)
-    # the A button
+    # L1 / R1: straight down from the tags into the bumpers
+    for tag, label in ((TAG_L, "L1"), (TAG_R, "R1")):
+        x = math.floor(tag[0])
+        callout(cv, [(x, LINE_LR_Y[0]), (x, LINE_LR_Y[1])])
+        tag_box(cv, tag, label)
+    # the A button: level out of the tag, outside the body a 45-degree turn to the button's height
     fx, fy = parts["faces"][face]
-    lx = 1092 if tilt else 1000
-    callout(cv, (fx + 20, fy), (lx - 38, fy))
-    tag_circle(cv, lx, fy, face)
-    # the stick
+    ax, ay = TAG_A[kind]
+    y0 = LINE_A_Y
+    yb = round(fy - 0.5)
+    bend = 890
+    end = round(fx + FACE_R) - 1
+    callout(cv, [(ax - TAG_A_D / 2 - LINE_GAP, y0), (bend, y0), (bend - abs(yb - y0), yb), (end, yb)])
+    tag_circle(cv, ax, ay, face)
+    # the stick: level out of the icon, outside the body 45 degrees down to the stick's height, then to it
     if not tilt:
         sx, sy = parts["lstick"]
-        callout(cv, (316, sy), (sx, sy))
-        stick_icon(cv, 266, sy - 6)
+        y0 = LINE_STICK_Y
+        yb = round(sy - 0.5)
+        bend = 372
+        start = TAG_STICK[0] + TAG_STICK[2] / 2 + 14
+        callout(cv, [(start, y0), (bend, y0), (bend + (yb - y0), yb), (round(sx - 21), yb)])
+        stick_icon(cv, TAG_STICK)
     return cv.straight_rgba8()
 
 
