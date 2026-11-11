@@ -59,6 +59,7 @@ typedef struct {
     uint8_t cold[UNITS_PER_GIB / 8];    // and unchanged since its stamp was given (ps5_mem_cold_commit): may be paged out
     uint8_t swapped[UNITS_PER_GIB / 8]; // not backed: its content is in the swap file, slot phys[]
     uint8_t recent[UNITS_PER_GIB / 8];  // paged in since the last pass: left alone for one pass
+    uint8_t loading[UNITS_PER_GIB / 8]; // paged out, and a thread is reading it back with no lock held (page_in)
     uint32_t stamp[UNITS_PER_GIB];      // of a cold unit: the commit that made it so
     uint32_t phys[UNITS_PER_GIB];       // the backing's direct memory offset >> 16, for giving it back
     uint8_t hprot[HPS_PER_GIB];         // per host page, the protection we last gave it (the protection cache below)
@@ -103,14 +104,29 @@ static int gpu_of(uint64_t a) { GibMap *g = gm(a); return g && unit_bit(g->pinne
 // Every bit, the slots and the protection that goes with them change under back_lock.
 #define SWAP_SLOTS_MAX (1u << 17)     // 8 GiB of 64 KiB slots
 #define SWAP_RUN 16u                  // units one pwrite carries, back_lock held: 1 MiB
-static int swap_fd = -1;
-static volatile int swap_on;          // the file is open (ps5_mem_reclaim_start)
+// The swap is a set of files of one batch each (D-068): slot s is unit s % swap_batch of file s / swap_batch. A write
+// goes to a file that holds nothing, so no thread reads a file while it is written (a read waited behind the write:
+// 266 ms a 64 KiB read in run sw1, 3 ms in sw0 where the lock kept the two apart; taken to be the file's lock in the
+// kernel, UNVERIFIED). Files are opened when first written and stay open.
+#define SWAP_FILES_MAX 512u
+static int swap_fds[SWAP_FILES_MAX];             // -1 not opened yet, -2 cannot be opened
+static uint16_t swap_live[SWAP_FILES_MAX];       // slots in use in each file
+static uint32_t swap_files, swap_file_next;      // files in all; where the search for an empty one starts
+static char swap_base[300];                      // the files are <swap_base>.NNN
+static int swap_oflags;                          // O_DIRECT or 0 (MKW_PS5_SWAP_DIRECT, or what the probe found faster)
+static uint64_t swap_write_piece;                // MKW_PS5_SWAP_WRITE_KB: bytes a write call carries (0: the batch)
+static volatile int swap_on;          // the swap is set up (ps5_mem_reclaim_start)
 static uint64_t swap_map[SWAP_SLOTS_MAX / 64];   // a bit per slot in use
-static uint32_t swap_cap, swap_used, swap_next;  // slots allowed, in use, where the search starts
+static uint32_t swap_cap, swap_used;             // slots allowed, in use
+#define PIN_WINDOWS 4
+static uint64_t pin_win;                         // PIN_WINDOWS reservations of a unit each: where page_in reads into
+static volatile int32_t pin_busy[PIN_WINDOWS];
+static volatile int64_t swap_rfaults, swap_wfaults;   // faults on paged-out units: reads, writes
+static uint64_t swap_in_max_ns, swap_out_max_ns, swap_in_calls;
 static uint64_t swap_pass_bytes = 128ull << 20;  // MKW_PS5_SWAP_PASS_MIB: the most one pass pages out
 static uint64_t swap_below_mib = 1024;           // MKW_PS5_SWAP_BELOW_MIB: paging only while less direct memory is free in all
 #define SWAP_BATCH_MAX 1024u                     // units: 64 MiB
-static uint32_t swap_batch = 256;                // MKW_PS5_SWAP_BATCH_MIB (16): units one write carries
+// swap_batch (above slot_alloc): MKW_PS5_SWAP_BATCH_MIB (16) in units: what a file holds and a write carries
 static uint8_t *swap_buf;                        // the batch's copy, backed at the start: what is written, no lock held
 static struct { uint64_t a; uint32_t stamp; } swap_item[SWAP_BATCH_MAX];   // the batch's units (the pass's thread)
 static volatile int32_t swap_busy;               // a pass is running (the reclaim thread, or an emergency's)
@@ -123,44 +139,54 @@ static int is_ro(uint64_t a) { GibMap *g = gm(a); return g && unit_bit(g->ro, a)
 static int is_swapped(uint64_t a) { GibMap *g = gm(a); return g && unit_bit(g->swapped, a); }
 static uint32_t *unit_stamp(uint64_t a) { return &gm(a)->stamp[(a >> 16) & (UNITS_PER_GIB - 1)]; }
 
-static int slot_alloc(uint32_t k) {   // k slots in a row, -1: none
-    for (int pass = 0; pass < 2; pass++) {
-        uint32_t from = pass ? 0 : swap_next, to = pass ? swap_next : swap_cap, run = 0;
-        if (to > swap_cap) to = swap_cap;
-        for (uint32_t i = from; i < to; i++) {
-            if (!(i & 63) && swap_map[i >> 6] == ~0ull) { i += 63, run = 0; continue; }
+static uint32_t swap_batch;   // units a file holds, and a write carries (below)
+static int slot_fd(uint32_t slot) { return swap_fds[slot / swap_batch]; }
+static uint64_t slot_off(uint32_t slot) { return (uint64_t)(slot % swap_batch) * UNIT; }
+
+// k slots in a row in one file, -1: none. First a file that holds nothing (no reader can be in it), from the one
+// after the last used; else, when every file holds something, the first run of k free slots in any (a reader of that
+// file may then wait behind the write). back_lock held.
+static int slot_alloc(uint32_t k) {
+    if (!k || k > swap_batch) return -1;
+    int first = -1;
+    for (uint32_t i = 0; i < swap_files && first < 0; i++) {
+        uint32_t f = (swap_file_next + i) % swap_files;
+        if (!swap_live[f] && swap_fds[f] != -2) first = (int)(f * swap_batch), swap_file_next = (f + 1) % swap_files;
+    }
+    for (uint32_t f = 0; f < swap_files && first < 0; f++) {
+        if (swap_fds[f] == -2) continue;
+        for (uint32_t i = f * swap_batch, run = 0; i < (f + 1) * swap_batch; i++) {
             if (swap_map[i >> 6] >> (i & 63) & 1) { run = 0; continue; }
-            if (++run < k) continue;
-            uint32_t first = i + 1 - k;
-            for (uint32_t j = first; j <= i; j++) swap_map[j >> 6] |= 1ull << (j & 63);
-            swap_used += k, swap_next = i + 1;
-            return (int)first;
+            if (++run == k) { first = (int)(i + 1 - k); break; }
         }
     }
-    return -1;
+    if (first < 0) return -1;
+    for (uint32_t j = (uint32_t)first; j < (uint32_t)first + k; j++) swap_map[j >> 6] |= 1ull << (j & 63);
+    swap_used += k, swap_live[(uint32_t)first / swap_batch] += (uint16_t)k;
+    return first;
 }
 
 static void slot_free(uint32_t i) {
-    if (i >= SWAP_SLOTS_MAX || !(swap_map[i >> 6] >> (i & 63) & 1)) return;
+    if (i >= swap_cap || !(swap_map[i >> 6] >> (i & 63) & 1)) return;
     swap_map[i >> 6] &= ~(1ull << (i & 63));
-    swap_used--;
-    // Next fit, not lowest first (D-067): a batch needs its slots in a row for one write, and filling the low holes
-    // first left only short runs. The file grows to MKW_PS5_SWAP_MIB over a session whatever is paged out.
+    swap_used--, swap_live[i / swap_batch]--;
 }
 
 // The paged-out units of [va, va + n) read from the file into dst + (unit - va): the clearing window before the map
 // (zero_phys), or the units themselves when there is no window. back_lock held; runs in the fault handler: system
 // calls and the maps only.
 static void swap_fill(uint64_t dst, uint64_t va, uint64_t n) {
-    if (swap_fd < 0) return;
+    if (!swap_batch) return;
     for (uint64_t u = va; u < va + n;) {
         if (!is_swapped(u)) { u += UNIT; continue; }
         uint32_t slot = *unit_phys(u);
         uint64_t v = u + UNIT, done = 0, t0 = plat_now_ns();
-        while (v < va + n && is_swapped(v) && *unit_phys(v) == slot + (uint32_t)((v - u) >> 16)) v += UNIT;
+        while (v < va + n && is_swapped(v) && *unit_phys(v) == slot + (uint32_t)((v - u) >> 16) &&
+               *unit_phys(v) / swap_batch == slot / swap_batch)
+            v += UNIT;
         char *p = (char *)(uintptr_t)(dst + (u - va));
         while (done < v - u) {
-            ssize_t k = pread(swap_fd, p + done, (size_t)(v - u - done), (off_t)((uint64_t)slot * UNIT + done));
+            ssize_t k = pread(slot_fd(slot), p + done, (size_t)(v - u - done), (off_t)(slot_off(slot) + done));
             if (k < 0 && errno == EINTR) continue;
             if (k <= 0) {   // the content is lost: said every time, the game will not survive it for long
                 char line[160];
@@ -474,6 +500,90 @@ static int zero_phys(int64_t phys, uint64_t n, uint64_t va) {   // va: where it 
 // Backs the allowed, unbacked units of [a, a + n) (64 KiB aligned): one direct allocation per run. 0 when direct
 // memory ran out. Safe in the fault handler: no allocation, no lock but back_lock, no touch of lazy memory except
 // pstate, which is backed wherever a page is committed.
+// A paged-out unit read back without back_lock held (D-068; run sw1 read under it, and a 64 KiB read that waited
+// behind a write of the same file stalled every thread that faulted: 0.65x with samples at 0.00x). Entered and left
+// with back_lock held. The unit is marked loading and gets its direct memory; then, with no lock held, that memory
+// is mapped into one of PIN_WINDOWS private windows, the content is read into it and the window is reserved again;
+// with the lock again the memory is mapped at the unit, without write access if the unit is write-protected. Only the
+// thread that touched the unit waits for the disk; another thread that touches the same unit meanwhile comes here,
+// finds it loading and yields until it is done. release() and the pager leave a loading unit alone (they wait or skip
+// it), so the slot read is the unit's until the lock is taken again. The thread counts as in a futex throughout
+// (back_saved), so it is not interrupted between the two holds. Signal-safe: system calls and the maps.
+// 1: done, or to be looked at again; 0: no direct memory; -1: not possible this way (no window, a map was refused,
+// the read failed): the caller's way, under the lock.
+static int page_in(uint64_t u) {
+    GibMap *g = gm(u);
+    if (!pin_win || !swap_batch) return -1;
+    int s0 = back_saved;
+    if (unit_bit(g->loading, u)) {
+        back_saved = 1;
+        unlock_back();
+        sched_yield();
+        lock_back();
+        back_saved = s0;
+        return 1;
+    }
+    uint32_t slot = *unit_phys(u);
+    int fd = slot_fd(slot);
+    int64_t phys = 0;
+    if (sceKernelAllocateDirectMemory(0, dmem_end, UNIT, UNIT, PS5_KERNEL_DIRECT_TYPE_CPU, &phys)) return 0;
+    unit_set(g->loading, u);
+    back_saved = 1;
+    unlock_back();
+    int w = -1, ok = -1;
+    while (w < 0) {
+        for (int i = 0; i < PIN_WINDOWS && w < 0; i++)
+            if (!__atomic_exchange_n(&pin_busy[i], 1, __ATOMIC_ACQUIRE)) w = i;
+        if (w < 0) sched_yield();
+    }
+    uint64_t t0 = plat_now_ns(), done = 0;
+    void *win = (void *)(uintptr_t)(pin_win + (uint64_t)w * UNIT), *at = win;
+    int rm = sceKernelMapDirectMemory(&at, UNIT, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE, PS5_KERNEL_MAP_FIXED,
+                                      phys, UNIT);
+    if (!rm && at == win) {
+        while (done < UNIT) {
+            ssize_t k = pread(fd, (char *)win + done, (size_t)(UNIT - done), (off_t)(slot_off(slot) + done));
+            if (k < 0 && errno == EINTR) continue;
+            if (k <= 0) break;
+            done += (uint64_t)k;
+        }
+        ok = done == UNIT;
+        void *again = win;   // a window that cannot be reserved again keeps its view of this memory: never used again
+        if (!sceKernelReserveVirtualRange(&again, UNIT, PS5_KERNEL_MAP_FIXED, UNIT) && again == win)
+            __atomic_store_n(&pin_busy[w], 0, __ATOMIC_RELEASE);
+    } else {
+        if (!rm) sceKernelMunmap(at, UNIT);
+        __atomic_store_n(&pin_busy[w], 0, __ATOMIC_RELEASE);
+    }
+    uint64_t dt = plat_now_ns() - t0;
+    lock_back();
+    back_saved = s0;
+    swap_in_ns += dt, swap_in_calls++;
+    if (dt > swap_in_max_ns) swap_in_max_ns = dt;
+    int mine = unit_bit(g->loading, u) && unit_bit(g->swapped, u) && *unit_phys(u) == slot;
+    unit_clear(g->loading, u);
+    if (!mine) {   // not expected (nothing else touches a loading unit): its state is someone else's now
+        sceKernelReleaseDirectMemory(phys, UNIT);
+        return 1;
+    }
+    int cw = unit_bit(g->ro, u) ? 0 : PS5_KERNEL_PROT_CPU_WRITE;
+    void *pl = (void *)(uintptr_t)u;
+    if (ok <= 0 || sceKernelMapDirectMemory(&pl, UNIT, PS5_KERNEL_PROT_CPU_READ | cw | gpu_of(u), PS5_KERNEL_MAP_FIXED, phys,
+                                            UNIT)) {
+        sceKernelReleaseDirectMemory(phys, UNIT);
+        return -1;
+    }
+    slot_free(slot);
+    unit_clear(g->swapped, u), unit_set(g->recent, u), unit_set(g->backed, u);
+    *unit_phys(u) = (uint32_t)(phys >> 16);
+    __atomic_sub_fetch(&swapped_units, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&backed_bytes, (int64_t)UNIT, __ATOMIC_RELAXED);
+    swap_in_bytes += UNIT;
+    hp_set(u, u + UNIT, PS5_KERNEL_PROT_CPU_READ | cw | gpu_of(u));   // as mapped
+    apply_prot(u, UNIT);
+    return 1;
+}
+
 // skip_paged (D-067): paged-out units are left out: a fault backs the block around it, but a paged-out unit comes back
 // only when it is touched itself (the handler asks for that unit alone).
 static int back_ex(uint64_t a, uint64_t n, int skip_paged) {
@@ -484,9 +594,19 @@ static int back_ex(uint64_t a, uint64_t n, int skip_paged) {
             u += UNIT;
             continue;
         }
-        uint64_t v = u;
-        while (v < a + n && is_allowed(v) && !is_backed(v) && gpu_of(v) == gpu_of(u) && !(skip_paged && is_swapped(v)))
-            v += UNIT;
+        int one = 0;   // a paged-out unit that page_in could not bring back: on its own, read under the lock below
+        if (is_swapped(u)) {
+            int r = page_in(u);   // the lock is given up meanwhile: u is looked at again
+            if (r > 0) continue;
+            if (!r) {
+                ok = 0;
+                break;
+            }
+            if (!is_swapped(u) || is_backed(u)) continue;
+            one = 1;
+        }
+        uint64_t v = one ? u + UNIT : u;
+        while (!one && v < a + n && is_allowed(v) && !is_backed(v) && gpu_of(v) == gpu_of(u) && !is_swapped(v)) v += UNIT;
         if (v - u > UNIT && u < PS_LIMIT && n <= CHUNK && __atomic_load_n(&holes_exist, __ATOMIC_RELAXED) &&
             __atomic_load_n(&hole_fill, __ATOMIC_RELAXED))
             v = u + UNIT;   // MKW_PS5_HOLE_FILL: a unit at a time, into the holes the reclaimer left (a fault's
@@ -651,7 +771,14 @@ static int cold_fault(uint64_t a) {
 static void release(uint64_t a, uint64_t n) {
     lock_back();
     if (__atomic_load_n(&swap_on, __ATOMIC_RELAXED))   // D-064: decommitted memory is neither cold nor paged out
-        for (uint64_t u = a; u < a + n; u += UNIT) cold_forget(u, 1);
+        for (uint64_t u = a; u < a + n; u += UNIT) {
+            while (gm(u) && unit_bit(gm(u)->loading, u)) {   // D-068: being read back with no lock held: after it
+                unlock_back();
+                sched_yield();
+                lock_back();
+            }
+            cold_forget(u, 1);
+        }
     for (uint64_t u = a; u < a + n;) {
         GibMap *g = gm(u);
         if (!g || !unit_bit(g->backed, u) || unit_bit(g->pinned, u)) {
@@ -1245,7 +1372,9 @@ static void fault_handler_in(int sig, siginfo_t *si, void *uc) {
             uint64_t fc = __atomic_load_n(&fault_chunk, __ATOMIC_RELAXED), lo = a & ~(fc - 1);
             // D-067: a paged-out unit is read back alone (one 64 KiB read); the block around a fresh unit leaves
             // its paged-out units where they are.
-            if (is_swapped(a) ? back(a & ~(UNIT - 1), UNIT) : back_ex(lo, fc, 1)) {
+            int paged = is_swapped(a);
+            if (paged) __atomic_add_fetch(write ? &swap_wfaults : &swap_rfaults, 1, __ATOMIC_RELAXED);
+            if (paged ? back(a & ~(UNIT - 1), UNIT) : back_ex(lo, fc, 1)) {
                 if (write) ww_fault(a);   // a first write to an armed page: opened now, not at a second fault
                 if (write) cold_fault(a);   // D-064: paged in still write-protected: opened now too
                 return;
@@ -1548,23 +1677,51 @@ static uint64_t swap_pass(uint64_t want) {
             p += k + skip;
         }
         if (!n) break;
-        lock_back();
-        int slot = -1;
+        int slot = -1, fd = -1;
         uint32_t k = n;
-        while (k && (slot = slot_alloc(k)) < 0) k /= 2;   // slots in a row; the rest of the batch waits for a later pass
-        unlock_back();
+        while (fd < 0) {   // slots in a row in one file, and the file open (the pass's thread alone opens files)
+            lock_back();
+            for (slot = -1; k && (slot = slot_alloc(k)) < 0;) k /= 2;   // the rest of the batch waits for a later pass
+            unlock_back();
+            if (slot < 0) break;
+            uint32_t f = (uint32_t)slot / swap_batch;
+            fd = __atomic_load_n(&swap_fds[f], __ATOMIC_RELAXED);
+            if (fd == -1) {
+                char path[340];
+                snprintf(path, sizeof path, "%s.%03u", swap_base, f);
+                fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC | swap_oflags, 0644);
+                if (fd < 0) {
+                    static int said;
+                    if (said++ < 4) {
+                        char line[400];
+                        snprintf(line, sizeof line, "platform: swap: %s could not be opened (errno %d)", path, errno);
+                        ps5_log(line);
+                    }
+                }
+                __atomic_store_n(&swap_fds[f], fd < 0 ? -2 : fd, __ATOMIC_RELEASE);
+            }
+            if (fd < 0) {   // this file is out: its slots back, another one
+                lock_back();
+                for (uint32_t i = 0; i < k; i++) slot_free((uint32_t)slot + i);
+                unlock_back();
+                fd = -1;
+            }
+        }
         if (slot < 0) {
             full = 1, swap_full++;
             break;
         }
         uint64_t t0 = plat_now_ns(), done = 0, bytes = (uint64_t)k * UNIT;   // 2. write
         while (done < bytes) {
-            ssize_t w = pwrite(swap_fd, swap_buf + done, (size_t)(bytes - done), (off_t)((uint64_t)slot * UNIT + done));
+            uint64_t piece = bytes - done;
+            if (swap_write_piece && piece > swap_write_piece) piece = swap_write_piece;
+            ssize_t w = pwrite(fd, swap_buf + done, (size_t)piece, (off_t)(slot_off((uint32_t)slot) + done));
             if (w < 0 && errno == EINTR) continue;
             if (w <= 0) break;
             done += (uint64_t)w;
         }
         uint64_t dt = plat_now_ns() - t0;
+        if (dt > swap_out_max_ns) swap_out_max_ns = dt;
         if (done != bytes) {
             static int said;
             if (said++ < 4) {
@@ -1575,7 +1732,7 @@ static uint64_t swap_pass(uint64_t want) {
             }
             lock_back();
             for (uint32_t i = 0; i < k; i++) slot_free((uint32_t)slot + i);
-            if (++swap_errors > 16) full = 1;   // the file does not take writes: no more this pass
+            if (++swap_errors > 16) full = 1;   // the files do not take writes: no more this pass
             unlock_back();
             continue;
         }
@@ -1637,35 +1794,78 @@ static void swap_log(void) {
     if (!__atomic_load_n(&swap_on, __ATOMIC_RELAXED)) return;
     lock_back();
     uint64_t o = swap_out_bytes, i = swap_in_bytes, op = cold_opens, on = swap_out_ns, in = swap_in_ns, er = swap_errors;
-    uint64_t calls = swap_out_calls, skipped = swap_skipped;
+    uint64_t calls = swap_out_calls, skipped = swap_skipped, rcalls = swap_in_calls, omax = swap_out_max_ns, imax = swap_in_max_ns;
     uint32_t used = swap_used;
     unlock_back();
     int64_t cold_now = __atomic_load_n(&cold_units, __ATOMIC_RELAXED) >> 8;   // in 16 MiB steps
     if (o == last_out && i == last_in && op == last_opens && cold_now == last_cold) return;
     last_out = o, last_in = i, last_opens = op, last_cold = cold_now;
-    char line[320];
-    snprintf(line, sizeof line, "platform: swap: %lld MiB paged out now (%llu MiB out in %.0f ms of %llu writes, %llu MiB "
-             "back in %.0f ms so far), %lld MiB cold, %lld MiB write-protected, %llu write opens, %llu MiB written but "
-             "kept (written to meanwhile), %u MiB of slots in use, %llu errors",
-             (long long)(__atomic_load_n(&swapped_units, __ATOMIC_RELAXED) >> 4),
-             (unsigned long long)(o >> 20), on / 1e6, (unsigned long long)calls, (unsigned long long)(i >> 20), in / 1e6,
+    char line[300];
+    snprintf(line, sizeof line, "platform: swap: %lld MiB paged out now; out %llu MiB in %.0f ms of %llu writes (longest "
+             "%.0f ms); back %llu MiB in %.0f ms of %llu reads (longest %.0f ms), %lld read and %lld write faults",
+             (long long)(__atomic_load_n(&swapped_units, __ATOMIC_RELAXED) >> 4), (unsigned long long)(o >> 20), on / 1e6,
+             (unsigned long long)calls, omax / 1e6, (unsigned long long)(i >> 20), in / 1e6, (unsigned long long)rcalls,
+             imax / 1e6, (long long)__atomic_load_n(&swap_rfaults, __ATOMIC_RELAXED),
+             (long long)__atomic_load_n(&swap_wfaults, __ATOMIC_RELAXED));
+    ps5_log(line);
+    snprintf(line, sizeof line, "platform: swap, more: %lld MiB cold, %lld MiB write-protected, %llu write opens, %llu MiB "
+             "written but kept (written to meanwhile), %u MiB of slots in use, %llu errors",
              (long long)(__atomic_load_n(&cold_units, __ATOMIC_RELAXED) >> 4),
              (long long)(__atomic_load_n(&ro_units, __ATOMIC_RELAXED) >> 4), (unsigned long long)op,
              (unsigned long long)(skipped >> 4), used >> 4, (unsigned long long)er);
     ps5_log(line);
 }
 
-// MKW_PS5_SWAP=1 (D-064, off by default): the swap file opened and the batch buffer made. MKW_PS5_SWAP_FILE: the file
-// (default /data/mkw/swap.bin, the console's internal drive itself; else swap.bin beside the game's writable files,
-// which on a loose title is /app0, a mount over it; made anew at each start). MKW_PS5_SWAP_MIB: the most it holds
-// (3072, at most 8192). MKW_PS5_SWAP_BELOW_MIB (1024): paging only while less direct memory than this is free in all
-// (every free block counted, dmem_census). MKW_PS5_SWAP_PASS_MIB (128): the most one pass (every reclaim period)
-// writes. MKW_PS5_SWAP_BATCH_MIB (16, at most 64): what one write carries. MKW_PS5_SWAP_DIRECT=1: the file opened
-// O_DIRECT (unbuffered; whether the console's file systems take it is UNVERIFIED: opened without when refused).
+// How fast <base>.probe takes 8 MiB in 1 MiB writes and gives it back, opened with oflags: MiB/s, 0 when it cannot be
+// made or written. At most ~2 s each way. Buffered, the read comes from the cache.
+static void swap_probe(const char *base, int oflags, double *wr, double *rd) {
+    char path[340];
+    snprintf(path, sizeof path, "%s.probe", base);
+    *wr = *rd = 0;
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC | oflags, 0644);
+    if (fd < 0) return;
+    const uint64_t piece = 1ull << 20, n = (uint64_t)swap_batch * UNIT < (8ull << 20) ? (uint64_t)swap_batch * UNIT : 8ull << 20;
+    uint64_t x = 0x9E3779B97F4A7C15ull, *q = (uint64_t *)(void *)swap_buf;
+    for (uint64_t i = 0; i < n / 8; i++) x ^= x << 13, x ^= x >> 7, x ^= x << 17, q[i] = x;   // not zeroes
+    uint64_t t0 = plat_now_ns(), done = 0, got = 0;
+    while (done < n && plat_now_ns() - t0 < 2000000000ull) {
+        ssize_t k = pwrite(fd, swap_buf + done, (size_t)(n - done < piece ? n - done : piece), (off_t)done);
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) break;
+        done += (uint64_t)k;
+    }
+    uint64_t t1 = plat_now_ns();
+    while (got < done && plat_now_ns() - t1 < 2000000000ull) {
+        ssize_t k = pread(fd, swap_buf + got, (size_t)(done - got < piece ? done - got : piece), (off_t)got);
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) break;
+        got += (uint64_t)k;
+    }
+    uint64_t t2 = plat_now_ns();
+    if (done && t1 > t0) *wr = done / 1048576.0 / ((t1 - t0) / 1e9);
+    if (got && t2 > t1) *rd = got / 1048576.0 / ((t2 - t1) / 1e9);
+    close(fd);
+    unlink(path);
+}
+
+// MKW_PS5_SWAP=1 (D-064, off by default): the swap set up. Its files are <base>.000, .001, ... of one batch each,
+// made when first written, anew at each start (what an earlier run left is deleted).
+//   MKW_PS5_SWAP_FILE       the base. Without it the first that can be written of /data/mkw/swap.bin (refused to a
+//                           folder title in runs sw0 and sw1: errno 2), /temp0/swap.bin (UNVERIFIED that a title has
+//                           one) and swap.bin beside the game's writable files (/app0/game on a folder title); when
+//                           more than one can, the one the probe writes fastest.
+//   MKW_PS5_SWAP_DIRECT     1: the files opened O_DIRECT (unbuffered), 0: not. Without it both are probed (8 MiB
+//                           written and read back, a line each) and the faster writer is taken.
+//   MKW_PS5_SWAP_BATCH_MIB  what one file holds and one pass's write carries (16, at most 64).
+//   MKW_PS5_SWAP_WRITE_KB   the most one write call carries (0: the batch in one call).
+//   MKW_PS5_SWAP_MIB        the most the swap holds (3072, at most 8192 and 512 files).
+//   MKW_PS5_SWAP_BELOW_MIB  paging only while less direct memory than this is free in all (1024; dmem_census).
+//   MKW_PS5_SWAP_PASS_MIB   the most one pass (every reclaim period) writes (128).
 static void swap_start(void) {
     const char *e = getenv("MKW_PS5_SWAP"), *f = getenv("MKW_PS5_SWAP_FILE"), *c = getenv("MKW_PS5_SWAP_MIB"),
                *q = getenv("MKW_PS5_SWAP_PASS_MIB"), *bl = getenv("MKW_PS5_SWAP_BELOW_MIB"),
-               *bt = getenv("MKW_PS5_SWAP_BATCH_MIB"), *dr = getenv("MKW_PS5_SWAP_DIRECT");
+               *bt = getenv("MKW_PS5_SWAP_BATCH_MIB"), *dr = getenv("MKW_PS5_SWAP_DIRECT"),
+               *wk = getenv("MKW_PS5_SWAP_WRITE_KB");
     if (!e || atoi(e) <= 0) return;
     if (!__atomic_load_n(&zero_win, __ATOMIC_RELAXED)) {
         ps5_log("platform: swap: no clearing window to page memory in through: off");
@@ -1675,53 +1875,66 @@ static void swap_start(void) {
     if (mib > (uint64_t)SWAP_SLOTS_MAX >> 4) mib = (uint64_t)SWAP_SLOTS_MAX >> 4;
     if (q && *q && atoll(q) > 0) swap_pass_bytes = (uint64_t)atoll(q) << 20;
     if (bl && *bl && atoll(bl) > 0) swap_below_mib = (uint64_t)atoll(bl);
-    if (bt && *bt && atoll(bt) > 0) swap_batch = (uint32_t)(atoll(bt) > 64 ? 64 : atoll(bt)) << 4;
-    int flags = O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, direct = 0, fd = -1;
-#ifdef O_DIRECT
-    if (dr && atoi(dr) > 0) direct = O_DIRECT;
-#else
-    (void)dr;
-#endif
-    char path[320] = "", line[460];
-    for (int k = f && *f ? 0 : 1; k < 3 && fd < 0; k++) {
-        if (k == 0) snprintf(path, sizeof path, "%s", f);
-        else if (k == 1) {
-            mkdir("/data/mkw", 0777);
-            snprintf(path, sizeof path, "/data/mkw/swap.bin");
-        } else {
-            char exe[256];
-            if (!plat_exe_path(exe, sizeof exe)) break;
-            char *slash = strrchr(exe, '/');
-            if (slash) *slash = 0;
-            snprintf(path, sizeof path, "%s/swap.bin", exe);
-        }
-        fd = open(path, flags | direct, 0644);
-        if (fd < 0 && direct) {
-            fd = open(path, flags, 0644);
-            if (fd >= 0) direct = 0;
-        }
-        if (fd < 0) {
-            snprintf(line, sizeof line, "platform: swap: %s could not be opened (errno %d)", path, errno);
-            ps5_log(line);
-            if (k == 0) break;   // the file that was asked for, or none
-        }
-    }
-    if (fd < 0) {
-        ps5_log("platform: swap: no file: off");
-        return;
-    }
-    swap_buf = alloc_lazy((size_t)swap_batch * UNIT, 1);   // backed now: a pass runs when memory is short
+    uint32_t batch = bt && *bt && atoll(bt) > 0 ? (uint32_t)(atoll(bt) > 64 ? 64 : atoll(bt)) << 4 : 256;
+    if (wk && *wk && atoll(wk) > 0) swap_write_piece = (((uint64_t)atoll(wk) << 10) + UNIT - 1) & ~(UNIT - 1);
+    swap_buf = alloc_lazy((size_t)batch * UNIT, 1);   // backed now: a pass runs when memory is short
     if (!swap_buf) {
         ps5_log("platform: swap: no memory for the batch buffer: off");
-        close(fd);
         return;
     }
-    swap_fd = fd, swap_cap = (uint32_t)(mib << 4);
+    swap_batch = batch;
+    char cand[3][300], line[460];
+    int nc = 0, modes[2] = {0, O_DIRECT}, nm = 2, best_c = -1, best_m = 0;
+    if (dr && *dr) modes[0] = atoi(dr) > 0 ? O_DIRECT : 0, nm = 1;
+    if (f && *f) snprintf(cand[nc++], sizeof cand[0], "%s", f);
+    else {
+        char exe[256];
+        mkdir("/data/mkw", 0777);
+        snprintf(cand[nc++], sizeof cand[0], "/data/mkw/swap.bin");
+        snprintf(cand[nc++], sizeof cand[0], "/temp0/swap.bin");
+        if (plat_exe_path(exe, sizeof exe)) {
+            char *slash = strrchr(exe, '/');
+            if (slash) *slash = 0;
+            snprintf(cand[nc], sizeof cand[0], "%s/swap.bin", exe);
+            unlink(cand[nc++]);   // the one file of the first swap (up to 3 GiB left by runs sw0 and sw1)
+        }
+    }
+    double best = 0;
+    for (int ci = 0; ci < nc; ci++)
+        for (int m = 0; m < nm; m++) {
+            double wr, rd;
+            swap_probe(cand[ci], modes[m], &wr, &rd);
+            snprintf(line, sizeof line, "platform: swap: probe %s%s: %.1f MiB/s written, %.1f MiB/s read back", cand[ci],
+                     modes[m] ? " (O_DIRECT)" : "", wr, rd);
+            ps5_log(line);
+            if (wr > best) best = wr, best_c = ci, best_m = modes[m];
+        }
+    if (best_c < 0) {
+        ps5_log("platform: swap: no place takes its files: off");
+        return;
+    }
+    snprintf(swap_base, sizeof swap_base, "%s", cand[best_c]);
+    swap_oflags = best_m;
+    uint32_t files = (uint32_t)(mib << 4) / batch;
+    if (files > SWAP_FILES_MAX) files = SWAP_FILES_MAX;
+    if (files < 2) files = 2;
+    for (uint32_t i = 0; i < SWAP_FILES_MAX; i++) {
+        char path[340];
+        snprintf(path, sizeof path, "%s.%03u", swap_base, i);
+        unlink(path);   // an earlier run's
+        swap_fds[i] = -1;
+    }
+    plat_mutex_lock(&vm_lock);
+    uint64_t w = 0;
+    if (reserve(&w, (uint64_t)PIN_WINDOWS * UNIT, 0)) pin_win = w;   // page_in's windows (no lazy units)
+    plat_mutex_unlock(&vm_lock);
+    if (!pin_win) ps5_log("platform: swap: no windows for reading back without the lock: read under it");
+    swap_files = files, swap_cap = files * batch;
     __atomic_store_n(&swap_on, 1, __ATOMIC_RELEASE);
-    snprintf(line, sizeof line, "platform: swap on (MKW_PS5_SWAP): cold texture storage is paged out to %s%s while less "
-             "than %llu MiB of direct memory is free, up to %llu MiB, %llu MiB a pass in writes of %u MiB", path,
-             direct ? " (O_DIRECT)" : "", (unsigned long long)swap_below_mib, (unsigned long long)mib,
-             (unsigned long long)(swap_pass_bytes >> 20), swap_batch >> 4);
+    snprintf(line, sizeof line, "platform: swap on (MKW_PS5_SWAP): cold texture storage is paged out to %s.NNN%s while less "
+             "than %llu MiB of direct memory is free: %u files of %u MiB, %llu MiB a pass", swap_base,
+             swap_oflags ? " (O_DIRECT)" : "", (unsigned long long)swap_below_mib, files, batch >> 4,
+             (unsigned long long)(swap_pass_bytes >> 20));
     ps5_log(line);
 }
 

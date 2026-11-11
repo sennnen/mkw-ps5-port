@@ -329,9 +329,31 @@ Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
     // Small ASTC textures stay RGBA8: they are mostly data (noise, distortion, lookup tables) that a lossy BC7 mode 6
     // turns into visible noise (run116: two 32x32 repeat-wrapped inputs of the world map background), and they hold
     // little memory. Over 256x256 at level 0 they are re-encoded (vk_astc_bc7).
+    // MKW_ASTC_RGBA_MAX_KB=<KiB> (ours, D-068; default 0 = off): an array or cube under 256x256 a layer whose RGBA8
+    // (level 0, every layer) would be that large or larger is re-encoded like the large textures. The rule above looks
+    // at one layer: the Grand Prix that ran out of memory held 351 MiB of ASTC as RGBA8 (gpe0), four times what BC7
+    // takes, which single textures under 256x256 (at most 0.35 MiB each) can hardly add up to. Not tried on the
+    // console (UNVERIFIED: how much of it is arrays, and how they look as BC7).
     if (f.astc_bc7 && (uint64_t)d->width * d->height < 256u * 256u) {
-        f.astc_bc7 = 0;
-        f.vk = f.astc_srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+        static long rgba_max_kb = -1;
+        static volatile int32_t n_arrays;
+        if (rgba_max_kb < 0) rgba_max_kb = cfg_get("MKW_ASTC_RGBA_MAX_KB") ? atol(cfg_get("MKW_ASTC_RGBA_MAX_KB")) : 0;
+        uint64_t rgba = 0;
+        if (rgba_max_kb > 0 && (d->target == NVN_TEXTURE_TARGET_2D_ARRAY || d->target == NVN_TEXTURE_TARGET_CUBEMAP ||
+                                d->target == NVN_TEXTURE_TARGET_CUBEMAP_ARRAY)) {
+            nvn_texlayout L0;
+            nvn_tex_layout(d, &L0);
+            rgba = (uint64_t)d->width * d->height * umax(L0.layers, 1) * 4;
+        }
+        if (rgba >= (uint64_t)rgba_max_kb << 10 && rgba) {
+            int32_t k = plat_inc32(&n_arrays);
+            if (k <= 8 || !(k & (k - 1)))
+                rt_log("vk: ASTC array %ux%u fmt %#x, %.1f MiB as RGBA8: re-encoded (MKW_ASTC_RGBA_MAX_KB; %d so far)",
+                       d->width, d->height, d->format, rgba / 1048576.0, k);
+        } else {
+            f.astc_bc7 = 0;
+            f.vk = f.astc_srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+        }
     }
     // ASTC without alpha in any block becomes BC1 (half of BC7): run-race11 held 1 136 MiB of BC7 in a 3 GB heap and
     // the race's targets did not fit. Only storage the CPU can read (the scan), under 4096 texels a side (the 8192x8192
