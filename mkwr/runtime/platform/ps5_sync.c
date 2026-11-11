@@ -114,10 +114,40 @@ static long futex_emul(volatile uint32_t *w, int op, uint32_t val, const struct 
 
 // ---- time
 
-uint64_t plat_now_ns(void) {
+// Time from the CPU's timestamp counter, not clock_gettime: every system call costs ~22 us on this console
+// (platprobe 2026-11-11: getpid, clock_gettime, sched_yield alike), and the runtime reads the clock all the time.
+// The TSC runs at a constant rate (1596.3 MHz measured, HARDWARE.md); its frequency comes from the kernel once,
+// and the count is anchored to CLOCK_MONOTONIC then, so both clocks agree. MKW_PS5_CLOCK=os keeps clock_gettime.
+uint64_t sceKernelGetTscFrequency(void);
+static uint64_t tsc0, ns0, tsc_mul;   // ns = ns0 + (tsc - tsc0) * tsc_mul >> 32
+static int clock_mode;                // 0 not set up, 1 TSC, 2 the OS clock
+static uint64_t os_now_ns(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
+static void clock_setup(void) {
+    const char *e = getenv("MKW_PS5_CLOCK");
+    uint64_t hz = sceKernelGetTscFrequency();
+    if ((e && !strcmp(e, "os")) || hz < 100000000u) {
+        __atomic_store_n(&clock_mode, 2, __ATOMIC_RELEASE);
+        return;
+    }
+    tsc_mul = (uint64_t)(((unsigned __int128)1000000000u << 32) / hz);
+    tsc0 = __builtin_ia32_rdtsc();
+    ns0 = os_now_ns();
+    __atomic_store_n(&clock_mode, 1, __ATOMIC_RELEASE);
+}
+
+uint64_t plat_now_ns(void) {
+    int m = __atomic_load_n(&clock_mode, __ATOMIC_ACQUIRE);
+    if (!m) {
+        static pthread_once_t once = PTHREAD_ONCE_INIT;   // not plat_once: its locks may read the clock
+        pthread_once(&once, clock_setup);
+        m = __atomic_load_n(&clock_mode, __ATOMIC_ACQUIRE);
+    }
+    if (m != 1) return os_now_ns();
+    return ns0 + (uint64_t)(((unsigned __int128)(__builtin_ia32_rdtsc() - tsc0) * tsc_mul) >> 32);
 }
 
 uint64_t plat_counter(void) { return plat_now_ns(); }

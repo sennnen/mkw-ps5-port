@@ -12,8 +12,9 @@
 // caught). Only memory the GPU imports (ps5_mem_pin) is mapped for the GPU too: the console caps GPU-visible
 // mappings, and RADV's own allocations take most of that budget.
 //
-// Not available: the write watch (plat_mem_written says untracked: the back end uploads whole ranges) and writes
-// through the protection (plat_mem_poke fails: no read traps, GPU writes are copied back at the fence).
+// Write watch (ours, D-055): by page protection, see "the write watch" below; MKW_PS5_WRITE_WATCH=0 turns it off
+// (plat_mem_written then says untracked). Not available: writes through the protection (plat_mem_poke fails: no read
+// traps, GPU writes are copied back at the fence).
 #include <dlfcn.h>
 #include <errno.h>
 #include <pthread.h>
@@ -47,6 +48,7 @@ typedef struct {
     uint8_t allowed[UNITS_PER_GIB / 8];
     uint8_t backed[UNITS_PER_GIB / 8];
     uint8_t pinned[UNITS_PER_GIB / 8];  // imported by the GPU (ps5_mem_pin): never given back
+    uint8_t watched[UNITS_PER_GIB / 8]; // in a watched reservation, write watch on (D-055)
     uint32_t phys[UNITS_PER_GIB];       // the backing's direct memory offset >> 16, for giving it back
     uint8_t tracked;                    // a guest reservation (below PS_LIMIT, pstate applies)
 } GibMap;
@@ -82,8 +84,46 @@ static void allow(uint64_t a, uint64_t n) {   // vm_lock held; units covering [a
     for (uint64_t u = a & ~(UNIT - 1); u < a + n; u += UNIT) unit_set(gm(u)->allowed, u);
 }
 
-// The CPU protection of the host page at h: the most permissive of its 4 KiB pages (untracked ranges: read-write).
-static int host_prot(uint64_t h) {
+// ---- the write watch (ours, D-055). A watched reservation (plat_mem_reserve watch=1) keeps a dirty bit per 4 KiB page
+// and an armed bit per 16 KiB host page. An armed host page has no CPU write access (host_prot): its first write
+// faults, and the handler marks its read-write 4 KiB pages dirty, disarms it and gives the write access back.
+// plat_mem_written lists the dirty pages; a reset clears those and arms their host pages again. A commit is not a
+// write: committed pages start armed and clean. The kernel answers EFAULT instead of faulting, so ps5_mem_touch
+// disarms the pages a read is about to fill (marked dirty) and holds them open for KHOLD_MS, during which resets
+// leave them dirty and open. Every change of an armed bit, with the protection that goes with it, is made under
+// back_lock, so the handler and a reset never interleave: a write is never lost; a spurious dirty page only costs an
+// upload. The bitmaps live in one lazy reservation above PS_LIMIT; the parts for a watched range are backed when it is
+// reserved, so the handler never faults on them.
+#define KHOLD_MS 2000u
+static uint64_t *ww_dirty;   // a bit per 4 KiB page below PS_LIMIT
+static uint64_t *ww_armed;   // a bit per host page
+static uint32_t *ww_hold;    // per 64 KiB unit: open for the kernel until this ms time (0: not)
+static int ww_on = -1;       // MKW_PS5_WRITE_WATCH, read at the first watched reservation
+static volatile int64_t ww_n_faults, ww_n_kernel, ww_n_reported, ww_n_rearmed, ww_n_mprotects, ww_n_held;
+
+static int is_watched(uint64_t a) { GibMap *g = gm(a); return g && unit_bit(g->watched, a); }
+static int is_armed(uint64_t h) {
+    uint64_t j = h / HPG;
+    return (int)(__atomic_load_n(&ww_armed[j >> 6], __ATOMIC_RELAXED) >> (j & 63) & 1);
+}
+static uint32_t ms_now(void) { uint32_t t = (uint32_t)(plat_now_ns() / 1000000u); return t ? t : 1; }
+// A system call costs ~22 us on the console (getpid, clock_gettime; platprobe 2026-11-11), so the clock is read only
+// while a hold may still be open: ww_hold_last is the latest hold's end (back_lock), 0 once it has passed.
+static uint32_t ww_hold_last;
+static uint32_t hold_now(void) {   // back_lock held: the time, or 0 when no hold can be open
+    if (!ww_hold_last) return 0;
+    uint32_t now = ms_now();
+    if ((int32_t)(ww_hold_last - now) <= 0) ww_hold_last = 0;
+    return ww_hold_last ? now : 0;
+}
+static int held(uint64_t h, uint32_t now) {   // now from hold_now
+    if (!now) return 0;
+    uint32_t t = __atomic_load_n(&ww_hold[h / UNIT], __ATOMIC_RELAXED);
+    return t && (int32_t)(t - now) > 0;
+}
+
+// The CPU protection the 4 KiB pages of the host page at h ask for: the most permissive (untracked ranges: read-write).
+static int page_prot(uint64_t h) {
     GibMap *g = gm(h);
     if (!g || !g->tracked || h >= PS_LIMIT) return PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE;
     int best = 0;
@@ -95,7 +135,17 @@ static int host_prot(uint64_t h) {
     return best == 2 ? PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE : best == 1 ? PS5_KERNEL_PROT_CPU_READ : 0;
 }
 
-static void apply_prot(uint64_t a, uint64_t n) {   // host pages over [a, a + n) that are backed
+// The CPU protection of the host page at h: page_prot without write access while it is armed.
+static int host_prot(uint64_t h) {
+    int p = page_prot(h);
+    if ((p & PS5_KERNEL_PROT_CPU_WRITE) && is_watched(h) && is_armed(h)) p &= ~PS5_KERNEL_PROT_CPU_WRITE;
+    return p;
+}
+
+// Host pages over [a, a + n) that are backed take their protection; the number of mprotect calls. back_lock held
+// wherever a watched page may be in the range.
+static int apply_prot(uint64_t a, uint64_t n) {
+    int calls = 0;
     a &= ~(HPG - 1);
     for (uint64_t h = a; h < a + n; h += HPG) {
         if (!is_backed(h)) {
@@ -106,12 +156,96 @@ static void apply_prot(uint64_t a, uint64_t n) {   // host pages over [a, a + n)
         int p = host_prot(h) | gpu_of(h);
         while (e < a + n && is_backed(e) && (host_prot(e) | gpu_of(e)) == p) e += HPG;
         sceKernelMprotect((void *)(uintptr_t)h, e - h, p);
+        calls++;
         h = e - HPG;
+    }
+    return calls;
+}
+
+// A thread holding back_lock must not be stopped by an interruption (ps5.c, plat_intr_stop): the interrupting thread
+// could fault on an armed page and spin on the lock forever. The futex stand-in's flag makes the interruption skip it.
+extern _Thread_local volatile int ps5_in_futex;
+static _Thread_local int back_saved;
+static void lock_back(void) {
+    int s = ps5_in_futex;
+    ps5_in_futex = 1;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    while (__atomic_exchange_n(&back_lock, 1, __ATOMIC_ACQUIRE)) plat_pause();
+    back_saved = s;
+}
+static void unlock_back(void) {
+    int s = back_saved;
+    __atomic_store_n(&back_lock, 0, __ATOMIC_RELEASE);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    ps5_in_futex = s;
+}
+
+// The read-write 4 KiB pages of the host page at h are written (as far as we know).
+static void ww_mark(uint64_t h) {
+    uint64_t i = h / PG, m = 0;
+    for (uint64_t k = 0; k < HPG / PG; k++)
+        if (pstate[i + k] == PS_RW) m |= 1ull << ((i + k) & 63);
+    if (m) __atomic_or_fetch(&ww_dirty[i >> 6], m, __ATOMIC_RELAXED);
+}
+static void ww_disarm(uint64_t h) {
+    uint64_t j = h / HPG;
+    __atomic_and_fetch(&ww_armed[j >> 6], ~(1ull << (j & 63)), __ATOMIC_RELAXED);
+}
+
+// Arms the watched host pages over [a, a + n) (back_lock held; the caller applies the protection). A unit held open
+// for the kernel stays open: its read-write pages count as written instead.
+static void ww_arm(uint64_t a, uint64_t n) {
+    uint64_t end = (a + n + HPG - 1) & ~(HPG - 1);
+    uint32_t now = 0;
+    int asked = 0;
+    for (uint64_t h = a & ~(HPG - 1); h < end;) {
+        uint64_t ue = (h | (UNIT - 1)) + 1, e = ue < end ? ue : end;
+        if (is_watched(h)) {
+            if (!asked) now = hold_now(), asked = 1;
+            if (held(h, now)) {
+                for (uint64_t x = h; x < e; x += HPG)
+                    if (!is_armed(x)) ww_mark(x);
+            } else {   // a unit's 4 host pages share one word
+                uint64_t j0 = h / HPG, j1 = e / HPG;
+                __atomic_or_fetch(&ww_armed[j0 >> 6], ((1ull << (j1 - j0)) - 1) << (j0 & 63), __ATOMIC_RELAXED);
+            }
+        }
+        h = ue;
     }
 }
 
-static void lock_back(void) { while (__atomic_exchange_n(&back_lock, 1, __ATOMIC_ACQUIRE)) plat_pause(); }
-static void unlock_back(void) { __atomic_store_n(&back_lock, 0, __ATOMIC_RELEASE); }
+// The 4 KiB pages of [a, a + n) are not written (decommitted).
+static void ww_clear(uint64_t a, uint64_t n) {
+    uint64_t end = (a + n + PG - 1) & ~(PG - 1);
+    for (uint64_t p = a & ~(PG - 1); p < end;) {
+        uint64_t ue = (p | (UNIT - 1)) + 1, e = ue < end ? ue : end;
+        if (is_watched(p)) {   // a unit's 16 pages share one word
+            uint64_t i0 = p / PG, i1 = e / PG;
+            __atomic_and_fetch(&ww_dirty[i0 >> 6], ~(((1ull << (i1 - i0)) - 1) << (i0 & 63)), __ATOMIC_RELAXED);
+        }
+        p = ue;
+    }
+}
+
+// Disarms the watched, backed, armed host pages over [a, a + n) that ask for write access, their read-write pages
+// marked dirty; with apply, they get the write access now. back_lock held. The number disarmed.
+static int ww_open_locked(uint64_t a, uint64_t n, int apply) {
+    uint64_t lo = a & ~(HPG - 1), hi = (a + n + HPG - 1) & ~(HPG - 1), rlo = 0, rhi = 0;
+    int k = 0;
+    for (uint64_t h = lo; h < hi; h += HPG) {
+        if (!is_watched(h)) {
+            h = (h | (UNIT - 1)) + 1 - HPG;
+            continue;
+        }
+        if (!is_backed(h) || !is_armed(h) || !(page_prot(h) & PS5_KERNEL_PROT_CPU_WRITE)) continue;
+        ww_mark(h);
+        ww_disarm(h);
+        if (!k++) rlo = h;
+        rhi = h + HPG;
+    }
+    if (k && apply) apply_prot(rlo, rhi - rlo);
+    return k;
+}
 
 // Backs the allowed, unbacked units of [a, a + n) (64 KiB aligned): one direct allocation per run. 0 when direct
 // memory ran out. Safe in the fault handler: no allocation, no lock but back_lock, no touch of lazy memory except
@@ -225,6 +359,8 @@ static void release(uint64_t a, uint64_t n) {
     unlock_back();
 }
 
+static void touch(const void *p, size_t n);
+
 // The GPU will use [p, p + n) (a Vulkan import): backed now and never given back while the process runs.
 void ps5_mem_pin(const void *p, size_t n) {
     uint64_t a = (uint64_t)(uintptr_t)p, lo = a & ~(UNIT - 1), hi = (a + n + UNIT - 1) & ~(UNIT - 1);
@@ -235,10 +371,10 @@ void ps5_mem_pin(const void *p, size_t n) {
     apply_prot(lo, hi - lo);   // what was backed already gains GPU access
     unlock_back();
     plat_mutex_unlock(&vm_lock);
-    ps5_mem_touch(p, n);       // the rest is backed with it
+    touch(p, n);   // the rest is backed with it; GPU writes do not go through the CPU protection: no disarming
 }
 
-void ps5_mem_touch(const void *p, size_t n) {
+static void touch(const void *p, size_t n) {   // lazy units of [p, p + n) backed now
     uint64_t a = (uint64_t)(uintptr_t)p;
     if (!n || a >= VA_LIMIT) return;
     uint64_t lo = a & ~(UNIT - 1), hi = (a + n + UNIT - 1) & ~(UNIT - 1);
@@ -247,6 +383,26 @@ void ps5_mem_touch(const void *p, size_t n) {
             back(u, hi - u);
             break;
         }
+}
+
+// The kernel is about to write into [p, p + n): backed, and its watched pages disarmed (counted as written) and held
+// open for KHOLD_MS, so a reset in between does not make the kernel's write fail (D-055).
+void ps5_mem_touch(const void *p, size_t n) {
+    touch(p, n);
+    uint64_t a = (uint64_t)(uintptr_t)p;
+    if (!n || a >= PS_LIMIT || ww_on <= 0) return;
+    uint64_t lo = a & ~(UNIT - 1), hi = (a + n + UNIT - 1) & ~(UNIT - 1), u = lo;
+    while (u < hi && !is_watched(u)) u += UNIT;
+    if (u == hi) return;
+    uint32_t until = ms_now() + KHOLD_MS;
+    if (!until) until = 1;
+    lock_back();
+    for (; u < hi; u += UNIT)
+        if (is_watched(u)) __atomic_store_n(&ww_hold[u / UNIT], until, __ATOMIC_RELAXED);
+    if (!ww_hold_last || (int32_t)(until - ww_hold_last) > 0) ww_hold_last = until;
+    int k = ww_open_locked(a, n, 1);
+    unlock_back();
+    if (k) __atomic_add_fetch(&ww_n_kernel, k, __ATOMIC_RELAXED);
 }
 
 int64_t ps5_mem_backed(void) { return __atomic_load_n(&backed_bytes, __ATOMIC_RELAXED); }
@@ -293,14 +449,55 @@ static void ps_set(uint64_t addr, uint64_t n, uint8_t v) {
     if (addr < PS_LIMIT) memset(pstate + addr / PG, v, (size_t)((n + PG - 1) / PG));   // faults pstate in: our code
 }
 
+// The write watch's bitmaps (vm_lock held): one lazy reservation, dirty bits, armed bits, hold times.
+#define WW_DIRTY_BYTES (PS_LIMIT / PG / 8)
+#define WW_ARMED_BYTES (PS_LIMIT / HPG / 8)
+#define WW_HOLD_BYTES (PS_LIMIT / UNIT * 4)
+static int ww_init(void) {
+    if (ww_on < 0) {
+        const char *e = getenv("MKW_PS5_WRITE_WATCH");
+        // Off by default: a write fault costs ~170 us on this console (a signal ~120 us, an mprotect ~60 us; every
+        // system call ~22 us), more than hashing textures (MKW_TEX_HASH). MKW_PS5_WRITE_WATCH=1 turns it on.
+        ww_on = e && e[0] == '1';
+        ps5_log(ww_on ? "platform: write watch on: page protection over the watched ranges (MKW_PS5_WRITE_WATCH=1)"
+                      : "platform: write watch off (MKW_PS5_WRITE_WATCH=1 turns it on): written memory is not tracked");
+    }
+    if (!ww_on || ww_dirty) return ww_on;
+    uint64_t at = 0, n = WW_DIRTY_BYTES + WW_ARMED_BYTES + WW_HOLD_BYTES;
+    if (!reserve(&at, n, 0) || !maps_for(at, n, 0)) return ww_on = 0;
+    allow(at, n);
+    ww_armed = (uint64_t *)(uintptr_t)(at + WW_DIRTY_BYTES);
+    ww_hold = (uint32_t *)(uintptr_t)(at + WW_DIRTY_BYTES + WW_ARMED_BYTES);
+    ww_dirty = (uint64_t *)(uintptr_t)at;
+    return 1;
+}
+
+static int back_part(const void *base, uint64_t from, uint64_t to) {   // bytes [from, to) of a bitmap backed now
+    uint64_t a = (uint64_t)(uintptr_t)base;
+    uint64_t lo = (a + from) & ~(UNIT - 1), hi = (a + to + UNIT - 1) & ~(UNIT - 1);
+    return back(lo, hi - lo);
+}
+
+// The range becomes watched (vm_lock held): its parts of the bitmaps backed, so the handler never faults on them.
+static void ww_watch(uint64_t addr, uint64_t n) {
+    if (!ww_init()) return;
+    uint64_t end = addr + n;
+    if (!back_part(ww_dirty, addr / PG / 8, (end / PG + 7) / 8) || !back_part(ww_armed, addr / HPG / 8, (end / HPG + 7) / 8) ||
+        !back_part(ww_hold, addr / UNIT * 4, (end + UNIT - 1) / UNIT * 4)) {
+        ps5_log("platform: write watch: no memory for its bitmaps; the range is not tracked");
+        return;
+    }
+    for (uint64_t u = addr & ~(UNIT - 1); u < end; u += UNIT) unit_set(gm(u)->watched, u);
+}
+
 int plat_mem_reserve(uint64_t addr, uint64_t n, int watch) {
-    (void)watch;   // no write watch here
     plat_mutex_lock(&vm_lock);
     uint64_t at = addr;
     // Hints a reservation does not take exactly are refused: the address is the guest's (no MAP_FIXED over our own
     // mappings either: the fixed flag on a range already taken fails, which is what platform.h asks).
     int ok = addr + n <= PS_LIMIT && pstate_init() && maps_for(addr, n, 1) && reserve(&at, n, 1);
     if (ok) ps_set(addr, n, PS_RESERVED);
+    if (ok && watch) ww_watch(addr, n);
     plat_mutex_unlock(&vm_lock);
     return ok;
 }
@@ -372,7 +569,10 @@ int plat_mem_commit(uint64_t addr, size_t n) {
     plat_mutex_lock(&vm_lock);
     ps_set(addr, n, PS_RW);
     allow(addr, n);
+    lock_back();
+    ww_arm(addr, n);   // a commit is not a write
     apply_prot(addr, n);
+    unlock_back();
     plat_mutex_unlock(&vm_lock);
     return 1;
 }
@@ -381,11 +581,13 @@ int plat_mem_decommit(uint64_t addr, uint64_t n) {
     if (addr + n > PS_LIMIT || !pstate) return 0;
     plat_mutex_lock(&vm_lock);
     ps_set(addr, n, PS_RESERVED);
+    ww_clear(addr, n);   // decommitted pages are not written
     // Whole units go back to the system; the partial ones at the ends (and pinned ones) are zeroed where backed, in
     // runs: made writable for the clear, then their pages take their states again.
     uint64_t ulo = (addr + UNIT - 1) & ~(UNIT - 1), uhi = (addr + n) & ~(UNIT - 1);
     if (ulo < uhi) release(ulo, uhi - ulo);
     uint64_t lo = addr & ~(HPG - 1), hi = (addr + n + HPG - 1) & ~(HPG - 1);
+    lock_back();
     for (uint64_t h = lo; h < hi;) {
         if (!is_backed(h)) {
             h += HPG;
@@ -393,12 +595,14 @@ int plat_mem_decommit(uint64_t addr, uint64_t n) {
         }
         uint64_t e = h + HPG;
         while (e < hi && is_backed(e)) e += HPG;
+        ww_open_locked(h, e - h, 0);   // read-write neighbours are writable during the clear: written, as far as we know
         sceKernelMprotect((void *)(uintptr_t)h, e - h, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE | gpu_of(h));
         uint64_t a = h > addr ? h : addr, b = e < addr + n ? e : addr + n;
         memset((void *)(uintptr_t)a, 0, b - a);
         apply_prot(h, e - h);
         h = e;
     }
+    unlock_back();
     plat_mutex_unlock(&vm_lock);
     return 1;
 }
@@ -410,12 +614,15 @@ int plat_mem_protect(uint64_t addr, uint64_t n, int prot) {
     plat_mutex_lock(&vm_lock);
     if (g->tracked && addr + n <= PS_LIMIT) {
         ps_set(addr, n, (uint8_t)(PS_NONE + prot));
+        lock_back();
+        if (prot == PLAT_PROT_RW) ww_arm(addr, n);   // pages made writable start unwritten (a thaw: the write retries)
         apply_prot(addr, n);
+        unlock_back();
     } else {
         // plat_mem_alloc memory: backed now, then the host pages wholly inside the range take the protection (the
         // partial ones stay read-write: more access, never less).
         plat_mutex_unlock(&vm_lock);
-        ps5_mem_touch((void *)(uintptr_t)addr, n);
+        touch((void *)(uintptr_t)addr, n);
         plat_mutex_lock(&vm_lock);
         uint64_t lo = (addr + HPG - 1) & ~(HPG - 1), hi = (addr + n) & ~(HPG - 1);
         int p = prot == PLAT_PROT_RW ? PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE
@@ -445,9 +652,81 @@ int plat_mem_state(uint64_t addr, uint64_t limit, uint64_t *end) {
     return v == PS_FREE ? PLAT_MEM_FREE : v == PS_RESERVED ? PLAT_MEM_RESERVED : v - PS_NONE;
 }
 
+// The reported pages start over (back_lock taken): dirty bits cleared, then their host pages armed, one mprotect per
+// run of host pages (pages is in address order). Pages held open for the kernel stay dirty and open.
+static void ww_rearm(const uint64_t *pages, uint64_t k) {
+    int64_t rearmed = 0, calls = 0, kept = 0;
+    uint64_t rlo = 0, rhi = 0;
+    lock_back();
+    uint32_t now = hold_now();
+    for (uint64_t x = 0; x < k; x++) {
+        uint64_t p = pages[x], h = p & ~(HPG - 1), i = p / PG, j = h / HPG;
+        if (held(h, now)) {
+            kept++;
+            continue;
+        }
+        __atomic_and_fetch(&ww_dirty[i >> 6], ~(1ull << (i & 63)), __ATOMIC_RELAXED);
+        if (is_armed(h)) continue;   // armed already: an earlier page of it, or never opened
+        __atomic_or_fetch(&ww_armed[j >> 6], 1ull << (j & 63), __ATOMIC_RELAXED);
+        rearmed++;
+        if (rhi == h) {
+            rhi += HPG;
+            continue;
+        }
+        if (rhi) calls += apply_prot(rlo, rhi - rlo);
+        rlo = h, rhi = h + HPG;
+    }
+    if (rhi) calls += apply_prot(rlo, rhi - rlo);
+    unlock_back();
+    __atomic_add_fetch(&ww_n_rearmed, rearmed, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&ww_n_mprotects, calls, __ATOMIC_RELAXED);
+    if (kept) __atomic_add_fetch(&ww_n_held, kept, __ATOMIC_RELAXED);
+}
+
+static void ww_log(void) {   // vm_lock held: the counters every ~10 s, from a caller's thread
+    static uint64_t next;
+    static int64_t last[6];
+    static unsigned calls;
+    if (next && ++calls & 255) return;   // the clock costs a system call: looked at every 256 queries
+    uint64_t now = plat_now_ns();
+    if (now < next) return;
+    int first = !next;
+    next = now + 10000000000ull;
+    int64_t c[6] = {ww_n_faults, ww_n_kernel, ww_n_reported, ww_n_rearmed, ww_n_mprotects, ww_n_held};
+    if (!first) {
+        char line[300];
+        snprintf(line, sizeof line, "platform: write watch, last 10 s: %lld write faults, %lld host pages opened for the kernel, "
+                 "%lld pages reported, %lld host pages re-armed in %lld mprotects, %lld reported pages kept open (kernel hold)",
+                 (long long)(c[0] - last[0]), (long long)(c[1] - last[1]), (long long)(c[2] - last[2]),
+                 (long long)(c[3] - last[3]), (long long)(c[4] - last[4]), (long long)(c[5] - last[5]));
+        ps5_log(line);
+    }
+    memcpy(last, c, sizeof c);
+}
+
+// Written: a write faulted on the page's armed host page (or the kernel was about to write it) since its last reset.
+// Up to 16 KiB host-page granularity: the other read-write 4 KiB pages of a written host page are reported with it.
 uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int reset) {
-    (void)addr, (void)pages, (void)reset;
-    return !max || !n ? 0 : UINT64_MAX;
+    if (!max || !n) return 0;
+    if (addr + n > PS_LIMIT || addr + n < addr || !is_watched(addr) || !is_watched(addr + n - 1)) return UINT64_MAX;
+    plat_mutex_lock(&vm_lock);
+    uint64_t got = 0;
+    for (uint64_t i = addr / PG, end = (addr + n + PG - 1) / PG; i < end && got < max;) {
+        uint64_t w = __atomic_load_n(&ww_dirty[i >> 6], __ATOMIC_RELAXED) >> (i & 63);
+        if (!w) {
+            i = (i | 63) + 1;
+            continue;
+        }
+        i += (uint64_t)__builtin_ctzll(w);
+        if (i >= end) break;
+        pages[got++] = i * PG;
+        i++;
+    }
+    if (got) __atomic_add_fetch(&ww_n_reported, (int64_t)got, __ATOMIC_RELAXED);
+    if (reset && got) ww_rearm(pages, got);
+    ww_log();
+    plat_mutex_unlock(&vm_lock);
+    return got;
 }
 
 uint64_t plat_mem_populated(uint64_t addr, uint64_t n, uint64_t (*runs)[2], uint64_t max) {
@@ -466,6 +745,46 @@ void plat_mem_watch_hook(int (*fn)(uint64_t addr, uint64_t rip)) { watch_fn = fn
 _Thread_local int plat_fault_write;
 _Thread_local uint64_t plat_fault_pc, plat_fault_ret;
 
+// A write fault on an armed host page of a watched range whose pages ask for write access: its read-write pages are
+// marked dirty, it is disarmed and writable again, and the write retries. Signal-safe: atomics and back_lock only. A
+// host page found disarmed was opened by another thread in between (access_ok catches most of those); if the same
+// write faults on it twice, its protection is set again once, then the fault goes on to the hooks.
+static _Thread_local uint64_t ww_again;   // ww_fault: the address of a fault on a disarmed page
+static int ww_fault(uint64_t a) {
+    if (a >= PS_LIMIT || !is_watched(a) || !is_backed(a)) return 0;
+    uint64_t h = a & ~(HPG - 1);
+    if (!(page_prot(h) & PS5_KERNEL_PROT_CPU_WRITE)) return 0;   // read-only (a frozen region): the fault hook's
+    int ours = 1;
+    lock_back();
+    if (is_armed(h)) {
+        ww_mark(h);
+        ww_disarm(h);
+        sceKernelMprotect((void *)(uintptr_t)h, HPG, host_prot(h) | gpu_of(h));
+        __atomic_add_fetch(&ww_n_faults, 1, __ATOMIC_RELAXED);
+        ww_again = 0;
+    } else if (ww_again != a) {
+        ww_again = a;
+        ww_mark(h);
+        sceKernelMprotect((void *)(uintptr_t)h, HPG, host_prot(h) | gpu_of(h));
+    } else {
+        ww_again = 0;
+        ours = 0;
+    }
+    unlock_back();
+    return ours;
+}
+
+static _Thread_local uint64_t seen;   // fault_handler: a second fault at the same address is a fault of its own
+
+// Thread-locals are emulated (malloc on a thread's first access): every one the fault handler uses is touched here,
+// on each thread before a handler can run (ps5.c, ps5_thread_register). D-055.
+void ps5_mem_tls_touch(void) {
+    volatile uint64_t sink = 0;
+    sink += (uint64_t)plat_fault_write + plat_fault_pc + plat_fault_ret + seen + ww_again + (uint64_t)back_saved +
+            (uint64_t)ps5_in_futex;
+    (void)sink;
+}
+
 // The access is allowed by the host page's protection now: another thread backed or opened it in between.
 static int access_ok(uint64_t a, int write) {
     if (!is_backed(a)) return 0;
@@ -482,14 +801,17 @@ static void fault_handler(int sig, siginfo_t *si, void *uc) {
     if (sig == SIGSEGV || sig == SIGBUS) {
         if (is_allowed(a) && !is_backed(a)) {
             uint64_t lo = a & ~(CHUNK - 1);
-            if (back(lo, CHUNK)) return;
+            if (back(lo, CHUNK)) {
+                if (write) ww_fault(a);   // a first write to an armed page: opened now, not at a second fault
+                return;
+            }
         }
-        static _Thread_local uint64_t seen;   // a second fault at the same address is a fault of its own
         if (access_ok(a, write) && seen != a) {
             seen = a;
             return;
         }
         seen = 0;
+        if (write && ww_fault(a)) return;   // the write watch (D-055)
     }
     if (sig == SIGSEGV && watch_fn && write && watch_fn(a, (uint64_t)rip)) return;
     plat_fault_write = write, plat_fault_pc = (uint64_t)rip;
@@ -538,7 +860,10 @@ static void fault_install(void) {
     sigaction(SIGFPE, &sa, NULL);
 }
 
-void ps5_mem_init(void) { fault_install(); }   // early in main: lazy memory works before any hook is set
+void ps5_mem_init(void) {   // early in main: lazy memory works before any hook is set
+    ps5_mem_tls_touch();     // the main thread's handler thread-locals, before the handler exists
+    fault_install();
+}
 
 void plat_mem_fault_hook(int (*fn)(uint64_t addr)) {
     fault_hook = fn;
