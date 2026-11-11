@@ -25,8 +25,10 @@
 // before the submission (vk_draw_internal.h upd_note).
 // MKW_DUMP_SKIP_RUNS=1: a render pass with the same targets as the render pass before it is logged but not copied
 // (the terrain decals draw one pass each into the G-buffer and would use up both caps).
-// MKW_DUMP_PASSES=a-b[,c-d...] (ours, up to 8 ranges): only the passes and dispatches numbered so in passes.txt copy
-// their images; all are still listed. The PS5 writes a 2560x1440 PNG in ~0.65 s and a frame has 200+ passes with
+// MKW_DUMP_PASSES=a-b[,c-d...] (ours, up to 8 ranges): in the dump frame only the passes and dispatches numbered so
+// copy their images, counted from the frame's first (the numbers of passes.txt when MKW_DUMP_LOG is not set); all are
+// still listed. With MKW_DUMP_LOG the logged frames ignore it, and their targets and textures of a size named in
+// MKW_DUMP_TEX are copied whatever their size (vk_dump_size_wanted): a one-shot pass in a run of frames. The PS5 writes a 2560x1440 PNG in ~0.65 s and a frame has 200+ passes with
 // 6144x6144 and 4096x4096 targets among them: the first menu dump was cut off after pass 25 by the run's time limit.
 // The parts: vk_dump_img.c (formats, image copies and PNGs) and vk_dump_buf.c (MKW_DUMP_BUF), sharing
 // vk_dump_internal.h.
@@ -439,6 +441,13 @@ static uint64_t targets_sig(const VkExec *ex) {
 }
 
 // Sets pass_skip for the pass or dispatch being logged and counts it when it copies.
+// MKW_DUMP_TEX names this size (copy_region: exempt from the logged frames' size cap).
+int vk_dump_size_wanted(uint32_t w, uint32_t h) {
+    for (int k = 0; k < nwant_tex; k++)
+        if (want_tex[k][1] && want_tex[k][0] == w && want_tex[k][1] == h) return 1;
+    return 0;
+}
+
 static int pass_wanted(int n) {
     static int nr = -1, lo[8], hi[8];
     if (nr < 0) {
@@ -458,9 +467,16 @@ static int pass_wanted(int n) {
     return 0;
 }
 
-static void pass_decide(int same_targets) {
+// n: the number passes.txt gives the pass or dispatch.
+static void pass_decide(int n, int same_targets) {
+    static uint64_t cur_frame;
+    static int frame_first;
+    if (frame_now() != cur_frame) cur_frame = frame_now(), frame_first = n;
     if (frame_now() != dump_frame) copied = 0;
-    if (!luts_only && !pass_wanted(seq)) { pass_skip = "not in MKW_DUMP_PASSES"; return; }
+    if (!luts_only && frame_now() == dump_frame && !pass_wanted(n - frame_first)) {
+        pass_skip = "not in MKW_DUMP_PASSES";
+        return;
+    }
     pass_skip = luts_only ? "volumes only" : copied >= MAX_PASSES ? "pass cap" : same_targets ? "same targets as the previous pass" : NULL;
     if (!pass_skip) copied++;
 }
@@ -529,7 +545,7 @@ void vk_dump_pass_end(VkExec *ex) {
     if (!active()) goto out;
     int n = seq++;
     uint64_t sig = targets_sig(ex);
-    pass_decide(skip_runs && sig == last_targets);
+    pass_decide(n, skip_runs && sig == last_targets);
     last_targets = sig;
     fprintf(passes_f, "pass %04d: render pass, draws %d, area %ux%u layers %u, fence %llu, frame %llu\n", n, pass_draws,
             ex->pass_w, ex->pass_h, ex->pass_layers, (unsigned long long)ex->fence, (unsigned long long)frame_now());
@@ -594,7 +610,7 @@ void vk_dump_dispatch(VkExec *ex, const GfxShader *cs, VkPipeline p, const VkPip
     plat_mutex_lock(&rec_lock);
     if (!active()) goto out;
     int n = seq++;
-    pass_decide(0);
+    pass_decide(n, 0);
     last_targets = 0;
     Str b = {0};
     describe_bindings(&b, ex, info);
