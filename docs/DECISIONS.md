@@ -1357,3 +1357,23 @@ How the port of D-054 is put together (file by file in `mkwr/UPSTREAM.md`):
   driver finishes laps among 23 CPU racers (heavier, closer to real play). It needs MKW_GPU_MEM_LIMIT=5120.
 - **DualSense**: light bar by default (red), adaptive triggers only with MKW_PS5_TRIGGERS=1 (struct layout from
   memory of public reverse-engineered headers: UNVERIFIED).
+
+## D-059 (2026-11-11) Resolution, the direct-memory and mapping budgets, the menu backdrop tint
+
+- **The game renders at its own 2560x1440 by default on the PS5** (`MKW_RESOLUTION=1440` in ps5_defaults). The output
+  patch took the window's 1080 lines before the 4K display was opened, so the game drew 1080p into a 3840x2160
+  swapchain. 2160 holds full speed in Free Roam but leaves VS races and Knockout Tour short of direct memory.
+- **Budgets measured** (MKW_PS5_STATS, MKW_PS5_MAP_PROBE): the guest backs 4.8-6.1 GiB, the GPU uses its whole budget
+  (~4.5 GiB at MKW_GPU_MEM_LIMIT 5120), the title heap 0.5-0.7 GiB, all from the 12 GiB direct pool; Knockout Tour
+  and the menus after it run it dry (a malloc fails). Mappings: 11.4 GiB of sparse images stay alive (eight
+  4096x4096x68 arrays after the level skip and some 8192/16384 layers, each zero-mapped whole by RADV), leaving
+  1.3-6 GiB of the 32 GiB. A 64 KiB fault granularity (MKW_PS5_FAULT_KB) saved ~300 MiB at twice the boot time: kept
+  at 2 MiB. Fixing either budget for good needs RADV's sparse residency without zero views (unbound pages unmapped,
+  which needs a GPU fault policy we cannot test unattended) or less guest memory.
+- **Menu backdrop tint**: the blurred backdrop is drawn through 640x360 targets at +0x200/+0x400 addresses that RADV
+  cannot bind into their pool memory (64 KiB alignment), so the R11G11B10F and RGBA8 descriptors of one storage get
+  images of their own. Keeping them in step after each GPU write (`MKW_TEX_ALIAS_SYNC=1`) did not change the tint,
+  so it stays off; the tint changed with MKW_PHYS_CHUNK=64 (raw sharing of compressed images). Whether the purple/teal
+  look is the game's own styling is UNVERIFIED: it needs a Switch 2 capture of the mode-select menu.
+- **The stack report and screenshots are diagnostics with a cost**: SIGUSR1 to every thread and a full-size PNG each
+  cost ~25% of the speed for a moment; normal runs use MKW_PS5_STATS only.

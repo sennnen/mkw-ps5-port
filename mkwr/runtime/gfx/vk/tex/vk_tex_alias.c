@@ -195,6 +195,40 @@ int vk_texture_capture_state(const tex_t *t, uint32_t recent) {
     return r;
 }
 
+// MKW_TEX_ALIAS_SYNC (ours, PS5 run 78; default off, "1" on): Maxwell reads one storage through every
+// descriptor at its address, but an image that cannot be bound into its pool memory (RADV wants 64 KiB alignment; the
+// menu blur's 640x360 R11G11B10F and RGBA8 targets sit at +0x200 and +0x400, D-059) has memory of its own, and the
+// other descriptor's image went stale after the first alias copy (suspected for the purple and teal menu backdrops;
+// with this on they stayed so, run 79).
+// So a GPU write into such an entry is copied into every live, compatible entry at its address that has memory of its
+// own, right after the write is recorded (the end of a render pass, a clear, a copy).
+static int alias_sync_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = cfg_get("MKW_TEX_ALIAS_SYNC");
+        on = e && *e && atoi(e);   // off by default: the backdrops kept their tint with it (run 79)
+        rt_log("vk: texture aliases kept in step after GPU writes (MKW_TEX_ALIAS_SYNC): %s", on ? "on" : "off");
+    }
+    return on;
+}
+static uint64_t n_alias_synced;
+
+static void alias_push(Tex *e) {   // texture lock held
+    if (e->pub.mirrored || e->sparse || !alias_sync_on()) return;
+    for (Tex *p = nvn_hm_get(&by_addr, &e->key.addr); p; p = p->next_at) {
+        if (p == e || p->released || p->pub.mirrored || p->sparse || !p->pub.image) continue;
+        if (e->bound_to && e->bound_to == p->bound_to) continue;   // the same pool memory already
+        if (!alias_compatible(p, e)) continue;
+        if (alias_copy(p, e)) {
+            p->pub.gpu_owned = 1;
+            if (!(++n_alias_synced & (n_alias_synced - 1)))
+                rt_log("vk: texture aliases kept in step: %llu copies (last %#llx %ux%u fmt %#x -> fmt %#x)",
+                       (unsigned long long)n_alias_synced, (unsigned long long)e->key.addr, e->pub.width, e->pub.height,
+                       e->t.d.format, p->t.d.format);
+        }
+    }
+}
+
 void vk_texture_gpu_written(const tex_t *t) {
     if (!t || !t->mem) return;
     if (tracing((uintptr_t)t->mem)) {   // with the replay function that wrote it (copies, clears, render targets)
@@ -219,6 +253,7 @@ void vk_texture_gpu_written(const tex_t *t) {
             if (e->t.L.size <= WB_SMALL) __atomic_store_n(&small_pending, 1, __ATOMIC_RELEASE);
             own_add(e);
         }
+        alias_push(e);
     }
     unlock();
 }

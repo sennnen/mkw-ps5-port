@@ -47,9 +47,10 @@ Broken / to do:
   calls a second`, run 40). etaHEN's `/data/etaHEN/config.ini` has `pause_kstuff_on_open=0`; setting it to 1 (and
   `enable_kstuff_on_close=1`) or the kstuff-toggle payload would pause kstuff while the title runs: **needs the
   user's OK** (persistent console configuration), not done.
-- The menus' blurred backdrops (title menu, kart select) show strong purple/teal/yellow tints that change over time.
-  Not the BC7/BC1 re-encoding (A/B: MKW_ASTC_BC1=0 the same; MKW_ASTC_BC7=0 runs out of memory). Possibly the
-  game's own animated backdrop: UNVERIFIED, needs a Switch 2 capture of kart select to compare.
+- The menus' blurred backdrops (mode select, character and kart select) show strong purple/teal tints. Not the BC7/BC1
+  re-encoding, not stale aliases (MKW_TEX_ALIAS_SYNC=1 the same, D-059); may be the game's own styling: UNVERIFIED,
+  needs a Switch 2 capture of the mode-select menu to compare.
+- Knockout Tour runs the 12 GiB direct pool dry after its rally (back in the menus, ~7-8 min): D-059.
 - Soft close-up textures: the 8192x8192x68 material arrays (4 x 1450 MiB BC7, 2 x 5802 MiB BC6H) still leave out
   their top level (MKW_SPARSE_SKIP; only images of 512 MiB or more since D-058, so no renders are dropped any more).
   Keeping the BC7 arrays whole (MKW_SPARSE_SKIP_MIB=2048) hits the 32 GiB mapping limit (runs 49, 57): RADV's zero
@@ -75,7 +76,8 @@ cost, futex rates and CPU split every s seconds).
 Next three steps:
 1. 60 fps: the command replay (~25 ms a frame) and the guest hand-offs (each blocking futex call ~70 us of kernel
    CPU here, ~13 000 a second). With the user's OK, pause kstuff while the title runs and re-measure.
-2. Compare the menu backdrops with a Switch 2 capture; the blocky water reflections; the soft material arrays.
+2. Memory: the direct pool in Knockout Tour (guest memory and GPU textures held twice); the mapping limit that keeps
+   the material arrays one level down (RADV's zero views). Compare the menu backdrops with a Switch 2 capture.
 3. PS5_NATIVE.md on this base (light bar done, adaptive triggers behind MKW_PS5_TRIGGERS, unverified).
 
 ## Before: our own lifter and runtime (superseded by the section above)

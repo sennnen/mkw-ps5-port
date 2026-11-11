@@ -41,11 +41,27 @@ static int bind_pool_memory(VkCtx *c, Tex *e, VkImage img) {
     VkMemoryRequirements req;
     vkGetImageMemoryRequirements(c->device, img, &req);
     VkMemSpan sp;
-    if (!vk_mem_resolve(e->pub.addr, req.size, &sp) || !sp.alloc || sp.alloc_offset % req.alignment) return 0;
-    VmaAllocationInfo info;
-    vmaGetAllocationInfo(c->vma, sp.alloc, &info);
-    if (!(req.memoryTypeBits >> info.memoryType & 1)) return 0;
-    if (vmaBindImageMemory2(c->vma, sp.alloc, sp.alloc_offset, img, NULL) != VK_SUCCESS) return 0;
+    static int said;   // why a bind is refused, the first few times (ours, PS5 run 76)
+    int why = 0;
+    VmaAllocationInfo info = {0};
+    if (!vk_mem_resolve(e->pub.addr, req.size, &sp)) why = 1;
+    else if (!sp.alloc) why = 2;
+    else if (sp.alloc_offset % req.alignment) why = 3;
+    else {
+        vmaGetAllocationInfo(c->vma, sp.alloc, &info);
+        if (!(req.memoryTypeBits >> info.memoryType & 1)) why = 4;
+        else if (vmaBindImageMemory2(c->vma, sp.alloc, sp.alloc_offset, img, NULL) != VK_SUCCESS) why = 5;
+    }
+    if (why) {
+        if (said++ < 12) {
+            static const char *const whys[] = {"", "the range does not resolve to one span", "no allocation behind it",
+                                               "misaligned", "memory type", "bind failed"};
+            rt_log("vk: texture %#llx: pool bind refused: %s (image %llu bytes, alignment %llu, types %#x; span offset %llu, "
+                   "type %u)", (unsigned long long)e->pub.addr, whys[why], (unsigned long long)req.size,
+                   (unsigned long long)req.alignment, req.memoryTypeBits, (unsigned long long)sp.alloc_offset, info.memoryType);
+        }
+        return 0;
+    }
     e->bound_to = sp.alloc;
     return 1;
 }
