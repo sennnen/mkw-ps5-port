@@ -56,6 +56,10 @@ typedef struct {
     VkDeviceSize c0_off[3];
     int c0_valid[3];
     struct { p_bind_buf ssbo[16], ubo[16]; uint32_t dim[3], binst; uint8_t table[5]; uint64_t tex[128], img[32]; } c0_in[3];   // what vk_c0_fill read for c0[k]
+    uint8_t pc[NVN_PUSH_SLOTS][NVN_PUSH_BYTES];   // last pushed constant block per slot (OP_PUSH_CONST) and where it lives
+    VkBuffer pc_buf[NVN_PUSH_SLOTS];
+    VkDeviceSize pc_off[NVN_PUSH_SLOTS];
+    uint8_t pc_valid[NVN_PUSH_SLOTS];
     VkPipelineLayout ds_layout;          // graphics layout the sets below were last pushed or bound with
     VkDescriptorSet ds_bound[2];         // allocated set bound per set number (0: none or pushed since)
     VkDescriptorSet ds_last[2];          // last allocated and written set per set number, contents in DS

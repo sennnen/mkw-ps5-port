@@ -87,6 +87,11 @@ typedef struct VkExec {
     NVNbufferRange vbuf[16];             // OP_BIND_VBUF
     p_bind_buf ubo[NVN_BIND_STAGES][18], ssbo[NVN_BIND_STAGES][16];   // OP_BIND_UBO / OP_BIND_SSBO per stage and index
     uint64_t tex[NVN_BIND_STAGES][128], samp[NVN_BIND_STAGES][128], img[NVN_BIND_STAGES][32];   // OP_BIND_TEX / OP_BIND_SAMP / OP_BIND_IMG handles per stage
+    // OP_PUSH_CONST (ours, PS5 port): the pushed constant blocks, constant bank NVN_PUSH_BANK + slot of every graphics
+    // stage; push_set: bit per slot pushed at least once (a slot never pushed binds zeros, as before the op existed).
+    // Queue state like the binds: it goes with the queue (queue_switch) and with each chunk's copy (vk_exec_par.c).
+    uint8_t push[NVN_PUSH_SLOTS][NVN_PUSH_BYTES];
+    uint32_t push_set;
 
     // ---- vk_exec_xfer.c slots (render enable, conditional rendering): left empty by vk_exec.c
     int render_disabled;                 // OP_RENDER_ENABLE false or a failed OP_RENDER_COND: clears and draws skip
@@ -264,7 +269,7 @@ uint64_t vk_usnap_thread_drops(void);
 
 // Handler hooks. vk_exec.c defines both WEAK: they stop with rt_fatal naming the op.
 // vk_exec_ops.c: OP_DRAW, OP_DRAW_IDX, OP_DISPATCH, OP_BIND_* (program, state, vattr, vstream, vbuf, ubo, ssbo, tex,
-// samp, img), OP_UPDATE_UB, OP_DRAW_IDX_IND, OP_DISPATCH_IND. payload: nvn_op_payload of the record.
+// samp, img), OP_PUSH_CONST, OP_UPDATE_UB, OP_DRAW_IDX_IND, OP_DISPATCH_IND. payload: nvn_op_payload of the record.
 void vk_exec_op_draw(VkExec *ex, uint32_t op, const void *payload);
 // The replay-state effect alone of a bind op (vk_exec_ops.c) or a render-enable op (vk_exec_xfer.c), for the light
 // walk (MKW_REPLAY_WALK): 1 when op is one of theirs.

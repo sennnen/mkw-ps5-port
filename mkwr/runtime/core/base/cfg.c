@@ -52,6 +52,7 @@ static const char *const known[] = {
     "VK_PRESENT", "VK_RECORDER", "VK_SSBO_ALIGN", "VK_SUBGROUP", "VK_SUBGROUP_PIN", "VK_VALIDATION", "VOLUME", "VRAM_HEADROOM", "VRAM_MARGIN", "VS_OUTS",
     "UPDATE_AS", "UPDATE_CHECK", "UPDATE_REPO", "WINDOW_SIZE", "ZSTD_CHECK", "ZSTD_NATIVE",
     "DYN_DIFF", "REC_SPIN_US", "REPLAY_LAZY", "SLOT_DONE", "SUBMIT_CATCHUP", "REPLAY_PAR", "REPLAY_PAR_THREADS", "REPLAY_PAR_SENDER",   // 60 fps A/B switches (PS5 port)
+    "PUSH_CONSTANTS",   // PushGraphicsConstants as constant banks 24-31 (PS5 port; nvn2.c)
 };
 
 // The mkw.ini section a key cfg_set may write goes to when the file lacks it (mkw.ini.example's sections).

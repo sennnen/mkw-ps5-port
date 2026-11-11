@@ -179,6 +179,25 @@ static VkDescriptorBufferInfo c0_info(VkExec *ex, int st) {
     return (VkDescriptorBufferInfo){B.c0_buf[k], B.c0_off[k], VK_C0_BYTES};
 }
 
+// A pushed constant block (OP_PUSH_CONST, VkExec.push; ours, PS5 port) from replay scratch, as c0: a block equal to
+// the one this command buffer last made for the slot reuses its range. The bytes are those the replay state holds at
+// this draw, so a push applies to the draws after it and to none before, in the serial replay and in a chunk alike.
+static VkDescriptorBufferInfo push_info(VkExec *ex, int k) {
+    if (!B.pc_valid[k] || memcmp(B.pc[k], ex->push[k], NVN_PUSH_BYTES)) {
+        memcpy(scratch(ex, NVN_PUSH_BYTES, &B.pc_buf[k], &B.pc_off[k]), ex->push[k], NVN_PUSH_BYTES);
+        memcpy(B.pc[k], ex->push[k], NVN_PUSH_BYTES);
+        B.pc_valid[k] = 1;
+        static uint32_t seen;
+        if (__atomic_fetch_add(&seen, 1, __ATOMIC_RELAXED) < 4) {
+            float f[4];
+            memcpy(f, ex->push[k], sizeof f);
+            rt_log("vk: constant bank %d bound from the pushed constants: %g %g %g %g (program %llu)", NVN_PUSH_BANK + k,
+                   f[0], f[1], f[2], f[3], (unsigned long long)(ex->prog ? ex->prog->serial : 0));
+        }
+    }
+    return (VkDescriptorBufferInfo){B.pc_buf[k], B.pc_off[k], NVN_PUSH_BYTES};
+}
+
 // The buffer range limits, read once: the device's properties are a cold cache line on every binding of every draw.
 DrawLim LIM;
 
@@ -217,6 +236,12 @@ static VkDescriptorBufferInfo ubo_info(VkExec *ex, int st, int slot) {
             return bi;
         }
         if (bind_range(ex, b->addr, b->size, align, max, VK_MUSE_UBO, 0, &bi)) return bi;
+    } else if (slot >= NVN_PUSH_BANK && slot < NVN_PUSH_BANK + NVN_PUSH_SLOTS && st != NVN_STAGE_CS &&
+               (ex->push_set >> (slot - NVN_PUSH_BANK) & 1)) {   // graphics only: compute's are in its c0 (cs_res)
+        // Scratch of this command buffer: a draw MKW_REUSE kept would bind it again in a later one (three SMAA draws a
+        // frame are not worth a descriptor kind of their own, RUK_*).
+        if (ru_cap) ru_note_bad(RUB_VOLATILE);
+        return push_info(ex, slot - NVN_PUSH_BANK);
     }
     return zero_info(max);
 }
@@ -458,7 +483,8 @@ static int push_skip_on(void) {   // MKW_PUSH_SKIP=0: every graphics draw pushes
 // - vk_mem_gen (buffer and offset of a span, mirror creation and per-submission sync);
 // - the images in the feedback layout (the sampled layout);
 // - per binding: the support inputs, c0's storage table and base instance, the bound uniform and storage ranges, the
-//   texture and image handles (RsList; compared only when a bind op ran since the last draw, bind_gen);
+//   pushed constant blocks, the texture and image handles (RsList; compared only when a bind op ran since the last
+//   draw, bind_gen: OP_PUSH_CONST counts as one);
 // - storage buffer addresses read from user uniform blocks (RsList.p, ubo_ptr): compared on every draw, since the
 //   block's contents change without a bind op.
 // The side effects of a build repeat as no-ops in the same command buffer and submission: c0 and support buffers kept
@@ -490,10 +516,10 @@ static const RsList *rs_list(const VkExec *ex, const VkPipeInfo *info) {
     if (!rs_lists.klen) nvn_hm_init(&rs_lists, sizeof info);
     RsList *l = nvn_hm_get(&rs_lists, &info);
     if (!l) {
-        static RsRange tmp[MAX_DESC];
+        static RsRange tmp[MAX_DESC + 1];   // one range per descriptor at most, and push_set once
         RsPtr ptr[RS_PTRS];
         uint32_t n = 0, nd = 0, np = 0;
-        int sup = 0, c0 = 0, ok = 1;
+        int sup = 0, c0 = 0, ok = 1, pset = 0;
         for (uint32_t i = 0; i < info->n_bindings && ok; i++) {
             const VkPipeBinding *b = &info->bindings[i];
             const GfxShaderRes *r = b->res;
@@ -507,6 +533,10 @@ static const RsList *rs_list(const VkExec *ex, const VkPipeInfo *info) {
                     int slot = r->slot + (int)k;
                     if (slot == 0 && c0_on()) c0 = 1, rs_add(tmp, &n, ex, ex->ssbo[st], sizeof ex->ssbo[st]);
                     else if (slot >= 3 && slot - 3 < 18) rs_add_k(tmp, &n, ex, &ex->ubo[st][slot - 3], sizeof(p_bind_buf), 1);
+                    else if (slot >= NVN_PUSH_BANK && slot < NVN_PUSH_BANK + NVN_PUSH_SLOTS) {   // a pushed block (push_info)
+                        rs_add(tmp, &n, ex, ex->push[slot - NVN_PUSH_BANK], NVN_PUSH_BYTES);
+                        if (!pset) pset = 1, rs_add(tmp, &n, ex, &ex->push_set, sizeof ex->push_set);
+                    }
                 }   // slot 1: the program (bind_sig); others: the zero buffer
             } else if (b->kind == GFX_RES_SSBO) {   // every descriptor of the binding is the same range
                 int ubo, slot = ssbo_slot(r, st, &ubo);

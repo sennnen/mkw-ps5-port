@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include "nvn_api.h"
+#include "nvn_cmd_internal.h"
 #include "cfg.h"
 #include "kernel.h"
 #include "platform.h"
@@ -406,15 +407,56 @@ NVN_API(nvnCommandBufferMultiDrawMeshTasksIndirectCount) { (void)c; mesh_skipped
 NVN_API(nvnCommandBufferMultiDrawMeshTasks3DIndirectCount) { (void)c; mesh_skipped("MultiDrawMeshTasks3DIndirectCount"); }
 
 // ---------- Push constants: void nvnCommandBufferPush{Graphics,Compute}Constants[Deferred](NVNcommandBuffer *cmd,
-// int stage, int offset, int size, const void *data) as the driver reads them (sdk+0x5d34b0: stage & 7, offset in
-// bits 8-15, size clamped to 256 bytes) into Maxwell-3D method 0x141 (byte 0x504). No source says which constant bank
-// the shaders see them in; eden-nx2 does not model the method either and runs MKW, so they are dropped for now.
+// int slot, int offset, int size, const void *data) as the driver reads them (sdk+0x5d34b0: slot & 7, offset in
+// bits 8-15, size clamped to 256 bytes) into Maxwell-3D method 0x141 (byte 0x504). eden-nx2 does not model the method
+// and runs MKW.
+// Ours (PS5 port), MKW_PUSH_CONSTANTS (default 1; 0 drops the call as before): the graphics form is recorded as
+// OP_PUSH_CONST with the bytes copied now, and the replay keeps eight 256-byte blocks that graphics programs of every
+// stage read as constant bank 24 + slot (nvn_api.h p_push_const, vk_exec_bind.c push_info). The reading is
+// kartnative's (docs/reference/rendering.md, MIT; no code taken): offset and size in bytes, a size below 4 does
+// nothing. UNVERIFIED on a console; what supports it here: MKW's one call pushes 16 bytes {1/W, 1/H, W, H} to slot 0
+// (first argument 0 on every call), and exactly five programs read bank 24, three vertex and two fragment ones with
+// the texture counts of SMAA's blend-weight and neighbourhood-blend passes (SMAA_RT_METRICS). They read zeros before:
+// every offset collapsed onto the pixel itself and the passes handed the picture on as it came.
+// Still dropped: the Deferred forms (data read at the submit) and the compute forms (the compute programs' own table
+// in c0 starts behind their push constants, gfx_shader.c cs_res); MKW calls neither (no "dropped" line of theirs).
 static void push_dropped(Cpu *c, const char *name) {
     static volatile int32_t seen;
     if (plat_inc32(&seen) <= 8)
         rt_log("nvn2: %s stage %d offset %d size %d dropped", name, (int)arg_x(c, 1), (int)arg_x(c, 2), (int)arg_x(c, 3));
 }
-NVN_API(nvnCommandBufferPushGraphicsConstants) { push_dropped(c, "PushGraphicsConstants"); }
+static int push_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = cfg_get("MKW_PUSH_CONSTANTS");
+        on = !(e && !strcmp(e, "0"));
+    }
+    return on;
+}
+NVN_API(nvnCommandBufferPushGraphicsConstants) {
+    static volatile int32_t seen, odd;
+    if (!push_on()) return push_dropped(c, "PushGraphicsConstants");
+    uint64_t slot = arg_x(c, 1), off = arg_x(c, 2), n = arg_x(c, 3);
+    const void *data = arg_p(c, 4);
+    if (slot >= NVN_PUSH_SLOTS || off >= NVN_PUSH_BYTES || n < 4 || !data) {   // the driver masks the slot (& 7)
+        if (plat_inc32(&odd) <= 8)
+            rt_log("nvn2: PushGraphicsConstants slot %llu offset %llu size %llu data %p: %s", (unsigned long long)slot,
+                   (unsigned long long)off, (unsigned long long)n, data,
+                   n < 4 || !data || off >= NVN_PUSH_BYTES ? "nothing pushed" : "slot taken & 7");
+        if (off >= NVN_PUSH_BYTES || n < 4 || !data) return;
+        slot &= NVN_PUSH_SLOTS - 1;
+    }
+    if (n > NVN_PUSH_BYTES - off) n = NVN_PUSH_BYTES - off;
+    p_push_const *r = cmd_rec(cmd_of(c), OP_PUSH_CONST, offsetof(p_push_const, data) + n);
+    r->slot = (uint32_t)slot, r->offset = (uint32_t)off, r->size = (uint32_t)n;
+    memcpy(r->data, data, n);
+    if (plat_inc32(&seen) <= 4) {
+        float f[4] = {0, 0, 0, 0};
+        memcpy(f, data, n < sizeof f ? n : sizeof f);
+        rt_log("nvn2: PushGraphicsConstants slot %u offset %u size %u recorded for constant bank %u: %g %g %g %g "
+               "(MKW_PUSH_CONSTANTS)", r->slot, r->offset, r->size, NVN_PUSH_BANK + r->slot, f[0], f[1], f[2], f[3]);
+    }
+}
 NVN_API(nvnCommandBufferPushGraphicsConstantsDeferred) { push_dropped(c, "PushGraphicsConstantsDeferred"); }
 NVN_API(nvnCommandBufferPushComputeConstants) { push_dropped(c, "PushComputeConstants"); }
 NVN_API(nvnCommandBufferPushComputeConstantsDeferred) { push_dropped(c, "PushComputeConstantsDeferred"); }

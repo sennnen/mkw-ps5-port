@@ -516,6 +516,13 @@ int vk_exec_bind_state(VkExec *ex, uint32_t op, const void *payload) {
         ex->tex_serial++;   // feedback_scan reads only textures: a rescan at most
         break;
     }
+    case OP_PUSH_CONST: {   // ours (PS5 port): the bytes pushed replace that part of the slot's block, the rest stays
+        const p_push_const *b = payload;
+        if (b->slot >= NVN_PUSH_SLOTS || b->offset >= NVN_PUSH_BYTES || b->size > NVN_PUSH_BYTES - b->offset) break;
+        memcpy(ex->push[b->slot] + b->offset, b->data, b->size);
+        ex->push_set |= 1u << b->slot;
+        break;
+    }
     default: return 0;
     }
     return 1;
@@ -534,7 +541,8 @@ void vk_exec_op_draw(VkExec *ex, uint32_t op, const void *payload) {
         return;
     }
     if (vk_exec_bind_state(ex, op, payload)) {
-        if (op == OP_BIND_PROGRAM || op == OP_BIND_UBO || op == OP_BIND_SSBO || op == OP_BIND_TEX || op == OP_BIND_IMG)
+        if (op == OP_BIND_PROGRAM || op == OP_BIND_UBO || op == OP_BIND_SSBO || op == OP_BIND_TEX || op == OP_BIND_IMG ||
+            op == OP_PUSH_CONST)
             bind_gen++;
         return;
     }

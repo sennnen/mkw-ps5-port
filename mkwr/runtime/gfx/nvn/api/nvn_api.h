@@ -95,6 +95,14 @@ typedef struct { uint64_t type; } p_reset_counter;         // OP_RESET_COUNTER
 typedef struct { uint64_t src, dst, size; } p_copy_b2b;    // OP_COPY_B2B: GPU addresses
 typedef struct { uint64_t dst, size; uint8_t data[]; } p_update_ub;   // OP_UPDATE_UB: size bytes written at dst
 typedef struct { int32_t bits, pad; } p_barrier;           // OP_BARRIER: NVNbarrierBits
+// OP_PUSH_CONST (ours, PS5 port; MKW_PUSH_CONSTANTS): PushGraphicsConstants, size bytes copied at record time to byte
+// offset of block slot (0-7) of the pushed constants, which graphics programs of every stage read as constant bank
+// NVN_PUSH_BANK + slot (kartnative docs/reference/rendering.md, MIT: the reading of sdk+0x5d34b0; UNVERIFIED on a
+// console). The blocks are queue state: a push holds for the draws after it until the next push of those bytes.
+#define NVN_PUSH_BANK 24
+#define NVN_PUSH_SLOTS 8
+#define NVN_PUSH_BYTES 256
+typedef struct { uint32_t slot, offset, size, pad; uint8_t data[]; } p_push_const;
 typedef struct { uint64_t target; } p_jump;                // OP_JUMP / OP_CALL: next record / called recording
 // OP_DRAW_IDX_IND: DrawElementsIndirect; ind = GPU address of {count, instances, first index, base vertex, base
 // instance} (VkDrawIndexedIndirectCommand's layout), read by the GPU when the draw runs. MultiDrawElementsIndirectCount:
@@ -107,6 +115,7 @@ typedef struct { uint64_t ind, caller; } p_dispatch_ind;   // OP_DISPATCH_IND: i
 typedef struct { uint64_t addr, size; uint32_t value, pad; } p_clear_buf;
 _Static_assert(sizeof(p_signal_event) == 16 && sizeof(p_report_counter) == 16 && sizeof(p_copy_b2b) == 24 &&
                sizeof(p_update_ub) == 16, "op payload layouts of hle_nvn.c");
+_Static_assert(sizeof(p_push_const) == 16, "OP_PUSH_CONST payload");
 static inline const op_hdr *nvn_op_first(uint64_t handle) { return (const op_hdr *)(uintptr_t)handle; }   // OP_BEGIN
 static inline const op_hdr *nvn_op_next(const op_hdr *h) { return (const op_hdr *)(const void *)((const uint8_t *)h + h->size); }
 static inline const void *nvn_op_payload(const op_hdr *h) { return h + 1; }
