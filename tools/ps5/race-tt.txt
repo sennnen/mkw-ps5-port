@@ -1,0 +1,12 @@
+# MKW_INPUT_SCRIPT for a time trial (Smart Steering is locked off there): upload as game/race.txt
+TitleWait+40 A 6
+TitleMenuMain+40 A 6
+TitleMenuMain+160 DOWN 6
+TitleMenuMain+190 DOWN 6
+TitleMenuMain+230 A 6
+PartsSelectEx+60 A 6
+PartsSelectEx+180 A 6
+VSStageSelect+60 A 6
+MenuTimeAttackMain+60 A 6
+SimpleConfirm+40 A 6
+ReadyRace+300 A 200000

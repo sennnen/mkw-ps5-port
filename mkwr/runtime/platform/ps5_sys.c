@@ -78,7 +78,7 @@ static const char *const ps5_defaults[][2] = {
     {"MKW_ASYNC_PREEMPT", "2"},    // no owner interruption every millisecond (signals and system calls cost)
     {"MKW_FPS", "30"},             // a steady 30 runs the race at full speed; auto flips 60/30 into slow motion
     {"MKW_SPARSE_MIB", "1536"},    // world texture tiles (768 left tiles non-resident: blocky terrain)
-    {"MKW_GPU_MEM_LIMIT", "6144"},
+    {"MKW_GPU_MEM_LIMIT", "5120"},   // 6144 left the host heap too little in a 24-racer VS race (run 46)
     {"MKW_SKIP_MOVIES", "0"},
 };
 
