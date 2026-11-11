@@ -77,7 +77,8 @@ static const char *const ps5_defaults[][2] = {
     {"MKW_MESH_COMPUTE", "1"},     // native mesh shaders stop the GPU (empty workgroups, D-045)
     {"MKW_VRAM_HEADROOM", "0"},    // no look-ahead VMA blocks: memory is shared with the game
     {"MKW_SPARSE_MIB", "1536"},    // world texture tiles (768 left tiles non-resident: blocky terrain)
-    {"MKW_GPU_MEM_LIMIT", "5120"},   // 6144 left the host heap too little in a 24-racer VS race (run 46)
+    {"MKW_GPU_MEM_LIMIT", "4608"},   // the guest grows to 6+ GiB in long Free Roam sessions and the 12 GiB direct pool runs
+                                     // dry (run 94 at ~17 min with 5120); 4608 ran Knockout Tour at 0.97x (run 74)
     {"MKW_TEX_HASH", "8"},         // hash untracked texture storage at every 8th check: at 1 the replay thread hashed
                                    // ~30 GiB a stats interval and the title idled at 0.3-0.6x (run 88)
 };

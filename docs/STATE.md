@@ -40,11 +40,16 @@ What works on the console (PPSA99203, `tools/ps5/build-mkwr.sh` then `run-title.
 - The console's run settings are built-in defaults since 2026-11-11 (the menu's rows FPS, RESOLUTION, ASYNC_PREEMPT,
   PIPE_PREBUILD in cfg.c's table under `PS5_OR`; the others in ps5_sys.c `ps5_defaults`, below env.txt):
   MESH_COMPUTE=1, PIPE_PREBUILD=0, VRAM_HEADROOM=0, ASYNC_PREEMPT=2, FPS=30, SPARSE_MIB=1536, GPU_MEM_LIMIT=6144
-  RESOLUTION=1440, TEX_HASH=8 (at 1 the title idled at 0.3-0.6x, run 88) (GPU_MEM_LIMIT 5120 since run 46: at 6144 the title heap ran out after 40 s of a VS race).
+  RESOLUTION=1440, TEX_HASH=8 (at 1 the title idled at 0.3-0.6x, run 88), GPU_MEM_LIMIT 4608 (5120 from run 46 to 94: at 6144 the title heap ran out after 40 s of a VS race).
 - DualSense light bar set red at pad open (MKW_PS5_LIGHTBAR; the call returns 0; the colour is UNVERIFIED by eye).
 - The platform layer, checked piece by piece by `titles/platprobe` (DECISIONS D-055).
 
 Broken / to do:
+- **Long sessions run out of memory.** The guest's backed memory only grows (to 6.5 GiB after ~17 min of Free Roam,
+  run 94) while the GPU and the title heap share the same 12 GiB direct pool; then a malloc fails ("nvn: command copy
+  allocation"). Run 75 lasted 25 min, run 94 died at ~17 min. MKW_GPU_MEM_LIMIT is 4608 by default since then (half a
+  GiB more for the guest; run 95 measures it). The fix is giving back guest pages the game no longer uses (e.g. all-zero
+  64 KiB units, write-protected, checked and released) or holding textures once instead of twice.
 - Race speed. Measured in the game: **every system call costs ~22 us** on this console (`platform: a system call
   costs` with each stack report; normally well under 1 us). Suspected cause: kstuff (etaHEN's kernel debugger hooks
   every system call; UNVERIFIED). The race makes ~11 000 futex waits and ~11 000 wakes a second (`platform: futex

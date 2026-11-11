@@ -1377,3 +1377,14 @@ How the port of D-054 is put together (file by file in `mkwr/UPSTREAM.md`):
   look is the game's own styling is UNVERIFIED: it needs a Switch 2 capture of the mode-select menu.
 - **The stack report and screenshots are diagnostics with a cost**: SIGUSR1 to every thread and a full-size PNG each
   cost ~25% of the speed for a moment; normal runs use MKW_PS5_STATS only.
+
+## D-060 (2026-11-11) Defaults the settings menu can change; a smaller GPU budget for long sessions
+
+- The PS5 defaults of keys the settings menu shows (FPS, RESOLUTION, ASYNC_PREEMPT, PIPE_PREBUILD) live in cfg.c's
+  table (`PS5_OR`), not the environment: set through setenv they greyed out those menu rows and beat mkw.ini (review).
+  Keys the menu does not show keep their PS5 defaults in ps5_sys.c. MKW_TEX_HASH=8 joined them (at 1 the title idled
+  at 0.3-0.6x).
+- MKW_GPU_MEM_LIMIT 4608 by default: the guest's memory grows through a long Free Roam session (6.5 GiB at ~17 min)
+  and the shared 12 GiB direct pool ran dry with 5120. Accepted cost: more texture trims on heavy courses.
+- Online Play and Wireless Play no longer stop the game (nn::socket initialization answered unavailable; every
+  nn::err dialog dismissed).
