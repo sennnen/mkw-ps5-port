@@ -14,10 +14,16 @@ What works on the console (PPSA99203, `tools/ps5/build-mkwr.sh` then `run-title.
 - Automatic menu presses: `game/race.txt` (MKW_INPUT_SCRIPT: the quick-race presses, then A held from
   ReadyRace+300) with `MKW_SEQ_NODES=/app0/game/seq_nodes.tsv` (made by `uv run tools/analisis/bindb.py` and
   `MKW_GAME=$MKW_DUMP_DIR/base uv run tools/analisis/seq_nodes.py` in mkwr/, uploaded to game/).
-- Speed (runs 33-40, 2026-11-11): boot to race in ~40 s; race at a locked 30 fps (MKW_FPS=30) runs 0.66-1.0x
-  game speed depending on the course; menus ~0.75-0.9x.
+- Speed (runs 33-51, 2026-11-11): boot to race in ~40-47 s; races at a locked 30 fps (MKW_FPS=30) run 0.65-0.95x
+  game speed (VS Race with 24 racers about the same as time trials); menus ~0.75-0.95x.
+- **VS Race with Smart Steering** (run 47 on): `game/race.txt` goes Title -> VS Race -> character -> kart select
+  Settings (X), Smart Steering on (RIGHT), B, kart A -> rules A -> world map A -> course A -> confirm A, then A held.
+  Mario follows the course for all 3 laps with 23 CPU racers and items. The script is in the scratchpad notes of
+  2026-11-11 and on the console; Smart Steering is locked off in Time Trials.
 - The console's run settings are built-in defaults since 2026-11-11 (ps5_sys.c `ps5_defaults`, below env.txt):
-  MESH_COMPUTE=1, PIPE_PREBUILD=0, VRAM_HEADROOM=0, ASYNC_PREEMPT=2, FPS=30, SPARSE_MIB=1536, GPU_MEM_LIMIT=6144.
+  MESH_COMPUTE=1, PIPE_PREBUILD=0, VRAM_HEADROOM=0, ASYNC_PREEMPT=2, FPS=30, SPARSE_MIB=1536, GPU_MEM_LIMIT=6144
+  (VS races need MKW_GPU_MEM_LIMIT=5120 in env.txt: at 6144 the host heap ran out after 40 s, run 46).
+- DualSense light bar set red at pad open (MKW_PS5_LIGHTBAR; the call returns 0; the colour is UNVERIFIED by eye).
 - The platform layer, checked piece by piece by `titles/platprobe` (DECISIONS D-055).
 
 Broken / to do:
@@ -30,14 +36,12 @@ Broken / to do:
 - The menus' blurred backdrops (title menu, kart select) show strong purple/teal/yellow tints that change over time.
   Not the BC7/BC1 re-encoding (A/B: MKW_ASTC_BC1=0 the same; MKW_ASTC_BC7=0 runs out of memory). Possibly the
   game's own animated backdrop: UNVERIFIED, needs a Switch 2 capture of kart select to compare.
-- Blocky / blurred distant terrain: MKW_SPARSE_SKIP=1 (default on the PS5) leaves out the top level of sparse
-  images of 4096+ a side; the game's renders into those levels are dropped (~2000 per minute, "render target of a
-  level left out"). Needed for the 32 GiB mapping limit (D-056).
-- Intermittent crash early in the menus (3 of ~25 runs: 20, 23, 39): the game relocates a resource that reads
-  back as zeroes (`nn::util::RelocationTable::Relocate` on null). All three ran with the SIGPROF profiler on;
-  normal runs now leave MKW_PS5_PROF off. Cause unknown.
-- Smart Steering cannot be turned on in Time Trials (kart select, Settings/Controller: the row has no arrows), so
-  the scripted driver (A held) leaves the road; steering needs another mode (VS Race) or a steering script.
+- Soft close-up textures: the 8192x8192x68 material arrays (4 x 1450 MiB BC7, 2 x 5802 MiB BC6H) still leave out
+  their top level (MKW_SPARSE_SKIP; only images of 512 MiB or more since D-058, so no renders are dropped any more).
+  Keeping the BC7 arrays whole (MKW_SPARSE_SKIP_MIB=2048) hits the 32 GiB mapping limit (run 49).
+- Water reflections look blocky in places (run 47 frames); not looked at yet.
+- Fixed 2026-11-11 (D-058): the intermittent early-menu crash (`Relocate` on null, runs 20, 23, 39) was our lazy
+  backing clearing fresh memory after mapping it, wiping writes made meanwhile; it now clears through a window first.
 - Native mesh shaders hang the GPU: `MKW_MESH_COMPUTE=1`. The pipeline prewarm stalls: `MKW_PIPE_PREBUILD=0`.
 - Write watch by page protection exists but is off (a fault costs ~170 us here); textures are hashed instead.
 
@@ -48,10 +52,11 @@ Diagnostics: `MKW_PS5_PROF=100` (profiler; see the crash note), `MKW_PS5_STACKS=
 cost, futex rates and CPU split every s seconds).
 
 Next three steps:
-1. Race speed: with the user's OK pause kstuff while the title runs and re-measure; otherwise fewer futex calls
-   (guest kernel hand-offs, Vulkan thread queues).
-2. Compare the menu backdrops with a Switch 2 capture; look over race frames for texture or shader errors.
-3. VS Race with Smart Steering for longer, steered runs; then PS5_NATIVE.md on this base.
+1. Race speed: with the user's OK pause kstuff while the title runs and re-measure. Each blocking futex call costs
+   ~70 us of kernel CPU here (1.8 cores in the kernel for ~26 000 calls a second, run 51); the game uses ~5 of 13
+   CPUs, so it waits on hand-offs, not on CPU. Without kstuff changes: spin longer before sleeping (MKW_PS5_CV_SPIN_US).
+2. Compare the menu backdrops with a Switch 2 capture; the blocky water reflections; the soft material arrays.
+3. PS5_NATIVE.md on this base (light bar done, adaptive triggers behind MKW_PS5_TRIGGERS, unverified).
 
 ## Before: our own lifter and runtime (superseded by the section above)
 

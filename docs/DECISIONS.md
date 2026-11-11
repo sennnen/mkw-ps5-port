@@ -1339,3 +1339,21 @@ How the port of D-054 is put together (file by file in `mkwr/UPSTREAM.md`):
 - Measured with it: ~22 us a system call in the game too; ~11 000 futex waits and wakes a second in a race.
   The remedy that needs no code (pausing kstuff while the title runs, an etaHEN setting) changes the console's
   persistent configuration, so it waits for the user's OK.
+
+## D-058 (2026-11-11) Fewer wake system calls, fresh memory cleared before it is mapped, VS Race as the test
+
+- **Kernel wakes** (helper work, kernel.c / kernel_cores.c / kernel_svc.c, mkwr/UPSTREAM.md): signals made under the
+  kernel lock G go out after G is released (`MKW_KWAKE_DEFER`), a woken thread that gave its core up is queued for a
+  core by its waker instead of waking to find none (`MKW_KWAKE_CORE`), and an event signal wakes only the
+  WaitSynchronization waiters it satisfies (`MKW_KWAKE_SYNC`). On by default on the PS5 only. Futex calls in the
+  menus fell from ~11 000 to ~6 500 a second; races still make ~12 000 (more threads at work).
+- **The early-menu crash** (Relocate on NULL, 3 of ~25 runs): `back()` mapped fresh direct memory read-write at its
+  place and cleared it afterwards, so another thread's writes into the same 2 MiB block in between were wiped (all
+  three crashes: a resource header at +0x1f2000 of a block). Fresh memory is now cleared through a 2 MiB window and
+  then mapped (`MKW_PS5_ZERO_WINDOW=0` restores the old way); the fault handler keeps errno.
+- **Level skip only for the huge arrays**: `MKW_SPARSE_SKIP_MIB` (512): a single 8192x8192 texture the game draws into
+  keeps its levels (no more dropped render targets). Keeping the 1450 MiB BC7 arrays whole too hits the mapping limit.
+- **VS Race is the standard test**: Smart Steering is locked off in Time Trials; VS Race lets it on, so the scripted
+  driver finishes laps among 23 CPU racers (heavier, closer to real play). It needs MKW_GPU_MEM_LIMIT=5120.
+- **DualSense**: light bar by default (red), adaptive triggers only with MKW_PS5_TRIGGERS=1 (struct layout from
+  memory of public reverse-engineered headers: UNVERIFIED).
