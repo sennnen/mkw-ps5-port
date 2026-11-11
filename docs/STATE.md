@@ -27,7 +27,10 @@ What works on the console (PPSA99203, `tools/ps5/build-mkwr.sh` then `run-title.
   Settings (X), Smart Steering on (RIGHT), B, kart A -> rules A -> world map A -> course A -> confirm A, then A held.
   Mario follows the course for all 3 laps with 23 CPU racers and items, and won one (run 55: FINISH 1st, results).
   Scripts: `tools/ps5/race-vs.txt` (the Smart Steering toggle is saved with the game: its "#once" lines only once),
-  `tools/ps5/race-cup.txt` (A every 5 s: keeps a cup going), `tools/ps5/race-tt.txt` (time trial).
+  `tools/ps5/race-cup.txt` (A every 5 s: keeps a cup going), `tools/ps5/race-tt.txt` (time trial),
+  `race-free.txt` (Free Roam: PLUS), `race-ko.txt` (Knockout Tour). The game saves its menu cursors (the title menu
+  wraps around), so a blind script works only from the cursor state it was written for; PLUS for Free Roam is the
+  one path that does not depend on it.
 - **Free Roam** (the open world) works at full speed: PLUS on the title menu (`tools/ps5/race-free.txt`), runs 63-66.
 - **Resolution**: the PS5 presents a 3840x2160 swapchain; the game rendered 1920x1080 because the window had 1080
   lines when the output patch read it. Default now `MKW_RESOLUTION=1440` (the game's own docked size). 2160 holds full
