@@ -302,7 +302,15 @@ static void audio_main(void *arg) {
     snprintf(line, sizeof line, "sdl: audio thread priority 256 -> %#x", prio);
     ps5_log(line);
     int16_t out[2 * GRAIN];
+    // Paced by the clock as well: the port takes grains without blocking for long (run 24: the thread used ~65% of a
+    // core inside sceAudioOutOutput), so a grain is never handed over more than 40 ms ahead of real time.
+    const uint64_t grain_ns = (uint64_t)GRAIN * 1000000000ull / 48000;
+    uint64_t due = plat_now_ns();
     while (__atomic_load_n(&s->run, __ATOMIC_ACQUIRE)) {
+        uint64_t now = plat_now_ns();
+        if (due > now + 40000000ull) plat_sleep_ns(due - now - 40000000ull);
+        else if (now > due + 200000000ull) due = now;   // fell behind (a stall): start the count again
+        due += grain_ns;
         s->have = 0;
         s->cb(s->user, s, (int)(GRAIN * 2 * sizeof(float)), (int)(GRAIN * 2 * sizeof(float)));
         for (uint32_t i = 0; i < 2 * GRAIN; i++) {

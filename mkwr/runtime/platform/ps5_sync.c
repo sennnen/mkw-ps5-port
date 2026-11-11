@@ -13,58 +13,100 @@
 #include "platform.h"
 #include "ps5_int.h"
 
-// ---- the futex emulation: FUTEX_WAIT sleeps on the bucket of the word's address while the word holds the value;
-// FUTEX_WAKE wakes the bucket (every sleeper there rechecks its own word: a wake may be spurious, as futexes allow).
+// ---- the futex emulation, as a futex behaves: each waiter sleeps on its own condition variable (one per thread),
+// queued in the bucket of its word's address; FUTEX_WAKE(n) wakes at most n waiters of that very word. (The first
+// version woke a whole bucket per wake: with ~95 guest threads that thundering herd took 64% of the CPU, run 24.)
 #define FUTEX_WAIT 0
 #define FUTEX_WAKE 1
-#define FX_BUCKETS 512
-static struct { pthread_mutex_t m; pthread_cond_t c; int waiters; } fx[FX_BUCKETS];
+#define FX_BUCKETS 1024
+typedef struct FxWaiter {
+    volatile uint32_t *w;
+    struct FxWaiter *next;
+    int woken;
+    pthread_cond_t c;   // the thread's own, made once (fx_self)
+} FxWaiter;
+static struct { pthread_mutex_t m; FxWaiter *head; } fx[FX_BUCKETS];
 static pthread_once_t fx_once = PTHREAD_ONCE_INIT;
 static void fx_init(void) {
-    for (int i = 0; i < FX_BUCKETS; i++) {
-        pthread_mutex_init(&fx[i].m, NULL);
-        pthread_condattr_t a;
-        pthread_condattr_init(&a);
-        pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
-        pthread_cond_init(&fx[i].c, &a);
-        pthread_condattr_destroy(&a);
-    }
+    for (int i = 0; i < FX_BUCKETS; i++) pthread_mutex_init(&fx[i].m, NULL);
 }
 // A thread inside futex_emul holds a bucket's mutex, which other threads' lock operations need: an interruption
 // (ps5.c, plat_intr_stop) must not stop it there, or the interrupting thread can wait on that bucket forever while
 // the stopped thread waits for it to resume (a real futex is one system call, so Linux never meets this).
 _Thread_local volatile int ps5_in_futex;
+static _Thread_local FxWaiter fx_me;
+static _Thread_local int fx_me_ready;
+
+static FxWaiter *fx_self(void) {
+    if (!fx_me_ready) {
+        pthread_condattr_t a;
+        pthread_condattr_init(&a);
+        pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+        pthread_cond_init(&fx_me.c, &a);
+        pthread_condattr_destroy(&a);
+        fx_me_ready = 1;
+    }
+    return &fx_me;
+}
+
+static void fx_unlink(unsigned b, FxWaiter *me) {
+    for (FxWaiter **p = &fx[b].head; *p; p = &(*p)->next)
+        if (*p == me) {
+            *p = me->next;
+            return;
+        }
+}
 
 static long futex_emul(volatile uint32_t *w, int op, uint32_t val, const struct timespec *rel) {
     ps5_in_futex = 1;
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     pthread_once(&fx_once, fx_init);
-    uintptr_t a = (uintptr_t)w;
-    unsigned b = (unsigned)((a >> 2) * 0x9E3779B1u) % FX_BUCKETS;
-    pthread_mutex_lock(&fx[b].m);
+    unsigned b = (unsigned)((((uintptr_t)w) >> 2) * 0x9E3779B1u) % FX_BUCKETS;
     long r = 0;
     if (op == FUTEX_WAIT) {
-        if (__atomic_load_n(w, __ATOMIC_ACQUIRE) == val) {
-            fx[b].waiters++;
-            if (rel) {
-                struct timespec now, at;
-                clock_gettime(CLOCK_MONOTONIC, &now);
-                uint64_t t = (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec + (uint64_t)rel->tv_sec * 1000000000u +
-                             (uint64_t)rel->tv_nsec;
-                at.tv_sec = (time_t)(t / 1000000000u), at.tv_nsec = (long)(t % 1000000000u);
-                if (pthread_cond_timedwait(&fx[b].c, &fx[b].m, &at) == ETIMEDOUT) { errno = ETIMEDOUT; r = -1; }
-            } else {
-                pthread_cond_wait(&fx[b].c, &fx[b].m);
-            }
-            fx[b].waiters--;
-        } else {
+        FxWaiter *me = fx_self();
+        struct timespec at;
+        if (rel) {
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            uint64_t t = (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec + (uint64_t)rel->tv_sec * 1000000000u +
+                         (uint64_t)rel->tv_nsec;
+            at.tv_sec = (time_t)(t / 1000000000u), at.tv_nsec = (long)(t % 1000000000u);
+        }
+        pthread_mutex_lock(&fx[b].m);
+        if (__atomic_load_n(w, __ATOMIC_ACQUIRE) != val) {
             errno = EAGAIN;
             r = -1;
+        } else {
+            me->w = w, me->woken = 0, me->next = fx[b].head, fx[b].head = me;
+            while (!me->woken) {
+                if (!rel) {
+                    pthread_cond_wait(&me->c, &fx[b].m);
+                } else if (pthread_cond_timedwait(&me->c, &fx[b].m, &at) == ETIMEDOUT && !me->woken) {
+                    fx_unlink(b, me);
+                    errno = ETIMEDOUT;
+                    r = -1;
+                    break;
+                }
+            }
         }
-    } else if (fx[b].waiters) {
-        pthread_cond_broadcast(&fx[b].c);
+        pthread_mutex_unlock(&fx[b].m);
+    } else {
+        int n = (int)val;
+        pthread_mutex_lock(&fx[b].m);
+        for (FxWaiter **p = &fx[b].head; *p && n > 0;) {
+            FxWaiter *x = *p;
+            if (x->w != w) {
+                p = &x->next;
+                continue;
+            }
+            *p = x->next;   // off the queue before it runs again: its next wait queues it afresh
+            x->woken = 1;
+            pthread_cond_signal(&x->c);
+            n--, r++;
+        }
+        pthread_mutex_unlock(&fx[b].m);
     }
-    pthread_mutex_unlock(&fx[b].m);
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     ps5_in_futex = 0;
     return r;
@@ -122,8 +164,25 @@ void plat_sleep_ms(uint32_t ms) {
 #define LK_R 0x3fffffffu
 #define LK_SPINS 64
 
+// The kernel's own futex: FreeBSD's _umtx_op WAIT_UINT_PRIVATE / WAKE_PRIVATE, one system call each, as on Linux
+// (the emulation above cost 61% of the CPU in mutexes and condition variables with ~95 guest threads, run 25).
+// MKW_PS5_FUTEX=emul keeps the emulation.
+struct ps5_umtx_time { struct timespec timeout; uint32_t flags, clockid; };
+int _umtx_op(void *obj, int op, unsigned long val, void *uaddr, void *uaddr2);
+#define UMTX_WAIT_UINT_PRIVATE 15
+#define UMTX_WAKE_PRIVATE 16
+static int use_umtx = -1;
+
 static long futex(volatile uint32_t *w, int op, uint32_t val, const struct timespec *ts) {
-    return futex_emul(w, op, val, ts);
+    if (use_umtx < 0) {
+        const char *e = getenv("MKW_PS5_FUTEX");
+        use_umtx = !(e && !strcmp(e, "emul"));
+    }
+    if (!use_umtx) return futex_emul(w, op, val, ts);
+    if (op == FUTEX_WAKE) return _umtx_op((void *)w, UMTX_WAKE_PRIVATE, val, NULL, NULL);
+    if (!ts) return _umtx_op((void *)w, UMTX_WAIT_UINT_PRIVATE, val, NULL, NULL);
+    struct ps5_umtx_time t = {*ts, 0, CLOCK_MONOTONIC};   // relative
+    return _umtx_op((void *)w, UMTX_WAIT_UINT_PRIVATE, val, (void *)(uintptr_t)sizeof t, &t);
 }
 
 static inline volatile uint32_t *lk(PlatMutex *m) { return (volatile uint32_t *)&m->p; }

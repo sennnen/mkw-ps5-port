@@ -64,7 +64,22 @@ static struct { pthread_t t; char name[32]; volatile int32_t live; } reg[REG_MAX
 static PlatMutex reg_lock = PLAT_MUTEX_INIT;
 static __thread int32_t my_reg;   // the calling thread's slot + 1 (0: none), for the profiler's signal handler
 
+// Thread-locals are emulated on the PS5 (-femulated-tls): a thread's first access to one allocates it with malloc.
+// A signal or fault handler must never be that first access (malloc inside a handler that interrupted malloc
+// corrupts the heap: runs 20 and 23 crashed in a resource load with the profiler on). So each thread touches
+// every thread-local a handler reads here, before any handler can run on it.
+static __thread uint64_t prof_last_cpu;
+extern _Thread_local volatile int ps5_in_futex;
+static __thread PlatIntr *intr_me;
+__attribute__((weak)) void ps5_mem_tls_touch(void) {}   // ps5_mem.c gives the real one
+static void tls_touch(void) {
+    volatile uint64_t v = prof_last_cpu + (uint64_t)ps5_in_futex + (uint64_t)(uintptr_t)intr_me + (uint64_t)my_reg;
+    (void)v;
+    ps5_mem_tls_touch();
+}
+
 void ps5_thread_register(const char *name) {
+    tls_touch();
     plat_mutex_lock(&reg_lock);
     for (int i = 0; i < REG_MAX; i++)
         if (!reg[i].live) {
@@ -211,7 +226,6 @@ static uint64_t prof_lost[2];
 static volatile int32_t prof_cur;
 static int prof_wall;
 static uint64_t prof_cap_us;   // a sample weighs at most this (a thread off the CPU for long, the first sample)
-static __thread uint64_t prof_last_cpu;
 
 static void prof_handler(int sig, siginfo_t *si, void *uc) {
     (void)sig, (void)si;
@@ -557,7 +571,6 @@ struct PlatIntr {
     uint64_t rip, rsp, to;
 };
 
-static __thread PlatIntr *intr_me;
 static volatile int32_t intr_ready;
 
 static void intr_handler(int sig, siginfo_t *si, void *uc) {
