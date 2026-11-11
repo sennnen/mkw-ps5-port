@@ -401,3 +401,6 @@ void plat_mem_info(float *used_mb, float *total_mb, float *proc_mb);
 // resident anonymous pages). 0 when unknown.
 void plat_process_memory(uint64_t *resident, uint64_t *private_bytes);
 
+// Memory given back by the platform when an allocation failed (PS5: the guest's all-zero units, ps5_mem.c); 1 when
+// some was (ours, D-063). The other platforms answer 0.
+int plat_mem_emergency(void);

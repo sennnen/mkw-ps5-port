@@ -227,6 +227,13 @@ static void *staging(VkDeviceSize size, VkBuffer *buf, VmaAllocation *alloc, int
         rt_log("vk: staging of %llu bytes after waiting for the GPU and the upload batches: %s",
                (unsigned long long)size, r == VK_SUCCESS ? "made" : "still out of memory");
     }
+    // The platform's last resort (ours, D-063): the PS5 gives back the guest's all-zero memory at once
+    // (plat_mem_emergency), as its direct memory is shared with the game; then once more.
+    if (r != VK_SUCCESS && plat_mem_emergency()) {
+        r = vmaCreateBuffer(c->vma, &bi, &aci, &b, &a, &info);
+        rt_log("vk: staging of %llu bytes after the platform gave memory back: %s", (unsigned long long)size,
+               r == VK_SUCCESS ? "made" : "still out of memory");
+    }
     // No retry in device-local host-visible memory: outside a pool VMA already tries every memory type that fits once
     // the preferred one fails (heap1's host-visible types on the Radeon 660M; h0b, 07/11/2026: heap0 at 200 MiB
     // replays the race without failing). cap-race1, cap-race6 and img-par4 died with both heaps at their caps.
@@ -263,6 +270,7 @@ void vk_mem_relieve(uint64_t bytes, const char *what) {
     if (outside) vk_upload_flush(1);
     plat_rmutex_unlock(&cmd_lock);
     wait_and_collect(c);
+    plat_mem_emergency();   // the PS5 gives back the guest's all-zero memory when its direct memory is short (D-063)
     if (plat_inc32(&n_logged) <= 32)
         rt_log("vk: out of memory for %s of %llu bytes: textures trimmed, %s, GPU waited for (%.1f ms)", what,
                (unsigned long long)bytes, outside ? "open upload batch sent" : "inside an upload batch",

@@ -1242,3 +1242,17 @@ void ps5_mem_reclaim_start(void) {
     if (b && *b) reclaim_below_mib = (uint64_t)atoll(b);
     if (period) plat_thread_spawn(reclaim_main, (void *)(uintptr_t)period, "ps5 reclaim", 0);
 }
+
+// An allocation failed (vk_mem_upload.c): a reclaim pass now, whatever the free memory (D-063). 1 when it gave some back.
+int plat_mem_emergency(void) {
+    int64_t st = 0;
+    size_t avail = 0;
+    sceKernelAvailableDirectMemorySize(0, dmem_end, UNIT, &st, &avail);
+    if (avail >> 20 >= 512) return 0;   // the shortage is the GPU budget's, not the direct pool's: nothing to gain here
+    uint64_t before = reclaimed_total;
+    uint64_t keep = reclaim_below_mib;
+    reclaim_below_mib = UINT64_MAX >> 21;   // run regardless of the free memory
+    reclaim_pass();
+    reclaim_below_mib = keep;
+    return reclaimed_total > before;
+}
