@@ -7,6 +7,11 @@ Last updated: 2026-11-11 (mkw-recomp on the PS5 reaches races, D-054/D-055/D-056
 The port is mkw-recomp (MIT, `mkwr/`) with a PS5 platform layer of ours. Our own lifter, runtime and
 translator (below this section) are superseded and stay only for reference.
 
+Playing it on the console: after the jailbreak, `tools/ps5/up.sh`, then start "PPSA99203" from the home screen (or
+`run-title.py ... --no-upload`). For play, `game/env.txt` should hold no MKW_INPUT_SCRIPT (it presses buttons) and
+no MKW_SHOTS (a screenshot stalls ~0.5 s); the built-in defaults are what the tests ran with. A DualSense drives it:
+Cross = A (confirm), Circle = B, Square = X, Triangle = Y, L2/R2 = ZL/ZR, Options = PLUS (Free Roam on the title menu).
+
 What works on the console (PPSA99203, `tools/ps5/build-mkwr.sh` then `run-title.py <out>/PPSA99203 --tag mkw`):
 - **The game runs from boot to a race on the PS5** (2026-11-11): loading map, the 3D title scene, the main
   menu, character select (PlayStation button glyphs), course select, and a time trial with HUD, timer and
@@ -53,6 +58,11 @@ Broken / to do:
 - Water reflections look blocky in places (run 47 frames); not looked at yet.
 - Fixed 2026-11-11 (D-058): the intermittent early-menu crash (`Relocate` on null, runs 20, 23, 39) was our lazy
   backing clearing fresh memory after mapping it, wiping writes made meanwhile; it now clears through a window first.
+- **Memory in Knockout Tour** (runs 69-73): the guest backs ~5.4-5.8 GiB, the GPU uses its whole budget (heap0 1152 +
+  heap1 3413 MiB at MKW_GPU_MEM_LIMIT 5120), the title heap ~0.6 GiB: the 12 GiB direct pool runs dry after ~8 min
+  (a malloc fails: "codec: out of memory"). Mappings: 11.4 GiB of sparse images stay alive (eight 4096x4096x68
+  arrays after the level skip, plus 8192/16384 single layers), each zero-mapped whole by RADV; 1.3-3 GiB of the 32 GiB
+  were left (MKW_PS5_MAP_PROBE). MKW_PS5_FAULT_KB=64 saved only ~300 MiB and doubled the boot (title at 40 s).
 - Native mesh shaders hang the GPU: `MKW_MESH_COMPUTE=1`. The pipeline prewarm stalls: `MKW_PIPE_PREBUILD=0`.
 - Write watch by page protection exists but is off (a fault costs ~170 us here); textures are hashed instead.
 
