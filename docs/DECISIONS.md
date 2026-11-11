@@ -1417,3 +1417,42 @@ How the port of D-054 is put together (file by file in `mkwr/UPSTREAM.md`):
   a chain of hand-offs per frame, each a costly system call on this console. Pausing kstuff would tell how much of it
   is the jailbreak's tax; that change to etaHEN's config was refused by the session's safety check and waits for the
   user.
+
+## D-063 (2026-11-11) Out-of-memory crashes in Grand Prix
+
+- Grand Prix cups ran the 12 GiB pool to 0 MiB free: RADV then creates pipelines whose shader allocation failed
+  (VK_SUCCESS, a NULL shader; binding it crashed in radv_get_vgt_shader_key), staging buffers of 54-89 MB were
+  refused, and the GPU was lost once. Fixes: new pipelines are checked for a vertex, mesh or compute stage
+  (`MKW_PIPE_CHECK`, PS5 default; a bad one is dropped, the draw skipped); `plat_mem_emergency()` runs a zero reclaim
+  pass when an allocation fails with the pool short; uploads go through at most 32 MiB of staging, big levels in bands
+  of block rows (`MKW_STAGING_MAX_MIB`); fresh backing reuses reclaimed holes (`MKW_PS5_HOLE_FILL`). Off by default:
+  `MKW_PS5_SWAP` (cold texture storage written to a file and given back under pressure) and `MKW_ASTC_BC1_BIG`.
+
+## D-064 (2026-11-11) Helpers' PS5 features
+
+- DualSense (ps5_sdl.c): per-player light bar, two-motor vibration mode, gyro sign check (`MKW_PS5_GYRO_INVERT`),
+  `MKW_PS5_TRIGGER_ACCEL=1` (R2 accelerate, L2 brake; off: the Switch layout stays), adaptive triggers only with it
+  (layout UNVERIFIED), two-finger tap opens the port's menu, neutral input while the system owns the pad,
+  reconnects, Cross/Circle swap when the system says Circle confirms.
+- System (ps5_sysevent.c): the PS button / home screen / rest mode become the game's focus changes (the race pauses,
+  audio fades, pending save commits finish), ON_RESUME after rest mode, language mapping completed, controller-applet
+  wait for more pads (`MKW_PS5_PAD_WAIT`). Saves stay files (no libSceSaveData in the SDK stubs).
+- Settings menu on the PS5: hold the touchpad 1 s (or Options + touchpad, or a two-finger tap); PS look; desktop-only
+  rows hidden; DualSense rows added. Home-screen art (icon0, pic0/pic1, save icon) made from the user's dump at build
+  time into $MKW_WORK_DIR/mkwr/art (tools/ps5/make-art.sh), never in the repo.
+- Packaging (tools/ps5/make-pkg.sh, docs/PS5_PKG.md): a ShadowMountPlus exFAT image of the title (split: the big
+  romfs and shaders stay in /data/mkw/game), with a packaged mode in ps5_sys.c. A real Sony .pkg needs LibProsperoPkg,
+  debug package keys and Oodle: not on this machine, needs the user.
+
+## D-065 (2026-11-11) Graphics findings
+
+- The menu backdrop tint is R11G11B10F bits displayed through an RGBA8 image (a simulation reproduces both
+  palettes). A finalized slot now follows only a live texture of its own format and size (`MKW_SLOT_FOLLOW`), which
+  removed every such case from the log but not the tint (run i1): the cause is elsewhere, frame dump taken (d1).
+- SMAA is a no-op: NVN2 PushGraphicsConstants is dropped, so the SMAA passes' texel metrics read zero.
+- FSR 1 runs (2560x1440 to 3840x2160); its intermediates are now rgb10 (63 MiB instead of 127). 16x anisotropy by
+  default on the PS5. No VK_KHR_fragment_shading_rate on this driver; checkerboard is not feasible through the
+  translation layer; ray tracing would need effects the game does not have.
+- 60 fps switches from the recording work, all off pending A/B: `MKW_SUBMIT_CATCHUP=prev` (a submit waits for the
+  previous one, not itself), `MKW_DYN_DIFF`, `MKW_REC_SPIN_US`, `MKW_REPLAY_LAZY`, `MKW_SLOT_DONE`,
+  `MKW_REPLAY_PAR_SENDER`.
