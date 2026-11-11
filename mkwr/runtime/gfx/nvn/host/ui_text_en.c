@@ -326,6 +326,9 @@ const char *const text_en[UI_TEXT_COUNT] = {
                              "a race), so 30 runs more evenly.",
     [UI_MENU_RESOLUTION_PS5_DESC] = "Lines the game renders at, then scaled to the TV with FSR. 1440 is the Switch 2’s "
                                     "own docked size; 2160 may run short of memory in long sessions.",
+    [UI_MENU_MINIMAP_3D] = "3D mini-map",
+    [UI_MENU_MINIMAP_3D_DESC] = "The mini-map's 3D view, as the game draws it. Off keeps the map flat, which saves a "
+                                "little time every frame, most of all in Free Roam.",
     [UI_MENU_HINT_SELECT] = "Select",
     [UI_MENU_HINT_BACK] = "Back",
     [UI_MENU_HINT_TABS] = "Tabs",

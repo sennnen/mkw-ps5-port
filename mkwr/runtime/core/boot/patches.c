@@ -117,6 +117,37 @@ static void seed_set(const RtGame *g) {
         if (!strcmp(g->patch_sets[i].name, "seed")) g->patch_on[i] = *cfg_value("MKW_SEED") != 0;
 }
 
+// The minimap set: MKW_MINIMAP_3D=0 (Graphics tab) keeps the mini-map flat (recomp/patches-mkw.txt). Live: the site
+// runs with the map's update, so the map changes at its next view change (UNVERIFIED on the console).
+static void minimap_set(const RtGame *g) {
+    static int said = -1;
+    int flat = !cfg_bool("MKW_MINIMAP_3D");
+    for (int i = 0; i < g->npatch_sets; i++)
+        if (!strcmp(g->patch_sets[i].name, "minimap")) {
+            __atomic_store_n(&g->patch_on[i], (uint8_t)flat, __ATOMIC_RELAXED);
+            if (flat != said && (flat || said >= 0))
+                rt_log("patches: mini-map %s (MKW_MINIMAP_3D %s)", flat ? "kept flat: no 3D view" : "as the game draws it",
+                       cfg_value("MKW_MINIMAP_3D"));
+            said = flat;
+            return;
+        }
+    if (flat && said < 0) {
+        said = 1;
+        rt_log("patches: MKW_MINIMAP_3D=0 has no effect: the game code was generated without the minimap set "
+               "(recomp/gen.py --patches recomp/patches-mkw.txt)");
+    }
+}
+
+// Once a frame from the game thread (game.c): the sets a live setting switches.
+void rt_patches_live(void) {
+    static unsigned seen;
+    unsigned v = cfg_version();
+    if (v == seen) return;
+    seen = v;
+    const RtGame *g = rt_game();
+    if (g->npatch_sets) minimap_set(g);
+}
+
 static void shadow_set(const RtGame *g) {
     shadow_size = (uint32_t)atoi(cfg_value("MKW_SHADOW_SIZE"));   // "console": 0
     for (int i = 0; i < g->npatch_sets; i++)
@@ -169,6 +200,7 @@ void rt_patches_init(void) {
     output_size(g);
     shadow_set(g);
     seed_set(g);
+    minimap_set(g);
     frame_rate_init(g->patch_page);
 }
 

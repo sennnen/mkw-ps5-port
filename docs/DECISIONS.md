@@ -1581,3 +1581,41 @@ was run on the console yet: every fix is UNVERIFIED there.
   the other 20-48 a minute.
 - Upstream 60961f0 (a false function start, "no function at guest pc") is another failure and is not merged here:
   it needs the game code generated and compiled again.
+
+## D-071 (2026-11-11) Host frame step for 60 fps at full speed, mini-map switch (not console-tested)
+
+- **Why the game slows at 60**: its frame object's update (main+0x3a9e28) stores an interval of 1 or 2 vsyncs a
+  frame at [obj+0x214] and the game clock (main+0x33e6ae8) steps by it. `MKW_FPS=60` writes the mode word
+  [obj+0x210] = 1, so every frame counts 1/60 s: 43 real frames a second are 0.72x (logs u60a-u60e: 0.62-0.78x).
+  With mode 0 the game picks the interval itself, and the code (main+0x3a9ec8..0x3a9f68, read on our main.img) is a
+  debt controller: acc [obj+0x218] += measured [obj+0x128] - interval; clamp +-4 vsyncs (float 1/15 at
+  main+0x2973aec); interval = acc / vsync + 1 within 1..2 (vsync = tick frequency [main+0x33dcff0] x the float 1/60
+  at main+0x2973a14); a flag [obj+0x224] gives 1 once. Its measure is the CPU time to the end of calc, raised to the
+  last GPU timestamp (main+0x13e174), not the frame's real length. The mode word is written only at construction as
+  far as the instruction scan shows (the game's value is 0 in every log).
+- **`MKW_FRAME_STEP`** (cfg row, live, default 0 until a console run; only with `MKW_FPS=60`; game.c, through the
+  existing vtable hook, no generated code): the mode word stays the game's 0 and only acc is written before the
+  game's function. `1`: the host's debt (real time between the calls minus the steps handed out, capped at
+  `MKW_FRAME_STEP_DEBT`=6 vsyncs, the rest of a stall dropped) picks the step, and acc is set so that the game's own
+  division stores it (checked with a float32 model of the code for every case: bad 0). `game`: acc takes the whole
+  frame's time [obj+0xe8] in place of the measure, which is Eglantine's patch of the load at main+0x3a9f0c without
+  touching the code, and the game's controller decides. A mode the game fixes itself is left and held as it says.
+  The present then holds every frame one vsync whatever interval the game set on the window (`frame_step_hold`,
+  nvn_api_obj.c): a late frame goes out at once, as at `MKW_FPS=60` before. Model of 23 ms frames with a 150 ms
+  hitch every 250: 42 fps at 0.992x (host) and 0.986x (game).
+- Chosen between the two: the host's step is the default meaning of `1` because the cap and the clock are ours (the
+  turbo, a pause) and the log says when the game stored something else; `game` is the cheaper to trust (the game's
+  own code path on the console) and stays as the second switch. Both leave [obj+0x128] alone: other code may read it.
+- Eglantine's third patch (the game's own wait for a second vblank when [obj+0x88] >= 2, `b.lo` at main+0x25ec5f8)
+  is not needed if that field stays below 2, which 42-44 fps at `MKW_FPS=60` implies; the first frame-step line logs
+  it, and `MKW_FRAME_STEP_VBLANKS=1` writes it back to 1 if it is ever 2.
+- **`MKW_MINIMAP_3D=0`** (cfg row, live, Graphics tab; default 1, unchanged): patch set `minimap`, one site
+  (main+0x523508 `str w8,[x19,#0x424]` -> `str wzr`), the mini-map's view kept flat. The generator was run again
+  into a second folder: only `main_0055.c` (one line), `patches.h` and the manifest differ, so those three files were
+  copied into `$MKW_WORK_DIR/mkwr/generated` and one chunk recompiled. A full `gen.py` run takes 82 s here and
+  rewrites nothing else.
+- Timestamp reports per submission segment (nxnative 3304d6a): not taken, see REFERENCES.md.
+- UNVERIFIED on the console: everything above except the addresses. A/B: `tools/ps5/harness.sh fs0
+  tools/ps5/race-vs-fresh.txt 420 MKW_FPS=60 MKW_REPLAY_PAR=1`, then `fs1` with `MKW_FRAME_STEP=1`, `fs2` with
+  `MKW_FRAME_STEP=game`, `fs3` with `MKW_FRAME_STEP=1 MKW_MINIMAP_3D=0`; read `game: speed`, `game: frame step` and
+  `frametime: 60 s` in logs/mkwr-fsN.txt.

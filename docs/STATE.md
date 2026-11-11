@@ -59,6 +59,11 @@ PS5-native features (D-064 to D-066; each has a switch, see DECISIONS):
   fake `.pkg` through ps5upload's fpkg crate once `tools/ps5/setup-pkgtool.sh pkg` may build it (needs the user's OK);
   home-screen art from the user's dump at build time (`tools/ps5/make-art.sh`).
 - 60 fps: `MKW_SUBMIT_CATCHUP=prev` (PS5 default) + `MKW_REPLAY_PAR=1`: 42-44 fps at MKW_FPS=60 (was 32-35).
+- Full speed above 30 fps (D-071, built, NOT run on the console yet): `MKW_FRAME_STEP=1` with `MKW_FPS=60` makes the
+  game step by real time (1 or 2 vsyncs a frame, the game's own mode 0) instead of 1/60 s a frame, and presents hold
+  one vsync: the 42-44 real frames a second should then play at ~1.00x instead of 0.72x. `MKW_FRAME_STEP=game` is the
+  game's own controller fed the whole frame's time. `MKW_MINIMAP_3D=0` (Graphics tab) keeps the mini-map flat. A/B
+  runs fs0-fs3 in D-071; if they hold, `MKW_FPS=60` + `MKW_FRAME_STEP=1` can become the PS5 default.
 
 Play session 1 (the user, 2026-11-11 evening, D-070; fixes built, NOT yet run on the console):
 - The crash after 11 min (Grand Prix, after its first race) was the direct pool run dry, reported as an access violation in our own

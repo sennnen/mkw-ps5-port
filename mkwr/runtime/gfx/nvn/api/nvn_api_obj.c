@@ -634,7 +634,7 @@ NVN_API(nvnWindowFinalize) { (void)c; }
 NVN_API(nvnWindowSetPresentInterval) {
     win_t *o = WN(c);
     int v = (int)arg_x(c, 1);
-    if (o->interval != v) {
+    if (o->interval != v && !frame_step_on()) {   // under the host's frame step it changes with every late frame
         char at[160];
         rt_log("nvn: present interval %d -> %d (from %s)", o->interval, v, ldr_describe(c->x[30], at, sizeof at));
     }
@@ -650,10 +650,13 @@ NVN_API(nvnWindowSetCrop) {
 
 // ---------- Present pacing
 // The vsync thread ticks at a fixed 60 Hz whatever the monitor does, so one game frame lasts `interval` ticks; the turbo
-// (core/hacks/turbo.c) makes them `turbo_speed` times shorter.
+// (core/hacks/turbo.c) makes them `turbo_speed` times shorter. Under the host's frame step (game.c MKW_FRAME_STEP) the
+// interval is how far the game stepped, not how long the frame is held: every frame is held one tick, so a late frame
+// is not kept back for a second one.
 #define VSYNC_HZ 60ull
 static uint64_t present_period(const win_t *o) {
-    return (o->interval > 0 ? (uint64_t)o->interval : 1ull) * 1000000000ull / VSYNC_HZ / (uint64_t)turbo_speed();
+    int iv = frame_step_hold(o->interval);
+    return (iv > 0 ? (uint64_t)iv : 1ull) * 1000000000ull / VSYNC_HZ / (uint64_t)turbo_speed();
 }
 
 // MacNativeGames nvn_pace.h: the present slot is the previous slot plus one period. Early: wait for the slot. Late by

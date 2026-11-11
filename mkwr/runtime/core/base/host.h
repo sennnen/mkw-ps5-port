@@ -305,6 +305,9 @@ extern volatile uint64_t nvn_timestamp_last; // nvn_ext.c: the counter timestamp
 void frame_step_present(uint64_t display_ns, int interval); // nvnQueuePresentTexture: the frame's display time and
                                                            // present interval (60 Hz ticks)
 void frame_rate_host(uint64_t patch_page);                 // game.c MKW_FPS: register its host function (patches.c)
+int frame_step_hold(int interval);                         // game.c MKW_FRAME_STEP: the vsyncs a present holds a frame for
+int frame_step_on(void);                                   // 1 while the host's frame step sets the game's interval
+void rt_patches_live(void);                                // patches.c: live settings into their patch sets, once a frame
 void frame_rate_init(uint64_t patch_page);                 // and point the frame object's vtable slot at it
 // ---- boot (boot.c, main.c)
 typedef struct { const char *exefs, *romfs, *profile; int boot; double seconds; const char *shot, *gpu; } RtConfig;

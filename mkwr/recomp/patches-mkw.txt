@@ -181,3 +181,11 @@ site seed main abdbf0 9475b5e0 94a54cf0   # same
 site seed main b15488 947457ba 94a3eeca   # same
 site seed main c006e0 9470ab24 94a04234   # same
 site seed main 15585a4 944b4b73 947ae283   # same
+
+# The mini-map's 3D view (MKW_MINIMAP_3D=0, a speed setting; ours, on a fact of Eglantine-mkw60, GPL, no code taken):
+# the map object ([main+0x32f2590]) keeps the view it was asked for at +0x424 (compared with the request at
+# main+0x52303c; 0 with the map state [+0x418] not 1), and main+0x5258e4 picks the map's camera and draw setup from
+# it: the 3D view when it is not 0. Storing 0 keeps the flat map. Their figure: 2-4 ms a frame in the open world
+# (UNVERIFIED here). The runtime turns the set on from MKW_MINIMAP_3D (patches.c), live.
+set minimap MKW_MINIMAP_PATCH 0
+site minimap main 523508 b9042668 b904267f   # str w8, [x19, #0x424] -> str wzr, [x19, #0x424]

@@ -239,6 +239,7 @@ static void tab_graphics(float scale) {
         const char *names[5] = {menu_text(UI_MENU_DETAIL_CONSOLE), "1024", "2048", "3072", "4096"};
         opt_choice_list("MKW_SHADOW_SIZE", UI_MENU_SHADOW, vals, names, 5, UI_MENU_SHADOW_DESC);
     }
+    opt_toggle("MKW_MINIMAP_3D", UI_MENU_MINIMAP_3D, UI_MENU_MINIMAP_3D_DESC);   // core/boot/patches.c, set minimap
     static const UiTextId mode[] = {UI_MENU_MODE_DOCKED, UI_MENU_MODE_HANDHELD};
     opt_choice("MKW_OPERATION_MODE", UI_MENU_OPERATION_MODE, mode, 2, UI_MENU_OPERATION_MODE_DESC);
     opt_end();

@@ -457,3 +457,29 @@ copied with their notice (D-054 rules); GPL ones are ideas only.
 | [NotRexed/Hookshot](https://github.com/NotRexed/Hookshot) `b744b1e`, [Mars7x/echora](https://github.com/Mars7x/echora) `63153c1` | GPL-3.0 | Hookshot's Vulkan back end (from an unpublished MKW recomp, BlueShell, empty on GitHub) caps huge textures at 2048 / 512 MiB instead of sparse images and keeps large decoded ASTC as BC3 under 8.5 GB of VRAM; parallel replay under one shared lock as ours. Echora: nothing for these problems |
 | [Takoroka/eden-nx2](https://git.eden-emu.dev/Takoroka/eden-nx2) `NX2_NOTES.md` at `50fa86bbb` | GPL-3.0 | Row 67: the 3D colour-grading LUT is drawn once per scene; row 93: magenta/cyan colour cast from a predicate saved wrongly around R2UR/MATCH/HFMA2.RELU |
 | Others found, not read further: [notquiteog/Lakitu](https://github.com/notquiteog/Lakitu), [CrownParkComputing/BananzaNative](https://github.com/CrownParkComputing/BananzaNative), [VendavalSC/Vendichii](https://github.com/VendavalSC/Vendichii), [Portablelle/EdGlantine-PS5](https://github.com/Portablelle/EdGlantine-PS5), [tangerineturtle1/NX2navi](https://github.com/tangerineturtle1/NX2navi) (additions all rights reserved), [SwitchRECOMP-Dev/Switch2RECOMP](https://github.com/SwitchRECOMP-Dev/Switch2RECOMP) | GPL-3.0 / AGPL-3.0 / none | MKW or Switch 2 ports and emulator forks active in November 2026 |
+
+### Used from that research: the frame step and the mini-map (2026-11-11, D-071)
+
+- **Host frame step** (`mkwr/runtime/core/boot/game.c`, `MKW_FRAME_STEP`): the idea and the facts are nxnative's
+  `7d8dcdf` and mkw-neo's notes (MIT, clones in `$MKW_WORK_DIR/refs/`): the function at `main+0x3a9e28`, the mode word
+  `[x19+0x210]` (load at +0xa0), the interval `[x19+0x214]` (store at +0x13c), the game stepping by it, the step from
+  the host's measured time with a debt paid back one vsync a frame, at most 2, the game's own fixed mode left alone,
+  late frames not held (`DM_FPS_HOLD=off`). No code copied: their version is a rewriter stub in ARM and a controller
+  (`dm/gfx/nvn/nvn_fstep.h`) that also chooses holds; ours writes the game's own controller inputs from the vtable
+  hook and keeps one vsync. Their Mac figures (38 fps with 30 fps stretches to 50-57 fps at 1.000x) are UNVERIFIED on
+  the PS5.
+- **The game's own controller on the whole frame's time** (`MKW_FRAME_STEP=game`): the facts of Eglantine-mkw60's
+  "real-time dynamic" patches (GPL-3.0, facts only, no code): mode 0, the load at `main+0x3a9f0c` reading
+  `[x19,#0xe8]` instead of `[x19,#0x128]`, the game's wait for the second vblank at `main+0x25ec5f8`.
+- **Mini-map 3D view off** (`MKW_MINIMAP_3D=0`, `mkwr/recomp/patches-mkw.txt` set `minimap`): the fact of
+  Eglantine-mkw60 (`str w8,[x19,#0x424]` at `main+0x523508` stored as zero; their "2-4 ms a frame in the open
+  world" is UNVERIFIED here).
+- All five addresses checked again on our 1.0.0 `main.img` with capstone on 2026-11-11: `0x3a9ec8` `b9421268`
+  (`ldr w8,[x19,#0x210]`), `0x3a9f0c` `f9409668` (`ldr x8,[x19,#0x128]`), `0x3a9f64` `b9021668`
+  (`str w8,[x19,#0x214]`), `0x25ec5f8` `54fffcc3` (`b.lo` after `ldr w8,[x19,#0x88]; cmp w8,#2`), `0x523508`
+  `b9042668` (`str w8,[x19,#0x424]`); the vtable slot 28 of `main+0x329fc70` holds `0x3a9e28`, slot 34 the function
+  with the vblank wait (`0x25ec50c`), slot 35 the GPU timestamp read (`0x13e174`).
+- **Not taken**: nxnative `3304d6a` (timestamp reports per submission segment). Ours are written at the submit and
+  moved to the GPU's end at the fence (`MKW_REPORT_AT_SUBMIT`, `MKW_REPORT_GPU_END`); a time per report needs a GPU
+  timestamp query at each report in the replay, and the parallel replay (`MKW_REPLAY_PAR`) records chunks twice and
+  leaves the reports to the first recording. With the frame step the game's interval no longer reads them.

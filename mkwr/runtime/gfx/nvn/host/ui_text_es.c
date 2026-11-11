@@ -350,6 +350,9 @@ const char *const text_es[UI_TEXT_COUNT] = {
     [UI_MENU_RESOLUTION_PS5_DESC] = "Líneas a las que el juego dibuja la escena, luego escaladas a la tele con FSR. "
                                     "1440 es el tamaño propio de Switch 2 en el dock; con 2160 puede faltar memoria en "
                                     "sesiones largas.",
+    [UI_MENU_MINIMAP_3D] = "Minimapa en 3D",
+    [UI_MENU_MINIMAP_3D_DESC] = "La vista en 3D del minimapa, como la dibuja el juego. Desactivada, el mapa queda "
+                                "plano y cada fotograma cuesta un poco menos, sobre todo en el modo libre.",
     [UI_MENU_HINT_SELECT] = "Elegir",
     [UI_MENU_HINT_BACK] = "Atrás",
     [UI_MENU_HINT_TABS] = "Pestañas",
