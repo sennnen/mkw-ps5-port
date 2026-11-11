@@ -414,7 +414,19 @@ void plat_cond_init(PlatCond *c) { c->p = 0; }
 
 // A waiter first spins up to CV_SPIN_NS watching the sequence (a signal then costs neither the wait's nor the wake's
 // ~22 us system call), and counts itself a sleeper only when it goes to sleep, checking the sequence once more after.
-#define CV_SPIN_NS 15000u
+// MKW_PS5_CV_SPIN_US (default 15): the game uses ~2 of the console's cores and waits on hand-offs, so spinning
+// longer trades idle CPU for wake latency.
+static uint64_t cv_spin_ns_v;
+static inline uint64_t cv_spin_ns(void) {
+    uint64_t v = __atomic_load_n(&cv_spin_ns_v, __ATOMIC_RELAXED);
+    if (!v) {
+        const char *e = getenv("MKW_PS5_CV_SPIN_US");
+        v = (uint64_t)(e && *e ? atoi(e) : 15) * 1000u + 1;
+        __atomic_store_n(&cv_spin_ns_v, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+#define CV_SPIN_NS cv_spin_ns()
 static int cv_spin(PlatCond *c, uint32_t seq) {   // 1: signalled while spinning
     uint64_t end = plat_now_ns() + CV_SPIN_NS;
     do {

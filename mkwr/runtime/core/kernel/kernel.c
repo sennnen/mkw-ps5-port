@@ -79,30 +79,134 @@ RtThread *pick_in(RtThread *list, int kind, uint64_t a) {
 
 RtThread *pick(int kind, uint64_t a) { return pick_in(g_wait, kind, a); }
 
-void wake_in(RtThread **list, RtThread *t, uint32_t res) {
+// ---- wakes with fewer system calls (ours, D-056). A system call costs ~22 us on the PS5 (kstuff), and every wait
+// here hangs on a condition variable: a signal to a sleeper is one, its sleep another. Three switches, on by default
+// on the PS5 only ("0" elsewhere keeps upstream's behaviour; "ab" with MKW_AB):
+// - MKW_KWAKE_DEFER: a signal made under G (or an address queue's lock) is sent after that lock is released (unlock,
+//   kw_relock; SignalToAddress for its queue's lock), so G is not held through the wake's system call, and the woken thread does not wake into a lock still
+//   held. The waiter's predicate (woke, cur_core, started) is set under the lock as before and every waiter re-checks
+//   it under the lock before it sleeps, so a signal after the release is not lost (the usual signal-after-unlock).
+//   A deferred target may meanwhile run, exit and be closed: thr_free keeps the memory of a thread (kw_zombies) while
+//   any signal may still be on its way (kw_inflight), so a late signal is only a spurious wake of a live condition
+//   variable, which every waiter here tolerates.
+// - MKW_KWAKE_CORE (kernel_cores.c wake_to_core): a woken thread that gave its core up and has no free core to go to
+//   is put in the core queue by its waker and stays asleep until core_grant gives it one, instead of being woken to
+//   find no core and sleep again (one wake and one sleep fewer).
+// - MKW_KWAKE_SYNC: a signalled event or an exited thread wakes only the WaitSynchronization waiters that would end
+//   their wait now (sync_ready: the same check the waiter makes), not every one to re-check and sleep again.
+#define KW_PEND 32
+int kw_npend;                          // holding G
+static RtThread *kw_pend[KW_PEND];
+static volatile int64_t kw_inflight;
+static RtThread *kw_zombies;   // exited and closed threads not freed yet (holding G)
+static int kw_defer = -1, kw_sync = -1;
+static volatile uint64_t g_kw_defer_n;
+uint64_t g_kw_core, g_kw_grant, g_kw_sync_skip;   // holding G
+
+void kw_hold(int n) { __atomic_add_fetch(&kw_inflight, n, __ATOMIC_SEQ_CST); }
+
+int kw_defer_on(void) {
+    if (kw_defer < 0) kw_defer = rt_knob("KWAKE_DEFER", KW_DEF);
+    return RT_KNOB_ON(kw_defer);
+}
+
+void kw_count_deferred(int n) { __atomic_add_fetch(&g_kw_defer_n, (uint64_t)n, __ATOMIC_RELAXED); }
+
+void wake_signal(RtThread *t) {   // holding G
+    if (kw_npend < KW_PEND && kw_defer_on()) {
+        kw_hold(1);
+        kw_pend[kw_npend++] = t;
+        return;
+    }
+    plat_cond_signal(&t->cv);
+}
+
+// Releases G, then sends the signals made under it (holding G).
+void kw_unlock_flush(void) {
+    RtThread *p[KW_PEND];
+    int n = kw_npend;
+    memcpy(p, kw_pend, (size_t)n * sizeof *p);
+    kw_npend = 0;
+    plat_mutex_unlock(&G);
+    for (int i = 0; i < n; i++) plat_cond_signal(&p[i]->cv);
+    kw_count_deferred(n);
+    kw_hold(-n);
+}
+
+int kw_relock(PlatMutex *m) {
+    if (m != &G || !kw_npend) return 0;   // only G's holders defer signals
+    kw_unlock_flush();
+    plat_mutex_lock(&G);
+    return 1;
+}
+
+static void kw_free(RtThread *t) {
+    mem_kernel_free(t->tlr, TLR_SIZE + THREAD_OBJ_SIZE);
+    mem_kernel_free(t->tls, TLS_SIZE);
+    plat_aligned_free(t->cpu);
+    free(t);
+}
+
+static void kw_reap(void) {   // holding G
+    if (!kw_zombies || __atomic_load_n(&kw_inflight, __ATOMIC_SEQ_CST)) return;
+    for (RtThread *t = kw_zombies, *n; t; t = n) {
+        n = t->all;
+        kw_free(t);
+    }
+    kw_zombies = NULL;
+}
+
+// The counts a second, every 5 s while a switch is on (holding G).
+static void kw_log(void) {
+    static uint64_t t_last, last[4];
+    uint64_t now = kern_now_ns();
+    if (now - t_last < 5000000000ull) return;
+    kw_reap();
+    uint64_t c[4] = {__atomic_load_n(&g_kw_defer_n, __ATOMIC_RELAXED), g_kw_core, g_kw_grant, g_kw_sync_skip};
+    if (t_last && (kw_defer > 0 || kw_sync > 0 || kw_core_on())) {
+        double s = (now - t_last) / 1e9;
+        rt_log("kernel: wakes a second: %.0f signalled after the lock, %.0f left asleep in the core queue, %.0f given a "
+               "free core, %.0f WaitSynchronization wakes skipped (MKW_KWAKE_DEFER, _CORE, _SYNC)",
+               (c[0] - last[0]) / s, (c[1] - last[1]) / s, (c[2] - last[2]) / s, (c[3] - last[3]) / s);
+    }
+    memcpy(last, c, sizeof c);
+    t_last = now;
+}
+
+void wake_mark(RtThread **list, RtThread *t, uint32_t res) {
     wait_unlink(list, t);
     t->wkind = W_NONE;
-    t->woke = 1;
     t->wres = res;
+    __atomic_store_n(&t->woke, 1, __ATOMIC_RELEASE);   // wake_to_core reads it under G, a queue's waker writes it
     t->waker = tcur ? tcur->handle : 0;
     if (rt_trace & RT_TRACE_SCHED) t->wake_at = kern_now_ns();
     if (g_crit_on) crit_add(CRIT_WAKE, t->handle, t->waker, 0, 0, t->wake_at);
-    plat_cond_signal(&t->cv);
+}
+
+void wake_in(RtThread **list, RtThread *t, uint32_t res) {
+    wake_mark(list, t, res);
+    if (list != &g_wait) plat_cond_signal(&t->cv);   // under an address queue's lock, not G
+    else if (!wake_to_core(t)) wake_signal(t);
 }
 
 void wake(RtThread *t, uint32_t res) { wake_in(&g_wait, t, res); }
 
 void wake_sync_waiters(void) {
+    if (kw_sync < 0) kw_sync = rt_knob("KWAKE_SYNC", KW_DEF);
+    int all = !RT_KNOB_ON(kw_sync);
     for (RtThread *w = g_wait; w;) {
         RtThread *n = w->next;
-        if (w->wkind == W_SYNC) wake(w, (uint32_t)-1);
+        if (w->wkind == W_SYNC) {
+            if (all || sync_ready(w)) wake(w, (uint32_t)-1);
+            else g_kw_sync_skip++;
+        }
         w = n;
     }
 }
 
 static void wait_enqueue(RtThread **list, RtThread *t, int kind, uint64_t seq) {
     t->wkind = kind;
-    t->woke = 0;
+    __atomic_store_n(&t->woke, 0, __ATOMIC_RELAXED);
     t->wseq = seq;
     t->next = *list;
     *list = t;
@@ -121,6 +225,7 @@ static uint32_t wait_woken(RtThread *t, int64_t ns, PlatMutex *m, RtThread **lis
     int forever = ns < 0 || (uint64_t)ns > UINT64_MAX - now;
     uint64_t deadline = forever ? 0 : now + (uint64_t)ns;
     while (!t->woke) {
+        if (kw_relock(m)) continue;   // signals this thread made under m go out before it sleeps
         if (forever) {
             plat_cond_wait(&t->cv, m);
             continue;
@@ -153,6 +258,7 @@ uint32_t block_inner(RtThread *t, int kind, int64_t ns) {   // holding G
         t->wkind = W_NONE;
         return R_TIMEOUT;
     }
+    kw_log();
     return wait_woken(t, ns, &G, &g_wait);
 }
 
@@ -183,8 +289,10 @@ uint32_t addr_block(RtThread *t, AddrQueue q, int64_t ns) {
     plat_mutex_unlock(q.m);
     lock();
     core_put(t);
+    t->parked = cores_enabled();   // MKW_KWAKE_CORE: its waker may queue it for a core (wake_to_core)
     acct(t, S_ADDR);
     t->nblk++;
+    kw_log();
     unlock();
     plat_mutex_lock(q.m);
     uint32_t r = wait_woken(t, ns, q.m, q.list);
@@ -273,10 +381,9 @@ void thr_free(RtThread *t) {   // holding G; t has exited and its handle is clos
             *p = t->all;
             break;
         }
-    mem_kernel_free(t->tlr, TLR_SIZE + THREAD_OBJ_SIZE);
-    mem_kernel_free(t->tls, TLS_SIZE);
-    plat_aligned_free(t->cpu);
-    free(t);
+    t->all = kw_zombies;   // freed once no deferred signal may still reach it (MKW_KWAKE_DEFER)
+    kw_zombies = t;
+    kw_reap();
 }
 
 // The end of every guest thread, on its own host context after the unwind: give the core up, signal the thread

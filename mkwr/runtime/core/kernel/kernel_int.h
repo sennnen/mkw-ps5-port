@@ -103,6 +103,11 @@ struct RtThread {
     uint32_t dg_svc;           // the thread's latest SVC (MKW_CORE_DIAG: what an owner in a host call is in)
     struct DgRel { uint64_t kick, host_end, pc, lr; int host, pre, prio; uint32_t h; } dg_rel;   // as a waiter: the
                                                                                                  // owner that released
+    // Wakes with fewer system calls (MKW_KWAKE_*, kernel.c; holding G)
+    int parked;                // in block/addr_block with its core given up, until its core_take
+    int cq;                    // on g_core_wait
+    const uint32_t *ws_hs;     // WaitSynchronization's handles and count while it waits
+    int ws_n;
 };
 
 extern PlatMutex G;   // the kernel lock
@@ -115,8 +120,20 @@ extern RtThread *g_all, *g_wait, *g_main;
 extern uint64_t g_next_id, g_wseq, g_created;
 extern uint64_t g_main_stack;
 
+#ifdef __PROSPERO__   // MKW_KWAKE_DEFER, _CORE, _SYNC (kernel.c): on by default on the PS5 only (D-056)
+#define KW_DEF "1"
+#else
+#define KW_DEF "0"
+#endif
+// Signals made under G, sent once it is released (MKW_KWAKE_DEFER, kernel.c): unlock() releases G and sends them.
+// The list is guarded by G (no thread-local: emulated TLS on the PS5), so it is empty whenever G is free.
+extern int kw_npend;
+void kw_unlock_flush(void);
 static inline void lock(void) { plat_mutex_lock(&G); }
-static inline void unlock(void) { plat_mutex_unlock(&G); }
+static inline void unlock(void) {
+    if (kw_npend) kw_unlock_flush();
+    else plat_mutex_unlock(&G);
+}
 
 // session covers the same game time at any frame rate.
 typedef struct { uint64_t ts, obj; uint32_t a, b; uint16_t kind, st; uint32_t pad; } CritEv;
@@ -144,6 +161,16 @@ void *h_get(uint32_t h, int type);   // kernel.c
 RtThread *pick(int kind, uint64_t a);   // kernel.c
 RtThread *pick_in(RtThread *list, int kind, uint64_t a);   // kernel.c
 void wake_in(RtThread **list, RtThread *t, uint32_t res);   // kernel.c
+void wake_mark(RtThread **list, RtThread *t, uint32_t res);   // kernel.c: wake_in without the signal
+void wake_signal(RtThread *t);   // kernel.c, holding G: t's condition variable, after G when MKW_KWAKE_DEFER
+int kw_relock(PlatMutex *m);   // kernel.c: before a wait on m: G dropped to send the deferred signals; 1 when it was
+int kw_defer_on(void);   // kernel.c
+void kw_count_deferred(int n);   // kernel.c
+void kw_hold(int n);   // kernel.c: n threads that may be signalled outside G (thr_free keeps them meanwhile)
+extern uint64_t g_kw_core, g_kw_grant, g_kw_sync_skip;   // kernel.c: MKW_KWAKE_* counts
+int sync_ready(const RtThread *w);   // kernel_svc.c: whether WaitSynchronization's waiter w would end its wait now
+int wake_to_core(RtThread *t);   // kernel_cores.c: MKW_KWAKE_CORE; 1 when t needs no signal now
+int kw_core_on(void);   // kernel_cores.c
 typedef struct { PlatMutex *m; RtThread **list; } AddrQueue;   // the lock and wait list of one address
 AddrQueue addr_queue(uint64_t addr);   // kernel.c
 uint32_t addr_block(RtThread *t, AddrQueue q, int64_t ns);   // kernel.c, holding q.m

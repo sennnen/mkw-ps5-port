@@ -61,12 +61,13 @@ static void core_grant(int c) {
     if (!b) return;
     *bp = b->cnext;
     b->cnext = NULL;
+    b->cq = 0;
     b->cur_core = c;
     g_core_owner[c] = b;
     core_count();
     if (g_diag > 0) b->dg_rel = g_dg_rel;
     if (rt_trace & RT_TRACE_SCHED) b->grant_at = kern_now_ns();
-    plat_cond_signal(&b->cv);
+    wake_signal(b);
 }
 
 void core_put(RtThread *t) {
@@ -144,10 +145,27 @@ void core_kick(void) {
 }
 
 static void core_take_gated(RtThread *t);
+static void core_took(RtThread *t);
+
+static void core_unqueue(RtThread *t) {
+    for (RtThread **p = &g_core_wait; *p; p = &(*p)->cnext)
+        if (*p == t) {
+            *p = t->cnext;
+            break;
+        }
+    t->cnext = NULL;
+    t->cq = 0;
+}
 
 void core_take(RtThread *t) {
-    if (t->cur_core >= 0) return;
+    int parked = t->parked;
+    t->parked = 0;
+    if (t->cur_core >= 0) {
+        if (parked) core_took(t);   // its waker or core_grant gave it a core while it slept (MKW_KWAKE_CORE)
+        return;
+    }
     if (!cores_enabled()) {
+        if (t->cq) core_unqueue(t);   // queued by its waker before the gate went off (MKW_CORE_NUM_GATE=ab)
         acct(t, S_RUN);
         return;
     }
@@ -164,29 +182,42 @@ void core_take_num(RtThread *t) {
     core_take_gated(t);
 }
 
-static void core_take_gated(RtThread *t) {
-    if (!(t->mask & ((1u << NCORE) - 1)))
-        rt_fatal("kernel: thread %#x core mask %#llx has no application core", t->handle, (unsigned long long)t->mask);
+static int core_free_for(const RtThread *t) {   // the free core t would take, -1 if none
     int c = t->core >= 0 && t->core < NCORE && core_allowed(t, t->core) && !g_core_owner[t->core] ? t->core : -1;
     for (int i = 0; c < 0 && i < NCORE; i++)
         if (core_allowed(t, i) && !g_core_owner[i]) c = i;
+    return c;
+}
+
+static void core_enqueue(RtThread *t) {
+    acct(t, S_CORE);
+    t->cseq = ++g_wseq;
+    t->cnext = g_core_wait;
+    g_core_wait = t;
+    t->cq = 1;
+    t->target = NULL;
+}
+
+static void core_take_gated(RtThread *t) {
+    if (!(t->mask & ((1u << NCORE) - 1)))
+        rt_fatal("kernel: thread %#x core mask %#llx has no application core", t->handle, (unsigned long long)t->mask);
+    int c = core_free_for(t);
     if (c >= 0) {
+        if (t->cq) core_unqueue(t);   // queued by its waker (MKW_KWAKE_CORE), and a core it may use is free now
         t->cur_core = c;
         g_core_owner[c] = t;
         core_count();
         acct(t, S_RUN);
         return;
     }
-    acct(t, S_CORE);
-    t->cseq = ++g_wseq;
-    t->cnext = g_core_wait;
-    g_core_wait = t;
-    t->target = NULL;
-    if (g_diag > 0) {
-        t->dg_since = kern_now_ns();
-        memset(&t->dg_rel, 0, sizeof t->dg_rel);
+    if (!t->cq) {   // not queued yet by its waker (MKW_KWAKE_CORE, which leaves the diagnostics and interruptions off)
+        core_enqueue(t);
+        if (g_diag > 0) {
+            t->dg_since = kern_now_ns();
+            memset(&t->dg_rel, 0, sizeof t->dg_rel);
+        }
+        core_kick();
     }
-    core_kick();
     if (g_diag > 0) t->dg_cls = dg_class0(t);
     if (g_ap_int && t->target && t->cur_core < 0) {   // most waits end within microseconds: spin before interrupting
         uint64_t end = kern_now_ns() + AP_FIRST_NS;
@@ -197,6 +228,7 @@ static void core_take_gated(RtThread *t) {
     }
     int sampled = 0;
     while (t->cur_core < 0) {
+        if (kw_relock(&G)) continue;   // signals this thread made under G (core_put's grant) go out before it sleeps
         uint32_t ms = 0;   // 0: until signalled
         if (g_ap_int && ap_try(t) != AP_NONE) ms = 1;   // the owner keeps its core: again in a millisecond
         int sample = g_diag > 0 && !sampled && (t->dg_cls == DG_GAME || t->dg_cls == DG_HOST);
@@ -208,6 +240,11 @@ static void core_take_gated(RtThread *t) {
             dg_sample(t);
         }
     }
+    core_took(t);
+}
+
+// A core granted to t, which runs again (holding G).
+static void core_took(RtThread *t) {
     if (g_diag > 0) dg_done(t);
     if (t->grant_at) {
         uint64_t d = kern_now_ns() - t->grant_at;
@@ -220,10 +257,44 @@ static void core_take_gated(RtThread *t) {
     acct(t, S_RUN);
 }
 
+// MKW_KWAKE_CORE (kernel.c): the waker of t, holding G, just marked it woken. If t gave its core up for this wait and
+// none it may use is free, it goes in the core queue as its own core_take would put it there, and is left asleep:
+// core_grant signals it with the core. With a free core, the core is granted now and t signalled. 0: nothing done
+// (t was not parked in a wait, is queued or holds a core already, or the switch is off), the caller signals t.
+// t->parked and t->cq change only under G; woke = 1 with parked means the wait t parked for has ended (wait_enqueue
+// clears woke before parked is set), so t is queued at most once and never during a later wait. Left off with
+// interruptions (MKW_ASYNC_PREEMPT=1: the waiter itself interrupts owners while it waits) and MKW_CORE_DIAG.
+static int kw_core = -1;
+int kw_core_on(void) {
+    if (kw_core < 0) kw_core = rt_knob("KWAKE_CORE", KW_DEF);
+    return RT_KNOB_ON(kw_core) && cores_enabled() && !g_ap_int && g_diag <= 0;
+}
+
+int wake_to_core(RtThread *t) {
+    if (!t->parked || t->cq || t->cur_core >= 0 || !__atomic_load_n(&t->woke, __ATOMIC_ACQUIRE) || !kw_core_on() ||
+        !(t->mask & APP_MASK))
+        return 0;
+    int c = core_free_for(t);
+    if (c >= 0) {
+        t->cur_core = c;
+        g_core_owner[c] = t;
+        core_count();
+        if (rt_trace & RT_TRACE_SCHED) t->grant_at = kern_now_ns();
+        g_kw_grant++;
+        wake_signal(t);
+        return 1;
+    }
+    core_enqueue(t);
+    g_kw_core++;
+    core_kick();
+    return 1;
+}
+
 uint32_t block(RtThread *t, int kind, int64_t ns) {
     t->waker = 0;
     if (ns == 0) return block_inner(t, kind, ns);
     core_put(t);
+    t->parked = cores_enabled();   // MKW_KWAKE_CORE: its waker may queue it for a core (wake_to_core)
     acct(t, st_of(kind));
     t->nblk++;
     uint32_t r = block_inner(t, kind, ns);

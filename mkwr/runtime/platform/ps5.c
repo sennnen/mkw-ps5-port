@@ -9,6 +9,7 @@
 #include <pthread.h>
 #include <pthread_np.h>
 #include <sched.h>
+#include <sys/resource.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -182,6 +183,20 @@ void ps5_syscall_cost_log(const char *when) {
     char line[96];
     snprintf(line, sizeof line, "platform: a system call costs %.2f us (%s)", (plat_now_ns() - t0) / 200.0 / 1000.0, when);
     ps5_log(line);
+    // The process's CPU since the previous line, user and kernel apart (cores busy: CPU seconds a second).
+    static uint64_t last_u, last_s, last_t;
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru)) return;
+    uint64_t u = (uint64_t)ru.ru_utime.tv_sec * 1000000u + (uint64_t)ru.ru_utime.tv_usec;
+    uint64_t k = (uint64_t)ru.ru_stime.tv_sec * 1000000u + (uint64_t)ru.ru_stime.tv_usec, t = plat_now_ns() / 1000u;
+    if (last_t && t > last_t) {
+        char l2[160];
+        snprintf(l2, sizeof l2, "platform: CPU over %.1f s: %.2f cores in user code, %.2f in the kernel; %ld voluntary, %ld "
+                 "involuntary switches", (t - last_t) / 1e6, (double)(u - last_u) / (t - last_t),
+                 (double)(k - last_s) / (t - last_t), ru.ru_nvcsw, ru.ru_nivcsw);
+        ps5_log(l2);
+    }
+    last_u = u, last_s = k, last_t = t;
 }
 
 static void stacks_main(void *arg) {

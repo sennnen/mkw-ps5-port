@@ -24,6 +24,16 @@ static int sig_obj(uint32_t h, int *bad) {   // 1 = signaled (holding G)
     }
 }
 
+// Whether WaitSynchronization's waiter w would end its wait if it looked now: cancelled, a handle signalled or bad
+// (MKW_KWAKE_SYNC, kernel.c wake_sync_waiters). Holding G; w's handle array is guest memory its SVC still reads.
+int sync_ready(const RtThread *w) {
+    if (w->cancel) return 1;
+    int bad = 0;
+    for (int i = 0; i < w->ws_n; i++)
+        if (sig_obj(w->ws_hs[i], &bad) || bad) return 1;
+    return 0;
+}
+
 int kern_thread_state(uint32_t h) {
     lock();
     RtThread *t = h_peek(h, O_THREAD);
@@ -355,13 +365,35 @@ int kern_svc(Cpu *c, uint32_t imm) {
             uint32_t e = (uint32_t)val;
             if (!cas32(addr, &e, (uint32_t)nv)) r = R_BAD_STATE;
         }
+        // The woken are marked here and signalled after the queue's lock is released (MKW_KWAKE_DEFER), or given a
+        // core or queued for one under G then (MKW_KWAKE_CORE, wake_to_core); kw_hold keeps their memory meanwhile
+        // (thr_free). G is taken only when someone is woken: the address queues exist to keep these waits off G.
+        RtThread *woken[64];
+        int nwk = 0, direct = q.m != &G && kw_core_on(), later = q.m != &G && (direct || kw_defer_on());
         if (!r)
             for (int n = 0; cnt <= 0 || n < cnt; n++) {
                 RtThread *w = pick_in(*q.list, W_ADDRESS, addr);
                 if (!w) break;
-                wake_in(q.list, w, 0);
+                if (later && nwk < 64) {
+                    wake_mark(q.list, w, 0);
+                    woken[nwk++] = w;
+                } else {
+                    wake_in(q.list, w, 0);
+                }
             }
+        if (nwk) kw_hold(nwk);
         plat_mutex_unlock(q.m);
+        if (nwk && direct) {
+            lock();
+            for (int i = 0; i < nwk; i++)
+                if (!wake_to_core(woken[i])) wake_signal(woken[i]);
+            kw_hold(-nwk);
+            unlock();
+        } else if (nwk) {
+            for (int i = 0; i < nwk; i++) plat_cond_signal(&woken[i]->cv);
+            kw_count_deferred(nwk);
+            kw_hold(-nwk);
+        }
         x[0] = r;
         return 1;
     }
@@ -440,6 +472,8 @@ int kern_svc(Cpu *c, uint32_t imm) {
                 left = ns - (int64_t)spent;
             }
             t->wobj = n ? hs[0] | (uint64_t)n << 32 : 0;
+            t->ws_hs = hs;
+            t->ws_n = n;
             g_sync_blocks++;
             if (block(t, W_SYNC, left) == R_TIMEOUT) {
                 r = R_TIMEOUT;
