@@ -146,7 +146,7 @@ HOST_FUNCTION("audio IAudioRenderer SetVoiceDropParameter", renderer_set_drop);
 HOST_FUNCTION("audio IAudioRenderer GetVoiceDropParameter", renderer_get_drop);
 
 // ---- IAudioDevice: one stereo output device that never changes
-static uint32_t change_event;   // the device change events: never signalled
+static uint32_t change_event;   // the device change events: signalled when the output's channel count changes
 
 static void put_name(uint64_t buffer) {   // OutBuffer of AudioDeviceName (0x100 bytes)
     const AudrenBuffer *b = (const AudrenBuffer *)(uintptr_t)buffer;
@@ -183,7 +183,13 @@ static void device_event(Cpu *c) {   // Query*Event(Out<NativeHandle>)
     out_handle(c, 1, kern_event_readable(ev));
     ok(c);
 }
-static void device_channels(Cpu *c) { ST32(arg_x(c, 1), 2), ok(c); }   // GetActiveChannelCount(Out<int>)
+// GetActiveChannelCount(Out<int>): 2, or 6 when the output is 5.1 (the PS5 with MKW_PS5_AUDIO_CHANNELS auto|8). The game
+// pans to the six final-mix buffers only when told 6 (UNVERIFIED: Switch 2 behaviour with a 5.1 TV).
+static void device_channels(Cpu *c) { ST32(arg_x(c, 1), (uint32_t)audio_device_channels()), ok(c); }
+void audio_device_changed(void) {
+    uint32_t ev = __atomic_load_n(&change_event, __ATOMIC_ACQUIRE);
+    if (ev) kern_event_signal(ev);
+}
 // Switch 2: SetAudioDeviceOutputVolumeAutoTuneEnabled(bool) / IsAudioDeviceOutputVolumeAutoTuneEnabled(Out<bool>):
 // no automatic volume tuning here; setting it changes nothing.
 static void device_set_autotune(Cpu *c) { ok(c); }

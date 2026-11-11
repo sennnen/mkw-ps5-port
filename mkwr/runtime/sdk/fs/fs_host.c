@@ -15,7 +15,8 @@
 // The save mount is journaled as on Horizon: changes go to a working copy and become the committed save atomically at
 // Commit; a crash or an Unmount before Commit leaves the previous committed save. Commit returns at once and the copy
 // runs on a background thread (section "save transactions"); fs_save_flush lets the exit paths wait for it. Paths are
-// UTF-8 (platform.h plat_fs_*).
+// UTF-8 (platform.h plat_fs_*). On the PS5 with MKW_PS5_SAVEDATA set, save/, save-tx/ and save-backup/ live in the
+// mounted PS5 save data instead (platform/ps5_savedata.c, savedata_migrate below); temp/ and cache/ stay here.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,6 +27,9 @@
 #include "host.h"
 #include "platform/platform.h"
 #include "romfs_path.h"
+#ifdef __PROSPERO__
+#include "platform/ps5_savedata.h"
+#endif
 
 #define MKW_APPLICATION_ID 0x0100f2c0115b6000ull
 #define FILE_BASE 0x200000000ull
@@ -47,6 +51,7 @@ static File files[NFILES];
 static Dir dirs[NDIRS];
 static PlatMutex lock = PLAT_MUTEX_INIT;
 static char profile[1024], save_root[1100], work_root[1100];
+static int profile_given;   // fs_host_set_profile was called (the probe)
 static volatile int32_t storage_ready;
 
 static void need(int c, const char *m) {
@@ -382,6 +387,9 @@ static uint32_t save_commit_locked(void) {
     }
     if (crashed()) return FS_R_INVALID_ARGUMENT;
     rotate_backup();
+#ifdef __PROSPERO__
+    ps5_savedata_commit();   // MKW_PS5_SAVEDATA=3: the system's commit of the save-data directory, now consistent
+#endif
     plat_xchg32(&save_dirty, 0);
     rt_log("fs commit save: %d files, %d changed (%.1f MiB written), %d unchanged linked, in %.0f ms", nfiles,
            nfiles - linked, bytes / 1048576.0, linked, (plat_now_ns() - t0) / 1e6);
@@ -437,21 +445,98 @@ static uint32_t save_commit(void) {
 }
 
 // ---- storage roots
+#ifdef __PROSPERO__
+// Whether the trees a and b hold the same files with the same bytes (links skipped, as copy_tree does).
+static int same_tree(const char *a, const char *b) {
+    Listing l;
+    if (list_dir(a, &l)) return 0;
+    int same = 1;
+    for (int i = 0; i < l.n && same; i++) {
+        if (l.e[i].kind == PLAT_FS_LINK) continue;
+        char *x = join(a, l.e[i].name), *y = join(b, l.e[i].name);
+        same = l.e[i].kind == PLAT_FS_DIR ? plat_fs_kind(y) == PLAT_FS_DIR && same_tree(x, y) : same_file(x, y);
+        free(x);
+        free(y);
+    }
+    listing_free(l.e, l.n);
+    return same;
+}
+
+// MKW_PS5_SAVEDATA (platform/ps5_savedata.c): the first time the PS5 save data at sd is used, the profile's committed
+// save (by save_recover's rule: save/<uid>, else an interrupted commit's save-tx/new, else its save-tx/old) is copied
+// to sd/save-tx/migrate, checked byte for byte, renamed to sd/save/<uid> and sd/migrated.txt written. The profile's
+// files are only read: they stay as they are, the fallback when the save data cannot be used. 1 when sd is ready to
+// hold the save tree, 0 to keep the profile's (logged).
+static int savedata_migrate(const char *sd, const char *uidname) {
+    char marker[PATH_CAP], dst[PATH_CAP], tmp[PATH_CAP], src[PATH_CAP], p[PATH_CAP];
+    snprintf(marker, sizeof marker, "%s/migrated.txt", sd);
+    snprintf(dst, sizeof dst, "%s/save/%s", sd, uidname);
+    snprintf(tmp, sizeof tmp, "%s/save-tx/migrate", sd);
+    if (exists(marker)) return 1;
+    if (remove_tree(tmp)) {   // a migration a crash cut short
+        rt_log("fs: savedata migration: cannot delete %s; profile save used", tmp);
+        return 0;
+    }
+    int n = 0, linked = 0;
+    uint64_t bytes = 0;
+    const char *from = "nothing (no save in the profile)";
+    if (!exists(dst)) {   // present: a migration that stopped before its marker
+        static const char *const cands[] = {"save/", "save-tx/new", "save-tx/old"};
+        src[0] = 0;
+        for (int i = 0; i < 3 && !src[0]; i++) {
+            snprintf(p, sizeof p, "%s/%s%s", profile, cands[i], i ? "" : uidname);
+            if (plat_fs_kind(p) == PLAT_FS_DIR) snprintf(src, sizeof src, "%s", p);
+        }
+        if (src[0]) {
+            snprintf(p, sizeof p, "%s/save-tx", sd);
+            make_dir(p);
+            snprintf(p, sizeof p, "%s/save", sd);
+            make_dir(p);
+            if (copy_tree(src, tmp, NULL, 1, &n, &linked, &bytes) || !same_tree(src, tmp) || move_dir(tmp, dst)) {
+                rt_log("fs: savedata migration: copying %s to %s failed; profile save used, unchanged", src, sd);
+                remove_tree(tmp);
+                return 0;
+            }
+            from = src;
+        }
+    }
+    char text[PATH_CAP + 64];
+    int len = snprintf(text, sizeof text, "migrated from %s\n", from);
+    if (len < 0 || len >= (int)sizeof text) len = (int)sizeof text - 1;
+    if (!plat_file_write_atomic(marker, text, (size_t)len)) {
+        rt_log("fs: savedata migration: cannot write %s; profile save used, unchanged", marker);
+        return 0;
+    }
+    rt_log("fs: savedata migration: %s -> %s, %d files, %.2f MiB (the profile's files are kept as they are)", from,
+           sd, n, bytes / 1048576.0);
+    ps5_savedata_commit();
+    return 1;
+}
+#endif
+
 static void storage_init(void *param) {
     (void)param;
     if (!*profile)
         need(snprintf(profile, sizeof profile, "%s", rt_config()->profile) < (int)sizeof profile, "profile path");
     uint64_t uid[2];
-    char p[PATH_CAP];
+    char p[PATH_CAP], uidname[40];
+    const char *base = profile;   // where save/, save-tx/ and save-backup/ are
     make_dirs(profile);
     account_uid(uid);
-    snprintf(p, sizeof p, "%s/save", profile);
+    snprintf(uidname, sizeof uidname, "%016llx%016llx", (unsigned long long)uid[1], (unsigned long long)uid[0]);
+#ifdef __PROSPERO__
+    static char sd[1024];
+    if (!profile_given && ps5_savedata_open(sd, sizeof sd - 64)) {   // not for the probe's temporary profile
+        if (savedata_migrate(sd, uidname)) base = sd;
+        else ps5_savedata_abandon();
+    }
+#endif
+    snprintf(p, sizeof p, "%s/save", base);
     make_dirs(p);
-    need(snprintf(save_root, sizeof save_root, "%s/save/%016llx%016llx", profile, (unsigned long long)uid[1],
-                  (unsigned long long)uid[0]) < (int)sizeof save_root, "save path");
-    need(snprintf(tx_root, sizeof tx_root, "%s/save-tx", profile) < (int)sizeof tx_root, "save path");
+    need(snprintf(save_root, sizeof save_root, "%s/save/%s", base, uidname) < (int)sizeof save_root, "save path");
+    need(snprintf(tx_root, sizeof tx_root, "%s/save-tx", base) < (int)sizeof tx_root, "save path");
     snprintf(work_root, sizeof work_root, "%s/work", tx_root);
-    snprintf(backup_root, sizeof backup_root, "%s/save-backup", profile);
+    snprintf(backup_root, sizeof backup_root, "%s/save-backup", base);
     make_dirs(tx_root);
     make_dirs(backup_root);
     snprintf(new_root, sizeof new_root, "%s/new", tx_root);
@@ -476,6 +561,7 @@ static void ready(void) {
 void fs_host_set_profile(const char *dir) {
     if (plat_cas32(&storage_ready, 0, 0)) rt_fatal("fs_host_set_profile after the first storage use");
     need(dir && snprintf(profile, sizeof profile, "%s", dir) < (int)sizeof profile, "profile path");
+    profile_given = 1;
 }
 
 // ---- mounts and paths

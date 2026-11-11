@@ -354,7 +354,11 @@ static void render_thread(void *p) {
     const double frame = (double)r->param.sample_count / r->param.sample_rate;
     uint64_t next = kern_now_ns();
     while (plat_cas32(&r->running, 0, 0)) {
+        uint64_t t0 = kern_now_ns();
         plat_mutex_lock(&r->lock);
+        uint64_t t1 = kern_now_ns();   // the lag and lock fields are this thread's own (the mixer's minute line)
+        if (t1 - t0 > r->tick_lock_max) r->tick_lock_max = t1 - t0;
+        if (t0 > next && t0 - next > r->tick_lag_max) r->tick_lag_max = t0 - next;
         if (r->state == 0) {
             voices_prepare(r);
             audio_mixer_render(r, frame);
@@ -373,7 +377,7 @@ static void render_thread(void *p) {
         next += frame_ns;
         uint64_t now = kern_now_ns();
         if (next > now) plat_wait_ns(next - now);
-        else if (now - next > 100000000ull) next = now;   // fell far behind (debugger, sleep): resynchronise
+        else if (now - next > 100000000ull) next = now, r->tick_resyncs++;   // fell far behind (debugger, sleep): resynchronise
     }
 }
 

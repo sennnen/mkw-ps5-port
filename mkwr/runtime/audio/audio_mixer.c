@@ -9,6 +9,20 @@
 // single-producer single-consumer ring. The SDL audio thread drains that ring without taking any lock: an empty ring
 // plays silence and never blocks the render thread or the guest. MKW_AUDIO=none (or MKW_AUDIO_OFF) mixes without a
 // device; MKW_AUDIO_PREFILL_MS (0..500, default 20) is the queued audio the output waits for after start or underrun.
+//
+// PS5 port (ours, D-066):
+// - Surround: MKW_PS5_AUDIO_CHANNELS=auto|8|2 (PS5 only). auto (default) and 8 open a six-channel stream (the device
+//   sink's FL FR FC LFE RL RR as they are; platform/ps5_sdl.c puts them on an 8-channel system port) and tell the game
+//   the device has six channels (GetActiveChannelCount); 2, or a six-channel open that fails, keeps the stereo stream
+//   and the fold-down below (the game is then told 2 and the device-change event is signalled). Elsewhere: stereo.
+// - Adaptive prefill: every underrun raises the prefill by 10 ms up to MKW_AUDIO_PREFILL_MAX_MS (default 80, at least
+//   the prefill); two minutes without one lower it by 5 ms, down to MKW_AUDIO_PREFILL_MS again.
+// - Latency trim: when the ring has held more than prefill + MKW_AUDIO_TRIM_MS (default 60, 0 off) for a whole second
+//   (the output stalled while the renderer went on), the excess is dropped, so sound does not stay late behind the
+//   picture (movies).
+// - The device gain (IAudioDevice volume, MKW_VOLUME, the final mix volume) is ramped across each block, so the focus
+//   fade of sdk/ov/ov_system.c (8 steps of 15 ms) and volume changes make no steps in the waveform.
+// - Once a minute (with a device): "audio: minute N: underruns ..." (see minute_note).
 #include <math.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -24,7 +38,8 @@
 #include "host.h"
 
 #define MAX_FRAME 1024
-#define RING_FRAMES 16384            // stereo frames, about 340 ms at 48 kHz
+#define RING_FRAMES 16384            // output frames, about 340 ms at 48 kHz
+#define OUT_MAX 6                    // output channels at most (5.1)
 #define SPLITTER_UNUSED 0xffffffffu
 #define dm_guest_write_prepare(p, n) ((void)(p), (void)(n))   // guest memory is plain host memory on Windows
 
@@ -41,16 +56,23 @@ typedef struct Mixer {
     int *offset;                                   // first mix buffer of each mix id
     SplitInfo *split; int nsplit; SplitDest *dest; int ndest;
     SDL_AudioStream *stream; int device_ok, rate;
-    float ring[RING_FRAMES * 2];
+    int nch;                                       // output channels: 2 (stereo) or 6 (FL FR FC LFE RL RR)
+    float ring[RING_FRAMES * OUT_MAX];
     _Atomic uint64_t wr, rd, underruns, overruns, missing_frames, callback_frames, callback_nonzero;
+    _Atomic uint64_t trims, trimmed_frames;        // latency trim (callback)
+    _Atomic uint64_t level_min, level_max; _Atomic int level_reset;   // ring level seen by the callback, per minute
     _Atomic int playing; int ready;                // ready: the callback's own state
+    uint64_t win_min, win_frames; uint32_t trim_frames;   // callback: the trim window
     _Atomic uint64_t flush_until; _Atomic unsigned stop_epoch; unsigned callback_epoch;
     EffectState *effect; int *effect_order; unsigned effect_reported;
     uint64_t *sink_address; uint32_t *sink_size, *sink_offset, *sink_old, *sink_written;
     unsigned reported;                             // one-time reports
-    float voice_scratch[6][MAX_FRAME], filter_scratch[MAX_FRAME], output_scratch[MAX_FRAME * 2];
+    float voice_scratch[6][MAX_FRAME], filter_scratch[MAX_FRAME], output_scratch[MAX_FRAME * OUT_MAX];
     double level_sum, level_peak; uint64_t level_count, level_frames; int first_sound_logged;
-    int prefill;                                   // render blocks
+    _Atomic int prefill;                           // render blocks (the callback reads it, the renderer adapts it)
+    int prefill_base, prefill_max; uint64_t adapt_seen, adapt_quiet, adapt_raises;
+    float gain_prev; int gain_set;                 // the device gain at the end of the last block (ramps)
+    uint64_t minute_blocks, minute_n, m_underruns, m_missing, m_overruns, m_trims, m_trimmed, m_dry; uint64_t dry_total;
     uint64_t dry_runs, dry_blocks; int dry_voice, dry_voice_n, dry_count[256];   // voices run dry (level line)
     uint64_t pauses; int pause_voice;              // playing voices the game paused (level line)
 } Mixer;
@@ -87,8 +109,10 @@ static int prefill_blocks_for(const char *e) {
     return (int)ceil(ms / 5.0);
 }
 
-// Fills `frames` stereo frames from the ring (zeros for what is missing). Lock-free; runs on SDL's audio thread.
+// Fills `frames` output frames (m->nch channels each) from the ring (zeros for what is missing). Lock-free; runs on
+// SDL's audio thread.
 static void ring_pull(Mixer *m, float *out, uint32_t frames) {
+    const int nc = m->nch;
     atomic_fetch_add(&m->callback_frames, frames);
     unsigned epoch = atomic_load_explicit(&m->stop_epoch, memory_order_acquire);
     uint64_t rd = atomic_load(&m->rd), wr = atomic_load_explicit(&m->wr, memory_order_acquire), have = wr - rd;
@@ -103,32 +127,55 @@ static void ring_pull(Mixer *m, float *out, uint32_t frames) {
         m->ready = 0;
     }
     if (!atomic_load_explicit(&m->playing, memory_order_acquire)) {
-        memset(out, 0, (size_t)frames * 2 * sizeof(float));
+        memset(out, 0, (size_t)frames * nc * sizeof(float));
         m->ready = 0;
         atomic_store_explicit(&m->rd, wr, memory_order_release);
         return;
     }
+    uint64_t prefill = (uint64_t)m->frame * (uint64_t)atomic_load_explicit(&m->prefill, memory_order_relaxed);
+    if (prefill < frames) prefill = frames;
+    if (prefill > RING_FRAMES) prefill = RING_FRAMES;
     if (!m->ready) {
-        uint64_t prefill = (uint64_t)m->frame * (uint64_t)m->prefill;
-        if (prefill < frames) prefill = frames;
-        if (prefill > RING_FRAMES) prefill = RING_FRAMES;
         if (have < prefill) {
-            memset(out, 0, (size_t)frames * 2 * sizeof(float));
+            memset(out, 0, (size_t)frames * nc * sizeof(float));
             return;
         }
         m->ready = 1;
+        m->win_min = have, m->win_frames = 0;
+    }
+    if (atomic_exchange_explicit(&m->level_reset, 0, memory_order_acq_rel))
+        atomic_store_explicit(&m->level_min, have, memory_order_relaxed), atomic_store_explicit(&m->level_max, have, memory_order_relaxed);
+    if (have < atomic_load_explicit(&m->level_min, memory_order_relaxed)) atomic_store_explicit(&m->level_min, have, memory_order_relaxed);
+    if (have > atomic_load_explicit(&m->level_max, memory_order_relaxed)) atomic_store_explicit(&m->level_max, have, memory_order_relaxed);
+    // Latency trim: the lowest level of a whole second above prefill + one pull + the slack means the queue grew (the
+    // output stalled while the renderer went on); what is above prefill + one pull is stale and dropped.
+    if (m->trim_frames) {
+        if (have < m->win_min) m->win_min = have;
+        m->win_frames += frames;
+        if (m->win_frames >= (uint64_t)m->rate) {
+            uint64_t target = prefill + frames;
+            if (m->win_min > target + m->trim_frames) {
+                uint64_t drop = m->win_min - target;
+                rd += drop, have -= drop;
+                atomic_store_explicit(&m->rd, rd, memory_order_release);
+                atomic_fetch_add(&m->trims, 1);
+                atomic_fetch_add(&m->trimmed_frames, drop);
+            }
+            m->win_min = have, m->win_frames = 0;
+        }
     }
     uint32_t n = frames < have ? frames : (uint32_t)have;
     uint64_t nonzero = 0;
     for (uint32_t i = 0; i < n; i++) {
-        uint64_t k = (rd + i) % RING_FRAMES;
-        out[2 * i] = m->ring[2 * k];
-        out[2 * i + 1] = m->ring[2 * k + 1];
-        if (out[2 * i] != 0 || out[2 * i + 1] != 0) nonzero++;
+        const float *src = m->ring + ((rd + i) % RING_FRAMES) * (uint64_t)nc;
+        float *dst = out + (size_t)i * nc;
+        int any = 0;
+        for (int c = 0; c < nc; c++) dst[c] = src[c], any |= src[c] != 0;
+        nonzero += (uint64_t)any;
     }
     atomic_fetch_add(&m->callback_nonzero, nonzero);
     if (n < frames) {
-        memset(out + 2 * n, 0, (size_t)(frames - n) * 2 * sizeof(float));
+        memset(out + (size_t)n * nc, 0, (size_t)(frames - n) * nc * sizeof(float));
         atomic_fetch_add(&m->underruns, 1);
         atomic_fetch_add(&m->missing_frames, frames - n);
         m->ready = 0;
@@ -139,84 +186,129 @@ static void ring_pull(Mixer *m, float *out, uint32_t frames) {
 static void SDLCALL sdl_pull(void *user, SDL_AudioStream *stream, int additional, int total) {
     (void)total;
     Mixer *m = user;
-    float tmp[2 * 1024];
+    float tmp[OUT_MAX * 512];
+    const uint32_t bytes_per_frame = (uint32_t)m->nch * sizeof(float);
     while (additional > 0) {
-        uint32_t frames = (uint32_t)additional / (2 * sizeof(float));
+        uint32_t frames = (uint32_t)additional / bytes_per_frame;
         if (!frames) break;
-        if (frames > 1024) frames = 1024;
+        if (frames > 512) frames = 512;
         ring_pull(m, tmp, frames);
-        if (!SDL_PutAudioStreamData(stream, tmp, (int)(frames * 2 * sizeof(float)))) break;
-        additional -= (int)(frames * 2 * sizeof(float));
+        if (!SDL_PutAudioStreamData(stream, tmp, (int)(frames * bytes_per_frame))) break;
+        additional -= (int)(frames * bytes_per_frame);
     }
 }
 
+// The output channels asked for: 6 (5.1) on the PS5 unless MKW_PS5_AUDIO_CHANNELS=2; 2 elsewhere.
+static int wanted_channels(void) {
+#ifdef __PROSPERO__
+    const char *e = cfg_get("MKW_PS5_AUDIO_CHANNELS");
+    if (e && !strcmp(e, "2")) return 2;
+    if (e && *e && strcmp(e, "auto") && strcmp(e, "8") && strcmp(e, "6")) {
+        static int said;
+        if (!said++) rt_log("audio: MKW_PS5_AUDIO_CHANNELS=%s is not auto|8|2: using auto", e);
+    }
+    return 6;
+#else
+    return 2;
+#endif
+}
+static _Atomic int device_channels_now;   // the open output's channels; 0 before the open
+
+static int stream_open(Mixer *m, int rate, int channels) {
+    SDL_AudioSpec spec = {SDL_AUDIO_F32, channels, rate};
+    m->nch = channels;   // before the callback can run
+    m->stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, sdl_pull, m);
+    if (!m->stream) return 0;
+    if (!SDL_ResumeAudioStreamDevice(m->stream)) {
+        rt_log("audio: starting the %d-channel output failed (%s)", channels, SDL_GetError());
+        SDL_DestroyAudioStream(m->stream);
+        m->stream = NULL;
+        return 0;
+    }
+    return 1;
+}
+
 static void output_open(Mixer *m, int rate) {
+    const int want = wanted_channels();
+    m->nch = 2;
     const char *mode = cfg_get("MKW_AUDIO");
     if ((mode && !strcmp(mode, "none")) || cfg_get("MKW_AUDIO_OFF")) {
         rt_log("audio: MKW_AUDIO=none: mixing without a device");
+        atomic_store(&device_channels_now, want);   // nothing to hear: the game mixes as it would with the device
+        m->nch = want;
         return;
     }
     if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
         rt_log("audio: SDL audio init failed (%s): mixing without sound", SDL_GetError());
+        atomic_store(&device_channels_now, 2);
         return;
     }
-    SDL_AudioSpec spec = {SDL_AUDIO_F32, 2, rate};
-    m->stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, sdl_pull, m);
-    if (!m->stream) {
+    int ok = stream_open(m, rate, want);
+    if (!ok && want != 2) {
+        rt_log("audio: no %d-channel output (%s): stereo instead", want, SDL_GetError());
+        ok = stream_open(m, rate, 2);
+    }
+    if (!ok) {
         rt_log("audio: no output device (%s): mixing without sound", SDL_GetError());
-        return;
-    }
-    if (!SDL_ResumeAudioStreamDevice(m->stream)) {
-        rt_log("audio: starting the output failed (%s): mixing without sound", SDL_GetError());
-        SDL_DestroyAudioStream(m->stream);
-        m->stream = NULL;
+        m->nch = 2;
+        atomic_store(&device_channels_now, 2);
+        if (want != 2) audio_device_changed();
         return;
     }
     m->device_ok = 1;
+    atomic_store(&device_channels_now, m->nch);
+    if (m->nch != want) audio_device_changed();   // the game may have been told `want` channels already
     const char *name = SDL_GetAudioDeviceName(SDL_GetAudioStreamDevice(m->stream));
-    rt_log("audio: SDL device '%s' opened, %d Hz stereo float, prefill %d ms", name ? name : "?", rate, m->prefill * 5);
+    rt_log("audio: SDL device '%s' opened, %d Hz %s float, prefill %d ms (adaptive up to %d ms), latency trim %s%u ms",
+           name ? name : "?", rate, m->nch == 6 ? "5.1" : "stereo", m->prefill_base * 5, m->prefill_max * 5,
+           m->trim_frames ? "above " : "off ", m->trim_frames * 1000u / (unsigned)rate);
 }
 
-// Render thread only.
-static void output_push(Mixer *m, const float *lr, int frames) {
+// GetActiveChannelCount (audren_sf.c): the open output's channels, or before the open the channels it will ask for.
+int audio_device_channels(void) {
+    int n = atomic_load(&device_channels_now);
+    return n ? n : wanted_channels();
+}
+
+// Render thread only. `frames` frames of m->nch channels.
+static void output_push(Mixer *m, const float *pcm, int frames) {
+    const int nc = m->nch;
     uint64_t wr = atomic_load(&m->wr), rd = atomic_load_explicit(&m->rd, memory_order_acquire);
     if (m->device_ok && wr + (uint64_t)frames - rd > RING_FRAMES) {   // device stalled: drop this frame
         atomic_fetch_add(&m->overruns, 1);
         return;
     }
-    for (int i = 0; i < frames; i++) {
-        uint64_t k = (wr + (uint64_t)i) % RING_FRAMES;
-        m->ring[2 * k] = lr[2 * i];
-        m->ring[2 * k + 1] = lr[2 * i + 1];
-    }
+    for (int i = 0; i < frames; i++)
+        memcpy(m->ring + ((wr + (uint64_t)i) % RING_FRAMES) * (uint64_t)nc, pcm + (size_t)i * nc, (size_t)nc * sizeof(float));
     atomic_store_explicit(&m->wr, wr + (uint64_t)frames, memory_order_release);
     if (!m->device_ok) atomic_store(&m->rd, wr + (uint64_t)frames);   // no device: the ring only keeps the latest frames
 }
 
-// MKW_AUDIO_RAW=<path>: every rendered block appended as float32 stereo at the output rate, to look for gaps and jumps
-// inside the game's own mix (Adrià: cup movie audio cuts with no underrun and no voice run dry, live26 01/11/2026).
-static void raw_note(const float *lr, int frames) {
+// MKW_AUDIO_RAW=<path>: every rendered block appended as float32 at the output rate and channels (stereo, or 5.1 in
+// FL FR FC LFE RL RR order on the PS5), to look for gaps and jumps inside the game's own mix (Adrià: cup movie audio
+// cuts with no underrun and no voice run dry, live26 01/11/2026).
+static void raw_note(const float *lr, int frames, int nch) {
     static FILE *f;
     static int state;   // 0 not opened yet, 1 writing, -1 off
     if (!state) {
         const char *e = cfg_get("MKW_AUDIO_RAW");
         state = e && *e && (f = fopen(e, "wb")) ? 1 : -1;
-        if (state > 0) rt_log("audio: raw output to %s (float32 stereo)", e);
+        if (state > 0) rt_log("audio: raw output to %s (float32, %d channels)", e, nch);
     }
-    if (state > 0) fwrite(lr, sizeof *lr, 2 * (size_t)frames, f), fflush(f);
+    if (state > 0) fwrite(lr, sizeof *lr, (size_t)nch * (size_t)frames, f), fflush(f);
 }
 
 // Level meter (MKW_TRACE=audio): one line per 5 s of output, and the first nonzero frame.
 static void level_note(AudioRenderer *r, Mixer *m, const float *lr, int frames) {
     if (!(rt_trace & RT_TRACE_AUDIO)) return;
     int sound = 0;
-    for (int k = 0; k < 2 * frames; k++) {
+    for (int k = 0; k < m->nch * frames; k++) {
         double x = lr[k];
         m->level_sum += x * x;
         if (fabs(x) > m->level_peak) m->level_peak = fabs(x);
         if (x != 0) sound = 1;
     }
-    m->level_count += 2 * (uint64_t)frames;
+    m->level_count += (uint64_t)m->nch * (uint64_t)frames;
     m->level_frames += (uint64_t)frames;
     if (sound && !m->first_sound_logged) {
         m->first_sound_logged = 1;
@@ -280,6 +372,18 @@ void audio_mixer_open(AudioRenderer *r) {
         rt_log("audio: MKW_AUDIO_PREFILL_MS=%s is not 0..500 ms: using 20", pe);
         m->prefill = 4;
     }
+    m->prefill_base = m->prefill;
+    const char *xe = cfg_get("MKW_AUDIO_PREFILL_MAX_MS");
+    m->prefill_max = prefill_blocks_for(xe && *xe ? xe : "80");
+    if (m->prefill_max < 0) {
+        rt_log("audio: MKW_AUDIO_PREFILL_MAX_MS=%s is not 0..500 ms: using 80", xe);
+        m->prefill_max = 16;
+    }
+    if (m->prefill_max < m->prefill_base) m->prefill_max = m->prefill_base;
+    const char *te = cfg_get("MKW_AUDIO_TRIM_MS");
+    double trim_ms = te && *te ? strtod(te, NULL) : 60;
+    if (!(trim_ms >= 0) || trim_ms > 300) trim_ms = 60;
+    m->trim_frames = (uint32_t)(trim_ms * m->rate / 1000);
     r->mixer = m;
     atomic_store(&m->playing, r->state == 0);
     output_open(m, r->param.sample_rate);
@@ -703,6 +807,53 @@ static void mix_circular_sink(AudioRenderer *r,int id) {
 }
 uint32_t audio_mixer_sink_written(AudioRenderer *r,int id) {Mixer *m=r->mixer;return m?m->sink_written[id]:0;}
 
+// Adaptive prefill (render thread): an underrun since the last block raises the prefill by two blocks (10 ms), up to
+// prefill_max; two minutes without one lower it by one block, down to the configured prefill. A raise takes effect at
+// the refill that follows the underrun.
+static void adapt_prefill(Mixer *m) {
+    if (!m->device_ok) return;
+    uint64_t u = atomic_load_explicit(&m->underruns, memory_order_relaxed);
+    int p = atomic_load_explicit(&m->prefill, memory_order_relaxed);
+    if (u != m->adapt_seen) {
+        m->adapt_seen = u, m->adapt_quiet = 0;
+        if (p < m->prefill_max) {
+            p = p + 2 > m->prefill_max ? m->prefill_max : p + 2;
+            atomic_store_explicit(&m->prefill, p, memory_order_relaxed);
+            m->adapt_raises++;
+        }
+        return;
+    }
+    if (++m->adapt_quiet >= (uint64_t)m->rate * 120 / (uint64_t)m->frame) {
+        m->adapt_quiet = 0;
+        if (p > m->prefill_base) atomic_store_explicit(&m->prefill, p - 1, memory_order_relaxed);
+    }
+}
+
+// Once a minute of rendered sound, with a device: what went wrong in it. underruns: the output found the ring short
+// (silence until the prefill is back; "missing" is the silence it played); overruns: render blocks dropped on a full
+// ring; trimmed: latency cut; ring: the lowest and highest queue the output saw; prefill: now (adaptive); dry: started
+// voices that ran out of buffers (the game fed them late); render late: the render tick's worst wake-up lateness and
+// its resyncs (>100 ms behind: sound skipped); lock: the longest wait for the renderer lock (a RequestUpdate holding it).
+static void minute_note(AudioRenderer *r, Mixer *m) {
+    if (!m->device_ok || ++m->minute_blocks < (uint64_t)m->rate * 60 / (uint64_t)m->frame) return;
+    m->minute_blocks = 0, m->minute_n++;
+    uint64_t u = atomic_load(&m->underruns), miss = atomic_load(&m->missing_frames), o = atomic_load(&m->overruns),
+             t = atomic_load(&m->trims), tf = atomic_load(&m->trimmed_frames);
+    double ms = 1000.0 / m->rate;
+    rt_log("audio: minute %llu: underruns %llu (%.1f ms missing), overruns %llu, trimmed %llu (%.1f ms), ring %.1f..%.1f ms, "
+           "prefill %d ms (%llu raises), voices run dry %llu, render late max %.1f ms (%llu resyncs), lock wait max %.2f ms, %s",
+           (unsigned long long)m->minute_n, (unsigned long long)(u - m->m_underruns), (double)(miss - m->m_missing) * ms,
+           (unsigned long long)(o - m->m_overruns), (unsigned long long)(t - m->m_trims), (double)(tf - m->m_trimmed) * ms,
+           (double)atomic_load(&m->level_min) * ms, (double)atomic_load(&m->level_max) * ms,
+           atomic_load(&m->prefill) * 5, (unsigned long long)m->adapt_raises, (unsigned long long)(m->dry_total - m->m_dry),
+           (double)r->tick_lag_max / 1e6, (unsigned long long)r->tick_resyncs, (double)r->tick_lock_max / 1e6,
+           m->nch == 6 ? "5.1" : "stereo");
+    m->m_underruns = u, m->m_missing = miss, m->m_overruns = o, m->m_trims = t, m->m_trimmed = tf, m->m_dry = m->dry_total;
+    m->adapt_raises = 0;
+    r->tick_lag_max = r->tick_lock_max = 0, r->tick_resyncs = 0;
+    atomic_store(&m->level_reset, 1);
+}
+
 void audio_mixer_render(AudioRenderer *r, double seconds) {
     (void)seconds;
     Mixer *m = r->mixer; if (!m) return;
@@ -725,7 +876,7 @@ void audio_mixer_render(AudioRenderer *r, double seconds) {
             // stream running dry is a cut although the output never underruns (Adrià: cup movie audio, 01/11/2026).
             if (v->consumed >= 4) {
                 m->dry_blocks++;
-                if (!v->dry) m->dry_runs++, m->dry_count[i & 255]++;
+                if (!v->dry) m->dry_runs++, m->dry_total++, m->dry_count[i & 255]++;
                 v->dry = 1;
             }
             continue;
@@ -795,28 +946,41 @@ void audio_mixer_render(AudioRenderer *r, double seconds) {
         if (r->sinks[i].type == SINK_DEVICE && !sink) sink = &r->sinks[i];
         else if (r->sinks[i].type == SINK_CIRCULAR){mix_circular_sink(r,i);circular=1;}
     } else {m->sink_address[i]=0;m->sink_size[i]=m->sink_offset[i]=m->sink_old[i]=m->sink_written[i]=0;}
-    float *lr=m->output_scratch;
-    memset(lr, 0, sizeof(float) * 2 * (size_t)frames);
+    float *pcm = m->output_scratch;
+    const int nc = m->nch;
+    memset(pcm, 0, sizeof(float) * (size_t)nc * (size_t)frames);
+    // The device gain, ramped from the last block's value across this one (no step at the block edge).
+    const float g1 = host_volume() * atomic_load(&device_volume) * (r->mixes[0].in_use ? r->mixes[0].volume : 1.0f);
+    const float g0 = m->gain_set ? m->gain_prev : g1, dg = (g1 - g0) / (float)frames;
+    m->gain_prev = g1, m->gain_set = 1;
     if (sink && sink->input_count >= 1 && sink->input_count <= 6) {
-        const float gain = host_volume() * atomic_load(&device_volume) * (r->mixes[0].in_use ? r->mixes[0].volume : 1.0f);
         const float *ch[6] = {0};
         for (uint32_t c = 0; c < sink->input_count; c++) if (sink->inputs[c] >= 0 && sink->inputs[c] < m->nbuf) ch[c] = mixbuf(m, sink->inputs[c]);
+        const float ff = sink->downmix_enabled ? sink->downmix[0] : 1.0f, cf = sink->downmix_enabled ? sink->downmix[1] : 0.7071f,
+                    sf = sink->downmix_enabled ? sink->downmix[2] : 0.7071f;
         for (int k = 0; k < frames; k++) {
-            float l, rr;
-            if (sink->input_count >= 6) {   /* FL FR C LFE RL RR -> stereo */
-                float ff = sink->downmix_enabled ? sink->downmix[0] : 1.0f, cf = sink->downmix_enabled ? sink->downmix[1] : 0.7071f, sf = sink->downmix_enabled ? sink->downmix[2] : 0.7071f;
+            const float g = g0 + dg * (float)(k + 1);
+            float v[OUT_MAX] = {0};
+            if (nc == 6) {   /* 5.1 out: FL FR C LFE RL RR as the sink has them */
+                if (sink->input_count == 1) v[0] = v[1] = ch[0] ? ch[0][k] : 0;
+                else for (uint32_t c = 0; c < sink->input_count; c++) v[c] = ch[c] ? ch[c][k] : 0;
+            } else if (sink->input_count >= 6) {   /* FL FR C LFE RL RR -> stereo */
                 float C = ch[2] ? ch[2][k] : 0;
-                l = ff * (ch[0] ? ch[0][k] : 0) + cf * C + sf * (ch[4] ? ch[4][k] : 0);
-                rr = ff * (ch[1] ? ch[1][k] : 0) + cf * C + sf * (ch[5] ? ch[5][k] : 0);
-            } else if (sink->input_count >= 2) { l = ch[0] ? ch[0][k] : 0; rr = ch[1] ? ch[1][k] : 0; }
-            else l = rr = ch[0] ? ch[0][k] : 0;
-            l *= gain; rr *= gain;
-            lr[2 * k] = l > 1 ? 1 : l < -1 ? -1 : l; lr[2 * k + 1] = rr > 1 ? 1 : rr < -1 ? -1 : rr;
+                v[0] = ff * (ch[0] ? ch[0][k] : 0) + cf * C + sf * (ch[4] ? ch[4][k] : 0);
+                v[1] = ff * (ch[1] ? ch[1][k] : 0) + cf * C + sf * (ch[5] ? ch[5][k] : 0);
+            } else if (sink->input_count >= 2) { v[0] = ch[0] ? ch[0][k] : 0; v[1] = ch[1] ? ch[1][k] : 0; }
+            else v[0] = v[1] = ch[0] ? ch[0][k] : 0;
+            for (int c = 0; c < nc; c++) {
+                float x = v[c] * g;
+                pcm[(size_t)k * nc + c] = x > 1 ? 1 : x < -1 ? -1 : x;
+            }
         }
     } else if (!sink && !circular) report_once(m, 5, "no device sink in use", r->param.sink_count);
-    level_note(r, m, lr, frames);
-    raw_note(lr, frames);
-    output_push(m, lr, frames);
+    level_note(r, m, pcm, frames);
+    raw_note(pcm, frames, nc);
+    output_push(m, pcm, frames);
+    adapt_prefill(m);
+    minute_note(r, m);
 }
 
 // ---- the output device of IAudioDevice (audren_sf.c): one stereo device

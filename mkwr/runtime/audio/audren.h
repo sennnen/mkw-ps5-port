@@ -161,6 +161,7 @@ typedef struct AudioRenderer {
     int logged;
     uint64_t behavior_flags, elapsed_frames;
     uint64_t stop_released, empty_played, flushed, logged_released;
+    uint64_t tick_lag_max, tick_lock_max, tick_resyncs;   // render thread only: its minute line (audio_mixer.c)
     ServerVoice *voices;
     AudrenPoolIn *pools;
     AudrenMixIn *mixes;
@@ -196,3 +197,5 @@ int audio_buffer_empty(const AudrenWaveBuffer *b);   // no samples to decode: pl
 extern const char audio_device_name[];  // "AudioTvOutput"
 float audio_device_volume(void);
 void audio_device_set_volume(float v);
+int audio_device_channels(void);    // GetActiveChannelCount: 2, or 6 with a 5.1 output (PS5, D-066)
+void audio_device_changed(void);    // audren_sf.c: signals the device change event (the channel count changed)

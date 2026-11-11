@@ -728,76 +728,202 @@ bool SDL_GetGamepadSensorData(SDL_Gamepad *g, SDL_SensorType t, float *data, int
 }
 
 // ---- audio
+// The stream: a thread pulls 256-frame grains from the mixer's callback and hands them to one port of the system output.
+// - Stereo (the mixer asks for 2 channels): 48 kHz S16 stereo (format 1), as since D-047.
+// - 5.1 (the mixer asks for 6: MKW_PS5_AUDIO_CHANNELS auto|8, audio/audio_mixer.c; ours, D-066): an 8-channel port,
+//   float (format 5, FLOAT_8CH) or S16 (format 2, S16_8CH) when that open fails, in the PS4 SDK's native order
+//   L R C LFE Ls Rs Le Re (the order of the SDK's per-channel volume flags as public homebrew SDKs and shadPS4 name
+//   them; the _STD formats 6/7 swap the last two pairs): the game's FL FR FC LFE RL RR go to the first six slots and
+//   Le Re stay silent. MKW_PS5_AUDIO_REAR=back puts the rear pair on Le Re instead, both on all four. The system mixes
+//   the port down to what the user has (TV, headphones, receiver). Format numbers and order UNVERIFIED on the PS5: the
+//   "sdl: audio port" line says what opened; if this open fails the mixer falls back to stereo.
+// Pacing (D-066): the thread hands a grain over no more than MKW_PS5_AUDIO_AHEAD_MS (default 40, 5..200) ahead of the
+// clock. When sceAudioOutOutput blocks (took >= 0.5 ms: the port holds a grain and waits for the one before), the next
+// call is made only MKW_PS5_AUDIO_SPIN_US (default 1000; 0 = straight away as before) before the port can take it, so
+// the thread does not spin inside the call for most of every grain (run 24: ~65% of a core there). Sleeps are plain
+// nanosleep (no yield loop: a system call costs ~22 us on this console). Found later than the audio it handed over
+// (the system ran dry: an audible gap, counted as "late"), it starts the count again from now instead of rushing
+// grains out. Once a minute "sdl: audio minute N: ..." gives grains, late grains and the worst lateness, the blocking
+// and slowest Output calls, errors and the port state (sceAudioOutGetPortState: layout UNVERIFIED, logged as read).
 #define GRAIN 256u
+enum { AO_FMT_S16_STEREO = 1, AO_FMT_S16_8CH = 2, AO_FMT_FLOAT_8CH = 5 };
 struct SDL_AudioStream {
     SDL_AudioStreamCallback cb;
     void *user;
-    int handle, rate;
-    float buf[2 * GRAIN];
+    int handle, rate, nch, format;   // nch: the mixer's channels (2 or 6); format: the port's
+    float buf[6 * GRAIN];
     uint32_t have;   // frames in buf
     volatile int32_t run;
     PlatThread *thread;
 };
+int sceAudioOutClose(int32_t handle);
+// PS4 SDK layout as public homebrew SDKs and shadPS4 give it (UNVERIFIED on the PS5; read into a larger buffer):
+// u16 output (bits: 1 primary, 2 secondary, 4 tertiary, 0x40 headphone, 0x80 external), u8 channels, u8 reserved,
+// s16 volume, u16 reroute counter, u64 flags, u64 reserved[2].
+typedef struct { uint16_t output; uint8_t channel, reserved; int16_t volume; uint16_t reroute; uint64_t flag, rsv[2]; } AoPortState;
+int sceAudioOutGetPortState(int32_t handle, void *state);
+
+static int port_state(int h, AoPortState *st) {
+    union { AoPortState s; uint8_t pad[128]; } u;
+    memset(&u, 0, sizeof u);
+    int r = sceAudioOutGetPortState(h, &u);
+    *st = u.s;
+    return r;
+}
 
 bool SDL_PutAudioStreamData(SDL_AudioStream *s, const void *data, int len) {
-    uint32_t frames = (uint32_t)len / (2 * sizeof(float)), room = GRAIN - s->have;
+    uint32_t bpf = (uint32_t)s->nch * sizeof(float), frames = (uint32_t)len / bpf, room = GRAIN - s->have;
     if (frames > room) frames = room;
-    memcpy(s->buf + 2 * s->have, data, frames * 2 * sizeof(float));
+    memcpy(s->buf + (size_t)s->nch * s->have, data, (size_t)frames * bpf);
     s->have += frames;
     return true;
+}
+
+static inline float clip1(float v) { return v > 1.0f ? 1.0f : v < -1.0f ? -1.0f : v; }
+
+// The grain in buf (s->have frames, zeros after) in the port's format: 2 -> S16 stereo; 6 -> 8 channels.
+static void grain_convert(SDL_AudioStream *s, void *out, int rear) {
+    if (s->format == AO_FMT_S16_STEREO) {
+        int16_t *o = out;
+        for (uint32_t i = 0; i < 2 * GRAIN; i++) o[i] = (int16_t)lrintf(clip1(i < 2 * s->have ? s->buf[i] : 0.0f) * 32767.0f);
+        return;
+    }
+    float f[8];
+    for (uint32_t i = 0; i < GRAIN; i++) {
+        const float *x = s->buf + 6 * (size_t)i;
+        int live = i < s->have;
+        for (int c = 0; c < 4; c++) f[c] = live ? x[c] : 0.0f;
+        float rl = live ? x[4] : 0.0f, rr = live ? x[5] : 0.0f;
+        if (rear == 1) f[4] = f[5] = 0, f[6] = rl, f[7] = rr;                                   // back: Le Re
+        else if (rear == 2) f[4] = f[6] = rl * 0.7071f, f[5] = f[7] = rr * 0.7071f;              // both
+        else f[4] = rl, f[5] = rr, f[6] = f[7] = 0;                                              // surround: Ls Rs
+        if (s->format == AO_FMT_FLOAT_8CH) {
+            float *o = (float *)out + 8 * (size_t)i;
+            for (int c = 0; c < 8; c++) o[c] = clip1(f[c]);
+        } else {
+            int16_t *o = (int16_t *)out + 8 * (size_t)i;
+            for (int c = 0; c < 8; c++) o[c] = (int16_t)lrintf(clip1(f[c]) * 32767.0f);
+        }
+    }
 }
 
 static void audio_main(void *arg) {
     SDL_AudioStream *s = arg;
     int prio = scePthreadSetprio(pthread_self(), 256);   // above the game's threads (PS4 scale, UNVERIFIED here)
-    char line[96];
+    char line[400];
     snprintf(line, sizeof line, "sdl: audio thread priority 256 -> %#x", prio);
     ps5_log(line);
-    int16_t out[2 * GRAIN];
-    // Paced by the clock as well: the port takes grains without blocking for long (run 24: the thread used ~65% of a
-    // core inside sceAudioOutOutput), so a grain is never handed over more than 40 ms ahead of real time.
+    static float out[8 * GRAIN];   // big enough for every format (float 8ch); this thread's only
     const uint64_t grain_ns = (uint64_t)GRAIN * 1000000000ull / 48000;
-    uint64_t due = plat_now_ns();
+    const uint64_t ahead_ns = (uint64_t)env_int("MKW_PS5_AUDIO_AHEAD_MS", 40, 5, 200) * 1000000ull;
+    const uint64_t spin_ns = (uint64_t)env_int("MKW_PS5_AUDIO_SPIN_US", 1000, 0, 5000) * 1000ull;
+    const char *re = cfg_get("MKW_PS5_AUDIO_REAR");
+    const int rear = re && !strcmp(re, "back") ? 1 : re && !strcmp(re, "both") ? 2 : 0;
+    uint64_t due = plat_now_ns(), last_ret = 0, minute_at = due + 60000000000ull, minute = 0;
+    int blocked = 0;
+    uint64_t grains = 0, late = 0, late_max = 0, blocks = 0, call_max = 0, call_sum = 0, errors = 0, errors_all = 0;
     while (__atomic_load_n(&s->run, __ATOMIC_ACQUIRE)) {
-        uint64_t now = plat_now_ns();
-        if (due > now + 40000000ull) plat_sleep_ns(due - now - 40000000ull);
-        else if (now > due + 200000000ull) due = now;   // fell behind (a stall): start the count again
+        uint64_t now = plat_now_ns(), wake = 0;
+        if (due > now + ahead_ns) wake = due - ahead_ns;
+        if (blocked && spin_ns && last_ret + grain_ns - spin_ns > wake) wake = last_ret + grain_ns - spin_ns;
+        if (wake > now) plat_wait_ns(wake - now), now = plat_now_ns();
+        if (now > due + grain_ns) {   // the system has played everything handed over: a gap of about now - due
+            late++;
+            if (now - due > late_max) late_max = now - due;
+            due = now;
+        }
         due += grain_ns;
         s->have = 0;
-        s->cb(s->user, s, (int)(GRAIN * 2 * sizeof(float)), (int)(GRAIN * 2 * sizeof(float)));
-        for (uint32_t i = 0; i < 2 * GRAIN; i++) {
-            float v = i < 2 * s->have ? s->buf[i] : 0.0f;
-            v = v > 1.0f ? 1.0f : v < -1.0f ? -1.0f : v;
-            out[i] = (int16_t)lrintf(v * 32767.0f);
+        s->cb(s->user, s, (int)(GRAIN * (uint32_t)s->nch * sizeof(float)), (int)(GRAIN * (uint32_t)s->nch * sizeof(float)));
+        grain_convert(s, out, rear);
+        uint64_t t0 = plat_now_ns();
+        int r = sceAudioOutOutput(s->handle, out);
+        uint64_t t1 = plat_now_ns(), took = t1 - t0;
+        grains++, call_sum += took;
+        if (took > call_max) call_max = took;
+        last_ret = t1;
+        blocked = r >= 0 && took >= 500000;
+        if (blocked) {   // the port took this grain when the one before it started playing: it wants the next a grain
+            blocks++;    // from now and runs dry a grain after that (the hardware's clock, not ours)
+            due = t1 + grain_ns;
         }
-        if (sceAudioOutOutput(s->handle, out) < 0) plat_sleep_ns((uint64_t)GRAIN * 1000000000ull / 48000);
+        if (r < 0) {
+            errors++;
+            if (errors_all++ < 5) {
+                snprintf(line, sizeof line, "sdl: sceAudioOutOutput -> %#x (grain %llu)", r, (unsigned long long)grains);
+                ps5_log(line);
+            }
+            plat_wait_ns(grain_ns);
+        }
+        if (t1 >= minute_at) {
+            AoPortState st;
+            int ps = port_state(s->handle, &st);
+            snprintf(line, sizeof line,
+                     "sdl: audio minute %llu: %llu grains, late %llu (worst %.1f ms behind), Output blocked %llu, mean %.2f ms, "
+                     "max %.2f ms, errors %llu; port %s state %#x: output %#x, channels %u, reroutes %u",
+                     (unsigned long long)++minute, (unsigned long long)grains, (unsigned long long)late,
+                     (double)late_max / 1e6, (unsigned long long)blocks, grains ? (double)call_sum / (double)grains / 1e6 : 0.0,
+                     (double)call_max / 1e6, (unsigned long long)errors, s->nch == 6 ? "8ch" : "stereo", ps, st.output,
+                     st.channel, st.reroute);
+            ps5_log(line);
+            grains = late = late_max = blocks = call_max = call_sum = errors = 0;
+            minute_at = t1 + 60000000000ull;
+        }
     }
+}
+
+// sceAudioOutOpen for the system user (255), then the user who started the title.
+static int port_open(uint32_t format) {
+    int h = sceAudioOutOpen(255, 0, 0, GRAIN, 48000, format);   // the main port
+    if (h < 0) {
+        int32_t u = -1;
+        if (!sceUserServiceGetInitialUser(&u)) h = sceAudioOutOpen(u, 0, 0, GRAIN, 48000, format);
+    }
+    return h;
 }
 
 SDL_AudioStream *SDL_OpenAudioDeviceStream(SDL_AudioDeviceID devid, const SDL_AudioSpec *spec,
                                            SDL_AudioStreamCallback cb, void *user) {
     (void)devid;
-    if (!spec || spec->format != SDL_AUDIO_F32 || spec->channels != 2 || spec->freq != 48000 || !cb) {
-        set_err("the console's output takes 48 kHz float stereo through a callback only");
+    if (!spec || spec->format != SDL_AUDIO_F32 || (spec->channels != 2 && spec->channels != 6) || spec->freq != 48000 || !cb) {
+        set_err("the console's output takes 48 kHz float stereo or 5.1 through a callback only");
         return NULL;
     }
     user_service();
-    int i = sceAudioOutInit();
-    int h = sceAudioOutOpen(255, 0, 0, GRAIN, 48000, 1);   // the system user, the main port, S16 stereo
-    if (h < 0) {
-        int32_t u = -1;
-        if (!sceUserServiceGetInitialUser(&u)) h = sceAudioOutOpen(u, 0, 0, GRAIN, 48000, 1);
+    static int init_done, init_result;
+    if (!init_done) init_result = sceAudioOutInit(), init_done = 1;
+    char line[200];
+    int h, format;
+    if (spec->channels == 6) {
+        format = AO_FMT_FLOAT_8CH;
+        int hf = h = port_open(AO_FMT_FLOAT_8CH);
+        if (hf < 0) format = AO_FMT_S16_8CH, h = port_open(AO_FMT_S16_8CH);
+        if (hf >= 0) snprintf(line, sizeof line, "sdl: sceAudioOutInit %#x, 8-channel float port -> %#x", init_result, h);
+        else snprintf(line, sizeof line, "sdl: sceAudioOutInit %#x, 8-channel float port -> %#x, 8-channel S16 port -> %#x",
+                      init_result, hf, h);
+    } else {
+        format = AO_FMT_S16_STEREO;
+        h = port_open(AO_FMT_S16_STEREO);
+        snprintf(line, sizeof line, "sdl: sceAudioOutInit %#x, sceAudioOutOpen -> %#x", init_result, h);
     }
-    char line[96];
-    snprintf(line, sizeof line, "sdl: sceAudioOutInit %#x, sceAudioOutOpen -> %#x", i, h);
     ps5_log(line);
     if (h < 0) {
-        set_err("sceAudioOutOpen failed");
+        set_err(spec->channels == 6 ? "no 8-channel port" : "sceAudioOutOpen failed");
         return NULL;
     }
+    AoPortState st;
+    int ps = port_state(h, &st);
+    snprintf(line, sizeof line, "sdl: audio port %#x format %d (%s): state %#x, output %#x, channels %u, volume %d, reroutes %u",
+             h, format, format == AO_FMT_FLOAT_8CH ? "float 8ch" : format == AO_FMT_S16_8CH ? "S16 8ch" : "S16 stereo",
+             ps, st.output, st.channel, st.volume, st.reroute);
+    ps5_log(line);
     SDL_AudioStream *s = calloc(1, sizeof *s);
-    if (!s) return NULL;
-    s->cb = cb, s->user = user, s->handle = h, s->rate = spec->freq;
+    if (!s) {
+        sceAudioOutClose(h);
+        set_err("out of memory");
+        return NULL;
+    }
+    s->cb = cb, s->user = user, s->handle = h, s->rate = spec->freq, s->nch = spec->channels, s->format = format;
     return s;
 }
 
@@ -814,6 +940,7 @@ void SDL_DestroyAudioStream(SDL_AudioStream *s) {
         __atomic_store_n(&s->run, 0, __ATOMIC_RELEASE);
         plat_thread_join(s->thread);
     }
+    if (s->handle >= 0) sceAudioOutClose(s->handle);
     free(s);
 }
 

@@ -112,6 +112,70 @@ void clear_color(VkExec *ex, const p_clear_color *c) {
     clear_attachment(ex, &a);
 }
 
+// MKW_DEPTH_EXPAND (ours; PS5 default 1, elsewhere 0; 2: layered targets too; 0 off). The PS5's GPU is the one chip
+// family (CHIP_GFX1013, with GFX8) Mesa flags has_htile_tc_z_clear_bug: when every fragment a draw puts in a tile
+// that HTILE still holds as "cleared" is discarded, the depth test still widens the tile's Z range, which can flip
+// the bit texture reads take the tile's clear value from (ac_gpu_info.c; RADV has no workaround, and keeps a GENERAL
+// depth image compressed, radv_layout_is_htile_compressed). A depth buffer cleared to 1.0 then samples as 0.0 where
+// nothing was drawn. The menus show it: MKW draws its UI backdrop into the scene target, and the tone-mapping pass
+// passes a pixel through untouched only where the sampled depth is not below 1.0 (frame dump menu-1600, pass 176);
+// the kart select's alpha-tested prepass draws (pass 74) flip the tiles, the backdrop is then tone-mapped and graded
+// through the 32x32x32 LUTs as if it were scene: the purple / teal menus. The Z buffer itself is right, only the
+// reads are wrong, so the fix is to leave no tile in the cleared state: right after a whole-image depth clear the
+// image goes to the feedback-loop layout and back, which makes RADV write the cleared tiles out
+// (radv_handle_depth_image_transition -> radv_expand_depth_stencil). One depth-only pass over the target per clear.
+// Not covered: a clear recorded inside a pass (vkCmdClearAttachments).
+static uint64_t dx_count;
+
+static int depth_expand_mode(void) {
+    static int mode = -1;
+    if (mode < 0) {
+        const char *e = cfg_get("MKW_DEPTH_EXPAND");
+#ifdef __PROSPERO__
+        mode = e && *e ? atoi(e) : 1;
+#else
+        mode = e && *e ? atoi(e) : 0;
+#endif
+        if (mode) rt_log("vk: depth targets are written out after a whole clear%s (MKW_DEPTH_EXPAND=%d: texture reads "
+                         "of cleared HTILE tiles)", mode > 1 ? ", layered ones too" : "", mode);
+    }
+    return mode;
+}
+
+static void depth_expand(VkExec *ex, const VkExecTarget *t, VkImageAspectFlags asp, uint32_t layer0, uint32_t layers) {
+    int mode = depth_expand_mode();
+    if (!mode || !(asp & VK_IMAGE_ASPECT_DEPTH_BIT) || !t->img || !t->img->fb_usage ||
+        !(t->img->usage & VK_IMAGE_USAGE_SAMPLED_BIT) || (mode < 2 && t->img->layers > 1))
+        return;
+    VkImageMemoryBarrier2 b = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                               .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                               .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+                               .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                               .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                               .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+                               .newLayout = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
+                               .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                               .image = t->image, .subresourceRange = {t->img->aspect, t->level, 1, layer0, layers}};
+    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b};
+    uint32_t crumb = vk_crumb_op(ex->cb, "depth expand", t->width, t->height);
+    vkCmdPipelineBarrier2(ex->cb, &di);
+    b.oldLayout = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT, b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    vkCmdPipelineBarrier2(ex->cb, &di);
+    vk_crumb_end(ex->cb, VK_CRUMB_OP, crumb);
+    ex->recorded++;   // ends a run of clears: the next one records its barrier (clear_barrier)
+    uint64_t n = __atomic_add_fetch(&dx_count, 1, __ATOMIC_RELAXED);
+    static struct { uint32_t w, h; } seen[8];   // each target size once (benign if two recording threads race)
+    static int nseen;
+    int k = 0;
+    while (k < nseen && (seen[k].w != t->width || seen[k].h != t->height)) k++;
+    if (k == nseen && nseen < 8) {
+        seen[nseen].w = t->width, seen[nseen].h = t->height, nseen++;
+        rt_log("vk: depth written out after a clear: %ux%u layers %u+%u of %u, VkFormat %d, frame %llu (%llu so far)",
+               t->width, t->height, layer0, layers, t->img->layers, (int)t->img->format,
+               (unsigned long long)vk_exec_presented, (unsigned long long)n);
+    }
+}
+
 // Layered depth clears (MKW_DEPTH_CLEAR_ALL, default 1; "ab" in the B blocks): race GPU 22.71 -> 19.91 ms, frame
 // -4.9 %, no sampling of a layer cleared ahead (rt-z5). MKW clears its 3-layer 3072x3072 D16 shadow
 // target one layer at a time, to 1.0, before rendering each (rt-z4); RADV fast-clears depth (HTILE only) only when the
@@ -185,6 +249,7 @@ static int dc_layered(VkExec *ex, const VkExecTarget *t, VkImageAspectFlags asp,
     vkCmdClearDepthStencilImage(ex->cb, t->image, VK_IMAGE_LAYOUT_GENERAL, v, 1, &r);
     vk_crumb_end(ex->cb, VK_CRUMB_OP, crumb);
     ex->recorded++;
+    depth_expand(ex, t, asp, 0, t->img->layers);
     vk_texture_gpu_written(t->tex);
     DC.img = t->image, DC.depth = v->depth, DC.pending = ((t->img->layers == 32 ? 0u : 1u << t->img->layers) - 1u) & ~bit;
     DC.dropped_by = NULL, *done = bit;
@@ -226,6 +291,7 @@ void clear_ds(VkExec *ex, const p_clear_ds *c) {
         vkCmdClearDepthStencilImage(ex->cb, t->image, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &r);
         vk_crumb_end(ex->cb, VK_CRUMB_OP, crumb);
         ex->recorded++;
+        depth_expand(ex, t, asp, t->base_layer, t->layers);
         vk_texture_gpu_written(t->tex);
         return;
     }

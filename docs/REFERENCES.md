@@ -176,6 +176,21 @@ against the binary or hardware.
   nn::oe messages 15 (FocusStateChanged) and 16 (Resume) and focus states 1/2/3 as libnx's
   AppletMessage / AppletFocusState name them (ISC; values only). MKW ships Brazilian Portuguese
   (romfs `Mals/USpt` beside `EUpt`), hence `pt-BR` for the PS5's language 17.
+- PS5 save data (mkwr `platform/ps5_savedata.c`, `MKW_PS5_SAVEDATA`): no local source declares
+  libSceSaveData (payload SDK, ps5-framegen and its vendor trees searched 2026-11-11). Field lists
+  read, not copied, from two GPL-2.0 projects (fetched 2026-11-11): the shadPS4 emulator's
+  `src/core/libraries/save_data/savedata.cpp` (PS4: Mount2 {user id, pad, dir name pointer, blocks,
+  mount mode, 32 reserved, pad}, the mount result {16-char mount point, required blocks, unused,
+  mount status, 28 reserved, pad}, the icon {buf, buf size, data size, 32 reserved}, mount modes
+  1/2/4/8/16/32, parameter types 0-5, 32 KiB blocks, 96 to 32768 at creation) and the AnyPS5
+  compatibility layer's `core/libs/SceTypes.hpp` and `core/libs/prx/libSceSaveData.native/`
+  (the same PS4 layouts, SetParam's 0x530-byte parameter measured on a PS4 Pro, and the PS5-only
+  calls: Mount3 {user id, pad, dir name, blocks, system blocks, mount mode, pad, transaction
+  resource, 32 reserved}, CreateTransactionResource(u32 size), Prepare(mount point, {resource,
+  mode, 32 reserved}), Commit({resource, mode, 32 reserved}), Umount2(mode, mount point),
+  GetMountInfo {blocks, free blocks}). AnyPS5's own bodies for Mount3, Prepare and Commit are
+  stubs, so their behaviour on a console is UNVERIFIED; the whole layout is the PS4 one,
+  UNVERIFIED on the PS5's library.
 - 120 Hz output (mkwr gfx_window_ps5.c `MKW_PS5_REFRESH`): PS5_Vulkan `docs/HARDWARE_FINDINGS.md`
   (R92: VideoOut output modes 1 = 59.94 Hz and 15 = 119.88 Hz; 15 refused with 0x80290016 unless
   param.json `attribute3` holds 0x80040) and `docs/M5_PHASE_C.md` (R93: an accepted 120 Hz mode is
