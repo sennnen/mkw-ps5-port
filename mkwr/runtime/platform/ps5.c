@@ -10,6 +10,7 @@
 #include <pthread_np.h>
 #include <sched.h>
 #include <sys/resource.h>
+#include <ps5platform/heap.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -197,6 +198,12 @@ void ps5_syscall_cost_log(const char *when) {
         ps5_log(l2);
     }
     last_u = u, last_s = k, last_t = t;
+    struct ps5_heap_stats hs;
+    ps5_heap_stats(&hs);
+    char l3[200];
+    snprintf(l3, sizeof l3, "platform: title heap %zu MiB mapped (peak %zu), %llu fallbacks to libc; guest memory backed %lld MiB",
+             hs.mapped_bytes >> 20, hs.peak_bytes >> 20, hs.libc_fallbacks, (long long)(ps5_mem_backed() >> 20));
+    ps5_log(l3);
 }
 
 // MKW_PS5_STATS=<s> (ours): the system-call cost, futex calls and the CPU split every s seconds without the stack

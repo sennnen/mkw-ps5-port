@@ -23,9 +23,15 @@ What works on the console (PPSA99203, `tools/ps5/build-mkwr.sh` then `run-title.
   Mario follows the course for all 3 laps with 23 CPU racers and items, and won one (run 55: FINISH 1st, results).
   Scripts: `tools/ps5/race-vs.txt` (the Smart Steering toggle is saved with the game: its "#once" lines only once),
   `tools/ps5/race-cup.txt` (A every 5 s: keeps a cup going), `tools/ps5/race-tt.txt` (time trial).
+- **Free Roam** (the open world) works at full speed: PLUS on the title menu (`tools/ps5/race-free.txt`), runs 63-66.
+- **Resolution**: the PS5 presents a 3840x2160 swapchain; the game rendered 1920x1080 because the window had 1080
+  lines when the output patch read it. Default now `MKW_RESOLUTION=1440` (the game's own docked size). 2160 holds full
+  speed in Free Roam (run 66) but a VS race then runs short of direct memory (run 67: the 33 MB screenshot buffer was
+  refused). The title heap (malloc, ps5platform/heap.h) shares the 12 GiB direct pool with the guest memory we back
+  (~5.1 GiB in a race) and the GPU (MKW_GPU_MEM_LIMIT 5120): `platform: title heap ...` with MKW_PS5_STATS.
 - The console's run settings are built-in defaults since 2026-11-11 (ps5_sys.c `ps5_defaults`, below env.txt):
   MESH_COMPUTE=1, PIPE_PREBUILD=0, VRAM_HEADROOM=0, ASYNC_PREEMPT=2, FPS=30, SPARSE_MIB=1536, GPU_MEM_LIMIT=6144
-  (VS races need MKW_GPU_MEM_LIMIT=5120 in env.txt: at 6144 the host heap ran out after 40 s, run 46).
+  RESOLUTION=1440 (GPU_MEM_LIMIT 5120 since run 46: at 6144 the title heap ran out after 40 s of a VS race).
 - DualSense light bar set red at pad open (MKW_PS5_LIGHTBAR; the call returns 0; the colour is UNVERIFIED by eye).
 - The platform layer, checked piece by piece by `titles/platprobe` (DECISIONS D-055).
 
