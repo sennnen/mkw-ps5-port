@@ -231,6 +231,12 @@ static void ov_show_error(Cpu *c) {
            caller(c, lr, sizeof lr));
 }
 
+static void ov_show_error_other(Cpu *c) {
+    char lr[96];
+    rt_log("err: game error dialog (an ErrorCode or argument form, x0 %#llx) from %s: dismissed",
+           (unsigned long long)arg_x(c, 0), caller(c, lr, sizeof lr));
+}
+
 // ==== SDK-internal initialisation (services.c)
 static void ov_diag_startup(Cpu *c) { (void)c; rt_log("diag: host diagnostics"); }
 static void ov_aoc_initialize(Cpu *c) { (void)c; rt_log("aoc: no add-on content"); }
@@ -724,6 +730,17 @@ HOST_OVERRIDE("_ZN2nn5prepo28RequestImmediateTransmissionEv", ov_result_ok);
 HOST_OVERRIDE("_ZN2nn5prepo27AddInternetConnectionStatusEPNS0_10PlayReportEPKcS4_S4_", ov_result_ok);
 HOST_OVERRIDE("_ZN2nn3nfp5MountERKNS0_12DeviceHandleENS0_9ModelTypeENS0_11MountTargetE", ov_nfp_no_device);
 HOST_OVERRIDE("_ZN2nn3err9ShowErrorENS_6ResultE", ov_show_error);
+// The other error dialogs (ours, PS5 run 83: Wireless Play showed one through ShowError(ErrorCode...) and stopped
+// the game in the applet call): logged and dismissed at once, as the Result one above.
+HOST_OVERRIDE("_ZN2nn3err9ShowErrorENS0_9ErrorCodeE", ov_show_error_other);
+HOST_OVERRIDE("_ZN2nn3err9ShowErrorERKNS0_18ErrorResultVariantE", ov_show_error_other);
+HOST_OVERRIDE("_ZN2nn3err9ShowErrorENS_6ResultERKNS0_15ResultBacktraceE", ov_show_error);
+HOST_OVERRIDE("_ZN2nn3err9ShowErrorENS_6ResultERKNS0_12ErrorContextE", ov_show_error);
+HOST_OVERRIDE("_ZN2nn3err9ShowErrorENS0_9ErrorCodeERKNS0_12ErrorContextE", ov_show_error_other);
+HOST_OVERRIDE("_ZN2nn3err20ShowApplicationErrorERKNS0_19ApplicationErrorArgE", ov_show_error_other);
+HOST_OVERRIDE("_ZN2nn3err15ShowSystemErrorERKNS0_14SystemErrorArgE", ov_show_error_other);
+HOST_OVERRIDE("_ZN2nn3err15ShowErrorViewerENS_6ResultE", ov_show_error);
+HOST_OVERRIDE("_ZN2nn3err15ShowErrorViewerENS0_9ErrorCodeE", ov_show_error_other);
 
 HOST_OVERRIDE("nndiagStartup", ov_diag_startup);
 HOST_OVERRIDE("_ZN2nn3aoc10InitializeEv", ov_aoc_initialize);
