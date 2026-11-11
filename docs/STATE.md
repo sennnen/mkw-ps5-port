@@ -53,7 +53,8 @@ PS5-native features (D-064 to D-066; each has a switch, see DECISIONS):
 - Audio: 5.1 through an 8-channel port (stereo fallback), adaptive prefill, per-minute stats (run i2: no late grains).
 - Picture: SMAA works (pushed constants reach constant bank 24), FSR 1 from 1440p to the 4K swapchain, 16x
   anisotropy, depth tiles written out after clears (GFX1013 HTILE bug).
-- Packaging: `tools/ps5/make-pkg.sh` makes a ShadowMountPlus exFAT image (a real .pkg needs tools/keys from the user);
+- Packaging: `tools/ps5/make-pkg.sh` makes a ShadowMountPlus exFAT or UFS2 `.ffpkg` image (tested on the Mac), or a
+  fake `.pkg` through ps5upload's fpkg crate once `tools/ps5/setup-pkgtool.sh pkg` may build it (needs the user's OK);
   home-screen art from the user's dump at build time (`tools/ps5/make-art.sh`).
 - 60 fps: `MKW_SUBMIT_CATCHUP=prev` (PS5 default) + `MKW_REPLAY_PAR=1`: 42-44 fps at MKW_FPS=60 (was 32-35).
 

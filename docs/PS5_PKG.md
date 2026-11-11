@@ -9,13 +9,13 @@ game-derived (the eboot holds the lifted game code; the image may hold the game'
 
 There are two different things called a PS5 package:
 
-1. **A real `.pkg`** (Sony's container, installed by etaHEN's package installer or Debug Settings). No tool on this
-   Mac builds one (searched 2026-11-11: ps5-framegen, PS5_Vulkan and its `.deps`, the build container, Homebrew, the
-   payload SDK). The open-source route people use is Drakmor's **LibProsperoPkg** (.NET; its licence was not found)
-   behind a command-line front end such as `fpkg` (GBAtemp, macOS/Linux). By its own notes it needs the **PS5 debug
-   package keys** and **RAD's Oodle Kraken**, which the user would have to supply; those are not ours to add. Whether
-   etaHEN 2.5B installs such a package on firmware 9.00 is **UNVERIFIED**. `make-pkg.sh --format pkg` stops (exit 3)
-   with this explanation. Going ahead needs the user's OK for the download and the licences.
+1. **A real `.pkg`** (a fake package, fPKG: Sony's container as a finalized *debug* image, signed byte 0x00, whose
+   mount key is derived from the content id and the all-zero debug passcode, so no licence file). Installed by
+   etaHEN's package installer or Settings > Debug Settings > Game > Package Installer, into the console's own storage
+   (`/user/app/PPSA99203`, mounted as `/app0`). Needs fake-package support in the kernel (kstuff, which etaHEN 2.5B
+   loads). Community reports (ps5upload README, kstuff-lite guides, fetched 2026-11-11): fPKGs install on firmware up
+   to 13.x and start up to 11.60; 9.00 is inside both ranges. **UNVERIFIED on our console.** Made by
+   `make-pkg.sh --format pkg` (below, "Building the .pkg").
 2. **A filesystem image that ShadowMountPlus mounts** and registers like a folder title. This is what the PS5
    homebrew scene uses for fake packages today, and what the PS5_Vulkan tooling we already build with produces
    (`docs/FFPKG.md` there: `.ffpkg` and `.ffpfsc`, reported launching via ShadowMountPlus on 6.02 and 12.70).
@@ -24,11 +24,42 @@ There are two different things called a PS5 package:
    `etaHEN/games/` folders of USB drives (`/mnt/usb0`-`usb7`) and extended storage (`ext0`, `ext1`). The mount mode
    is set per image in its `profiles.ini` (`default`, `ro`, `rw`). From its README (fetched 2026-11-11).
 
-**Choice: a ShadowMountPlus image, `.exfat` by default.** macOS can make one with its own tools (`mkfile`, `hdiutil`,
-`newfs_exfat`, `diskutil`), so nothing has to be downloaded. `.ffpkg` (UFS2) works too once UFS2Tool exists:
-`--format ffpkg` with `MKW_UFS2TOOL` pointing at its runner (SvenGDK/UFS2Tool, built with the .NET 8 SDK, which this
-Mac does not have; PS5_Vulkan's `tools/setup-packaging-dependencies.sh ffpkg` fetches and builds it at commit
-`b5307a60`; downloading it needs the user's OK).
+**Formats** (`--format`): `exfat` (default; macOS's own tools: `mkfile`, `hdiutil`, `newfs_exfat`, `diskutil`),
+`ffpkg` (UFS2, ShadowMountPlus's preferred format; SvenGDK/UFS2Tool at commit `b5307a60` as PS5_Vulkan pins it,
+built by `tools/ps5/setup-pkgtool.sh ffpkg` with a user-local .NET 10 SDK), and `pkg` (the fake package).
+`setup-pkgtool.sh` puts every tool under `$MKW_WORK_DIR/tools` (docs/DEPENDENCIES.md); the user agreed to the downloads
+on 2026-11-11. `ffpkg` is checked after it is written: `fsck_ufs -nf`, then extracted again and compared with the
+staged tree file for file (tested 2026-11-11: 361 MiB, 14 files, match).
+
+## Building the .pkg (`--format pkg`)
+
+Tool: the package crates of **ps5upload** (phantomptr/ps5upload, GPL-3.0-or-later, pinned at `51660dbe`):
+`engine/crates/ps5upload-fpkg` and `ps5upload-pkg`, fetched sparsely and built natively with Rust by
+`tools/ps5/setup-pkgtool.sh pkg` into `$MKW_WORK_DIR/tools/ps5upload-fpkg/bin` (`fpkg_build`, `fpkg_verify`,
+`tree_extract`, its example programs). Pure Rust: its own Kraken encoder (no RAD Oodle), SHA3 and AES from crates.io.
+The key material is built into the crate (`src/keys.rs`): the public RSA-3072 metadata modulus and fixed format
+constants that every fPKG builder uses (taken from LibProsperoPKG, which publishes them); nothing of it is copied into
+this repository. ps5upload reports retail games played from its packages on a 5.10 console; its own notes call the
+deeper indirect-block levels (inner images over ~570 MiB) unverified, which our ~290 MB package does not reach.
+
+**Not built yet (2026-11-11): the Rust build of ps5upload's crates was stopped by this session's command
+classifier ("code from external"), so it needs the user's explicit go-ahead.** Then:
+`tools/ps5/setup-pkgtool.sh pkg` (downloads ~100 crates into `$MKW_WORK_DIR/tools/cargo-home`, build ~5-10 min at
+`-j 2`), then `tools/ps5/make-pkg.sh --format pkg`.
+
+What `make-pkg.sh --format pkg` does: stages the split layout (as for the images), runs `fpkg_build` (which
+fake-signs raw ELFs and keeps modules that are already SELF: our eboot carries PS5_Vulkan's 0x1D3D154F magic, the one
+ps5upload's own fake-signer writes; libc.prx has 0xEEF51454; both kinds are what the folder title already loads),
+`fpkg_verify`, then `tree_extract` and compares eboot.bin, libc.prx, game/ and param.json's ids with the staged tree.
+Output: `$MKW_WORK_DIR/mkwr/pkg/UP9000-PPSA99203_00-MKWPORT000000001.pkg` (~0.3 GB) and its `.sha256`. `--layout full`
+is refused for pkg (a 25 GB package installed into internal storage; use an image for that).
+
+Why not LibProsperoPkg (SvenGDK/LibProsperoPKG 2.6.0, `748eabf`, tried first on 2026-11-11, then removed): .NET has
+no SHA3-256 on macOS (`PlatformNotSupportedException`; it ran in the Linux build container instead); its builder writes
+the naps `u2c` group base as one byte and refuses layouts of more than ~255 blocks of 256 KiB; it stores inner images
+over ~114 MiB with the dinode's ib[1..4] as further single-indirect blocks, which its own notes call uncorroborated and
+its own reader (ib[1] double-indirect, as ps5upload and PS4 PFS) then misreads; and its extractor cannot read back
+Kraken-compressed packages, so a build could not be checked. It also stores only 0xEEF51454 SELFs uncompressed.
 
 ## What is in the image
 
@@ -65,7 +96,24 @@ wins); `MKW_EXEFS`, `MKW_ROMFS` and `MKW_SPIRV` default to `/app0/game/<name>` w
 `<data folder>/<name>`. Without the file nothing changes (the folder title works as before). The kernel log says
 `platform: packaged title, writable files in /data/mkw/game`. Not yet built or run on the console.
 
-## Installing (console steps, for the main session; UNVERIFIED)
+## Installing the .pkg (console steps, for the main session; UNVERIFIED)
+
+1. Build it (above). The split layout's data folder is the same as for the images: move
+   `/data/homebrew/PPSA99203/game` to `/data/mkw/game` first (step 2 of the image steps below).
+2. Take the folder title out of the way: an installed app with the same title id as a ShadowMountPlus-registered
+   folder (`/data/homebrew/PPSA99203`) would collide. Rename the folder out of ShadowMountPlus's scan paths (e.g.
+   `/data/mkw/PPSA99203.folder`) and let ShadowMountPlus unregister it, or uninstall the registered title first.
+3. Copy the `.pkg` to the console (FTP to `/data/pkg/` or a USB drive's root), check the `.sha256`, then install it
+   with etaHEN's package installer or Settings > Debug Settings > Game > Package Installer (kstuff must be running:
+   `tools/ps5/up.sh` starts it). It installs to `/user/app/PPSA99203`.
+4. Start "MKW port" from the home screen; the klog should show `platform: packaged title, writable files in
+   /data/mkw/game`. Updating = installing a newer package over it (bump `contentVersion`, maybe needed).
+
+Unverified: that etaHEN 2.5B + kstuff on 9.00 install and start a package from ps5upload's builder; that the title's
+SELF magics load from an installed package as they do from a folder; whether an fPKG title may read `/data` (the
+folder title can); icon0/pic0 on the home screen; reinstalling over an older version.
+
+## Installing an image (console steps, for the main session; UNVERIFIED)
 
 1. Build the title (`tools/ps5/build-mkwr.sh`), then `tools/ps5/make-pkg.sh` (or `--layout full`).
 2. Split layout, once: move the existing data on the console, which keeps the saves:
@@ -88,13 +136,16 @@ ShadowMountPlus); performance of reading the 23 GB romfs.img through the exFAT m
 ## Script reference
 
 ```
+tools/ps5/setup-pkgtool.sh [pkg|ffpkg|all]     # once: the tools, under $MKW_WORK_DIR/tools
 tools/ps5/make-pkg.sh [--layout split|full] [--format exfat|ffpkg|pkg] [--title DIR] [--out DIR]
                       [--exefs DIR] [--spirv DIR] [--romfs DIR | --romfs-img FILE]
                       [--icon0 PNG] [--pic0 PNG] [--data-dir /data/...] [--cluster BYTES] [--dry-run]
 ```
 
-Output: `$MKW_WORK_DIR/mkwr/pkg/PPSA99203.exfat` (or `.ffpkg`) and its `.sha256`. The image is named after the
-title id, as PS5_Vulkan names its images, and has the extension ShadowMountPlus recognises: calling it `.pkg` would
-make it look like a Sony package to etaHEN's installer. It is copied without macOS extended attributes and checked
+Output: `$MKW_WORK_DIR/mkwr/pkg/PPSA99203.exfat` (or `.ffpkg`, or `UP9000-PPSA99203_00-MKWPORT000000001.pkg`) and
+its `.sha256`. An image is named after the title id, as PS5_Vulkan names its images, and has the extension
+ShadowMountPlus recognises; only a real package is called `.pkg`. Overrides: `MKW_UFS2TOOL` (the UFS2Tool runner),
+`MKW_FPKG_BIN` (the folder with `fpkg_build`, `fpkg_verify`, `tree_extract`). It is copied without macOS extended attributes and checked
 for `._*` files and for the byte count of everything that went in; the script removes a half-made image on failure.
-Tested 2026-11-11: split exFAT, 371 MiB, contents checked by mounting it read-only on the Mac.
+Tested 2026-11-11: split exFAT, 371 MiB, contents checked by mounting it read-only on the Mac; split ffpkg, 361 MiB,
+fsck and extract round trip. The pkg route is written but not yet run (see "Building the .pkg").

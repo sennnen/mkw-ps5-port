@@ -210,6 +210,16 @@ against the binary or hardware.
   reported launching on 6.02 and 12.70. Real PS5 `.pkg`: community posts (GBAtemp `fpkg`, the
   PSVIETHOA FPKG Builder release notes) name Drakmor's LibProsperoPkg as the engine and say it
   needs the PS5 debug keys and Oodle; licence not found. All UNVERIFIED on our console (fw 9.00).
+- Fake packages (2026-11-11, `--format pkg`): **SvenGDK/LibProsperoPKG** (GPL-3.0-or-later, `748eabf`,
+  drakmor/LibProsperoPkg is a fork of it): its own Kraken encoder, keys built in, no Oodle; read and built,
+  then dropped (docs/PS5_PKG.md: no SHA3 in .NET on macOS, one-byte naps u2c base, single-indirect ib[1..4] past
+  ~114 MiB, cannot read back its Kraken packages). **phantomptr/ps5upload** (GPL-3.0-or-later, `51660dbe`):
+  `engine/crates/ps5upload-fpkg` (build, verify, extract; `naps.rs`: u2c = uint24 base + 7 deltas per 8 ublocks;
+  `outer_write.rs`: dinode ib[k] nests k+1 levels as in UFS; `fself.rs`: writes 0x1D3D154F fake SELFs) is the
+  builder used, run as a tool, no code copied. Its README: fPKGs install on 1.00-14.10, start up to 11.60, need
+  kstuff; Debug Settings' Package Installer for system packages. knutwurst/ps5-ultrapack README (MIT + GPL parts):
+  drakmor's LibProsperoPkg 1.2.0 used for packages that launched on 11.60 with kstuff-lite; quer3q/ps5-dump-forge
+  (GPL-3.0) builds on ps5upload's crates. All UNVERIFIED on our console.
 - **NX2navi** (a static recompilation of another Switch 2 NVN2 title; its additions are "all rights
   reserved": read for facts only, no code or comments copied; user's pointer, 2026-11-09). From
   its `runtime/input.c` / `motion_fusion.c` comments (D-044): the Switch six-axis frame (x right,

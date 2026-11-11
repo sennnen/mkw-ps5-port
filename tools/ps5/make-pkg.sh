@@ -16,9 +16,12 @@
 # Formats:
 #   exfat (default)  a raw exFAT image made with macOS's own tools (mkfile, hdiutil, newfs_exfat, diskutil):
 #                    <out>/<TITLE_ID>.exfat
-#   ffpkg            a UFS2 image (ShadowMountPlus's preferred format) made by UFS2Tool, which is not on this Mac:
-#                    set MKW_UFS2TOOL to its runner (docs/PS5_PKG.md). <out>/<TITLE_ID>.ffpkg
-#   pkg              a real PS5 .pkg for etaHEN's installer: no tool for it here; fails with what it would take.
+#   ffpkg            a UFS2 image (ShadowMountPlus's preferred format) made by UFS2Tool (tools/ps5/setup-pkgtool.sh
+#                    ffpkg, or MKW_UFS2TOOL naming another runner). <out>/<TITLE_ID>.ffpkg
+#   pkg              a fake PS5 package (fPKG: finalized debug image, license-free) for etaHEN / Debug Settings'
+#                    package installer, made by ps5upload's fpkg crate (tools/ps5/setup-pkgtool.sh pkg, or
+#                    MKW_FPKG_BIN naming the folder with fpkg_build, fpkg_verify and tree_extract), then verified
+#                    and extracted again to check it. Split layout only. <out>/<CONTENT_ID>.pkg
 set -euo pipefail
 . "$(dirname "$0")/env.sh"
 
@@ -46,7 +49,7 @@ while [ $# -gt 0 ]; do
     --data-dir) data_dir="$2"; shift ;;
     --cluster) cluster="$2"; shift ;;
     --dry-run) dry=1 ;;
-    -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,29p' "$0"; exit 0 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
     esac
     shift
@@ -55,6 +58,7 @@ die() { echo "make-pkg: $*" >&2; exit 1; }
 case "$layout" in split|full) ;; *) die "--layout must be split or full" ;; esac
 case "$format" in exfat|ffpkg|pkg) ;; *) die "--format must be exfat, ffpkg or pkg" ;; esac
 case "$data_dir" in /data/*) ;; *) die "--data-dir must be under /data (the console's writable area)" ;; esac
+[ "$format" = pkg ] && [ "$layout" = full ] && die "--format pkg is split only (a 25 GB package would be installed into the console's own storage; use exfat or ffpkg for full)"
 
 # Never inside the repository: the image holds the eboot (the game's code, lifted) and, by layout, the game's files.
 mkdir -p "$out"
@@ -78,17 +82,12 @@ print(tid, cid, ver)
 PY
 ) || die "param.json check failed"
 
-# ---- the real-PKG route: nothing on this Mac builds one (docs/PS5_PKG.md, "A real .pkg")
+# ---- the package tools (docs/PS5_PKG.md, "A real .pkg")
 if [ "$format" = pkg ]; then
-    cat >&2 <<EOF
-make-pkg: no PS5 .pkg builder on this Mac (searched ps5-framegen, PS5_Vulkan and its .deps, the build container,
-Homebrew, the payload SDK). The open route is Drakmor's LibProsperoPkg (.NET) with a command-line front end; it needs
-the PS5 debug package keys and RAD's Oodle Kraken, which are not ours to add, and whether etaHEN 2.5B installs such a
-package on firmware 9.00 is UNVERIFIED. Use --format exfat (default) or ffpkg: ShadowMountPlus registers either on the
-home screen. To go ahead with a real .pkg, ask the user (download + licences), then wire the tool in here for
-$out/$content_id.pkg.
-EOF
-    exit 3
+    fpkg="${MKW_FPKG_BIN:-$MKW_WORK_DIR/tools/ps5upload-fpkg/bin}"
+    for t in fpkg_build fpkg_verify tree_extract; do
+        [ -x "$fpkg/$t" ] || die "no $fpkg/$t: run tools/ps5/setup-pkgtool.sh pkg (docs/PS5_PKG.md)"
+    done
 fi
 
 # ---- what goes in
@@ -154,15 +153,19 @@ spare=$((total / 100)); [ $spare -lt $((64 * 1048576)) ] && spare=$((64 * 104857
 total=$((total + spare))
 mib=$(((total + 1048575) / 1048576))
 
-case "$format" in exfat) image="$out/$title_id.exfat" ;; ffpkg) image="$out/$title_id.ffpkg" ;; esac
+case "$format" in
+exfat) image="$out/$title_id.exfat" ;;
+ffpkg) image="$out/$title_id.ffpkg" ;;
+pkg) image="$out/$content_id.pkg" ;;
+esac
 printf 'make-pkg: %s %s, %s (content %s, version %s)\n' "$layout" "$format" "$title_id" "$content_id" "$version"
 printf 'make-pkg: %d files, %.2f GB raw, %d KiB clusters, image %d MiB -> %s\n' "$nfiles" \
     "$(echo "$raw / 1000000000" | bc -l)" $((cluster / 1024)) "$mib" "$image"
 printf 'make-pkg: writable data folder on the console: %s\n' "$data_dir"
 [ "$layout" = split ] && printf 'make-pkg: the console needs %s/romfs.img and %s/spirv (docs/PS5_PKG.md)\n' "$data_dir" "$data_dir"
 
-# The Mac's free space: the image file is sparse, but its data is real (plus a staging copy for ffpkg).
-need=$((raw + 1073741824)); [ "$format" = ffpkg ] && need=$((need * 2))
+# The Mac's free space: the image file is sparse, but its data is real (plus a staging copy for ffpkg and pkg).
+need=$((raw + 1073741824)); [ "$format" = exfat ] || need=$((need * 2))
 avail=$(($(df -k "$out" | awk 'NR == 2 {print $4}') * 1024))
 [ "$avail" -gt "$need" ] || die "needs ~$((need / 1073741824)) GiB free at $out, $((avail / 1073741824)) GiB there"
 [ "$dry" = 1 ] && { echo "make-pkg: dry run, nothing written"; exit 0; }
@@ -228,10 +231,12 @@ if [ "$format" = exfat ]; then
     diskutil unmount "$dev" >/dev/null
     hdiutil detach "$dev" >/dev/null 2>&1
     dev=""
-else
-    [ -n "${MKW_UFS2TOOL:-}" ] && [ -x "$MKW_UFS2TOOL" ] || die "no UFS2Tool: set MKW_UFS2TOOL to its runner (needs the .NET 8 SDK; docs/PS5_PKG.md)"
+elif [ "$format" = ffpkg ]; then
+    : "${MKW_UFS2TOOL:=$MKW_WORK_DIR/tools/UFS2Tool-bin/ufs2tool}"
+    [ -x "$MKW_UFS2TOOL" ] || die "no UFS2Tool at $MKW_UFS2TOOL: run tools/ps5/setup-pkgtool.sh ffpkg"
     stage=$(mktemp -d "$out/.stage.XXXXXX")
-    trap 'rm -rf "$stage"; [ -n "${done_ok:-}" ] || rm -f "$image"' EXIT INT TERM
+    ext=""
+    trap 'rm -rf "$stage" ${ext:+"$ext"}; [ -n "${done_ok:-}" ] || rm -f "$image"' EXIT INT TERM
     fill "$stage"
     verify "$stage"
     "$MKW_UFS2TOOL" makefs -S 4096 -b 20% -t ffs \
@@ -239,6 +244,39 @@ else
     # UFS2 superblock magic 0x19540119 at offset 65536 + 1372
     magic=$(dd if="$image" bs=1 skip=$((65536 + 1372)) count=4 2>/dev/null | od -An -tx4 | tr -d ' ')
     [ "$magic" = 19540119 ] || die "no UFS2 superblock in $image"
+    # Round trip: UFS2Tool's own check, then the image extracted again must be the staged tree.
+    "$MKW_UFS2TOOL" fsck_ufs -nf "$image" > "$stage/.fsck.log" 2>&1 || { cat "$stage/.fsck.log" >&2; die "fsck_ufs found errors"; }
+    rm -f "$stage/.fsck.log"
+    ext=$(mktemp -d "$out/.extract.XXXXXX")
+    "$MKW_UFS2TOOL" extract "$image" "$ext" >/dev/null || die "the image does not extract"
+    diff -rq "$stage" "$ext" >/dev/null || die "the extracted image differs from the staged tree"
+    echo "make-pkg: extracted image matches the staged tree ($(find "$ext" -type f | wc -l | tr -d ' ') files)"
+    done_ok=1
+else
+    stage=$(mktemp -d "$out/.stage.XXXXXX")
+    ext=""
+    trap 'rm -rf "$stage" ${ext:+"$ext"}; [ -n "${done_ok:-}" ] || rm -f "$image"' EXIT INT TERM
+    fill "$stage"
+    verify "$stage"
+    # fpkg_build fake-signs raw ELFs and keeps modules that are already SELF (ours: PS5_Vulkan's 0x1D3D154F
+    # magic, the one ps5upload's own fake-signer writes); it verifies the package it wrote before it keeps it.
+    "$fpkg/fpkg_build" "$stage" "$out" --content-id "$content_id" --name "$content_id" 2>&1 | sed 's/^/make-pkg:   /' \
+        || die "fpkg_build failed"
+    [ -f "$image" ] || die "fpkg_build wrote no $image"
+    echo "make-pkg: verifying $image"
+    "$fpkg/fpkg_verify" "$image" | sed 's/^/make-pkg:   /' || die "the package does not verify"
+    # Round trip: what the package mounts as /app0 must hold the staged tree, file for file (sce_sys art may be
+    # converted or moved into the container, so only param.json is compared there).
+    ext=$(mktemp -d "$out/.extract.XXXXXX")
+    "$fpkg/tree_extract" "$image" "$ext" | sed 's/^/make-pkg:   extracted /' || die "the package does not extract"
+    for f in eboot.bin sce_module/libc.prx; do
+        cmp -s "$stage/$f" "$ext/$f" || die "$f in the package differs from the staged one"
+    done
+    [ -f "$ext/sce_sys/param.json" ] || die "the package has no sce_sys/param.json"
+    python3 -I -c 'import json,sys; a,b=(json.load(open(f, encoding="utf-8")) for f in sys.argv[1:]); sys.exit(0 if (a["contentId"],a["titleId"])==(b["contentId"],b["titleId"]) else 1)' \
+        "$stage/sce_sys/param.json" "$ext/sce_sys/param.json" || die "param.json in the package names another title"
+    diff -rq "$stage/game" "$ext/game" >/dev/null || die "game/ in the package differs from the staged tree"
+    echo "make-pkg: extracted package holds the staged eboot, sce_module, game/ ($(find "$ext" -type f | wc -l | tr -d ' ') files)"
     done_ok=1
 fi
 (cd "$out" && shasum -a 256 "$(basename "$image")" > "$(basename "$image").sha256")
