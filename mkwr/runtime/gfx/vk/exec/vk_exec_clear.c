@@ -21,13 +21,18 @@
 
 // Outside a pass, a clear of a whole target (no narrower scissor, the target as large as the render area) clears the
 // image directly instead of opening a pass for it.
-static int whole_target(const VkExec *ex, const VkExecTarget *t) {
-    // vkCmdClear*Image addresses a 3D level whole, not one depth plane: slices of a 3D target clear in a pass; it
-    // cannot clear a compressed image: views of BC blocks clear in a pass too
-    if (ex->in_pass || t->is3d || t->blocks || t->width != ex->pass_w || t->height != ex->pass_h) return 0;
+static int covers_target(const VkExec *ex, const VkExecTarget *t) {
+    if (t->is3d || t->blocks || t->width != ex->pass_w || t->height != ex->pass_h) return 0;
     if (!ex->has_scissor) return 1;
     const p_scissor *s = &ex->scissor;
     return s->x <= 0 && s->y <= 0 && (int64_t)s->x + s->w >= t->width && (int64_t)s->y + s->h >= t->height;
+}
+
+static int whole_target(const VkExec *ex, const VkExecTarget *t) {
+    // vkCmdClear*Image addresses a 3D level whole, not one depth plane: slices of a 3D target clear in a pass; it
+    // cannot clear a compressed image: views of BC blocks clear in a pass too
+    if (ex->in_pass) return 0;
+    return covers_target(ex, t);
 }
 
 // The barrier before a whole-image clear, except inside a run of clears: right after another image clear with nothing
@@ -124,8 +129,30 @@ void clear_color(VkExec *ex, const p_clear_color *c) {
 // reads are wrong, so the fix is to leave no tile in the cleared state: right after a whole-image depth clear the
 // image goes to the feedback-loop layout and back, which makes RADV write the cleared tiles out
 // (radv_handle_depth_image_transition -> radv_expand_depth_stencil). One depth-only pass over the target per clear.
-// Not covered: a clear recorded inside a pass (vkCmdClearAttachments).
-static uint64_t dx_count;
+// A whole clear asked for while a pass is open ends the pass and takes the same path (clear_ds); a partial one stays
+// an attachment clear, which RADV does not fast-clear (radv_is_clear_rect_full). MKW_DEPTH_HTILE=0 (vk_tex_image.c)
+// is the blunt cross-check: depth images without HTILE at all.
+// Depth clears by target size and path, logged at the 1st and at each power of two from 256 on: which path a target's
+// clears take, whether any reach it at all in the menus, and the value. what: 0 image clear, 1 attachment clear in a
+// pass, 2 ClearTexture, 3 dropped by the render condition, 4 written out after the clear (depth_expand).
+static void dx_note(uint32_t w, uint32_t h, int what, float depth) {
+    static struct { uint32_t w, h; uint64_t n[5]; } T[12];   // benign if two recording threads race
+    static int nt;
+    int k = 0;
+    while (k < nt && (T[k].w != w || T[k].h != h)) k++;
+    if (k == nt) {
+        if (nt == 12) return;
+        T[nt].w = w, T[nt].h = h, nt++;
+    }
+    T[k].n[what]++;
+    if (what == 4) return;
+    uint64_t n = T[k].n[0] + T[k].n[1] + T[k].n[2] + T[k].n[3];
+    if (n == 1 || (n >= 256 && !(n & (n - 1))))
+        rt_log("vk: depth clears of %ux%u targets: %llu of the image, %llu in a pass, %llu ClearTexture, %llu dropped by "
+               "the render condition; %llu written out; last value %g, frame %llu", w, h, (unsigned long long)T[k].n[0],
+               (unsigned long long)T[k].n[1], (unsigned long long)T[k].n[2], (unsigned long long)T[k].n[3],
+               (unsigned long long)T[k].n[4], (double)depth, (unsigned long long)vk_exec_presented);
+}
 
 static int depth_expand_mode(void) {
     static int mode = -1;
@@ -142,11 +169,21 @@ static int depth_expand_mode(void) {
     return mode;
 }
 
-static void depth_expand(VkExec *ex, const VkExecTarget *t, VkImageAspectFlags asp, uint32_t layer0, uint32_t layers) {
+// Whether a whole clear of img's depth is followed by the write-out.
+static int depth_expand_wants(const VkTexImage *img, VkImageAspectFlags asp) {
     int mode = depth_expand_mode();
-    if (!mode || !(asp & VK_IMAGE_ASPECT_DEPTH_BIT) || !t->img || !t->img->fb_usage ||
-        !(t->img->usage & VK_IMAGE_USAGE_SAMPLED_BIT) || (mode < 2 && t->img->layers > 1))
-        return;
+    return mode && (asp & VK_IMAGE_ASPECT_DEPTH_BIT) && img && img->fb_usage &&
+           (img->usage & VK_IMAGE_USAGE_SAMPLED_BIT) && (mode >= 2 || img->layers == 1);
+}
+
+// After a clear of whole layers of a depth image recorded outside a pass (clear_ds, dc_layered; clear_tex in
+// vk_exec_xfer.c): counts it and writes the cleared tiles out.
+void vk_exec_depth_cleared(VkExec *ex, const VkTexImage *img, VkImageAspectFlags asp, uint32_t level, uint32_t layer0,
+                           uint32_t layers, float depth, int from_tex) {
+    if (!img) return;
+    uint32_t w = img->width >> level ? img->width >> level : 1, h = img->height >> level ? img->height >> level : 1;
+    dx_note(w, h, from_tex ? 2 : 0, depth);
+    if (!depth_expand_wants(img, asp)) return;
     VkImageMemoryBarrier2 b = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
                                .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                                .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
@@ -155,25 +192,15 @@ static void depth_expand(VkExec *ex, const VkExecTarget *t, VkImageAspectFlags a
                                .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
                                .newLayout = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
                                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                               .image = t->image, .subresourceRange = {t->img->aspect, t->level, 1, layer0, layers}};
+                               .image = img->image, .subresourceRange = {img->aspect, level, 1, layer0, layers}};
     VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b};
-    uint32_t crumb = vk_crumb_op(ex->cb, "depth expand", t->width, t->height);
+    uint32_t crumb = vk_crumb_op(ex->cb, "depth expand", w, h);
     vkCmdPipelineBarrier2(ex->cb, &di);
     b.oldLayout = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT, b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
     vkCmdPipelineBarrier2(ex->cb, &di);
     vk_crumb_end(ex->cb, VK_CRUMB_OP, crumb);
     ex->recorded++;   // ends a run of clears: the next one records its barrier (clear_barrier)
-    uint64_t n = __atomic_add_fetch(&dx_count, 1, __ATOMIC_RELAXED);
-    static struct { uint32_t w, h; } seen[8];   // each target size once (benign if two recording threads race)
-    static int nseen;
-    int k = 0;
-    while (k < nseen && (seen[k].w != t->width || seen[k].h != t->height)) k++;
-    if (k == nseen && nseen < 8) {
-        seen[nseen].w = t->width, seen[nseen].h = t->height, nseen++;
-        rt_log("vk: depth written out after a clear: %ux%u layers %u+%u of %u, VkFormat %d, frame %llu (%llu so far)",
-               t->width, t->height, layer0, layers, t->img->layers, (int)t->img->format,
-               (unsigned long long)vk_exec_presented, (unsigned long long)n);
-    }
+    dx_note(w, h, 4, depth);
 }
 
 // Layered depth clears (MKW_DEPTH_CLEAR_ALL, default 1; "ab" in the B blocks): race GPU 22.71 -> 19.91 ms, frame
@@ -249,7 +276,7 @@ static int dc_layered(VkExec *ex, const VkExecTarget *t, VkImageAspectFlags asp,
     vkCmdClearDepthStencilImage(ex->cb, t->image, VK_IMAGE_LAYOUT_GENERAL, v, 1, &r);
     vk_crumb_end(ex->cb, VK_CRUMB_OP, crumb);
     ex->recorded++;
-    depth_expand(ex, t, asp, 0, t->img->layers);
+    vk_exec_depth_cleared(ex, t->img, asp, 0, 0, t->img->layers, v->depth, 0);
     vk_texture_gpu_written(t->tex);
     DC.img = t->image, DC.depth = v->depth, DC.pending = ((t->img->layers == 32 ? 0u : 1u << t->img->layers) - 1u) & ~bit;
     DC.dropped_by = NULL, *done = bit;
@@ -260,6 +287,7 @@ static int dc_layered(VkExec *ex, const VkExecTarget *t, VkImageAspectFlags asp,
 void clear_ds(VkExec *ex, const p_clear_ds *c) {
     if (ex->render_disabled) {
         if (vk_cond_trace > 0) vk_cond_trace--, rt_log("cond: f%llu skipped depth clear", (unsigned long long)vk_exec_presented);
+        if (ex->rt_resolved && ex->depth.image) dx_note(ex->depth.width, ex->depth.height, 3, c->depth);
         return;
     }
     resolve_rt(ex);
@@ -283,6 +311,9 @@ void clear_ds(VkExec *ex, const p_clear_ds *c) {
     if (pt_on > 0 && !ex->in_pass)   // MKW_PASS_TIMING: by path (bit 28: the whole image) and target size
         vk_pt_mark(ex->cb, 1u << 29 | (uint32_t)whole_target(ex, t) << 28 | (t->width >> 4 & 0x3fff) << 14 |
                                (t->height >> 4 & 0x3fff));
+    // A whole clear of a depth target that is written out afterwards (MKW_DEPTH_EXPAND) ends an open pass first: an
+    // attachment clear is fast-cleared by RADV as well, and no barrier can follow it inside the pass.
+    if (ex->in_pass && covers_target(ex, t) && depth_expand_wants(t->img, asp)) vk_exec_pass_end(ex);
     if (whole_target(ex, t)) {
         if (dc_layered(ex, t, asp, &v)) return;
         clear_barrier(ex, t->image, t->level, t->base_layer, t->layers);
@@ -291,12 +322,13 @@ void clear_ds(VkExec *ex, const p_clear_ds *c) {
         vkCmdClearDepthStencilImage(ex->cb, t->image, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &r);
         vk_crumb_end(ex->cb, VK_CRUMB_OP, crumb);
         ex->recorded++;
-        depth_expand(ex, t, asp, t->base_layer, t->layers);
+        vk_exec_depth_cleared(ex, t->img, asp, t->level, t->base_layer, t->layers, d, 0);
         vk_texture_gpu_written(t->tex);
         return;
     }
     VkClearAttachment a = {.aspectMask = asp};
     a.clearValue.depthStencil = v;
+    if (asp & VK_IMAGE_ASPECT_DEPTH_BIT) dx_note(t->width, t->height, 1, d);
     clear_attachment(ex, &a);
 }
 

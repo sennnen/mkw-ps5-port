@@ -59,3 +59,6 @@ void tfr_note(const VkExecTarget *t, uint64_t stamp);
 // vk_exec_clear.c
 void clear_color(VkExec *ex, const p_clear_color *c);
 void clear_ds(VkExec *ex, const p_clear_ds *c);
+// vk_exec_clear.c: after a clear of whole layers of a depth image outside a pass (MKW_DEPTH_EXPAND)
+void vk_exec_depth_cleared(VkExec *ex, const VkTexImage *img, VkImageAspectFlags asp, uint32_t level, uint32_t layer0,
+                           uint32_t layers, float depth, int from_tex);

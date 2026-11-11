@@ -439,6 +439,20 @@ Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
                !block_views && (ci.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) && format_list_on();
     if (list && listed[1]) ci.pNext = &fl;
     else if (list) ci.flags &= ~(VkImageCreateFlags)VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    // MKW_DEPTH_HTILE=0 (ours, a diagnosis; default: the driver's choice): depth images are made without HTILE (Mesa
+    // reads VkImageCompressionControlEXT in vk_image_init whether or not VK_EXT_image_compression_control is enabled,
+    // and radv_use_htile_for_image refuses a DISABLED image): no fast clears and no TC-compatible reads, so every
+    // sampled depth is what the Z buffer holds. Tells in one run whether the tinted menu backdrops come from depth
+    // reads through HTILE (vk_exec_clear.c MKW_DEPTH_EXPAND). Costs hierarchical Z on every depth pass.
+    static int no_htile = -1;
+    if (no_htile < 0) {
+        const char *e = cfg_get("MKW_DEPTH_HTILE");
+        no_htile = e && *e && !atoi(e);
+        if (no_htile) rt_log("vk: depth images are created without HTILE (MKW_DEPTH_HTILE=0)");
+    }
+    VkImageCompressionControlEXT nocomp = {.sType = VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT, .pNext = ci.pNext,
+                                           .flags = VK_IMAGE_COMPRESSION_DISABLED_EXT};
+    if (ds && no_htile) ci.pNext = &nocomp;
     Tex *e = calloc(1, sizeof *e);
     if (!e) rt_fatal("vk: out of memory for a texture");
     e->key = *k;

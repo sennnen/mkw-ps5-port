@@ -770,6 +770,10 @@ static int int_format(VkFormat f) {
 
 // Whole levels only (vkCmdClear*Image has no rectangle); partial regions, channel masks and a view that reinterprets
 // the format are skipped (MacNativeGames does not replay them either, nvn_mtl.m).
+// vk_exec_clear.c (declared in vk_exec_internal.h, which this file does not include)
+void vk_exec_depth_cleared(VkExec *ex, const VkTexImage *img, VkImageAspectFlags asp, uint32_t level, uint32_t layer0,
+                           uint32_t layers, float depth, int from_tex);
+
 static void clear_tex(VkExec *ex, const p_clear_tex *p) {
     const tex_t *t = p->tex;
     if (!t) return;
@@ -805,6 +809,7 @@ static void clear_tex(VkExec *ex, const p_clear_tex *p) {
         vk_exec_pass_end(ex);
         vk_exec_barrier(ex);
         vkCmdClearDepthStencilImage(ex->cb, img->image, VK_IMAGE_LAYOUT_GENERAL, &dv, 1, &rng);
+        vk_exec_depth_cleared(ex, img, img->aspect, rng.baseMipLevel, rng.baseArrayLayer, rng.layerCount, dv.depth, 1);
     }
     ex->recorded++;
     vk_texture_gpu_written(t);
