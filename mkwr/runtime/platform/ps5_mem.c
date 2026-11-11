@@ -312,6 +312,47 @@ static int ww_open_locked(uint64_t a, uint64_t n, int apply) {
     return k;
 }
 
+// Fresh direct memory is cleared before it is mapped where the guest can reach it (ours). Mapped at its place first
+// and cleared there, a thread that reached the range after the map wrote without faulting and the clear then wiped
+// its write: a fault backs the whole 2 MiB block around it and the clear takes long (a soft fault per 16 KiB page),
+// so the end of the block stayed exposed longest (runs 20, 23, 39: a resource header zeroed at +0x1f2000 of a 2 MiB
+// block, nn::util::RelocationTable::Relocate on NULL). So the memory is cleared through a window of its own, a 2 MiB
+// reservation mapped over each piece in turn and reserved again, and only then mapped at its place: a thread reaching
+// it before then faults and waits for back_lock. MKW_PS5_ZERO_WINDOW=0 clears in place (the old way). back_lock held.
+static volatile uint64_t zero_win;   // 0: no window, clear in place
+static uint64_t zero_win_bytes, zero_place_bytes;   // back_lock
+static int zero_phys(int64_t phys, uint64_t n) {
+    uint64_t w = __atomic_load_n(&zero_win, __ATOMIC_RELAXED);
+    if (!w) return 0;
+    for (uint64_t off = 0; off < n; off += CHUNK) {
+        uint64_t k = n - off < CHUNK ? n - off : CHUNK;
+        void *at = (void *)(uintptr_t)w;
+        int r = sceKernelMapDirectMemory(&at, k, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE, PS5_KERNEL_MAP_FIXED,
+                                         phys + (int64_t)off, UNIT);
+        static int said;
+        if (r || at != (void *)(uintptr_t)w) {   // refused (some physical ranges are, see back): cleared in place
+            if (!r) sceKernelMunmap(at, k);
+            if (said++ < 4) {
+                char line[160];
+                snprintf(line, sizeof line, "platform: clearing window map of %#llx+%#llx: %#x at %p (cleared in place)",
+                         (unsigned long long)(phys + (int64_t)off), (unsigned long long)k, r, at);
+                ps5_log(line);
+            }
+            return 0;
+        }
+        memset(at, 0, k);
+        void *again = at;
+        if (sceKernelReserveVirtualRange(&again, k, PS5_KERNEL_MAP_FIXED, UNIT) || again != at) {
+            // The window may still map this memory: never used again (its address range is lost, nothing else).
+            __atomic_store_n(&zero_win, 0, __ATOMIC_RELAXED);
+            if (said++ < 4) ps5_log("platform: the clearing window could not be reserved again: clearing in place from now");
+            return 0;
+        }
+    }
+    zero_win_bytes += n;
+    return 1;
+}
+
 // Backs the allowed, unbacked units of [a, a + n) (64 KiB aligned): one direct allocation per run. 0 when direct
 // memory ran out. Safe in the fault handler: no allocation, no lock but back_lock, no touch of lazy memory except
 // pstate, which is backed wherever a page is committed.
@@ -329,12 +370,13 @@ static int back(uint64_t a, uint64_t n) {
         void *at = (void *)(uintptr_t)u;
         // A map can be refused (ENOMEM) for some physical ranges while others still map (run 15: 4.3 GiB free):
         // the next tries search above the refused range, keeping it allocated meanwhile so it is not found again.
-        int ra = 0, rm = 0, tries = 0;
+        int ra = 0, rm = 0, tries = 0, zeroed = 0;
         int64_t from = 0, refused[4];
         int nref = 0;
         for (; tries < 4; tries++) {
             ra = sceKernelAllocateDirectMemory(from, dmem_end, v - u, UNIT, PS5_KERNEL_DIRECT_TYPE_CPU, &phys);
             if (ra) break;
+            zeroed = zero_phys(phys, v - u);   // before the map: nothing reaches it uncleared
             rm = sceKernelMapDirectMemory(&at, v - u, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE | gpu_of(u),
                                           PS5_KERNEL_MAP_FIXED, phys, UNIT);
             if (!rm) break;
@@ -355,6 +397,7 @@ static int back(uint64_t a, uint64_t n) {
             v = u + UNIT;
             at = (void *)(uintptr_t)u;
             ra = sceKernelAllocateDirectMemory(0, dmem_end, UNIT, UNIT, PS5_KERNEL_DIRECT_TYPE_CPU, &phys);
+            zeroed = ra ? 0 : zero_phys(phys, UNIT);
             rm = ra ? 0 : sceKernelMapDirectMemory(&at, UNIT, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE | gpu_of(u),
                                                    PS5_KERNEL_MAP_FIXED, phys, UNIT);
             if (!ra && rm) sceKernelReleaseDirectMemory(phys, UNIT);
@@ -369,7 +412,7 @@ static int back(uint64_t a, uint64_t n) {
             ok = 0;
             break;
         }
-        memset(at, 0, v - u);
+        if (!zeroed) memset(at, 0, v - u), zero_place_bytes += v - u;
         for (uint64_t w = u; w < v; w += UNIT) unit_set(gm(w)->backed, w), *unit_phys(w) = (uint32_t)((phys + (int64_t)(w - u)) >> 16);
         __atomic_add_fetch(&backed_bytes, (int64_t)(v - u), __ATOMIC_RELAXED);
         hp_set(u, v, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE | gpu_of(u));   // as mapped
@@ -385,10 +428,11 @@ static int back(uint64_t a, uint64_t n) {
         size_t avail = 0, flex = 0;
         sceKernelAvailableDirectMemorySize(0, dmem_end, UNIT, &st, &avail);
         sceKernelAvailableFlexibleMemorySize(&flex);
-        char line[200];
+        char line[280];
         snprintf(line, sizeof line, "platform: %s%lld MiB backed by us, %llu MiB given back so far; direct memory: largest free "
-                 "block %zu MiB; flexible free %zu MiB", ok ? "" : "out of direct memory: ", (long long)(now >> 20),
-                 (unsigned long long)(released_bytes >> 20), avail >> 20, flex >> 20);
+                 "block %zu MiB; flexible free %zu MiB; cleared %llu MiB through the window, %llu MiB in place",
+                 ok ? "" : "out of direct memory: ", (long long)(now >> 20), (unsigned long long)(released_bytes >> 20),
+                 avail >> 20, flex >> 20, (unsigned long long)(zero_win_bytes >> 20), (unsigned long long)(zero_place_bytes >> 20));
         ps5_log(line);
     }
     return ok;
@@ -559,6 +603,15 @@ static void ww_watch(uint64_t addr, uint64_t n) {
 
 int plat_mem_reserve(uint64_t addr, uint64_t n, int watch) {
     plat_mutex_lock(&vm_lock);
+    static int zero_said;   // the first guest reservation: env.txt is read by now (ps5_mem_init ran before it)
+    if (!zero_said++) {
+        const char *e = getenv("MKW_PS5_ZERO_WINDOW");
+        if (e && !strcmp(e, "0")) __atomic_store_n(&zero_win, 0, __ATOMIC_RELAXED);
+        char line[160];
+        snprintf(line, sizeof line, "platform: fresh direct memory cleared %s (MKW_PS5_ZERO_WINDOW)",
+                 __atomic_load_n(&zero_win, __ATOMIC_RELAXED) ? "through a window before it is mapped" : "in place after the map");
+        ps5_log(line);
+    }
     uint64_t at = addr;
     // Hints a reservation does not take exactly are refused: the address is the guest's (no MAP_FIXED over our own
     // mappings either: the fixed flag on a range already taken fails, which is what platform.h asks).
@@ -865,7 +918,7 @@ static int access_ok(uint64_t a, int write) {
     return write ? (p & PS5_KERNEL_PROT_CPU_WRITE) != 0 : (p & PS5_KERNEL_PROT_CPU_READ) != 0;
 }
 
-static void fault_handler(int sig, siginfo_t *si, void *uc) {
+static void fault_handler_in(int sig, siginfo_t *si, void *uc) {
     ucontext_t *u = uc;
     uint64_t a = (uint64_t)(uintptr_t)si->si_addr;
     long err = (long)u->uc_mcontext.mc_err;
@@ -922,6 +975,14 @@ static void fault_handler(int sig, siginfo_t *si, void *uc) {
     signal(sig, SIG_DFL);
 }
 
+// errno kept: the handler's system calls (backing, protections) must not change what the interrupted code reads after
+// a failed call of its own (an EINTR retry loop, a timed wait's ETIMEDOUT).
+static void fault_handler(int sig, siginfo_t *si, void *uc) {
+    int saved = errno;
+    fault_handler_in(sig, si, uc);
+    errno = saved;
+}
+
 static void fault_install(void) {
     static int done;
     if (done) return;
@@ -937,6 +998,10 @@ static void fault_install(void) {
 
 void ps5_mem_init(void) {   // early in main: lazy memory works before any hook is set
     ps5_mem_tls_touch();     // the main thread's handler thread-locals, before the handler exists
+    plat_mutex_lock(&vm_lock);
+    uint64_t w = 0;
+    if (reserve(&w, CHUNK, 0)) __atomic_store_n(&zero_win, w, __ATOMIC_RELAXED);   // zero_phys's window (no lazy units)
+    plat_mutex_unlock(&vm_lock);
     fault_install();
 }
 
