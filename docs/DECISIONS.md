@@ -1326,3 +1326,16 @@ How the port of D-054 is put together (file by file in `mkwr/UPSTREAM.md`):
 - `lstat` fails in titles, `mkdir` answers oddly, dladdr finds nothing in titles (the stack report and the
   profiler take the title's text range from sceKernelQueryMemoryProtection), FTP cannot delete files the
   title wrote.
+
+## D-057 (2026-11-11) The console's settings become defaults; the profiler stays off in normal runs
+
+- The settings every good run used (MESH_COMPUTE=1, PIPE_PREBUILD=0, VRAM_HEADROOM=0, ASYNC_PREEMPT=2, FPS=30,
+  SPARSE_MIB=1536, GPU_MEM_LIMIT=6144) are the PS5 build's defaults (`ps5_defaults` in ps5_sys.c, set with
+  overwrite off after env.txt), so a title without env.txt runs the way we test it. A locked 30 fps: with auto
+  the game flipped between 60 and 30 and ran in slow motion; at 30 it holds ~0.9x of game speed in races.
+- The SIGPROF profiler (`MKW_PS5_PROF`) is for profiling runs only: the third early-menu crash in a resource
+  relocation (run 39) again ran with it on. The stack report thread now logs the system-call cost, futex calls a
+  second and the process's user/kernel CPU split, which is enough to watch the speed work without signals.
+- Measured with it: ~22 us a system call in the game too; ~11 000 futex waits and wakes a second in a race.
+  The remedy that needs no code (pausing kstuff while the title runs, an etaHEN setting) changes the console's
+  persistent configuration, so it waits for the user's OK.

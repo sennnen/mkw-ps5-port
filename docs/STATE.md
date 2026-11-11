@@ -14,26 +14,44 @@ What works on the console (PPSA99203, `tools/ps5/build-mkwr.sh` then `run-title.
 - Automatic menu presses: `game/race.txt` (MKW_INPUT_SCRIPT: the quick-race presses, then A held from
   ReadyRace+300) with `MKW_SEQ_NODES=/app0/game/seq_nodes.tsv` (made by `uv run tools/analisis/bindb.py` and
   `MKW_GAME=$MKW_DUMP_DIR/base uv run tools/analisis/seq_nodes.py` in mkwr/, uploaded to game/).
-- Speed (run 27): boot to race in ~55 s; menus ~0.97x game speed; race ~0.4-0.65x (12-36 fps).
+- Speed (runs 33-40, 2026-11-11): boot to race in ~40 s; race at a locked 30 fps (MKW_FPS=30) runs 0.66-1.0x
+  game speed depending on the course; menus ~0.75-0.9x.
+- The console's run settings are built-in defaults since 2026-11-11 (ps5_sys.c `ps5_defaults`, below env.txt):
+  MESH_COMPUTE=1, PIPE_PREBUILD=0, VRAM_HEADROOM=0, ASYNC_PREEMPT=2, FPS=30, SPARSE_MIB=1536, GPU_MEM_LIMIT=6144.
 - The platform layer, checked piece by piece by `titles/platprobe` (DECISIONS D-055).
 
 Broken / to do:
-- Race speed: the profile (`MKW_PS5_PROF=100`, `tools/ps5/prof.py`) still shows most CPU in futex system
-  calls from ~95 guest threads; every system call costs ~22 us on this console (jailbreak kernel patches?).
-- The menu backgrounds (character and course select) look garbled (purple/green); maybe the sparse level
-  skip's effect on texelFetch, maybe a shader bug: not looked at yet.
+- Race speed. Measured in the game: **every system call costs ~22 us** on this console (`platform: a system call
+  costs` with each stack report; normally well under 1 us). Suspected cause: kstuff (etaHEN's kernel debugger hooks
+  every system call; UNVERIFIED). The race makes ~11 000 futex waits and ~11 000 wakes a second (`platform: futex
+  calls a second`, run 40). etaHEN's `/data/etaHEN/config.ini` has `pause_kstuff_on_open=0`; setting it to 1 (and
+  `enable_kstuff_on_close=1`) or the kstuff-toggle payload would pause kstuff while the title runs: **needs the
+  user's OK** (persistent console configuration), not done.
+- The menus' blurred backdrops (title menu, kart select) show strong purple/teal/yellow tints that change over time.
+  Not the BC7/BC1 re-encoding (A/B: MKW_ASTC_BC1=0 the same; MKW_ASTC_BC7=0 runs out of memory). Possibly the
+  game's own animated backdrop: UNVERIFIED, needs a Switch 2 capture of kart select to compare.
+- Blocky / blurred distant terrain: MKW_SPARSE_SKIP=1 (default on the PS5) leaves out the top level of sparse
+  images of 4096+ a side; the game's renders into those levels are dropped (~2000 per minute, "render target of a
+  level left out"). Needed for the 32 GiB mapping limit (D-056).
+- Intermittent crash early in the menus (3 of ~25 runs: 20, 23, 39): the game relocates a resource that reads
+  back as zeroes (`nn::util::RelocationTable::Relocate` on null). All three ran with the SIGPROF profiler on;
+  normal runs now leave MKW_PS5_PROF off. Cause unknown.
+- Smart Steering cannot be turned on in Time Trials (kart select, Settings/Controller: the row has no arrows), so
+  the scripted driver (A held) leaves the road; steering needs another mode (VS Race) or a steering script.
 - Native mesh shaders hang the GPU: `MKW_MESH_COMPUTE=1`. The pipeline prewarm stalls: `MKW_PIPE_PREBUILD=0`.
 - Write watch by page protection exists but is off (a fault costs ~170 us here); textures are hashed instead.
 
-Run settings live in `game/env.txt` on the console: `MKW_SHOTS=300-90000:300`, `MKW_SHOTS_DIR=/app0/game/shots`,
-`MKW_SHOTS_FULL=1`, `MKW_MESH_COMPUTE=1`, `MKW_VRAM_HEADROOM=0`, `MKW_PIPE_PREBUILD=0`,
-`MKW_INPUT_SCRIPT=/app0/game/race.txt`, `MKW_SEQ_WATCH=1`, `MKW_SKIP_MOVIES=1`, `MKW_SEQ_NODES=/app0/game/seq_nodes.tsv`,
-`MKW_PS5_PROF=100`, `MKW_PS5_PROF_PERIOD=30`, `MKW_ASYNC_PREEMPT=2`.
+Run settings in `game/env.txt` on the console (on top of the defaults): `MKW_SHOTS=300-90000:300`,
+`MKW_SHOTS_DIR=/app0/game/shots`, `MKW_SHOTS_FULL=1`, `MKW_INPUT_SCRIPT=/app0/game/race.txt`, `MKW_SEQ_WATCH=1`,
+`MKW_SKIP_MOVIES=1`, `MKW_SEQ_NODES=/app0/game/seq_nodes.tsv`, `MKW_PS5_STACKS=30`, `MKW_TEX_HASH=8`.
+Diagnostics: `MKW_PS5_PROF=100` (profiler; see the crash note), `MKW_PS5_STACKS=<s>` (stack report, system-call
+cost, futex rates and CPU split every s seconds).
 
 Next three steps:
-1. Race speed: fewer system calls in the lock/wait paths and the emulated cores (profile after each change).
-2. The garbled menu backgrounds, then look over race frames for texture or shader errors.
-3. Steering in the race script (follow the course) and longer runs; then PS5_NATIVE.md on this base.
+1. Race speed: with the user's OK pause kstuff while the title runs and re-measure; otherwise fewer futex calls
+   (guest kernel hand-offs, Vulkan thread queues).
+2. Compare the menu backdrops with a Switch 2 capture; look over race frames for texture or shader errors.
+3. VS Race with Smart Steering for longer, steered runs; then PS5_NATIVE.md on this base.
 
 ## Before: our own lifter and runtime (superseded by the section above)
 
