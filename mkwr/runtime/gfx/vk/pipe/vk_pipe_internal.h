@@ -246,6 +246,16 @@ void lib_keys(const VkPipeState *s, const GKey *k, ViKey *v, PrKey *pk, FsKey *f
 VkPipeline gpl_link(const VkPipeState *s, const GKey *k, const Layout *lc, int build, int *final);
 void libs_destroy(void);
 void keys_flush(void);
+// vk_pipe_delta.c (MKW_PIPE_DELTA): the pipeline cache saved in pieces. Every creation that may use the cache goes
+// through pipe_create_*: the main cache alone when the mode is off.
+VkResult pipe_create_graphics(const VkGraphicsPipelineCreateInfo *pi, VkPipeline *out);
+VkResult pipe_create_compute(const VkComputePipelineCreateInfo *ci, VkPipeline *out);
+void pipe_delta_init(uint64_t main_file_bytes);   // after the main cache is loaded
+int pipe_delta_on(void);
+int pipe_delta_save(int last);                    // the caller holds vk_pipeline.c's save lock
+int pipe_delta_compact_due(void);
+void pipe_delta_compacted(void);
+void pipe_delta_shutdown(void);
 void keys_open(void);
 void workers_drain(void);
 VkPipeline pipe_graphics(const VkPipeState *s, const VkPipeInfo **info, int async, int *pending, uint32_t wait_ms,

@@ -82,6 +82,41 @@ int vk_texture_trim(uint64_t bytes) {
     return freed > 0 || dropped;
 }
 
+// Once per present (ours, PS5 port, D-070): the platform's memory is short (plat_mem_short: the PS5's direct pool, which
+// the game's memory, the heap and these images share). Level 1, little free: released entries kept for a re-use and not
+// used lately go, oldest first, up to 32 MiB a present (they held 502 MiB when play1 ran the pool dry). Level 2, a thread of the game
+// waits for a page it could not get: idle mirrored textures too (vk_texture_trim, 128 MiB a present), and what the GPU
+// is done with is freed at once. Skipped when the texture lock is taken.
+void vk_texture_pressure(void) {
+    int level = plat_mem_short();
+    if (!level) return;
+    static uint64_t n_calls, n_dropped, bytes_dropped, n_trims;
+    VkCtx *c = vk_ctx();
+    if (!c) return;
+    if (level > 1) {
+        n_trims += vk_texture_trim(128ull << 20) != 0;
+        vk_mem_collect();
+    } else if (plat_rmutex_trylock(&tex_lock)) {
+        uint64_t freed = 0;
+        // Not the ones used within the last EVICT_IDLE submissions: the game finalizes and initializes transient
+        // textures every frame, and those are taken back within frames (sweep_released).
+        for (int n = 0; rel_head && freed < (32ull << 20) && n < 64; n++) {
+            if ((uint32_t)(submit_epoch - rel_head->seen) <= EVICT_IDLE) break;
+            VmaAllocationInfo vi = {0};
+            if (rel_head->alloc) vmaGetAllocationInfo(c->vma, rel_head->alloc, &vi);
+            freed += vi.size, n_dropped++;
+            destroy_idle(rel_head);
+        }
+        bytes_dropped += freed;
+        unlock();
+    }
+    n_calls++;
+    if (!(n_calls & (n_calls - 1)))   // at call 1, 2, 4, 8, ...
+        rt_log("vk: memory short (level %d) at %llu presents so far: %llu released textures given back (%.0f MiB), %llu "
+               "trims of idle ones for a waiting thread", level, (unsigned long long)n_calls,
+               (unsigned long long)n_dropped, bytes_dropped / 1048576.0, (unsigned long long)n_trims);
+}
+
 int owned_lower(uint64_t a) {
     int lo = 0, hi = nowned;
     while (lo < hi) {

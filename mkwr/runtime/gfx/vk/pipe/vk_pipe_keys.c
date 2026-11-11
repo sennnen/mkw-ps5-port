@@ -147,13 +147,23 @@ static void prebuild_report(void) {
            "ready", K.built, K.failed, K.promoted, now_ms() - K.t0);
 }
 
+// How many workers may run low-queue work (optimised and prebuild builds) at once. MKW_PIPE_LOW_MAX=<n> (ours, PS5
+// port) sets it: the PS5 runs 3 workers with 1, so two stay free for the libraries and fast links draws wait for
+// while RADV holds the memory of one optimised build at a time (play1, 2026-11-11: with the one worker a console under
+// 16 GB got, 94 of 461 waiting draws built their own libraries and a race's first frame spent 441 ms in them).
+static int low_max;   // 0: the rule below
+static int low_limit(void) {
+    if (low_max > 0) return low_max;
+    return A.threads < 3 || !U.on ? A.threads : A.threads - 1;
+}
+
 static void pipe_worker(void *arg) {
     int me = (int)(intptr_t)arg;
     plat_mutex_lock(&P.lock);
     for (;;) {
         // With 3 or more workers one never takes low-queue work, so a waiting draw's library starts at once
         // (not with MKW_PIPE_WAIT=draw).
-        while (!U.head && !A.head && !(A.low && (A.threads < 3 || !U.on || A.low_running < A.threads - 1))) {
+        while (!U.head && !A.head && !(A.low && A.low_running < low_limit())) {
             U.idle++;
             plat_cond_wait(&work_cv, &P.lock);
             U.idle--;
@@ -250,12 +260,15 @@ static int workers_start(void) {
     if (total > 0 && total < 16 * 1024) n = 1;
     const char *w = cfg_get("MKW_PIPE_WORKERS");
     if (w && atoi(w) > 0) n = atoi(w) > MAX_WORKERS ? MAX_WORKERS : atoi(w);
+    const char *lm = cfg_get("MKW_PIPE_LOW_MAX");
+    low_max = lm && atoi(lm) > 0 ? atoi(lm) : 0;
     for (int i = 0; i < n; i++) {
         PlatThread *t = plat_thread_new(pipe_worker, (void *)(intptr_t)A.threads, "pipe worker");
         if (!t) break;
         A.thread[A.threads++] = t;   // kept: promote() raises a worker running a prebuild job
     }
-    if (A.threads) rt_log("vk_pipeline: %d background graphics pipeline workers", A.threads);
+    if (A.threads) rt_log("vk_pipeline: %d background graphics pipeline workers, %d of them at most on optimised builds",
+                          A.threads, low_limit() < A.threads ? low_limit() : A.threads);
     else rt_log("vk_pipeline: cannot start pipeline workers; building synchronously");
     return A.threads != 0;
 }
@@ -782,7 +795,7 @@ static VkPipeline compute_create(const GfxShader *cs, const Layout *l) {
     if (vk_ctx()->has_exec_stats) ci.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
     if (vk_ctx()->has_exec_stats && cfg_get("MKW_SPEC_ISA")) ci.flags |= VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
     VkPipeline pipe = VK_NULL_HANDLE;
-    if (vkCreateComputePipelines(P.device, P.cache, 1, &ci, NULL, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
+    if (pipe_create_compute(&ci, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
     else if (!pipe_complete(pipe, VK_SHADER_STAGE_COMPUTE_BIT, "a compute pipeline", cs, NULL))
         vkDestroyPipeline(P.device, pipe, NULL), pipe = VK_NULL_HANDLE;
     else if (vk_ctx()->has_exec_stats) log_stats(pipe, &(VkPipeState){.vs = cs});

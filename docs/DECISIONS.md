@@ -1526,3 +1526,58 @@ How the port of D-054 is put together (file by file in `mkwr/UPSTREAM.md`):
   shaders, the 640x360 blur) are unchanged, and the pass that fills the 960x540 RGBA8 capture is in no dump yet.
 - `MKW_WMASK_OMAP` (ours, default on): components a fragment shader does not write are left out of the colour write
   mask. Upstream leaves them undefined; `MKW_WMASK_OMAP=0` is the A/B if a target loses content it had before.
+
+## D-070 (2026-11-11) The first real play session: the crash was the direct pool run dry, the hitches were saves
+
+Session play1 (the user, 11 min: menus, Free Roam, then a Grand Prix; by accident with the harness settings gl1:
+MKW_GPU_MEM_LIMIT=3840, MKW_SHOTS every 1500 frames, an input script). Only `mkw.log` exists (no klog, so no
+`platform:` lines); what follows is read from it, from runs gpe0 and h4 (klog) and from the binary. Nothing below
+was run on the console yet: every fix is UNVERIFIED there.
+
+- **The crash is the pool run dry** (D-063's failure, not a new bug). "access violation at host 42ce22 reading
+  0x868b07c8e0": host 42ce22 is `thaw_fault` (memory.c:311) reading its `trapped[]` table, lazy memory of ours; run
+  gpe0 died at the same instruction right after four "out of direct memory" lines. The guest was in
+  `memcpy(0x33c3f6200, 0x1191401400, 0x555e00)` at main+0x1d2b54 (a resource copied into a fresh heap block, on a
+  loading thread, 80 s after the first race of the cup ended); the copy reached unit 0x33c8e0000, the fault handler could not back it, passed
+  the fault to the hooks, and the hook's own table faulted with nothing to back it either. Reclaimed zero units are
+  not involved: the address is the table's, not a pointer the game read.
+- **What the fault handler does now** (ps5_mem.c): a block that cannot be backed is retried as the one unit touched
+  (a block is 32 units and stopped at the first that failed); then the thread waits up to `MKW_PS5_OOM_WAIT_MS`
+  (3000) while the reclaimer runs passes at once and `plat_mem_short()` reads 2, at which the texture cache gives
+  back released and idle textures at every present (`vk_texture_pressure`); at level 1 (under 256 MiB free in all at
+  the reclaimer's census) released textures alone go, 32 MiB a present (they held 502 MiB in play1). A fault still
+  not served is reported as "out of memory (the PS5's direct memory is used up...)" and is no longer passed to the
+  hooks. This buys time and an honest message; the cure stays less memory (D-067's swap, or giving back what the
+  game's own heaps hold free: its heaps are its own code in main, `nn::mem`/`nn::lmem` are barely imported).
+  Whether freed GPU images reach the direct pool at once is UNVERIFIED.
+- **Hitch 1, the pipeline cache save**: `vk_pipeline_autosave` wrote the whole cache every 20 s while new pipelines
+  kept coming. In play1 a 0.3-1.9 s frame sits on 18 of the saves from the Grand Prix on (frames 5808, 6334, 6933,
+  7529, 8118, 8702, ... 16653: 580-599 frames apart, the saves' log lines right before them); half of them stop the
+  replay thread, half a thread of the game, one the present. Run h4 shows the same (3640-4923), run 95 (Free Roam,
+  memory to spare) does not: which part stalls (the driver's cache lock while every object is copied, the buffer of
+  the cache's size, the file) is not known, so the save now logs its size and three times. Fix: `MKW_PIPE_DELTA=1`
+  (PS5 default, vk_pipe_delta.c): a pipeline is asked for from the main cache with
+  FAIL_ON_PIPELINE_COMPILE_REQUIRED and compiled into a small delta cache only on a miss; a save appends the delta's
+  data to `pipeline-cache.bin.delta`, merges it into the main cache and starts a new one; the next start merges the
+  file's records, and writes the main file whole once the delta file passes 32 MiB (at that start, while the game
+  loads). RADV answers the flag from the lookup alone and does not hash it (read in PS5_Mesa). It turns itself off
+  when none of the first 256 creations is answered from a loaded cache. `MKW_PIPE_SAVE_S` sets the interval (20).
+- **Hitch 2, reclaim passes on the replay thread**: `vk_mem_relieve` ran `plat_mem_emergency` at every GPU
+  allocation that hit the budget; with under 512 MiB free each was a whole zero-reclaim pass on the thread that
+  needed the image: 10 of gpe0's 32 logged ones took 410-746 ms (the others 15-105 ms). It now asks the reclaimer's
+  thread (`plat_mem_relief`, at most a pass every 5 s); the staging path keeps its synchronous last resort.
+- **Hitch 3, one pipeline worker**: a machine under 16 GB gets one worker, and the PS5 reports 12: 94 of 461
+  waiting draws built their libraries themselves, and the first frame of the race spent 441 ms of its 964 in
+  pipeline builds (some twenty draws, ~20 ms each, one after the other). PS5 defaults now `MKW_PIPE_WORKERS=3`
+  with `MKW_PIPE_LOW_MAX=1` (new): one worker at most on optimised builds, whose memory was the reason for the
+  single worker, two free for what draws wait for.
+- **Not hitches**: the texture hash (0.5-0.7 s per 5 s report, ~4 ms a frame on the replay thread, steady;
+  `MKW_TEX_HASH=16` is the A/B); `pool_fini` waits (80-260 a minute, ~25 ms each, not in the frame times). The test
+  settings cost: screenshots ~0.5 s each (frames 2400 + 1500 k), and the 3840 MiB GPU budget 32+ trims of 7-99 ms.
+  Left: ASTC bursts at scene loads (frame 2829: 525 ms; h4 5474: 773 ms) and `MKW_PIPE_PREBUILD` (23 549 records;
+  not looked into beyond its size).
+- The frame-time report now also says, for the frames over 50 ms of each minute, which part was the largest
+  (pipeline build, astc, other texture upload, replay, fence/present wait, none of these): the worst five alone hid
+  the other 20-48 a minute.
+- Upstream 60961f0 (a false function start, "no function at guest pc") is another failure and is not merged here:
+  it needs the game code generated and compiled again.

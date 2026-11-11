@@ -79,6 +79,10 @@ static const char *const ps5_defaults[][2] = {
     {"MKW_SPARSE_MIB", "1536"},    // world texture tiles (768 left tiles non-resident: blocky terrain)
     {"MKW_GPU_MEM_LIMIT", "4608"},   // the guest grows to 6+ GiB in long Free Roam sessions and the 12 GiB direct pool runs
                                      // dry (run 94 at ~17 min with 5120); 4608 ran Knockout Tour at 0.97x (run 74)
+    {"MKW_PIPE_WORKERS", "3"},     // D-070: three pipeline workers, one of them at most on an optimised build
+    {"MKW_PIPE_LOW_MAX", "1"},     // (RADV holds a build's memory), so two stay free for what draws wait for
+    {"MKW_PIPE_DELTA", "1"},       // D-070: the pipeline cache saved in pieces (the whole-cache save every 20 s
+                                   // stopped the game 0.3-1.9 s once memory was short; vk_pipe_delta.c)
     {"MKW_TEX_HASH", "8"},         // hash untracked texture storage at every 8th check: at 1 the replay thread hashed
                                    // ~30 GiB a stats interval and the title idled at 0.3-0.6x (run 88)
 };

@@ -27,6 +27,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
 
@@ -693,7 +694,11 @@ static int back_ex(uint64_t a, uint64_t n, int skip_paged) {
     unlock_back();
     int64_t now = __atomic_load_n(&backed_bytes, __ATOMIC_RELAXED);
     static int64_t said_at;
-    if (!ok || now >> 29 != said_at >> 29) {   // at the failure, and every 512 MiB backed
+    static volatile uint64_t fail_said_ns;   // a thread waiting for memory (back_starved) fails many times a second
+    uint64_t tn = ok ? 0 : plat_now_ns(), tl = __atomic_load_n(&fail_said_ns, __ATOMIC_RELAXED);
+    int say_fail = !ok && (!tl || tn - tl > 1000000000ull);
+    if (say_fail) __atomic_store_n(&fail_said_ns, tn, __ATOMIC_RELAXED);
+    if (say_fail || now >> 29 != said_at >> 29) {   // at the failure (once a second), and every 512 MiB backed
         said_at = now;
         int64_t st = 0;
         size_t avail = 0, flex = 0;
@@ -710,6 +715,51 @@ static int back_ex(uint64_t a, uint64_t n, int skip_paged) {
 }
 
 static int back(uint64_t a, uint64_t n) { return back_ex(a, n, 0); }
+
+// ---- the direct pool run dry (ours, D-070). play1 (2026-11-11) and gpe0 ended the same way: a guest thread touched
+// fresh heap memory in a Grand Prix with nothing left in the pool, the fault's block was not backed, and the fault
+// went on to the hooks, whose own table (memory.c's trapped[], lazy memory too) faulted in turn: "access violation
+// reading 0x868b07c8e0" in thaw_fault, an address the game never used.
+// Now the fault first asks for the one unit it touched (a block is 32 of them, and back_ex stops at the first it
+// cannot back), then waits for memory up to MKW_PS5_OOM_WAIT_MS (3000): the reclaimer is told to run a pass at once
+// and plat_mem_short() reads 2, at which the texture cache gives back released and idle textures every present
+// (vk_texture_pressure). A fault still not backed after that is reported as out of memory, not passed to the hooks.
+static volatile int32_t starving;         // threads waiting in back_starved
+static volatile int32_t short_flag;       // 1: the pool's free memory is under SHORT_MIB (the reclaimer's census)
+static volatile int32_t reclaim_now;      // 1: a pass is wanted now, whatever is free (reclaim_main)
+static volatile uint64_t starved_n, starved_ns, starved_lost;
+static uint32_t oom_wait_ms = 3000;
+#define SHORT_MIB 256u
+
+int plat_mem_short(void) {
+    return __atomic_load_n(&starving, __ATOMIC_RELAXED) ? 2 : __atomic_load_n(&short_flag, __ATOMIC_RELAXED);
+}
+
+// The fault handler: a's unit could not be backed. 1 when it is backed now. Signal-safe: atomics, system calls.
+static int back_starved(uint64_t a) {
+    uint64_t u = a & ~(UNIT - 1);
+    if (is_backed(a) || back_ex(u, UNIT, 1)) return 1;   // the block failed at another of its units
+    uint64_t t0 = plat_now_ns(), waited = 0;
+    __atomic_add_fetch(&starving, 1, __ATOMIC_RELAXED);
+    int ok = 0;
+    while (!ok && waited < (uint64_t)oom_wait_ms * 1000000ull) {
+        __atomic_store_n(&reclaim_now, 1, __ATOMIC_RELAXED);
+        struct timespec ts = {0, 10000000};
+        nanosleep(&ts, NULL);
+        ok = is_backed(a) || back_ex(u, UNIT, 1);
+        waited = plat_now_ns() - t0;
+    }
+    __atomic_sub_fetch(&starving, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&starved_n, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&starved_ns, waited, __ATOMIC_RELAXED);
+    if (!ok) __atomic_add_fetch(&starved_lost, 1, __ATOMIC_RELAXED);
+    char line[200];
+    snprintf(line, sizeof line, "platform: out of direct memory at %#llx: the fault %s after %.0f ms (%llu such waits so far, "
+             "%llu not served; MKW_PS5_OOM_WAIT_MS)", (unsigned long long)a, ok ? "was backed" : "was NOT backed",
+             waited / 1e6, (unsigned long long)starved_n, (unsigned long long)starved_lost);
+    ps5_log(line);
+    return ok;
+}
 
 // ---- cold units (D-064, see the top). back_lock held for all of these.
 // The unit is no longer write-protected or cold; with drop, what it holds in the swap file is forgotten too (the
@@ -1359,7 +1409,7 @@ static void fault_handler_in(int sig, siginfo_t *si, void *uc) {
     long err = (long)u->uc_mcontext.mc_err;
     int write = (err & 2) != 0;
     uintptr_t rip = (uintptr_t)u->uc_mcontext.mc_rip;
-    int own_lock = __atomic_load_n(&back_owner, __ATOMIC_RELAXED) == (int32_t)pthread_getthreadid_np();
+    int own_lock = __atomic_load_n(&back_owner, __ATOMIC_RELAXED) == (int32_t)pthread_getthreadid_np(), oom = 0;
     if (own_lock) ps5_log("platform: a fault while this thread holds the backing lock: reported, not retried");
     if ((sig == SIGSEGV || sig == SIGBUS) && !own_lock) {
         uint64_t ru = __atomic_load_n(&reclaim_addr, __ATOMIC_ACQUIRE), re = __atomic_load_n(&reclaim_end, __ATOMIC_ACQUIRE);
@@ -1374,11 +1424,12 @@ static void fault_handler_in(int sig, siginfo_t *si, void *uc) {
             // its paged-out units where they are.
             int paged = is_swapped(a);
             if (paged) __atomic_add_fetch(write ? &swap_wfaults : &swap_rfaults, 1, __ATOMIC_RELAXED);
-            if (paged ? back(a & ~(UNIT - 1), UNIT) : back_ex(lo, fc, 1)) {
+            if (paged ? back(a & ~(UNIT - 1), UNIT) : back_ex(lo, fc, 1) || back_starved(a)) {
                 if (write) ww_fault(a);   // a first write to an armed page: opened now, not at a second fault
                 if (write) cold_fault(a);   // D-064: paged in still write-protected: opened now too
                 return;
             }
+            if (!paged && !is_backed(a)) oom = 1;   // D-070: no memory for it; the hooks cannot help
         }
         if (access_ok(a, write) && seen != a) {
             seen = a;
@@ -1391,15 +1442,16 @@ static void fault_handler_in(int sig, siginfo_t *si, void *uc) {
         if (write && cold_fault(a)) return;   // a write to a cold unit (D-064)
         if (write && ww_fault(a)) return;   // the write watch (D-055)
     }
-    if (sig == SIGSEGV && watch_fn && write && watch_fn(a, (uint64_t)rip)) return;
+    if (!oom && sig == SIGSEGV && watch_fn && write && watch_fn(a, (uint64_t)rip)) return;
     plat_fault_write = write, plat_fault_pc = (uint64_t)rip;
     plat_fault_ret = *(const uint64_t *)(uintptr_t)u->uc_mcontext.mc_rsp;
-    if ((sig == SIGSEGV || sig == SIGBUS) && fault_hook && fault_hook(a)) return;
+    if (!oom && (sig == SIGSEGV || sig == SIGBUS) && fault_hook && fault_hook(a)) return;
     Dl_info at = {0}, self = {0};
     int in_module = dladdr((void *)rip, &at) != 0, ours = 0;
     if (in_module && dladdr((void *)plat_crash_hook, &self)) ours = at.dli_fbase == self.dli_fbase;
     if (crash_fn && (!in_module || ours)) {
-        PlatCrash c = {sig == SIGSEGV ? "access violation" : sig == SIGBUS ? "bus error"
+        PlatCrash c = {oom ? "out of memory (the PS5's direct memory is used up; no page for this access)"
+                       : sig == SIGSEGV ? "access violation" : sig == SIGBUS ? "bus error"
                        : sig == SIGILL ? "illegal instruction" : "arithmetic exception",
                        (uint32_t)sig, rip, in_module ? rip - (uintptr_t)at.dli_fbase : rip, -1, 0,
                        !in_module ? "no module" : "mkw", 0};
@@ -1940,11 +1992,19 @@ static void swap_start(void) {
 
 static uint64_t reclaim_below_mib = 1024;   // MKW_PS5_ZERO_RECLAIM_MIB: passes run only below this much free memory
 
-static void reclaim_pass(void) {
+static volatile int32_t pass_busy;         // one pass at a time (the reclaimer's thread, plat_mem_emergency's callers)
+static volatile uint64_t pass_end_ns;     // when the last one ended
+
+// force (D-063, D-070): an allocation just failed or a fault waits for memory: the pass runs whatever is free.
+static void reclaim_pass(int force) {
     int64_t st = 0;
     size_t avail = 0;
     sceKernelAvailableDirectMemorySize(0, dmem_end, UNIT, &st, &avail);
-    if ((uint64_t)avail >> 20 >= reclaim_below_mib) return;   // not short of memory: the game would only touch it again
+    if (!force && (uint64_t)avail >> 20 >= reclaim_below_mib) {   // not short of memory: the game would only touch it again
+        __atomic_store_n(&short_flag, 0, __ATOMIC_RELAXED);
+        return;
+    }
+    while (__atomic_exchange_n(&pass_busy, 1, __ATOMIC_ACQUIRE)) plat_sleep_ms(1);
     uint64_t freed = 0, kept = 0, t0 = plat_now_ns();
     for (uint64_t g = 0; g < (PS_LIMIT >> GIB_SHIFT); g++) {
         GibMap *m = gib[g];
@@ -2004,7 +2064,7 @@ static void reclaim_pass(void) {
     dmem_census(&total, &blocks, &more);
     if (__atomic_load_n(&swap_on, __ATOMIC_RELAXED)) {
         uint64_t below = swap_below_mib << 20;
-        uint64_t want = reclaim_below_mib > (1u << 20) ? 64ull << 20 : total < below ? below - total : 0;
+        uint64_t want = force ? 64ull << 20 : total < below ? below - total : 0;
         paged = swap_pass(want < swap_pass_bytes ? want : swap_pass_bytes);
         reclaimed_total += paged;
     }
@@ -2021,14 +2081,25 @@ static void reclaim_pass(void) {
              more ? "at least " : "", (unsigned long long)(total >> 20), blocks, more ? " and more, smaller ones" : "",
              __atomic_load_n(&hole_fill, __ATOMIC_RELAXED) ? "on" : "off");
     ps5_log(line);
+    // D-070: under SHORT_MIB the texture cache gives its released textures back (plat_mem_short, vk_texture_pressure).
+    __atomic_store_n(&short_flag, (total >> 20) < SHORT_MIB, __ATOMIC_RELAXED);
+    __atomic_store_n(&pass_end_ns, plat_now_ns(), __ATOMIC_RELAXED);
+    __atomic_store_n(&pass_busy, 0, __ATOMIC_RELEASE);
 }
 
+// Every `period` seconds, and at once when a pass is asked for (reclaim_now: plat_mem_relief, a fault waiting for
+// memory), looked at every 20 ms.
+static volatile int32_t reclaim_thread_on;
 static void reclaim_main(void *arg) {
     unsigned period = (unsigned)(uintptr_t)arg;
+    uint64_t next = plat_now_ns() + (uint64_t)period * 1000000000ull;
     for (;;) {
-        plat_sleep_ns((uint64_t)period * 1000000000ull);
-        reclaim_pass();
+        plat_sleep_ns(20000000ull);
+        int now = __atomic_exchange_n(&reclaim_now, 0, __ATOMIC_RELAXED);
+        if (!now && plat_now_ns() < next) continue;
+        reclaim_pass(now);
         swap_log();
+        next = plat_now_ns() + (uint64_t)period * 1000000000ull;
     }
 }
 
@@ -2041,7 +2112,10 @@ void ps5_mem_reclaim_start(void) {
     if (hf && !strcmp(hf, "0")) __atomic_store_n(&hole_fill, 0, __ATOMIC_RELAXED);
     swap_start();
     if (!period && swap_on) period = 10;   // the swap's passes are the reclaimer's
-    if (period) plat_thread_spawn(reclaim_main, (void *)(uintptr_t)period, "ps5 reclaim", 0);
+    const char *ow = getenv("MKW_PS5_OOM_WAIT_MS");
+    if (ow && *ow) oom_wait_ms = (uint32_t)atoi(ow);
+    if (period && plat_thread_spawn(reclaim_main, (void *)(uintptr_t)period, "ps5 reclaim", 0))
+        __atomic_store_n(&reclaim_thread_on, 1, __ATOMIC_RELAXED);
 }
 
 // An allocation failed (vk_mem_upload.c): a reclaim pass now, whatever the free memory (D-063). 1 when it gave some back.
@@ -2051,9 +2125,19 @@ int plat_mem_emergency(void) {
     sceKernelAvailableDirectMemorySize(0, dmem_end, UNIT, &st, &avail);
     if (avail >> 20 >= 512) return 0;   // the shortage is the GPU budget's, not the direct pool's: nothing to gain here
     uint64_t before = reclaimed_total;
-    uint64_t keep = reclaim_below_mib;
-    reclaim_below_mib = UINT64_MAX >> 21;   // run regardless of the free memory
-    reclaim_pass();
-    reclaim_below_mib = keep;
+    reclaim_pass(1);   // run regardless of the free memory
     return reclaimed_total > before;
+}
+
+// The same asked of the reclaimer's thread, without waiting (D-070): vk_mem_relieve ran plat_mem_emergency on the
+// thread that needed a GPU image, and under 512 MiB free every such pass stopped the replay for 410-746 ms (run gpe0:
+// 10 of the 32 logged). At most one pass every 5 s this way: a unit goes only when two passes in a row found it zero.
+void plat_mem_relief(void) {
+    if (!__atomic_load_n(&reclaim_thread_on, __ATOMIC_RELAXED)) return;
+    if (plat_now_ns() - __atomic_load_n(&pass_end_ns, __ATOMIC_RELAXED) < 5000000000ull) return;
+    int64_t st = 0;
+    size_t avail = 0;
+    sceKernelAvailableDirectMemorySize(0, dmem_end, UNIT, &st, &avail);
+    if (avail >> 20 >= 512) return;
+    __atomic_store_n(&reclaim_now, 1, __ATOMIC_RELAXED);
 }

@@ -273,7 +273,9 @@ void vk_mem_relieve(uint64_t bytes, const char *what) {
     if (outside) vk_upload_flush(1);
     plat_rmutex_unlock(&cmd_lock);
     wait_and_collect(c);
-    plat_mem_emergency();   // the PS5 gives back the guest's all-zero memory when its direct memory is short (D-063)
+    // The PS5 gives back the guest's all-zero memory when its direct memory is short (D-063), on its own thread
+    // (D-070): done here, each pass stopped this one for 410-746 ms (run gpe0).
+    plat_mem_relief();
     if (plat_inc32(&n_logged) <= 32)
         rt_log("vk: out of memory for %s of %llu bytes: textures trimmed, %s, GPU waited for (%.1f ms)", what,
                (unsigned long long)bytes, outside ? "open upload batch sent" : "inside an upload batch",

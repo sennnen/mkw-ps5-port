@@ -128,6 +128,7 @@ static void cache_load(VkCtx *c) {
         if (vkCreatePipelineCache(c->device, &ci, NULL, &P.cache) != VK_SUCCESS) P.cache = VK_NULL_HANDLE;
     }
     free(data);
+    pipe_delta_init(size);   // MKW_PIPE_DELTA (vk_pipe_delta.c): the pieces saved since the main file was written
 }
 
 int ensure_init(void) {
@@ -847,7 +848,7 @@ static VkPipeline create_mesh(const VkPipeState *s, const GKey *k, const Layout 
                                        .pMultisampleState = &ms, .pDepthStencilState = &ds, .pColorBlendState = &cb,
                                        .pDynamicState = &dy, .layout = l->layout};
     uint64_t p0 = perf_begin();
-    VkResult r = vkCreateGraphicsPipelines(P.device, P.cache, 1, &pi, NULL, &pipe);
+    VkResult r = pipe_create_graphics(&pi, &pipe);
     perf_end(PERF_PIPE, p0);
     if (r == VK_SUCCESS && !pipe_complete(pipe, VK_SHADER_STAGE_MESH_BIT_EXT, "a task/mesh pipeline", mesh, s->fs)) {
         vkDestroyPipeline(P.device, pipe, NULL);
@@ -1116,7 +1117,7 @@ VkPipeline create_graphics(const VkPipeState *s, const GKey *k, const Layout *l,
     if (vk_ctx()->has_exec_stats) pi.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
     if (vk_ctx()->has_exec_stats && cfg_get("MKW_SPEC_ISA")) pi.flags |= VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
     uint64_t p0 = perf_begin();
-    VkResult r = vkCreateGraphicsPipelines(P.device, P.cache, 1, &pi, NULL, &pipe);
+    VkResult r = pipe_create_graphics(&pi, &pipe);
     perf_end(PERF_PIPE, p0);   // counts on the render thread only, so background builds stay out of it
     if (r == VK_SUCCESS && !pipe_complete(pipe, VK_SHADER_STAGE_VERTEX_BIT, "an optimised pipeline", s->vs, s->fs)) {
         vkDestroyPipeline(P.device, pipe, NULL);   // not published yet: the callers take it as a failed build
@@ -1324,55 +1325,85 @@ void vk_pipeline_stats(VkPipeStats *s) {
     plat_mutex_unlock_shared(&P.lock);
 }
 
+static void gpl_stats_log(void) {
+    if (!P.ready || !P.gpl) return;
+    rt_log("vk_pipeline: gpl: %llu fast links (%llu by workers; avg %.2f ms, max %.2f ms, %llu failed), %llu draws "
+           "lookups found shader libraries missing (left to a worker), %llu optimised pipelines swapped in (%llu queued "
+           "low after their fast link), %llu drawing-thread links over 5 ms; %llu waiting draws built their libraries "
+           "(avg %.2f ms, max %.2f ms)",
+           (unsigned long long)P.g.links, (unsigned long long)P.g.wlinks, P.g.links ? P.g.link_ms / P.g.links : 0.0,
+           P.g.link_max, (unsigned long long)P.g.link_fail, (unsigned long long)P.g.defer,
+           (unsigned long long)P.g.swaps, (unsigned long long)P.g.requeued, (unsigned long long)P.g.slow,
+           (unsigned long long)P.g.dlinks, P.g.dlinks ? P.g.dlink_ms / P.g.dlinks : 0.0, P.g.dlink_max);
+    if (U.waits || U.queued)
+        rt_log("vk_pipeline: gpl: library jobs for waiting draws: %llu queued, %llu built by a worker, %llu by the "
+               "thread that needed them (no worker free), %llu waits ended at their limit",
+               (unsigned long long)U.queued, (unsigned long long)U.by_worker, (unsigned long long)U.stolen,
+               (unsigned long long)U.timeouts);
+    static const char *const kn[4] = {"vertex input", "pre-rasterization", "fragment shader", "fragment output"};
+    for (int i = 0; i < 4; i++)
+        rt_log("vk_pipeline: gpl: %s libraries %llu (avg %.2f ms, max %.2f ms)", kn[i], (unsigned long long)P.g.lib_n[i],
+               P.g.lib_n[i] ? P.g.lib_ms[i] / P.g.lib_n[i] : 0.0, P.g.lib_max[i]);
+}
+
+// The whole cache to its file. Not under P.lock: the driver synchronises P.cache, and holding P.lock through the copy
+// and the file write (about 60 ms on the 1.4.3 fight) stopped every pipeline lookup of the replay, a freeze at each
+// 20 s autosave. save_lock held. The log line says where the time went: on the PS5 these saves were the 0.3-1.9 s
+// stops every 20 s of play1 (2026-11-11), which is why its cache is saved in pieces (MKW_PIPE_DELTA).
+static void save_whole(const char *why) {
+    size_t size = 0;
+    void *data = NULL;
+    uint64_t t0 = plat_now_ns(), t1 = t0, t2 = t0;
+    int ok = 0;
+    VkResult r = vkGetPipelineCacheData(P.device, P.cache, &size, NULL);
+    t1 = plat_now_ns();
+    if (r == VK_SUCCESS && size && (data = malloc(size)) &&
+        vkGetPipelineCacheData(P.device, P.cache, &size, data) == VK_SUCCESS) {
+        t2 = plat_now_ns();
+        ok = plat_file_write_atomic(P.cache_path, data, size);
+        if (!ok) rt_log("vk_pipeline: cannot write %s", P.cache_path);
+    }
+    free(data);
+    rt_log("vk_pipeline: cache %s whole (%s): %.1f MiB; size %.1f ms, data %.1f ms, file %.1f ms",
+           ok ? "saved" : "not saved", why, size / 1048576.0, (t1 - t0) / 1e6, t2 > t1 ? (t2 - t1) / 1e6 : 0.0,
+           t2 > t1 ? (plat_now_ns() - t2) / 1e6 : 0.0);
+    if (ok) pipe_delta_compacted();   // every piece is in the main file now
+}
+
 static PlatMutex save_lock = PLAT_MUTEX_INIT;   // one cache save at a time; shutdown takes it to destroy the cache
 
 void vk_pipeline_save(void) {
     if (P.ready) keys_flush();
-    if (P.ready && P.gpl) {
-        rt_log("vk_pipeline: gpl: %llu fast links (%llu by workers; avg %.2f ms, max %.2f ms, %llu failed), %llu draws "
-               "lookups found shader libraries missing (left to a worker), %llu optimised pipelines swapped in (%llu queued "
-               "low after their fast link), %llu drawing-thread links over 5 ms; %llu waiting draws built their libraries "
-               "(avg %.2f ms, max %.2f ms)",
-               (unsigned long long)P.g.links, (unsigned long long)P.g.wlinks, P.g.links ? P.g.link_ms / P.g.links : 0.0,
-               P.g.link_max, (unsigned long long)P.g.link_fail, (unsigned long long)P.g.defer,
-               (unsigned long long)P.g.swaps, (unsigned long long)P.g.requeued, (unsigned long long)P.g.slow,
-               (unsigned long long)P.g.dlinks, P.g.dlinks ? P.g.dlink_ms / P.g.dlinks : 0.0, P.g.dlink_max);
-        if (U.waits || U.queued)
-            rt_log("vk_pipeline: gpl: library jobs for waiting draws: %llu queued, %llu built by a worker, %llu by the "
-                   "thread that needed them (no worker free), %llu waits ended at their limit",
-                   (unsigned long long)U.queued, (unsigned long long)U.by_worker, (unsigned long long)U.stolen,
-                   (unsigned long long)U.timeouts);
-        static const char *const kn[4] = {"vertex input", "pre-rasterization", "fragment shader", "fragment output"};
-        for (int i = 0; i < 4; i++)
-            rt_log("vk_pipeline: gpl: %s libraries %llu (avg %.2f ms, max %.2f ms)", kn[i], (unsigned long long)P.g.lib_n[i],
-                   P.g.lib_n[i] ? P.g.lib_ms[i] / P.g.lib_n[i] : 0.0, P.g.lib_max[i]);
-    }
+    gpl_stats_log();
     if (!P.ready || !P.cache || !P.cache_path[0]) return;
-    // Not under P.lock: the driver synchronises P.cache, and holding P.lock through the copy and the file write (about
-    // 60 ms on the 1.4.3 fight) stopped every pipeline lookup of the replay, a freeze at each 20 s autosave.
     plat_mutex_lock(&save_lock);
     if (!P.cache) {   // vk_pipeline_shutdown destroyed it
         plat_mutex_unlock(&save_lock);
         return;
     }
-    size_t size = 0;
-    void *data = NULL;
-    if (vkGetPipelineCacheData(P.device, P.cache, &size, NULL) == VK_SUCCESS && size && (data = malloc(size)) &&
-        vkGetPipelineCacheData(P.device, P.cache, &size, data) == VK_SUCCESS) {
-        if (!plat_file_write_atomic(P.cache_path, data, size)) rt_log("vk_pipeline: cannot write %s", P.cache_path);
-    }
-    free(data);
+    if (pipe_delta_on()) pipe_delta_save(0);   // what is new, as a piece (MKW_PIPE_DELTA)
+    else save_whole("no pieces");
     plat_mutex_unlock(&save_lock);
 }
 
 // The game never shuts the device down (boot.c and the window end the process), so the cache is saved while it
-// runs: at most every 20 s, and only after new pipelines were built. New pipeline keys are appended every 2 s.
+// runs: at most every 20 s (MKW_PIPE_SAVE_S), and only after new pipelines were built. New pipeline keys are appended
+// every 2 s.
 static void autosave_once(void) {
-    static uint64_t last_n, last_ms, last_keys;
+    static uint64_t last_n, last_ms, last_keys, period_ms;
     if (!P.ready) return;
+    if (!period_ms) {
+        const char *e = cfg_get("MKW_PIPE_SAVE_S");
+        period_ms = (e && atoi(e) > 0 ? (uint64_t)atoi(e) : 20) * 1000;
+    }
     uint64_t now = plat_now_ms();
     if (*(volatile uint32_t *)&K.pend_n && now - last_keys >= 2000) last_keys = now, keys_flush();
-    if (now - last_ms < 20000) return;
+    if (pipe_delta_compact_due()) {   // once, at the start (the game is loading): the pieces into the main file
+        plat_mutex_lock(&save_lock);
+        if (P.cache) save_whole("its pieces passed MKW_PIPE_DELTA_COMPACT_MIB");
+        plat_mutex_unlock(&save_lock);
+    }
+    if (now - last_ms < period_ms) return;
     VkPipeStats s;
     vk_pipeline_stats(&s);
     if (s.graphics + s.compute == last_n) return;
@@ -1429,6 +1460,7 @@ void vk_pipeline_shutdown(void) {
         layouts[i] = NULL;
     }
     plat_mutex_lock(&save_lock);   // not while the autosave thread copies it
+    pipe_delta_shutdown();
     if (P.cache) vkDestroyPipelineCache(P.device, P.cache, NULL);
     P.cache = VK_NULL_HANDLE;
     plat_mutex_unlock(&save_lock);

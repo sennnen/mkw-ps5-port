@@ -60,6 +60,16 @@ PS5-native features (D-064 to D-066; each has a switch, see DECISIONS):
   home-screen art from the user's dump at build time (`tools/ps5/make-art.sh`).
 - 60 fps: `MKW_SUBMIT_CATCHUP=prev` (PS5 default) + `MKW_REPLAY_PAR=1`: 42-44 fps at MKW_FPS=60 (was 32-35).
 
+Play session 1 (the user, 2026-11-11 evening, D-070; fixes built, NOT yet run on the console):
+- The crash after 11 min (Grand Prix, after its first race) was the direct pool run dry, reported as an access violation in our own
+  fault path. A fault that finds no memory now waits up to 3 s while zero units and released/idle textures are given
+  back, then says "out of memory". Grand Prix still needs less memory to last (D-063, D-067).
+- Hitches: the pipeline cache was written whole every 20 s (0.3-1.9 s stops when memory is short): now saved in
+  pieces (`MKW_PIPE_DELTA=1`, `pipeline-cache.bin.delta`); zero-reclaim passes ran on the replay thread (0.4-0.7 s):
+  now on the reclaimer's thread; one pipeline worker: now three, one at most on optimised builds.
+- To check on the console: runs d70a-d70d in D-070's hand-over (a Grand Prix with and without `MKW_PIPE_DELTA`, the
+  `cache piece` and `frames over 50 ms by their largest part` lines).
+
 Broken / to do:
 - Since D-061 the zero-unit reclaimer gives back all-zero guest memory when less than 1 GiB is free: Knockout Tour
   lasted 12 min with three rallies (h4). Free memory still runs as low as ~110 MiB there.

@@ -387,3 +387,5 @@ int plat_mem_replace_anon(uint64_t addr, uint64_t n) {
 
 // No memory to give back on demand (ps5_mem.c has the PS5's).
 int plat_mem_emergency(void) { return 0; }
+void plat_mem_relief(void) {}
+int plat_mem_short(void) { return 0; }

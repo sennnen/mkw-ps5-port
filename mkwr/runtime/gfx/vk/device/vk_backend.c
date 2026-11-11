@@ -81,6 +81,7 @@ static void present_main(void *arg) {
         last = t1;
         last_queued = j.queued;
         vk_pipeline_autosave();   // starts the autosave thread once
+        vk_texture_pressure();    // the platform's memory is short (PS5): released textures go
         plat_mutex_lock(&pl);
     }
     return;

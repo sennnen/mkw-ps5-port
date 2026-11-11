@@ -111,8 +111,11 @@ void perf_count(int kind) {
 #define FT_WORST 5
 #define FT_PERIOD_NS 60000000000ull
 typedef struct { uint64_t frame, ns, wait[PERF_N], replay; } FtWorst;
+enum { FT_C_PIPE, FT_C_ASTC, FT_C_TEX, FT_C_REPLAY, FT_C_FENCE, FT_C_OTHER, FT_C_N };
 static struct {
     uint64_t t0, frames, sum, over25, over50, over100;
+    uint32_t cause[FT_C_N];    // frames over 50 ms by where most of the frame went (ours, PS5 port)
+    uint64_t cause_ns[FT_C_N]; // and the time of those frames
     uint32_t hist[FT_BINS];
     FtWorst worst[FT_WORST];   // slowest first
     int nworst;
@@ -129,6 +132,14 @@ static void ft_report(uint64_t now, const char *tag) {
         rt_log("frametime: %s: %llu frames in %.1f s, mean %.1f fps, 1%% low %.1f fps, over 25 ms %llu, 50 ms %llu, 100 ms %llu",
                tag, (unsigned long long)ft.frames, (now - ft.t0) / 1e9, ft.frames * 1e9 / ft.sum, low ? 1e9 / low : 0.0,
                (unsigned long long)ft.over25, (unsigned long long)ft.over50, (unsigned long long)ft.over100);
+        // Ours (PS5 port): the worst five alone hid what the other slow frames were (play1: 20-48 a minute).
+        if (ft.over50)
+            rt_log("frametime:   frames over 50 ms by their largest part: pipeline build %u (%.0f ms), astc %u (%.0f), other "
+                   "texture upload %u (%.0f), replay %u (%.0f), fence/present wait %u (%.0f), none of these %u (%.0f: the "
+                   "game's own threads, or a stop of the whole process)",
+                   ft.cause[FT_C_PIPE], ft.cause_ns[FT_C_PIPE] / 1e6, ft.cause[FT_C_ASTC], ft.cause_ns[FT_C_ASTC] / 1e6,
+                   ft.cause[FT_C_TEX], ft.cause_ns[FT_C_TEX] / 1e6, ft.cause[FT_C_REPLAY], ft.cause_ns[FT_C_REPLAY] / 1e6,
+                   ft.cause[FT_C_FENCE], ft.cause_ns[FT_C_FENCE] / 1e6, ft.cause[FT_C_OTHER], ft.cause_ns[FT_C_OTHER] / 1e6);
         for (int i = 0; i < ft.nworst; i++) {
             const FtWorst *w = &ft.worst[i];
             rt_log("frametime:   worst frame %llu: %.1f ms; pipeline build %.1f, texture upload %.1f (astc %.1f), replay %.1f, fence/present wait %.1f, pacing %.1f",
@@ -166,6 +177,19 @@ static uint64_t ft_frame(uint64_t frame, uint64_t now, uint64_t d) {
     if (d > 25000000ull) ft.over25++;
     if (d > 50000000ull) ft.over50++;
     if (d > 100000000ull) ft.over100++;
+    if (d > 50000000ull) {
+        // The part that explains at least a third of the frame, the most specific first: a pipeline build and a
+        // texture upload happen inside the replay, so the replay counts only for what they leave.
+        uint64_t pipe = frame_ns[PERF_PIPE], astc = frame_ns[PERF_ASTC];
+        uint64_t tex = frame_ns[PERF_TEX] > astc ? frame_ns[PERF_TEX] - astc : 0;
+        uint64_t fence = frame_ns[PERF_FENCE] + frame_ns[PERF_DRAIN], in = pipe + astc + tex;
+        uint64_t repl = (uint64_t)rep > in ? (uint64_t)rep - in : 0;
+        uint64_t part[FT_C_OTHER] = {pipe, astc, tex, repl, fence};
+        int c = FT_C_OTHER;
+        for (int i = 0; i < FT_C_OTHER; i++)
+            if (part[i] * 3 >= d && (c == FT_C_OTHER || part[i] > part[c])) c = i;
+        ft.cause[c]++, ft.cause_ns[c] += d;
+    }
     if (d > 25000000ull && (ft.nworst < FT_WORST || d > ft.worst[FT_WORST - 1].ns)) {
         int i = ft.nworst < FT_WORST ? ft.nworst++ : FT_WORST - 1;
         while (i > 0 && ft.worst[i - 1].ns < d) ft.worst[i] = ft.worst[i - 1], i--;

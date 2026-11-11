@@ -404,3 +404,8 @@ void plat_process_memory(uint64_t *resident, uint64_t *private_bytes);
 // Memory given back by the platform when an allocation failed (PS5: the guest's all-zero units, ps5_mem.c); 1 when
 // some was (ours, D-063). The other platforms answer 0.
 int plat_mem_emergency(void);
+// The same without waiting: the platform's own thread gives memory back soon (PS5; D-070). Nothing elsewhere.
+void plat_mem_relief(void);
+// The memory the game, the heap and the GPU share is short (PS5's direct pool; D-070): 1 little is free, 2 a thread
+// waits for a page right now. The texture cache then gives memory back (vk_texture_pressure). 0 elsewhere.
+int plat_mem_short(void);
