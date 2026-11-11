@@ -90,6 +90,12 @@ def declarations(b, stage: str, shape: tuple[int, int, int, int] | None) -> list
     # Bindings from 1 (0 is the back end's support buffer), set 0, in this order: constant banks, storage buffers,
     # textures, images; the reflection names each the way runtime/gfx/nvn/host/gfx_shader.c add_res() reads it.
     refl: dict = {"stage": "task" if b.task else "mesh" if b.mesh else stage, "cbufs": [], "sbufs": [], "textures": [], "images": []}
+    if stage == "ps":
+        # D-054 (the PS5 port's, not upstream's): the SPH's colour output map, 4 bits (RGBA) a target. The program
+        # writes only those components (thread.py exit()); Vulkan leaves the others undefined and AMD writes what its
+        # export registers hold, so the back end takes them out of the colour write mask (vk_pipeline.c target_wmask;
+        # the idea is Lichii's, GPL: no code taken).
+        refl["omap"] = b.sph.omap_targets
     nb = 1
     for n in sorted(b.cbufs):
         head.append(f"layout(std140, binding = {nb}) uniform CB{n} {{ uvec4 d[4096]; }} cb{n};")

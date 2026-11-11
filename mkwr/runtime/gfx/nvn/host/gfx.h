@@ -81,6 +81,9 @@ const GfxShader *gfx_shader_variant(const GfxShader *s, const uint32_t *val, con
 const GfxShader *gfx_shader_variant_of(const GfxShader *s);   // the generic shader of a variant, NULL for a generic one
 uint32_t gfx_shader_inputs(const GfxShader *s, GfxShaderIo io[32]);    // Input Locations (VS attributes, FS varyings) as a mask
 uint32_t gfx_shader_outputs(const GfxShader *s, GfxShaderIo io[32]);   // Output Locations (VS varyings, FS colour targets)
+// D-054: a fragment shader's colour output map, 4 bits (RGBA) a target: the components it writes (the SPH's omap, from
+// the reflection's "omap"); all ones for a shader prepared without it.
+uint32_t gfx_shader_omap(const GfxShader *s);
 int gfx_shader_mesh_kind(const GfxShader *s);             // GFX_MESH_*, from the "stage" of the prepared reflection
 // Task/mesh as compute: the program's compute form, NULL if none; and whether s is one.
 const GfxShader *gfx_shader_cs_variant(const GfxShader *s);

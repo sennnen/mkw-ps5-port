@@ -659,9 +659,24 @@ static int uses_src1(const VkPipeState *s) {
 // too: TotK's half-res transparency pass binds its linear depth (R32F) as target 7, samples it in the same draws and
 // writes only targets 0-2, 4 and 5; zeroed, the depth that later passes rebuild from it was 0 in tiles, and the fog
 // over distant geometry showed rectangles of clear sky.
+// D-054 (ours; MKW_WMASK_OMAP=0 restores upstream): the same per component. A target the shader writes in part (omap
+// 0b1001: R and A) keeps its other components: the translated shader leaves them undefined, and AMD then writes
+// whatever its export registers hold (the idea from Lichii, GPL, no code taken; UNVERIFIED on the PS5).
+static int wmask_omap(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = cfg_get("MKW_WMASK_OMAP");
+        on = !e || strcmp(e, "0") != 0;
+        rt_log("vk: colour write masks leave out the components a fragment shader does not write: %s (MKW_WMASK_OMAP)",
+               on ? "on" : "off");
+    }
+    return on;
+}
+
 static uint32_t target_wmask(const VkPipeState *s, int i) {
     uint32_t m = s->chmask.mask >> (4 * i) & 0xf;
     if (s->fs && !(gfx_shader_outputs(s->fs, NULL) >> i & 1)) m = 0;
+    else if (s->fs && m && wmask_omap()) m &= gfx_shader_omap(s->fs) >> (4 * i) & 0xf;
     if (i == 1 && s->fs && P.f_dual_src && uses_src1(s)) m = 0;   // output 1 is the second blend source (spirv_dual_source)
     return m;
 }

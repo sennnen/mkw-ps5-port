@@ -39,6 +39,8 @@ struct GfxShader {
     GfxShaderRes *res[GFX_RES_KINDS];
     int nres[GFX_RES_KINDS];
     uint32_t in_mask, out_mask;                            // user Locations of Input / Output variables
+    uint32_t omap;                                         // fragment: "omap", the SPH's colour output map (4 bits a
+                                                           // target); all ones when the reflection has none (D-054)
     GfxShaderIo in[32], out[32];
     uint32_t local[3];
     uint32_t *spec;                                        // "spec": word k = bank << 16 | byte (specialization ids 2k, 2k+1)
@@ -518,6 +520,9 @@ static void reflect(GfxShader *s) {
         s->res[k] = calloc(count ? count : 1, sizeof *s->res[k]);
         json_objects(js, kinds[k], add_res, s, k);
     }
+    // D-054: "omap" (sm86 head.py, the PS5 port's translator): the components each colour target gets
+    const char *om = json_key(js, js + strlen(js), "omap");
+    s->omap = om ? (uint32_t)strtoul(om, NULL, 10) : 0xffffffffu;
     reflect_spec(s);
     reflect_spirv(s);
 }
@@ -696,6 +701,8 @@ uint32_t gfx_shader_outputs(const GfxShader *s, GfxShaderIo io[32]) {
     if (io) memcpy(io, s->out, sizeof s->out);
     return s->out_mask;
 }
+
+uint32_t gfx_shader_omap(const GfxShader *s) { return s->omap; }
 
 int gfx_shader_mesh_kind(const GfxShader *s) { return s ? s->mesh_kind : GFX_MESH_NONE; }
 
