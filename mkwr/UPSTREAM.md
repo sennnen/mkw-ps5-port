@@ -83,3 +83,42 @@ listed here.
 | `runtime/gfx/vk/diag/vk_dump.c`, `vk_dump_img.c`, `vk_dump_internal.h` | `MKW_DUMP_PASSES` counts from the dump frame's first pass and applies to the dump frame only (a render pass was numbered one too high: the menu2 dump copied 24-35 for 25-36); with `MKW_DUMP_LOG`, targets and sampled textures of a size named in `MKW_DUMP_TEX` are copied in the logged frames whatever their size (`vk_dump_size_wanted`) | to catch the one-shot pass that fills the menus' 960x540 backdrop capture, which falls within a few frames of leaving the title menu |
 | `runtime/gfx/vk/tex/vk_tex_image.c`, `vk_texture.c` | `MKW_ASTC_RGBA_MAX_KB` (default 0 = off): an ASTC array or cube under 256x256 a layer whose RGBA8 (level 0, all layers) is that large or larger is re-encoded as BC7/BC1 like the large textures; the `vk: textures:` line also says how much of the RGBA8 is in images of 1 MiB or more | a Grand Prix held 351 MiB of ASTC as RGBA8 when it ran out of memory (gpe0, D-068); untested on the console |
 | `runtime/gfx/vk/diag/vk_dump.c`, `vk_dump_img.c`, `vk_dump_internal.h` | with `MKW_DUMP_LOG` and a size named in `MKW_DUMP_TEX`, a logged frame lists in full and copies images only for the render passes that render or sample a texture of that size (the others keep their header line; small volumes of those passes are still copied) | the menu3 dump logged 9 frames in 600 s (about 500 small PNGs and 40 000 lines a frame on the PS5) and never reached the frame of the backdrop capture |
+| `sm86/translate/glsl/head.py`, `runtime/gfx/nvn/host/gfx_shader.c`, `gfx.h`, `gfx/vk/pipe/vk_pipeline.c`, `core/base/cfg.c` | `MKW_WMASK_OMAP` (default 1, `0` restores upstream): the reflection of a fragment shader names the SPH's colour output map (`"omap"`, 4 bits a target); `target_wmask` takes the components the program does not write out of the colour write mask (`gfx_shader_omap`; a shader prepared without `"omap"` is masked per target as before) | Vulkan leaves a component the shader does not write undefined, and AMD writes what its export registers hold (the idea from Lichii, GPL, no code taken); 1 457 programs write only R of a second target, 199 only RGB of the first. UNVERIFIED on the console; needs the shaders translated again (every fragment `.res.json` changes) |
+
+## Upstream commits merged after `e3f3b99`
+
+Upstream's clone is `$MKW_WORK_DIR/refs/mkw-recomp` (data, never built). Each commit below was applied to `mkwr/`
+as one commit of ours (message `mkwr ...: upstream <hash> (MIT)`); upstream's lines were checked against its head
+on 2026-11-11 (`sm86/translate` is upstream's but for `"omap"` in `head.py`).
+
+| Upstream | Ours | What |
+|---|---|---|
+| `1bd32ff` (S5) | `a0cf1f0` | FSWZADD takes SM86's codes 1 and 2 |
+| `3cd0d74` (S11) | `1c69ae6` | MEMBAR as a memory barrier, HADD2.SAT with nclamp |
+| `df42f33` (S4) | `6b8be69` | each colour target of a fragment shader takes four registers, written or not; the depth output follows them. 71 programs change their colour registers (3 write eight RGB targets, in the menu frame the six faces of the 64x64 probe cube and its levels: targets 1 to 7 had their channels shifted) and 46 their depth register (among them the 640x360 depth downsample of the menu and title frames, whose depth was an intermediate value) |
+| `74b2fd4` (S1) | `cf5e3a9` | FMUL .D2/.D4/.D8 and .M2/.M4/.M8 scale the product |
+| `b4f386a` | `8bc081c` | vertex shaders start with the position at (0, 0, 0, 1) |
+| `6eac91f` | `449559a` | the prepare step's shader key covers the whole translator |
+| `98e8b0a` | `27a8b50` | compressed buffer-to-image copies cover whole blocks |
+| `4d8830f` | `c95aa8f` | compute images bound with an integer format are read as integer images (`MKW_INT_IMAGES`) |
+| `d42a9fd` | `268fecc` | the integer vertex inputs patch in its own file (`gfx_spirv_io.c`) |
+| `6c9b416` | `50718e5` | fragment shaders write integer targets through integer outputs (`MKW_INT_OUTPUTS`) |
+
+guillo1990's `7ad4863` (a sparse image is destroyed only after its queued binds have run) is upstream's `ddf45ba`,
+already in `e3f3b99`: nothing to apply.
+
+After a translator change the shaders are translated again on the Mac (about 12 minutes with 3 jobs; only the
+programs whose GLSL changed are compiled) and sent with `tools/ps5/upload-spirv.sh`:
+
+    cd mkwr && uv run tools/shaders/translate.py --shaders $MKW_WORK_DIR/mkwr/shaders --out $MKW_WORK_DIR/mkwr/spirv \
+        --spec $MKW_WORK_DIR/mkwr/sm86/instructions.json --jobs 3 --progress
+
+`upload-spirv.sh` skips a file whose size on the console is the same: a changed `.spv` of the same size (73 of the
+6 360 that changed on 2026-11-11) has to be sent by name.
+
+Not merged yet (2026-11-11, upstream `05057d8`): `60961f0` (recomp: an adrp whose register is overwritten before the
+add makes no function start; "no function at guest pc" in a race), `784a87d` (the FSR resize waits for the device
+under the queue lock), `4267d75` (texture pool capped at 8 blocks), `af5f324` (sparse tiles fall back to memory outside
+the GPU's own), `c85d03c` (a focus change reaches the game only after its startup logo), `dba9868` (task/mesh as
+compute on AMD's own driver), `15a0173` (nn::socket answered by name; ours answers it in `ov_net.c`), the translator's
+speed-ups (`36d48dd`, `1175d47`, `b0061b7`), frame generation, ultrawide.

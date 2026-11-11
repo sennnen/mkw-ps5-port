@@ -1501,3 +1501,22 @@ How the port of D-054 is put together (file by file in `mkwr/UPSTREAM.md`):
   enter button). Such textures skip the precomputed-BC7 shortcut (MKW_TEXPRE). `MKW_PS5_PAD_ART=0` turns it off
   (default on on the PS5, off elsewhere). The picture is chosen at upload: changing the enter button setting while
   the texture is loaded shows the old one until the game loads it again. UNVERIFIED on the console.
+
+## D-069 (2026-11-11) Upstream's translator fixes merged, shaders translated again
+
+- Ten upstream commits after `e3f3b99` are in `mkwr/` (list in `mkwr/UPSTREAM.md`); `sm86/translate` is upstream's
+  head but for the `"omap"` of the reflection. guillo1990's sparse-destroy fix was already in our base (`ddf45ba`).
+- All 11 561 programs translate and pass spirv-val; 6 360 of the 11 587 `.spv` changed against the set on the
+  console (2 724 fragment, 3 546 vertex, 68 compute, 11 mesh, 11 compute forms of task/mesh) and every fragment
+  `.res.json` (the new `"omap"`). The old set stays in `$MKW_WORK_DIR/mkwr/spirv.prev` until the new one is seen
+  working. 73 changed `.spv` kept their size: `upload-spirv.sh` skips those, their names are in
+  `$MKW_WORK_DIR/mkwr/spirv-samesize.txt`.
+- What the old shaders drew wrong in the title and menu frames (read from the GLSL of the programs in the menu
+  dump, UNVERIFIED on the console): the 640x360 depth downsample wrote an intermediate value as depth (S4: the depth
+  register follows four registers a colour target; 46 programs), and the passes after it sample that depth; the
+  eight-target program that fills the 64x64 probe cube wrote targets 1 to 7 with shifted channels (S4, 117 programs
+  in all); 4 590 programs multiplied without the .D2/.M2 scale (S1); 3 546 vertex programs now start their position
+  at (0, 0, 0, 1). The programs that draw the menu backdrop itself (the layout
+  shaders, the 640x360 blur) are unchanged, and the pass that fills the 960x540 RGBA8 capture is in no dump yet.
+- `MKW_WMASK_OMAP` (ours, default on): components a fragment shader does not write are left out of the colour write
+  mask. Upstream leaves them undefined; `MKW_WMASK_OMAP=0` is the A/B if a target loses content it had before.

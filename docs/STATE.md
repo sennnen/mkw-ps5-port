@@ -77,6 +77,13 @@ Broken / to do:
 - The menus' blurred backdrops (mode select, character and kart select) are tinted: a known upstream bug. The dump
   (D-065) shows the tone-map grades the UI wallpaper as scene because the depth it samples is wrong there; the depth
   write-out after clears did not cure it yet (run i2). Being worked on.
+- **Shaders translated again (D-069), not on the console yet**: upstream's translator fixes changed 6 360 of the
+  11 587 prepared `.spv` (all valid) in `$MKW_WORK_DIR/mkwr/spirv`; the console still holds the old set
+  (`spirv.prev`). Send them with `tools/ps5/upload-spirv.sh`, then the 73 that kept their size by name
+  (`$MKW_WORK_DIR/mkwr/spirv-samesize.txt`), and run the title built after 3437cdd (it reads the new `"omap"`).
+  Expected to change, UNVERIFIED: the title scene's glitches and the tint (the 640x360 depth downsample wrote a
+  wrong depth, the probe cube's faces had shifted channels, products lost their x2/x0.5). The first run compiles
+  most pipelines again.
 - Knockout Tour runs the 12 GiB direct pool dry after its rally (back in the menus, ~7-8 min): D-059. Free Roam for
   20 min reaches 5.8 GiB of guest memory and the title heap falls back to libc a few times (run 92): long sessions
   sit near the same limit.
