@@ -18,6 +18,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <pthread.h>
+#include <sched.h>
 #include <pthread_np.h>
 #include <signal.h>
 #include <stdio.h>
@@ -40,6 +41,7 @@
 #define VA_LIMIT (1ull << 47)
 #define GIB_SHIFT 30
 #define UNITS_PER_GIB (1u << (GIB_SHIFT - 16))
+#define HPS_PER_GIB (1u << (GIB_SHIFT - 14))
 enum { PS_FREE, PS_RESERVED, PS_NONE, PS_READ, PS_RW };
 #define GPU_RW (PS5_KERNEL_PROT_GPU_READ | PS5_KERNEL_PROT_GPU_WRITE)
 
@@ -51,6 +53,7 @@ typedef struct {
     uint8_t pinned[UNITS_PER_GIB / 8];  // imported by the GPU (ps5_mem_pin): never given back
     uint8_t watched[UNITS_PER_GIB / 8]; // in a watched reservation, write watch on (D-055)
     uint32_t phys[UNITS_PER_GIB];       // the backing's direct memory offset >> 16, for giving it back
+    uint8_t hprot[HPS_PER_GIB];         // per host page, the protection we last gave it (the protection cache below)
     uint8_t tracked;                    // a guest reservation (below PS_LIMIT, pstate applies)
 } GibMap;
 static GibMap *gib[VA_LIMIT >> GIB_SHIFT];
@@ -83,6 +86,21 @@ static int maps_for(uint64_t a, uint64_t n, int tracked) {   // vm_lock held
 
 static void allow(uint64_t a, uint64_t n) {   // vm_lock held; units covering [a, a + n)
     for (uint64_t u = a & ~(UNIT - 1); u < a + n; u += UNIT) unit_set(gm(u)->allowed, u);
+}
+
+// ---- the protection cache: the protection each host page has (what we last set: the kernel's CPU and GPU bits), so a
+// sceKernelMprotect that would change nothing is not made (each costs ~60 us on this console whatever its size or
+// effect; platprobe 2026-11-11). A byte per host page in its GiB's map: 0 unknown (the call is made), else HP_KNOWN |
+// the protection. Set wherever a mapping or a protection is made, under back_lock where the protection's call is
+// (plat_mem_protect's untracked branch: vm_lock, as its call). Never allocates or faults: the maps are calloc'd.
+#define HP_KNOWN 0x80
+static volatile int64_t mp_n_made, mp_n_skipped, mp_n_set, mp_n_kept;   // calls made and saved; host pages changed, kept
+static uint8_t *hp_at(uint64_t h) { return &gm(h)->hprot[(h >> 14) & (HPS_PER_GIB - 1)]; }
+static void hp_set(uint64_t lo, uint64_t hi, int p) {   // host pages [lo, hi) have p now (p < 0: unknown)
+    for (uint64_t h = lo; h < hi; h += HPG) __atomic_store_n(hp_at(h), (uint8_t)(p < 0 ? 0 : p | HP_KNOWN), __ATOMIC_RELAXED);
+}
+static void hp_protect(uint64_t lo, uint64_t hi, int p) {
+    hp_set(lo, hi, sceKernelMprotect((void *)(uintptr_t)lo, hi - lo, p) ? -1 : p);
 }
 
 // ---- the write watch (ours, D-055). A watched reservation (plat_mem_reserve watch=1) keeps a dirty bit per 4 KiB page
@@ -143,24 +161,61 @@ static int host_prot(uint64_t h) {
     return p;
 }
 
-// Host pages over [a, a + n) that are backed take their protection; the number of mprotect calls. back_lock held
-// wherever a watched page may be in the range.
-static int apply_prot(uint64_t a, uint64_t n) {
-    int calls = 0;
-    a &= ~(HPG - 1);
-    for (uint64_t h = a; h < a + n; h += HPG) {
+// The backed host pages over [a, a + n) take the CPU protection cpu (host_prot where cpu < 0) with their GPU access:
+// one mprotect per run of pages wanting one protection, made only where a page's cached protection differs (a run
+// spans the pages between that have it already). The number of calls. back_lock held wherever a watched page may be
+// in the range.
+static int prot_run(uint64_t a, uint64_t n, int cpu) {
+    uint64_t end = (a + n + HPG - 1) & ~(HPG - 1), rlo = 0, rhi = 0, rset = 0;   // the run: [rlo, rset) to change
+    int64_t calls = 0, runs = 0, set = 0, kept = 0;   // runs: the calls made without the cache
+    int rp = -1, last = -1;
+    for (uint64_t h = a & ~(HPG - 1); h < end; h += HPG) {
         if (!is_backed(h)) {
+            last = -1;
             h = (h | (UNIT - 1)) + 1 - HPG;
             continue;
         }
-        uint64_t e = h + HPG;
-        int p = host_prot(h) | gpu_of(h);
-        while (e < a + n && is_backed(e) && (host_prot(e) | gpu_of(e)) == p) e += HPG;
-        sceKernelMprotect((void *)(uintptr_t)h, e - h, p);
-        calls++;
-        h = e - HPG;
+        int p = (cpu < 0 ? host_prot(h) : cpu) | gpu_of(h);
+        if (p != last) runs++, last = p;
+        int have = __atomic_load_n(hp_at(h), __ATOMIC_RELAXED) == (p | HP_KNOWN);
+        have ? kept++ : set++;
+        if (rset && rhi == h && rp == p) {
+            rhi += HPG;
+            if (!have) rset = rhi;
+        } else if (!have) {
+            if (rset) hp_protect(rlo, rset, rp), calls++;
+            rlo = h, rhi = rset = h + HPG, rp = p;
+        }
     }
-    return calls;
+    if (rset) hp_protect(rlo, rset, rp), calls++;
+    if (calls) __atomic_add_fetch(&mp_n_made, calls, __ATOMIC_RELAXED);
+    if (runs > calls) __atomic_add_fetch(&mp_n_skipped, runs - calls, __ATOMIC_RELAXED);
+    if (set) __atomic_add_fetch(&mp_n_set, set, __ATOMIC_RELAXED);
+    if (kept) __atomic_add_fetch(&mp_n_kept, kept, __ATOMIC_RELAXED);
+    return (int)calls;
+}
+
+// Host pages over [a, a + n) that are backed take their protection; the number of mprotect calls.
+static int apply_prot(uint64_t a, uint64_t n) { return prot_run(a, n, -1); }
+
+// The cache's counters every ~10 s (vm_lock held, from a caller's thread; the clock is the TSC).
+static void mp_log(void) {
+    static uint64_t next;
+    static int64_t last[4];
+    uint64_t now = plat_now_ns();
+    if (now < next) return;
+    int first = !next;
+    next = now + 10000000000ull;
+    int64_t c[4] = {mp_n_made, mp_n_skipped, mp_n_set, mp_n_kept};
+    if (!first && (c[0] != last[0] || c[1] != last[1])) {
+        char line[300];
+        snprintf(line, sizeof line, "platform: mprotect, last 10 s: %lld calls made, %lld skipped (protection cache: "
+                 "%lld host pages changed, %lld had it already); since the start %lld made, %lld skipped",
+                 (long long)(c[0] - last[0]), (long long)(c[1] - last[1]), (long long)(c[2] - last[2]),
+                 (long long)(c[3] - last[3]), (long long)c[0], (long long)c[1]);
+        ps5_log(line);
+    }
+    memcpy(last, c, sizeof c);
 }
 
 // A thread holding back_lock must not be stopped by an interruption (ps5.c, plat_intr_stop): the interrupting thread
@@ -174,7 +229,11 @@ static void lock_back(void) {
     int s = ps5_in_futex;
     ps5_in_futex = 1;
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    while (__atomic_exchange_n(&back_lock, 1, __ATOMIC_ACQUIRE)) plat_pause();
+    // Spin briefly, then yield: pure spinning can starve the holder when more threads spin than there are CPUs or
+    // the spinners outrank it (runs 28 and 30 hung with every thread spinning here).
+    for (int i = 0; __atomic_exchange_n(&back_lock, 1, __ATOMIC_ACQUIRE); i++)
+        if (i < 256) plat_pause();
+        else sched_yield();
     __atomic_store_n(&back_owner, (int32_t)pthread_getthreadid_np(), __ATOMIC_RELAXED);
     back_saved = s;
 }
@@ -313,6 +372,7 @@ static int back(uint64_t a, uint64_t n) {
         memset(at, 0, v - u);
         for (uint64_t w = u; w < v; w += UNIT) unit_set(gm(w)->backed, w), *unit_phys(w) = (uint32_t)((phys + (int64_t)(w - u)) >> 16);
         __atomic_add_fetch(&backed_bytes, (int64_t)(v - u), __ATOMIC_RELAXED);
+        hp_set(u, v, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE | gpu_of(u));   // as mapped
         apply_prot(u, v - u);
         u = v;
     }
@@ -357,6 +417,7 @@ static void release(uint64_t a, uint64_t n) {
         } else {
             sceKernelReleaseDirectMemory((int64_t)*unit_phys(u) << 16, v - u);
             for (uint64_t w = u; w < v; w += UNIT) unit_clear(gm(w)->backed, w);
+            hp_set(u, v, -1);   // a reservation: back() sets the mapping's
             __atomic_sub_fetch(&backed_bytes, (int64_t)(v - u), __ATOMIC_RELAXED);
             released_bytes += v - u;
         }
@@ -579,6 +640,7 @@ int plat_mem_commit(uint64_t addr, size_t n) {
     ww_arm(addr, n);   // a commit is not a write
     apply_prot(addr, n);
     unlock_back();
+    mp_log();
     plat_mutex_unlock(&vm_lock);
     return 1;
 }
@@ -602,7 +664,7 @@ int plat_mem_decommit(uint64_t addr, uint64_t n) {
         uint64_t e = h + HPG;
         while (e < hi && is_backed(e)) e += HPG;
         ww_open_locked(h, e - h, 0);   // read-write neighbours are writable during the clear: written, as far as we know
-        sceKernelMprotect((void *)(uintptr_t)h, e - h, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE | gpu_of(h));
+        prot_run(h, e - h, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE);
         uint64_t a = h > addr ? h : addr, b = e < addr + n ? e : addr + n;
         memset((void *)(uintptr_t)a, 0, b - a);
         apply_prot(h, e - h);
@@ -634,8 +696,10 @@ int plat_mem_protect(uint64_t addr, uint64_t n, int prot) {
         int p = prot == PLAT_PROT_RW ? PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE
               : prot == PLAT_PROT_READ ? PS5_KERNEL_PROT_CPU_READ : 0;
         if (prot == PLAT_PROT_RW) lo = addr & ~(HPG - 1), hi = (addr + n + HPG - 1) & ~(HPG - 1);
-        if (lo < hi) sceKernelMprotect((void *)(uintptr_t)lo, hi - lo, p | gpu_of(lo));
+        // Backed pages only (touch failing: out of memory): a later backing maps read-write and apply_prot keeps it.
+        if (lo < hi) prot_run(lo, hi - lo, p);
     }
+    mp_log();
     plat_mutex_unlock(&vm_lock);
     return 1;
 }
@@ -731,6 +795,7 @@ uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t m
     if (got) __atomic_add_fetch(&ww_n_reported, (int64_t)got, __ATOMIC_RELAXED);
     if (reset && got) ww_rearm(pages, got);
     ww_log();
+    mp_log();
     plat_mutex_unlock(&vm_lock);
     return got;
 }
@@ -765,13 +830,15 @@ static int ww_fault(uint64_t a) {
     if (is_armed(h)) {
         ww_mark(h);
         ww_disarm(h);
-        sceKernelMprotect((void *)(uintptr_t)h, HPG, host_prot(h) | gpu_of(h));
+        hp_set(h, h + HPG, -1);   // it faulted: whatever the cache says, the call is made
+        apply_prot(h, HPG);
         __atomic_add_fetch(&ww_n_faults, 1, __ATOMIC_RELAXED);
         ww_again = 0;
     } else if (ww_again != a) {
         ww_again = a;
         ww_mark(h);
-        sceKernelMprotect((void *)(uintptr_t)h, HPG, host_prot(h) | gpu_of(h));
+        hp_set(h, h + HPG, -1);
+        apply_prot(h, HPG);
     } else {
         ww_again = 0;
         ours = 0;

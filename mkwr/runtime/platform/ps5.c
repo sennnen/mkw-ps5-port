@@ -175,10 +175,20 @@ static void stack_handler(int sig, siginfo_t *si, void *uc) {
     errno = saved;
 }
 
+// The cost of a system call now (getpid, 200 times): it was ~22 us in one probe run and ~1 us in another (D-056).
+void ps5_syscall_cost_log(const char *when) {
+    uint64_t t0 = plat_now_ns();
+    for (int i = 0; i < 200; i++) (void)getpid();
+    char line[96];
+    snprintf(line, sizeof line, "platform: a system call costs %.2f us (%s)", (plat_now_ns() - t0) / 200.0 / 1000.0, when);
+    ps5_log(line);
+}
+
 static void stacks_main(void *arg) {
     unsigned period = (unsigned)(uintptr_t)arg;
     for (;;) {
         plat_sleep_ns((uint64_t)period * 1000000000ull);
+        ps5_syscall_cost_log("stack report");
         ps5_log("stacks: report");
         plat_mutex_lock(&reg_lock);
         for (int i = 0; i < REG_MAX; i++)

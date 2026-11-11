@@ -77,6 +77,7 @@ __attribute__((constructor)) static void ps5_start(void) {
     ps5_log("platform: PS5 title start");
     env_file();
     ps5_thread_register("main");
+    ps5_syscall_cost_log("start");
     ps5_stacks_start();
     ps5_prof_start();
 }

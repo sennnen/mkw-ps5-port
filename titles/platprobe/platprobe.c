@@ -585,7 +585,30 @@ __attribute__((unused)) static void zero_views(void) {
     }
 }
 
+// Does a thread blocked in the kernel's futex (_umtx_op WAIT_UINT_PRIVATE, via plat_mutex) cost CPU? Eight threads
+// wait on a word nobody changes for 5 s; the process's CPU time and each thread's own CPU clock say.
+static volatile uint32_t blk_word;
+static volatile uint64_t blk_cpu[8];
+static void blk_main(void *arg) {
+    int i = (int)(intptr_t)arg;
+    extern int _umtx_op(void *, int, unsigned long, void *, void *);
+    struct { struct timespec t; uint32_t f, c; } to = {{5, 0}, 0, CLOCK_MONOTONIC};
+    uint64_t c0 = plat_self_cpu_ns();
+    _umtx_op((void *)&blk_word, 15, 0, (void *)(uintptr_t)sizeof to, &to);
+    blk_cpu[i] = plat_self_cpu_ns() - c0;
+}
+static void blocked_cost(void) {
+    uint64_t p0 = plat_process_cpu_ns(), w0 = plat_now_ns();
+    PlatThread *t[8];
+    for (int i = 0; i < 8; i++) t[i] = plat_thread_new(blk_main, (void *)(intptr_t)i, "blk");
+    for (int i = 0; i < 8; i++) plat_thread_join(t[i]);
+    say("blocked cost: 8 threads in _umtx_op wait %.2f s wall: process CPU %.2f s; thread CPU clocks %.3f %.3f %.3f %.3f s",
+        (plat_now_ns() - w0) / 1e9, (plat_process_cpu_ns() - p0) / 1e9, blk_cpu[0] / 1e9, blk_cpu[1] / 1e9, blk_cpu[2] / 1e9,
+        blk_cpu[3] / 1e9);
+}
+
 int main(void) {
+    blocked_cost();
     dirs();
     say("start: direct memory %lld MiB", (long long)(sceKernelGetDirectMemorySize() >> 20));
     memory();

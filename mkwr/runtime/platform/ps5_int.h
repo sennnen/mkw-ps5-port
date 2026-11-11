@@ -18,3 +18,4 @@ void ps5_stacks_start(void);                  // ps5.c: MKW_PS5_STACKS=<seconds>
 void ps5_prof_start(void);                    // ps5.c: MKW_PS5_PROF=<hz>: the sampling profiler (D-055)
 void ps5_mem_pin(const void *p, size_t n);   // ps5_mem.c: backed for the GPU and never given back
 void ps5_mem_tls_touch(void);                 // ps5_mem.c: its handlers' thread-locals made before any fault (ps5.c tls_touch)
+void ps5_syscall_cost_log(const char *when);  // ps5.c: logs what a system call costs now
