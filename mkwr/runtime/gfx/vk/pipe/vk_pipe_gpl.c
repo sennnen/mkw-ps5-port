@@ -269,14 +269,33 @@ static VkPipeline lib_get(int kind, const VkPipeState *s, const GKey *k, Layout 
     return lib_put(h, key, size, pipe);
 }
 
+// Libraries taken out of libs (lib_evict): kept, as pipelines linked from them may still be bound, until libs_destroy.
+static Lib *dead_libs;
+
+// Takes the finished library entry for key out of the cache, so the next pipeline that needs it builds it again: a
+// fast link from it came back without its vertex shader (pipe_complete). The entry and its handle live on in
+// dead_libs (lib_wait may still read the entry). Caller holds P.lock.
+static void lib_evict(const void *key, uint32_t size) {
+    uint64_t h = key_hash(key, size);
+    for (Lib **pp = &libs[h % LIB_BUCKETS]; *pp; pp = &(*pp)->next) {
+        Lib *b = *pp;
+        if (b->hash != h || b->size != size || memcmp(b->key, key, size)) continue;
+        if (b->building) return;
+        *pp = b->next;
+        b->next = dead_libs, dead_libs = b;
+        return;
+    }
+}
+
 void libs_destroy(void) {
-    for (int i = 0; i < LIB_BUCKETS; i++) {
-        for (Lib *b = libs[i], *n; b; b = n) {
+    for (int i = 0; i <= LIB_BUCKETS; i++) {
+        Lib **head = i < LIB_BUCKETS ? &libs[i] : &dead_libs;
+        for (Lib *b = *head, *n; b; b = n) {
             n = b->next;
             if (b->pipe) vkDestroyPipeline(P.device, b->pipe, NULL);
             free(b);
         }
-        libs[i] = NULL;
+        *head = NULL;
     }
 }
 
@@ -339,6 +358,11 @@ VkPipeline gpl_link(const VkPipeState *s, const GKey *k, const Layout *lc, int b
         if (build) plat_mutex_lock(&P.lock);
         P.g.link_ms += ms;
         if (ms > P.g.link_max) P.g.link_max = ms;
+    }
+    if (pipe && !pipe_complete(pipe, VK_SHADER_STAGE_VERTEX_BIT, "a fast-linked pipeline", s->vs, s->fs)) {
+        vkDestroyPipeline(P.device, pipe, NULL);   // not published: the draw waits for or skips to the optimised build
+        pipe = VK_NULL_HANDLE;
+        lib_evict(&pk, sizeof pk);   // the vertex shader is what is missing: its library is built again when next needed
     }
     if (pipe) P.g.links++;
     else if (!P.g.link_fail++) rt_log("vk_pipeline: gpl: fast link failed; such draws wait or skip as without GPL");

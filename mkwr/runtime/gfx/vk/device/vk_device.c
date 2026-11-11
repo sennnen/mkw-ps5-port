@@ -294,12 +294,24 @@ static int create_device(void) {
         g_vk.has_calibrated = 1;
         ext[n_ext++] = VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME;
     }
-    // MKW_SPEC_STATS=1 (vk_pipeline.c): the driver's statistics of each optimised graphics pipeline. A measurement only.
-    if (has_ext(ep, ne, VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME) && cfg_get("MKW_SPEC_STATS") &&
-        atoi(cfg_get("MKW_SPEC_STATS"))) {
-        g_vk.has_exec_stats = 1;
-        ext[n_ext++] = VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME;
-        CHAIN(pexe, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR);
+    // VK_KHR_pipeline_executable_properties: the shaders the driver made for a pipeline. MKW_PIPE_CHECK (on by default on
+    // the PS5, 0 turns it off; 1 elsewhere) checks each new graphics and compute pipeline for its vertex (mesh, compute)
+    // stage with it: RADV returns VK_SUCCESS without a stage whose shader it could not upload, and drawing with such a
+    // pipeline faults in the driver (vk_pipeline.c pipe_complete). MKW_SPEC_STATS=1 (vk_pipeline.c): the driver's
+    // statistics of each optimised graphics pipeline, a measurement only.
+    {
+        const char *pc = cfg_get("MKW_PIPE_CHECK");
+#ifdef __PROSPERO__
+        int check = !(pc && !strcmp(pc, "0"));
+#else
+        int check = pc && atoi(pc) != 0;
+#endif
+        int stats = cfg_get("MKW_SPEC_STATS") && atoi(cfg_get("MKW_SPEC_STATS"));
+        if (has_ext(ep, ne, VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME) && (check || stats)) {
+            g_vk.has_exec_props = 1, g_vk.has_exec_stats = stats;
+            ext[n_ext++] = VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME;
+            CHAIN(pexe, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR);
+        }
     }
     // Graphics pipeline library: chained last so it can be dropped again when vk_caps_gpl declines it.
     void **gpl_link = NULL;
@@ -315,6 +327,8 @@ static int create_device(void) {
     // stays on: guest shaders index constant buffers freely and out-of-range reads must stay harmless).
     vkGetPhysicalDeviceFeatures2(g_vk.phys, &c->f2);
     vk_caps_features(&c->f2.features);
+    if (g_vk.has_exec_props && !c->pexe.pipelineExecutableInfo) g_vk.has_exec_props = g_vk.has_exec_stats = 0;
+    if (g_vk.has_exec_props) rt_log("vk: new pipelines are checked for their vertex, mesh or compute stage (MKW_PIPE_CHECK)");
     if (gpl_link) {
         VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT gp = {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT};

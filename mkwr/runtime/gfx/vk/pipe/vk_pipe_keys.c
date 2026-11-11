@@ -192,7 +192,8 @@ static void pipe_worker(void *arg) {
             VkPipeline f = gpl_link(&j->s, &j->k, j->p->lay, 1, &final);   // releases P.lock while building
             j->p->fast_tried = 1;
             if (f && !j->p->info.pipeline) {
-                j->p->fast = j->p->info.pipeline = f, P.g.wlinks++;
+                j->p->fast = f, P.g.wlinks++;
+                __atomic_store_n(&j->p->info.pipeline, f, __ATOMIC_RELEASE);   // read unlocked by the draw memo (PM)
                 plat_cond_broadcast(&done_cv);
                 j->low = 1, j->worker = -1, P.g.requeued++;
                 j->prev = NULL, j->next = A.low;
@@ -208,7 +209,9 @@ static void pipe_worker(void *arg) {
         plat_mutex_unlock(&P.lock);
         VkPipeline pipe = create_graphics(&j->s, &j->k, j->l, j->fs_off);
         plat_mutex_lock(&P.lock);
-        if (pipe || !j->p->fast) j->p->info.pipeline = pipe;   // a failed optimised build keeps the fast-linked one
+        // A failed optimised build keeps the fast-linked one. The fast one is not destroyed when the optimised one
+        // replaces it: draws recorded (or memoised, PM) with it may still be replayed; both live until shutdown.
+        if (pipe || !j->p->fast) __atomic_store_n(&j->p->info.pipeline, pipe, __ATOMIC_RELEASE);
         if (pipe && j->p->fast) P.g.swaps++;
         j->p->building = 0;
         j->p->job = NULL;
@@ -553,7 +556,8 @@ VkPipeline pipe_graphics(const VkPipeState *s, const VkPipeInfo **info, int asyn
         }
         if (final) p->fast_tried = 1;
         if (f && !p->info.pipeline) {
-            p->fast = p->info.pipeline = f;
+            p->fast = f;
+            __atomic_store_n(&p->info.pipeline, f, __ATOMIC_RELEASE);
             job_lower(p->job);
             plat_cond_broadcast(&done_cv);
         } else if (f) {
@@ -613,7 +617,9 @@ static void warm_builder(void *arg) {
         plat_mutex_unlock(&P.lock);
         VkPipeline pipe = create_graphics(&j->s, &j->k, j->l, j->fs_off);
         plat_mutex_lock(&P.lock);
-        if (pipe || !j->p->fast) j->p->info.pipeline = pipe;   // a failed optimised build keeps the fast-linked one
+        // A failed optimised build keeps the fast-linked one. The fast one is not destroyed when the optimised one
+        // replaces it: draws recorded (or memoised, PM) with it may still be replayed; both live until shutdown.
+        if (pipe || !j->p->fast) __atomic_store_n(&j->p->info.pipeline, pipe, __ATOMIC_RELEASE);
         if (pipe && j->p->fast) P.g.swaps++;
         j->p->building = 0;
         j->p->job = NULL;
@@ -775,6 +781,8 @@ static VkPipeline compute_create(const GfxShader *cs, const Layout *l) {
     if (vk_ctx()->has_exec_stats && cfg_get("MKW_SPEC_ISA")) ci.flags |= VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
     VkPipeline pipe = VK_NULL_HANDLE;
     if (vkCreateComputePipelines(P.device, P.cache, 1, &ci, NULL, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
+    else if (!pipe_complete(pipe, VK_SHADER_STAGE_COMPUTE_BIT, "a compute pipeline", cs, NULL))
+        vkDestroyPipeline(P.device, pipe, NULL), pipe = VK_NULL_HANDLE;
     else if (vk_ctx()->has_exec_stats) log_stats(pipe, &(VkPipeState){.vs = cs});
     if (pipe && vk_ctx()->set_name) {   // validation messages name the program (build/spirv/<key>.glsl)
         const uint8_t *k = gfx_shader_key(cs);

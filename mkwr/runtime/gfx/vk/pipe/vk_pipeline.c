@@ -539,6 +539,46 @@ VkShaderModule make_module(const uint32_t *w, uint64_t words) {
     return r == VK_SUCCESS ? m : VK_NULL_HANDLE;
 }
 
+// A pipeline the driver made without the stage that feeds the rasterizer (vertex or mesh) or without its compute
+// shader. RADV's radv_graphics_shaders_create leaves a stage NULL when the shader cannot be placed (no memory for a
+// shader arena, a failed upload) and vkCreate*Pipelines still returns VK_SUCCESS; a pipeline fast-linked from a
+// pre-rasterization library made that way has no vertex shader either. Bound, such a pipeline faults in the driver at
+// the next draw (radv_get_vgt_shader_key reads 0x199: run gpc0, the third race of a cup, a one-shot draw that waited
+// for its fast link). With VK_KHR_pipeline_executable_properties (MKW_PIPE_CHECK, vk_device.c) the executables the
+// driver made are listed: 0 when none has a stage of any_of, and the caller destroys the pipeline (never bound) and
+// takes it as a failed build. 1 when complete or when it cannot be told. Any thread, no lock.
+static volatile uint64_t incomplete_n;
+int pipe_complete(VkPipeline pipe, VkShaderStageFlags any_of, const char *what, const GfxShader *a, const GfxShader *b) {
+    if (!pipe || !vk_ctx()->has_exec_props) return 1;
+    static PFN_vkGetPipelineExecutablePropertiesKHR props;
+    if (!props) props = (PFN_vkGetPipelineExecutablePropertiesKHR)vkGetDeviceProcAddr(P.device, "vkGetPipelineExecutablePropertiesKHR");
+    if (!props) return 1;
+    VkPipelineInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR, .pipeline = pipe};
+    VkPipelineExecutablePropertiesKHR ep[16];
+    for (int i = 0; i < 16; i++) ep[i] = (VkPipelineExecutablePropertiesKHR){.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR};
+    uint32_t n = 16;
+    VkResult r = props(P.device, &pi, &n, ep);
+    if (r != VK_SUCCESS && r != VK_INCOMPLETE) return 1;
+    VkShaderStageFlags have = 0;
+    for (uint32_t i = 0; i < n && i < 16; i++) have |= ep[i].stages;
+    if (have & any_of) return 1;
+    uint64_t c = __atomic_add_fetch(&incomplete_n, 1, __ATOMIC_RELAXED);
+    if (c <= 16 || !(c & 255)) {
+        char hex[2][17];
+        const GfxShader *sh[2] = {a, b};
+        for (int i = 0; i < 2; i++) {
+            const uint8_t *id = sh[i] ? gfx_shader_key(sh[i]) : NULL;
+            if (!id) snprintf(hex[i], sizeof hex[i], "none");
+            else for (int j = 0; j < 8; j++) snprintf(hex[i] + 2 * j, 3, "%02x", id[j]);
+        }
+        rt_log("vk_pipeline: incomplete pipeline: %s came back without its %s stage (the driver's stages %#x, %u "
+               "executables; shaders %s %s), not used; %llu so far", what,
+               any_of & VK_SHADER_STAGE_COMPUTE_BIT ? "compute" : "vertex or mesh", (unsigned)have, n, hex[0], hex[1],
+               (unsigned long long)c);
+    }
+    return 0;
+}
+
 // ---- pipeline cache table
 
 Pipe *pipe_find(const void *key, size_t size, uint64_t h) {
@@ -784,7 +824,10 @@ static VkPipeline create_mesh(const VkPipeState *s, const GKey *k, const Layout 
     uint64_t p0 = perf_begin();
     VkResult r = vkCreateGraphicsPipelines(P.device, P.cache, 1, &pi, NULL, &pipe);
     perf_end(PERF_PIPE, p0);
-    if (r != VK_SUCCESS) {
+    if (r == VK_SUCCESS && !pipe_complete(pipe, VK_SHADER_STAGE_MESH_BIT_EXT, "a task/mesh pipeline", mesh, s->fs)) {
+        vkDestroyPipeline(P.device, pipe, NULL);
+        pipe = VK_NULL_HANDLE;
+    } else if (r != VK_SUCCESS) {
         rt_log("vk_pipeline: mesh pipeline creation failed (%d)", (int)r);
         pipe = VK_NULL_HANDLE;
     } else {
@@ -1050,7 +1093,10 @@ VkPipeline create_graphics(const VkPipeState *s, const GKey *k, const Layout *l,
     uint64_t p0 = perf_begin();
     VkResult r = vkCreateGraphicsPipelines(P.device, P.cache, 1, &pi, NULL, &pipe);
     perf_end(PERF_PIPE, p0);   // counts on the render thread only, so background builds stay out of it
-    if (r != VK_SUCCESS) {
+    if (r == VK_SUCCESS && !pipe_complete(pipe, VK_SHADER_STAGE_VERTEX_BIT, "an optimised pipeline", s->vs, s->fs)) {
+        vkDestroyPipeline(P.device, pipe, NULL);   // not published yet: the callers take it as a failed build
+        pipe = VK_NULL_HANDLE;
+    } else if (r != VK_SUCCESS) {
         rt_log("vk_pipeline: vkCreateGraphicsPipelines failed (%d)", (int)r);
         pipe = VK_NULL_HANDLE;
     } else {

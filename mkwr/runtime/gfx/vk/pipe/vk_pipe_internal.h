@@ -224,6 +224,7 @@ int mesh_pipe(const VkPipeState *s);
 void gkey_fill(const VkPipeState *s, GKey *k);
 void mesh_offsets(const VkPipeState *s, uint32_t *mesh_off, uint32_t *fs_off);
 VkPipeline create_graphics(const VkPipeState *s, const GKey *k, const Layout *l, uint32_t fs_off);
+int pipe_complete(VkPipeline pipe, VkShaderStageFlags any_of, const char *what, const GfxShader *a, const GfxShader *b);
 void log_stats(VkPipeline pipe, const VkPipeState *s);   // MKW_SPEC_STATS=1 (and MKW_SPEC_ISA), vk_pipeline.c
 typedef struct {
     uint32_t n_attr, n_bind;
