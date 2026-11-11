@@ -257,9 +257,9 @@ const char *copy_region(VkExec *ex, VkImage image, VkFormat vf, VkImageAspectFla
                                const char *name) {
     const Fmt *f = fmt_of(vf);
     if (!f) return "format not decoded";
-    if (__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1 != dump_frame && (uint64_t)w * h * d > 65536 &&
-        !vk_dump_size_wanted(w, h))
-        return "logged frame, large image";
+    if (__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1 != dump_frame && !vk_dump_size_wanted(w, h) &&
+        ((uint64_t)w * h * d > 65536 || (vk_dump_sizes_named() && d == 1)))
+        return "logged frame, large image or not a MKW_DUMP_TEX size";
     if (aspect & VK_IMAGE_ASPECT_DEPTH_BIT) aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
     else if (aspect != VK_IMAGE_ASPECT_COLOR_BIT) return "stencil only";
     uint64_t bytes = (uint64_t)w * h * d * f->bytes;

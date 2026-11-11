@@ -448,6 +448,32 @@ int vk_dump_size_wanted(uint32_t w, uint32_t h) {
     return 0;
 }
 
+// With MKW_DUMP_LOG and a size named in MKW_DUMP_TEX, a logged frame lists in full (and copies the images of) only the
+// render passes that render or sample a texture of a named size; the others get their header line. The menu3 dump
+// logged 9 frames in 600 s: ~500 small PNGs and 40 000 lines a frame at the PS5's ~0.7 MB/s.
+static int focus_on(void) {
+    if (frame_now() == dump_frame) return 0;
+    for (int k = 0; k < nwant_tex; k++)
+        if (want_tex[k][1]) return 1;
+    return 0;
+}
+
+static int text_names_size(const char *text) {
+    char pat[40];
+    for (int k = 0; k < nwant_tex; k++) {
+        if (!want_tex[k][1]) continue;
+        snprintf(pat, sizeof pat, " %ux%ux", want_tex[k][0], want_tex[k][1]);
+        if (strstr(text, pat)) return 1;
+    }
+    return 0;
+}
+
+int vk_dump_sizes_named(void) {
+    for (int k = 0; k < nwant_tex; k++)
+        if (want_tex[k][1]) return 1;
+    return 0;
+}
+
 static int pass_wanted(int n) {
     static int nr = -1, lo[8], hi[8];
     if (nr < 0) {
@@ -549,6 +575,20 @@ void vk_dump_pass_end(VkExec *ex) {
     last_targets = sig;
     fprintf(passes_f, "pass %04d: render pass, draws %d, area %ux%u layers %u, fence %llu, frame %llu\n", n, pass_draws,
             ex->pass_w, ex->pass_h, ex->pass_layers, (unsigned long long)ex->fence, (unsigned long long)frame_now());
+    if (focus_on()) {
+        int keep = 0;
+        for (int i = 0; i < 9 && !keep; i++) {
+            const VkExecTarget *t = i < 8 ? &ex->color[i] : &ex->depth;
+            keep = t->tex && vk_dump_size_wanted(t->width, t->height);
+        }
+        for (int i = 0; i < nents && !keep; i++) keep = text_names_size(ents[i].text);
+        if (!keep) {
+            for (int i = 0; i < nents; i++) free(ents[i].text);
+            nluts = 0;
+            nents = ents_over = pass_draws = n_over_fs = 0;
+            goto out;
+        }
+    }
     for (int i = 0; i < 8; i++) {
         if (!ex->color[i].tex) continue;
         char tag[8];

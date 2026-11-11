@@ -11,6 +11,7 @@
 
 #define MAX_PASSES 400
 int vk_dump_size_wanted(uint32_t w, uint32_t h);   // vk_dump.c: MKW_DUMP_TEX names this size
+int vk_dump_sizes_named(void);                     // MKW_DUMP_TEX names a size
 #define PNG_CAP (2ull << 30)
 #define INFLIGHT_CAP (1ull << 30)   // host buffers waiting for their submission
 
