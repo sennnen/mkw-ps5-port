@@ -211,12 +211,14 @@ int _umtx_op(void *obj, int op, unsigned long val, void *uaddr, void *uaddr2);
 #define UMTX_WAIT_UINT_PRIVATE 15
 #define UMTX_WAKE_PRIVATE 16
 static int use_umtx = -1;
+static volatile uint64_t n_futex[4];   // waits, wakes, of them the locks' waits and wakes (ps5_futex_log)
 
 static long futex(volatile uint32_t *w, int op, uint32_t val, const struct timespec *ts) {
     if (use_umtx < 0) {
         const char *e = getenv("MKW_PS5_FUTEX");
         use_umtx = !(e && !strcmp(e, "emul"));
     }
+    __atomic_fetch_add(&n_futex[op == FUTEX_WAKE], 1, __ATOMIC_RELAXED);
     if (!use_umtx) return futex_emul(w, op, val, ts);
     if (op == FUTEX_WAKE) return _umtx_op((void *)w, UMTX_WAKE_PRIVATE, val, NULL, NULL);
     if (!ts) return _umtx_op((void *)w, UMTX_WAIT_UINT_PRIVATE, val, NULL, NULL);
@@ -229,6 +231,7 @@ static inline volatile uint32_t *lk(PlatMutex *m) { return (volatile uint32_t *)
 // Sets the sleeper bit on s and sleeps while the word still equals the result.
 static void lk_sleep(volatile uint32_t *w, uint32_t s) {
     if (!(s & LK_S) && !__atomic_compare_exchange_n(w, &s, s | LK_S, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
+    __atomic_fetch_add(&n_futex[2], 1, __ATOMIC_RELAXED);
     futex(w, FUTEX_WAIT, s | LK_S, NULL);
 }
 
@@ -237,7 +240,24 @@ static void lk_sleep(volatile uint32_t *w, uint32_t s) {
 // so its own release wakes the next sleeper: at worst one spare wake when none is left, never a lost one.
 static void lk_wake(volatile uint32_t *w) {
     __atomic_fetch_and(w, ~LK_S, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&n_futex[3], 1, __ATOMIC_RELAXED);
     futex(w, FUTEX_WAKE, 1, NULL);
+}
+
+// Futex system calls a second since the previous call (with the system-call cost line, ps5.c).
+void ps5_futex_log(void) {
+    static uint64_t last[4], t_last;
+    uint64_t now = plat_now_ns(), c[4];
+    for (int i = 0; i < 4; i++) c[i] = __atomic_load_n(&n_futex[i], __ATOMIC_RELAXED);
+    double s = t_last ? (now - t_last) / 1e9 : 0;
+    if (s > 0) {
+        char line[160];
+        snprintf(line, sizeof line, "platform: futex calls a second: %.0f waits (%.0f by locks), %.0f wakes (%.0f by locks)",
+                 (c[0] - last[0]) / s, (c[2] - last[2]) / s, (c[1] - last[1]) / s, (c[3] - last[3]) / s);
+        ps5_log(line);
+    }
+    for (int i = 0; i < 4; i++) last[i] = c[i];
+    t_last = now;
 }
 
 void plat_mutex_init(PlatMutex *m) { m->p = 0; }

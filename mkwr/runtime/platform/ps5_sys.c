@@ -70,12 +70,25 @@ static void env_file(void) {
     fclose(f);
 }
 
+// The console's defaults (D-056), below env.txt (which sets first) and mkw.ini: what the console runs well with.
+static const char *const ps5_defaults[][2] = {
+    {"MKW_MESH_COMPUTE", "1"},     // native mesh shaders stop the GPU (empty workgroups, D-045)
+    {"MKW_PIPE_PREBUILD", "0"},    // the boot prewarm stalled on one pipeline
+    {"MKW_VRAM_HEADROOM", "0"},    // no look-ahead VMA blocks: memory is shared with the game
+    {"MKW_ASYNC_PREEMPT", "2"},    // no owner interruption every millisecond (signals and system calls cost)
+    {"MKW_FPS", "30"},             // a steady 30 runs the race at full speed; auto flips 60/30 into slow motion
+    {"MKW_SPARSE_MIB", "1536"},    // world texture tiles (768 left tiles non-resident: blocky terrain)
+    {"MKW_GPU_MEM_LIMIT", "6144"},
+    {"MKW_SKIP_MOVIES", "0"},
+};
+
 __attribute__((constructor)) static void ps5_start(void) {
     ps5_mem_init();
     mkdir("/app0/game/profile", 0777);
     setenv("MKW_PROFILE_DIR", "/app0/game/profile", 0);
     ps5_log("platform: PS5 title start");
     env_file();
+    for (size_t i = 0; i < sizeof ps5_defaults / sizeof *ps5_defaults; i++) setenv(ps5_defaults[i][0], ps5_defaults[i][1], 0);
     ps5_thread_register("main");
     ps5_syscall_cost_log("start");
     ps5_stacks_start();

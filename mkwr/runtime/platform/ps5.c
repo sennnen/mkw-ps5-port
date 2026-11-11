@@ -189,6 +189,7 @@ static void stacks_main(void *arg) {
     for (;;) {
         plat_sleep_ns((uint64_t)period * 1000000000ull);
         ps5_syscall_cost_log("stack report");
+        ps5_futex_log();
         ps5_log("stacks: report");
         plat_mutex_lock(&reg_lock);
         for (int i = 0; i < REG_MAX; i++)
