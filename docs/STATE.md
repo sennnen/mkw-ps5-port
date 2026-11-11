@@ -48,7 +48,7 @@ Broken / to do:
 - **Long sessions run out of memory.** The guest's backed memory only grows (to 6.5 GiB after ~17 min of Free Roam,
   run 94) while the GPU and the title heap share the same 12 GiB direct pool; then a malloc fails ("nvn: command copy
   allocation"). Run 75 lasted 25 min, run 94 died at ~17 min. MKW_GPU_MEM_LIMIT is 4608 by default since then (half a
-  GiB more for the guest; run 95 measures it). The fix is giving back guest pages the game no longer uses (e.g. all-zero
+  GiB more for the guest: run 95 then ran 25 min of Free Roam at 0.998x with no heap fallback, guest 5.5 GiB). The fix is giving back guest pages the game no longer uses (e.g. all-zero
   64 KiB units, write-protected, checked and released) or holding textures once instead of twice.
 - Race speed. Measured in the game: **every system call costs ~22 us** on this console (`platform: a system call
   costs` with each stack report; normally well under 1 us). Suspected cause: kstuff (etaHEN's kernel debugger hooks
