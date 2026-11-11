@@ -33,6 +33,8 @@ typedef struct Tex {
     uint64_t hash;                // MKW_TEX_HASH (PS5, D-054): XXH3 of the storage at the last upload, when hashed
     uint32_t hash_n;              // untracked checks since the last hash (MKW_TEX_HASH=n > 1)
     uint8_t hashed;
+    uint64_t hash_edge;           // MKW_PS5_SWAP (D-064): hash of the storage's ends outside its whole 64 KiB units
+    uint32_t cold_id;             // the platform's stamp of those units, write-protected since that hash (0: none)
     struct Tex *next_at;          // other entries at the same storage address
     uint8_t gpu_dirty;            // mirrored, and the GPU wrote the image after the last write-back to the storage
     uint32_t gpu_gen;             // page generation when the GPU write that set gpu_dirty was recorded
@@ -85,6 +87,7 @@ extern uint64_t max_owned, gpu_writes, n_checks;
 extern uint32_t agen[AGEN_N];
 extern uint64_t *sinfo, *schk;
 void tex_init(void *p);
+void tex_storage_log(void);   // vk_texture.c: guest storage and images by encoding, one line (D-064)
 uint32_t agen_idx(uint64_t addr);
 void tex_gen_bump(uint64_t addr);
 void make_key(const tex_t *t, TexKey *k);
@@ -120,6 +123,10 @@ int owned_lower(uint64_t a);
 void rel_append(Tex *e);
 void rel_unlink(Tex *e);
 void sweep_released(void);
+
+// vk_mem_upload.c: MKW_STAGING_MAX_MIB in bytes (0: no limit): the most staging one piece of an upload asks for (D-064)
+VkDeviceSize vk_staging_max(void);
+#define ASTC_CHUNK_OUT (32ull << 20)   // vk_astc.c CHUNK_OUT: the RGBA8 one scratch chunk of the GPU decoder holds
 
 // vk_tex_upload.c: uploads and the freshness checks
 void make_fresh(Tex *e);

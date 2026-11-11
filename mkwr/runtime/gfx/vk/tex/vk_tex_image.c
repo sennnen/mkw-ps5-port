@@ -346,7 +346,14 @@ Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
         // why an image stays BC7, counted (bc1-t, 08/11/2026: texture memory as without BC1)
         static volatile int32_t why[6], alpha_one;   // BC1, 4096 or more, no CPU storage, GPU-only, sparse, alpha
         static volatile int64_t alpha_ns;            // the decodes' time (the replay thread's, at image creation)
-        int w = d->width >= 4096 || d->height >= 4096 ? 1 : !t->mem ? 2 : nvn_gpu_only(k->addr) ? 3
+        // MKW_ASTC_BC1_BIG=1 (ours, D-064; default 0): the 4096 rule lifted. Copies from such a texture into a BC7
+        // sparse array decode its blocks from its storage whatever its image is (vk_exec_xfer.c astc_into_sparse and
+        // the copy of differing formats), so the rule only keeps BC7 where a plain image copy between two ASTC
+        // textures of one block size would meet a BC1 and a BC7 image, as under 4096 already. Each 4096x4096 image
+        // is 22 MiB as BC7 with its levels, 11 as BC1. Not tried on the console yet (UNVERIFIED).
+        static int bc1_big = -1;
+        if (bc1_big < 0) bc1_big = cfg_get("MKW_ASTC_BC1_BIG") && atoi(cfg_get("MKW_ASTC_BC1_BIG")) > 0;
+        int w = !bc1_big && (d->width >= 4096 || d->height >= 4096) ? 1 : !t->mem ? 2 : nvn_gpu_only(k->addr) ? 3
               : d->flags & NVN_TEXTURE_FLAGS_SPARSE ? 4 : !astc_opaque(t->mem, t->L.size) ? 5 : 0;
         int bw = 0, bh = 0;
         uint64_t t0 = plat_now_ns();

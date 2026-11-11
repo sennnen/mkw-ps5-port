@@ -167,6 +167,10 @@ void vk_glyphs_redo(void) {
     unlock();
 }
 
+// One piece of an upload (MKW_STAGING_MAX_MIB): a whole level and layer, or (band) rows block rows of it from y0.
+typedef struct { uint32_t lv, ly, y0, rows, w, h, sl; uint8_t band; VkDeviceSize bytes, off; } UpPiece;
+static uint64_t up_banded, up_bands, up_chunks;   // uploads with bands, the extra pieces, chunks of split uploads
+
 static void upload(Tex *e) {
     static volatile int32_t n_bad, n_undecoded;
     if (tracing(e->pub.addr))
@@ -186,39 +190,79 @@ static void upload(Tex *e) {
         acheck = agpu && vk_astc_mode() == VK_ASTC_CHECK && (uint64_t)e->pub.width * e->pub.height * e->pub.layers * 4 <= (16ull << 20);
     uint32_t n = levels * layers, k = 0;
     if (agpu && e->f.astc_bc7 == 1 && !acheck && !linear && vk_texpre_on() && upload_texpre(e, levels, layers)) goto counted;
-    VkBufferImageCopy *rg = calloc(n, sizeof *rg);
-    VkAstcRegion *ar = agpu ? calloc(n, sizeof *ar) : NULL;
-    VkDeviceSize total = 0, decoded = 0;
+    // The upload in pieces (ours, D-064): a whole level and layer, or, where MKW_STAGING_MAX_MIB says so and the level
+    // is larger than it (or its RGBA8 than one chunk of the ASTC decoder), bands of block rows of it. Pieces gather
+    // into chunks of at most that much staging, each recorded on its own with the batch sent in between when it is
+    // full, so one texture never needs its whole storage staged at once: an 8184x8168 BC6H texture of the Grand Prix
+    // courses asked for 89 MB of staging, the 4096x4096 ASTC ones for 71-88 MB of decoder scratch each (gpc2, PS5).
+    // 0 (elsewhere): one chunk of whole levels, as before. Bands: one slice deep, block-linear storage, raw copies
+    // and the GPU decoder.
+    VkDeviceSize smax = acheck ? 0 : vk_staging_max(), decoded = 0;
+    int can_band = smax && !linear && (agpu || (!astc && !rgb));
+    uint32_t np = 0, pcap = n + 16;
+    UpPiece *pc = malloc(pcap * sizeof *pc);
+    if (!pc) rt_fatal("vk: out of memory (upload pieces)");
     for (uint32_t lv = 0; lv < levels; lv++)
         for (uint32_t ly = 0; ly < layers; ly++) {
             uint32_t w = mip(d->width, lv), h = one_d ? 1 : mip(d->height, lv), sl = is3d ? mip(d->depth, lv) : 1;
-            uint64_t texels = (uint64_t)w * h * sl, raw = (uint64_t)(w + bw - 1) / bw * bpb * ((h + bh - 1) / bh) * sl;
-            uint64_t out = agpu ? raw : astc ? texels * 4 : rgb ? texels * (uint64_t)bpb / 3 * 4 : raw;
-            rg[k++] = (VkBufferImageCopy){.bufferOffset = total, .imageSubresource = {e->pub.aspect, lv, ly, 1},
-                                          .imageExtent = {w, h, sl}};
-            total += (out + 15) & ~15ull;
-            decoded += texels * 4;
+            uint32_t rb = (w + (uint32_t)bw - 1) / (uint32_t)bw * (uint32_t)bpb, rows = (h + (uint32_t)bh - 1) / (uint32_t)bh;
+            decoded += (uint64_t)w * h * sl * 4;
+            uint32_t band = 0;
+            if (can_band && sl == 1 && rows > 4) {
+                uint64_t r = smax / rb;
+                if (agpu) {   // the decoder's RGBA8 of a band fits one of its chunks, so its fixed scratch serves
+                    uint64_t r2 = ASTC_CHUNK_OUT / ((uint64_t)w * (uint32_t)bh * 4);
+                    if (r2 < r) r = r2;
+                }
+                r &= ~3ull;   // multiples of 4 block rows: a band starts on a 4-texel row, as BC blocks need
+                if (r < 4) r = 4;
+                if (r < rows) band = (uint32_t)r;
+            }
+            for (uint32_t y0 = 0; y0 < rows; y0 += band ? band : rows) {
+                uint32_t nr = band && rows - y0 > band ? band : rows - y0;
+                uint32_t ph = !band ? h : (y0 + nr) * (uint32_t)bh > h ? h - y0 * (uint32_t)bh : nr * (uint32_t)bh;
+                uint64_t texels = (uint64_t)w * ph * sl, raw = (uint64_t)rb * nr * sl;
+                uint64_t out = agpu ? raw : astc ? texels * 4 : rgb ? texels * (uint64_t)bpb / 3 * 4 : raw;
+                if (np == pcap) {
+                    pcap *= 2;
+                    pc = realloc(pc, pcap * sizeof *pc);
+                    if (!pc) rt_fatal("vk: out of memory (upload pieces)");
+                }
+                pc[np++] = (UpPiece){.lv = lv, .ly = ly, .y0 = y0, .rows = nr, .w = w, .h = ph, .sl = sl,
+                                     .band = band != 0, .bytes = (out + 15) & ~15ull};
+            }
         }
-    vk_upload_flush_over(64ull << 20);   // as vk_tex_texel.c: the load of a capture sent its textures in one batch
-    VkBuffer sb, rbuf = VK_NULL_HANDLE;
-    VmaAllocation ralloc = NULL;
-    uint8_t *stg;
-    VkCommandBuffer cb = vk_upload_begin_staging(total, &sb, (void **)&stg);
-    uint8_t *rmap = acheck ? vk_staging(decoded, &rbuf, &ralloc) : NULL;
-    k = 0;
-    for (uint32_t lv = 0; lv < levels; lv++)
-        for (uint32_t ly = 0; ly < layers; ly++, k++) {
-            uint32_t w = rg[k].imageExtent.width, h = rg[k].imageExtent.height, sl = rg[k].imageExtent.depth;
-            uint32_t rb = (w + bw - 1) / bw * (uint32_t)bpb, rows = (h + bh - 1) / bh;
+    VkBufferImageCopy *rg = calloc(np, sizeof *rg);
+    VkAstcRegion *ar = agpu ? calloc(np, sizeof *ar) : NULL;
+    if (!rg || (agpu && !ar)) rt_fatal("vk: out of memory (upload regions)");
+    for (uint32_t i0 = 0, i1; i0 < np; i0 = i1) {
+        VkDeviceSize total = 0;
+        for (i1 = i0; i1 < np && (i1 == i0 || !smax || total + pc[i1].bytes <= smax); i1++)
+            pc[i1].off = total, total += pc[i1].bytes;
+        vk_upload_flush_over(64ull << 20);   // as vk_tex_texel.c: the load of a capture sent its textures in one batch
+        VkBuffer sb, rbuf = VK_NULL_HANDLE;
+        VmaAllocation ralloc = NULL;
+        uint8_t *stg;
+        VkCommandBuffer cb = vk_upload_begin_staging(total, &sb, (void **)&stg);
+        uint8_t *rmap = acheck ? vk_staging(decoded, &rbuf, &ralloc) : NULL;   // acheck: one chunk (smax 0)
+        for (k = i0; k < i1; k++) {
+            const UpPiece *p = &pc[k];
+            uint32_t lv = p->lv, ly = p->ly, w = p->w, h = p->h, sl = p->sl;
+            uint32_t rb = (w + (uint32_t)bw - 1) / (uint32_t)bw * (uint32_t)bpb, rows = p->rows;
             size_t raw = (size_t)rb * rows * sl;
-            uint8_t *dst = stg + rg[k].bufferOffset, *tmp = (astc && !agpu) || rgb ? malloc(raw) : NULL;
-            if (nvn_deswizzle(d, lv, ly, t->mem, tmp ? tmp : dst, rb)) {
+            uint8_t *dst = stg + p->off, *tmp = (astc && !agpu) || rgb ? malloc(raw) : NULL;
+            int bad = p->band ? nvn_texels_box(d, lv, ly, 0, p->y0, 0, rb, rows, (void *)(uintptr_t)t->mem, dst, rb, 1)
+                              : nvn_deswizzle(d, lv, ly, t->mem, tmp ? tmp : dst, rb);
+            if (bad) {
                 log_limited(&n_bad, "texture %#llx fmt %#x target %d: level %u layer %u has no CPU layout; uploaded as zeros",
                             (unsigned long long)e->pub.addr, d->format, d->target, lv, ly);
                 memset(tmp ? tmp : dst, 0, raw);
             }
+            rg[k] = (VkBufferImageCopy){.bufferOffset = p->off, .imageSubresource = {e->pub.aspect, lv, ly, 1},
+                                        .imageOffset = {0, (int32_t)(p->y0 * (uint32_t)bh), 0}, .imageExtent = {w, h, sl}};
             if (agpu) {
-                ar[k] = (VkAstcRegion){.src = rg[k].bufferOffset, .w = w, .h = h, .slices = sl, .level = lv, .layer = ly};
+                ar[k] = (VkAstcRegion){.src = p->off, .w = w, .h = h, .slices = sl, .level = lv, .layer = ly,
+                                       .offset = {0, (int32_t)(p->y0 * (uint32_t)bh), 0}};
             } else if (astc) {
                 uint64_t a0 = perf_begin();
                 for (uint32_t z = 0; z < sl; z++)
@@ -231,7 +275,7 @@ static void upload(Tex *e) {
                 rg[k].bufferRowLength = w, rg[k].bufferImageHeight = h;
             } else {
                 rg[k].bufferRowLength = rb / (uint32_t)bpb * (uint32_t)bw, rg[k].bufferImageHeight = rows * (uint32_t)bh;
-                if (lv == 0 && ly == 0 && sl == 1 && glyphs_apply(e->pub.addr, d->format, w, h, dst, rb)) {
+                if (!p->band && lv == 0 && ly == 0 && sl == 1 && glyphs_apply(e->pub.addr, d->format, w, h, dst, rb)) {
                     g_glyph_addr = e->pub.addr;   // the button icon sheet (vk_glyphs_due)
                     g_glyph_gen = glyphs_generation();
                     __atomic_store_n(&g_glyph_known, 1, __ATOMIC_RELEASE);
@@ -239,34 +283,46 @@ static void upload(Tex *e) {
             }
             free(tmp);
         }
-    uint8_t *raw_copy = acheck ? malloc(total) : NULL;
-    if (raw_copy) memcpy(raw_copy, stg, total);
-    barrier(cb, ALL_RW, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-    int checked = 0;
-    if (agpu) {
-        uint64_t a0 = perf_begin();
-        checked = vk_astc_record(cb, sb, total, ar, (int)n, e->f.astc_bw, e->f.astc_bh, e->f.astc_srgb, e->pub.image,
-                                 e->pub.aspect, e->f.astc_bc7, rbuf);
-        perf_end(PERF_ASTC, a0);
-        if (!checked)
-            log_limited(&n_undecoded, "ASTC texture %#llx (fmt %#x %ux%u) not decoded on the GPU: left as it was",
-                        (unsigned long long)e->pub.addr, d->format, d->width, d->height);
-    } else {
-        vkCmdCopyBufferToImage(cb, sb, e->pub.image, VK_IMAGE_LAYOUT_GENERAL, n, rg);
-    }
-    barrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, ALL_RW);
-    vk_upload_end();
-    if (acheck) {   // waits for the GPU
-        vk_upload_flush(1);
-        if (checked) {
-            vmaInvalidateAllocation(vk_ctx()->vma, ralloc, 0, VK_WHOLE_SIZE);
-            astc_check(e, raw_copy, ar, (int)n, rmap);
+        uint8_t *raw_copy = acheck ? malloc(total) : NULL;
+        if (raw_copy) memcpy(raw_copy, stg, total);
+        barrier(cb, ALL_RW, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        int checked = 0;
+        if (agpu) {
+            uint64_t a0 = perf_begin();
+            checked = vk_astc_record(cb, sb, total, ar + i0, (int)(i1 - i0), e->f.astc_bw, e->f.astc_bh, e->f.astc_srgb,
+                                     e->pub.image, e->pub.aspect, e->f.astc_bc7, rbuf);
+            perf_end(PERF_ASTC, a0);
+            if (!checked)
+                log_limited(&n_undecoded, "ASTC texture %#llx (fmt %#x %ux%u) not decoded on the GPU: left as it was",
+                            (unsigned long long)e->pub.addr, d->format, d->width, d->height);
+        } else {
+            vkCmdCopyBufferToImage(cb, sb, e->pub.image, VK_IMAGE_LAYOUT_GENERAL, i1 - i0, rg + i0);
         }
-        vmaDestroyBuffer(vk_ctx()->vma, rbuf, ralloc);
+        barrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, ALL_RW);
+        vk_upload_end();
+        if (acheck) {   // waits for the GPU
+            vk_upload_flush(1);
+            if (checked) {
+                vmaInvalidateAllocation(vk_ctx()->vma, ralloc, 0, VK_WHOLE_SIZE);
+                astc_check(e, raw_copy, ar, (int)np, rmap);
+            }
+            vmaDestroyBuffer(vk_ctx()->vma, rbuf, ralloc);
+        }
+        free(raw_copy);
+        if (i1 - i0 < np) up_chunks++;
     }
-    free(raw_copy);
+    if (np > n) {
+        up_bands += np - n;
+        up_banded++;
+        if (!(up_banded & (up_banded - 1)))
+            rt_log("vk: %llu uploads split into bands so far (%llu more pieces, %llu chunks of split uploads; last "
+                   "%#llx %ux%u fmt %#x, %u pieces; MKW_STAGING_MAX_MIB)", (unsigned long long)up_banded,
+                   (unsigned long long)up_bands, (unsigned long long)up_chunks, (unsigned long long)e->pub.addr,
+                   d->width, d->height, d->format, np);
+    }
     free(ar);
     free(rg);
+    free(pc);
 counted:;
     uint64_t dt = kern_now_ns() - u0;
     if (e->uploaded) {
@@ -397,18 +453,52 @@ static int hash_every(void) {
     return n;
 }
 
-static struct { uint64_t checks, lazy, same, uploads, bytes, ns, log_ns; } H;   // texture lock
+static struct { uint64_t checks, lazy, same, uploads, bytes, ns, log_ns, cold, paged; } H;   // texture lock
+
+// MKW_PS5_SWAP (ours, D-064; ps5_mem.c "cold memory"): the storage of an uploaded texture is cold. Its whole 64 KiB
+// units are write-protected before it is hashed (cold_begin) and stamped once the hash is the image's content
+// (cold_commit); while they keep the stamp (cold_check) nothing wrote to them, so a check hashes only the ends
+// outside whole units, and under memory pressure the platform pages them out to its swap file: the guest's copy of a
+// texture then costs no direct memory until something reads it again (an upload after an eviction, the game).
+#ifdef __PROSPERO__
+extern int ps5_mem_swap_on(void);
+extern void ps5_mem_cold_begin(const void *p, size_t n);
+extern uint32_t ps5_mem_cold_commit(const void *p, size_t n);
+extern int ps5_mem_cold_check(const void *p, size_t n, uint32_t stamp);
+#else
+static int ps5_mem_swap_on(void) { return 0; }
+static void ps5_mem_cold_begin(const void *p, size_t n) { (void)p, (void)n; }
+static uint32_t ps5_mem_cold_commit(const void *p, size_t n) { (void)p, (void)n; return 0; }
+static int ps5_mem_cold_check(const void *p, size_t n, uint32_t stamp) { (void)p, (void)n, (void)stamp; return 0; }
+#endif
+#define COLD_UNIT 0x10000ull   // ps5_mem.c UNIT: direct memory's granularity
+
+// 1 when the storage has a whole 64 KiB unit inside; then *h is the hash of its two ends outside the whole units (what
+// cold_begin cannot protect) and *n their bytes.
+static int edge_hash(const uint8_t *mem, uint64_t size, uint64_t *h, uint64_t *n) {
+    uint64_t a = (uint64_t)(uintptr_t)mem, lo = (a + COLD_UNIT - 1) & ~(COLD_UNIT - 1), hi = (a + size) & ~(COLD_UNIT - 1);
+    if (hi <= lo) return 0;
+    *n = (lo - a) + (a + size - hi);
+    uint64_t h1 = lo > a ? vk_texpre_hash(mem, lo - a) : 0;
+    uint64_t h2 = a + size > hi ? vk_texpre_hash(mem + (hi - a), a + size - hi) : 0;
+    *h = h1 * 0x9E3779B97F4A7C15ull ^ h2;
+    return 1;
+}
 
 static void hash_log(void) {
     uint64_t now = plat_now_ns();
     if (now - H.log_ns < 5000000000ull) return;
     if (H.log_ns)
         rt_log("vk: texture hash: %llu untracked checks, %llu unchanged (%llu not hashed), %llu uploaded; %.0f MiB "
-               "hashed in %.1f ms", (unsigned long long)H.checks, (unsigned long long)(H.same + H.lazy),
-               (unsigned long long)H.lazy, (unsigned long long)H.uploads, H.bytes / 1048576.0, H.ns / 1e6);
+               "hashed in %.1f ms; %llu by their ends alone, %llu of them paged out (MKW_PS5_SWAP)",
+               (unsigned long long)H.checks, (unsigned long long)(H.same + H.lazy),
+               (unsigned long long)H.lazy, (unsigned long long)H.uploads, H.bytes / 1048576.0, H.ns / 1e6,
+               (unsigned long long)H.cold, (unsigned long long)H.paged);
     uint64_t t = now;
     memset(&H, 0, sizeof H);
     H.log_ns = t;
+    static uint32_t n_logs;
+    if (n_logs++ % 12 == 6) tex_storage_log();   // about once a minute, the first after half of one
 }
 
 // Uploads e when it has never been or when ch (the write watch: 1 written, 0 clean, -1 not tracked) says so; with
@@ -426,8 +516,23 @@ static void refresh(Tex *e, int ch) {
         hash_log();
         return;
     }
-    uint64_t t0 = plat_now_ns(), h = vk_texpre_hash(e->t.mem, e->t.L.size);   // before the upload reads the storage
-    H.bytes += e->t.L.size, H.ns += plat_now_ns() - t0;
+    // D-064: storage with whole 64 KiB units inside, when the platform pages cold memory out (MKW_PS5_SWAP)
+    uint64_t t0 = plat_now_ns(), en = 0, he = 0;
+    int cold = ps5_mem_swap_on() && e->t.L.size >= COLD_UNIT && !nvn_tex_is_linear(&e->t.d) &&
+               edge_hash(e->t.mem, e->t.L.size, &he, &en);   // the ends first: see the commit below
+    if (cold && known && e->cold_id) {
+        int c = ps5_mem_cold_check(e->t.mem, e->t.L.size, e->cold_id);
+        if (c && he == e->hash_edge) {   // no write reached its units since the last hash, and its ends are the same
+            H.bytes += en, H.ns += plat_now_ns() - t0;
+            e->hash_n = 0;
+            H.same++, H.cold++, H.paged += c > 1;
+            hash_log();
+            return;
+        }
+    }
+    if (cold) ps5_mem_cold_begin(e->t.mem, e->t.L.size);   // before the hash: a write from here on opens them again
+    uint64_t h = vk_texpre_hash(e->t.mem, e->t.L.size);   // before the upload reads the storage
+    H.bytes += e->t.L.size + en, H.ns += plat_now_ns() - t0;
     e->hash_n = 0;
     if (known && h == e->hash) {
         H.same++;
@@ -436,6 +541,8 @@ static void refresh(Tex *e, int ch) {
         upload(e);
         e->hash = h, e->hashed = 1;
     }
+    // The ends were hashed before the whole: a write to them since shows at the next check as a different end hash.
+    if (cold) e->hash_edge = he, e->cold_id = ps5_mem_cold_commit(e->t.mem, e->t.L.size);
     hash_log();
 }
 

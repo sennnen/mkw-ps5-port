@@ -189,6 +189,43 @@ void vk_texture_census(VkTexCensus *s) {
     unlock();
 }
 
+// What the textures hold on both sides (ours, D-064; logged about once a minute while textures are hashed, the PS5):
+// the guest storage of the live mirrored textures that were uploaded (held a second time as their image), how much of
+// it lies in whole 64 KiB units (what MKW_PS5_SWAP can page out; storages that overlap count twice), and the images
+// by encoding, with the BC7 ones of 4096 texels or more a side (MKW_ASTC_BC1_BIG).
+void tex_storage_log(void) {
+    VkCtx *c = vk_ctx();
+    if (!c) return;
+    uint64_t n = 0, st = 0, whole = 0, bc7 = 0, bc1 = 0, rgba = 0, other = 0, big7 = 0, big7_n = 0;
+    lock();
+    for (uint32_t i = 0; i < by_key.cap; i++) {
+        const Tex *e = by_key.vals ? by_key.vals[i] : NULL;
+        if (!e || e->released) continue;
+        uint64_t bytes = 0;
+        if (e->alloc) {
+            VmaAllocationInfo ai;
+            vmaGetAllocationInfo(c->vma, e->alloc, &ai);
+            bytes = ai.size;
+        }
+        if (e->f.astc_bc7 == 1) {
+            bc7 += bytes;
+            if (e->t.d.width >= 4096 || e->t.d.height >= 4096) big7 += bytes, big7_n++;
+        } else if (e->f.astc_bc7 == 2) bc1 += bytes;
+        else if (e->f.astc_bw) rgba += bytes;
+        else if (e->pub.mirrored) other += bytes;
+        if (!e->pub.mirrored || e->pub.gpu_owned || !e->uploaded || !e->t.mem) continue;
+        uint64_t a = (uint64_t)(uintptr_t)e->t.mem, lo = (a + 0xffff) & ~0xffffull, hi = (a + e->t.L.size) & ~0xffffull;
+        n++, st += e->t.L.size;
+        if (hi > lo) whole += hi - lo;
+    }
+    unlock();
+    const double M = 1048576.0;
+    rt_log("vk: textures: guest storage of %llu uploaded textures %.0f MiB (%.0f MiB in whole 64 KiB units); their "
+           "images: ASTC as BC7 %.0f MiB (%llu of 4096 or more a side, %.0f MiB), as BC1 %.0f MiB, as RGBA8 %.0f MiB, "
+           "other formats %.0f MiB", (unsigned long long)n, st / M, whole / M, bc7 / M, (unsigned long long)big7_n,
+           big7 / M, bc1 / M, rgba / M, other / M);
+}
+
 void vk_texture_shutdown(void) {
     VkCtx *c = vk_ctx();
     lock();

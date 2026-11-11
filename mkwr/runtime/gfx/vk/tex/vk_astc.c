@@ -429,7 +429,7 @@ static int fx_tried;
 
 // Scratch per vk_astc_record: texels of at most this many bytes at a time (or one region, when larger), so a large
 // texture array (169 M texels, 677 MB as RGBA8, on monsters2) does not need its whole RGBA8 copy as scratch.
-#define CHUNK_OUT (32ull << 20)
+#define CHUNK_OUT (32ull << 20)   // vk_tex_internal.h ASTC_CHUNK_OUT is this: vk_tex_upload.c cuts its bands to it
 
 static VkDeviceSize region_out(const VkAstcRegion *r) { return (VkDeviceSize)r->w * r->h * r->slices * 4; }
 static VkDeviceSize region_bc(const VkAstcRegion *r, VkDeviceSize block) {   // BC blocks of a region: per 4x4

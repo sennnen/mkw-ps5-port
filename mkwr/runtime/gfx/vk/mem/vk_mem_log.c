@@ -169,17 +169,19 @@ void vram_log(uint64_t frame) {
     VkTexCensus t;
     vk_texture_census(&t);
     const double M = 1048576.0;
+    // Two lines (ours, D-064): the PS5's console log cuts a line at about 300 characters, which hid the second half.
     rt_log("mem: vram frame %llu: vma %llu blocks %.0f MiB, %llu allocations %.0f MiB; textures live %llu (own memory %llu, "
-           "%.0f MiB), released %llu (own memory %llu, %.0f MiB); mirrors %lld %.0f MiB; releases pending %d; vma/driver usage%s; "
-           "placed pools %lld %.0f MiB, shadow %lld %.0f MiB, physical chunks %lld %.0f MiB (%lld failed); own texture "
-           "memory: ASTC decoded %llu %.0f MiB (RGBA8 %.0f), targets %llu %.0f MiB, images over 64 MiB %.0f MiB",
+           "%.0f MiB), released %llu (own memory %llu, %.0f MiB); mirrors %lld %.0f MiB; releases pending %d; vma/driver usage%s",
            (unsigned long long)frame, (unsigned long long)blocks, block_bytes / M, (unsigned long long)allocs,
            alloc_bytes / M, (unsigned long long)t.live, (unsigned long long)t.own_live, t.bytes_live / M,
            (unsigned long long)t.released, (unsigned long long)t.own_released, t.bytes_released / M, (long long)m_live_n,
-           m_live_bytes / M, dead_pending(), heaps, (long long)placed_n, placed_bytes / M, (long long)s_live_n,
+           m_live_bytes / M, dead_pending(), heaps);
+    rt_log("mem: vram frame %llu, more: placed pools %lld %.0f MiB, shadow %lld %.0f MiB, physical chunks %lld %.0f MiB "
+           "(%lld failed); own texture memory: ASTC decoded %llu %.0f MiB (RGBA8 %.0f), targets %llu %.0f MiB, images over "
+           "64 MiB %.0f MiB", (unsigned long long)frame, (long long)placed_n, placed_bytes / M, (long long)s_live_n,
            s_live_bytes / M, (long long)phys_backed_n, phys_backed_bytes / M, (long long)phys_failed_n,
-           (unsigned long long)t.astc_n, t.astc_bytes / M, t.astc_rgba_bytes / M, (unsigned long long)t.target_n, t.target_bytes / M,
-           t.big_bytes / M);
+           (unsigned long long)t.astc_n, t.astc_bytes / M, t.astc_rgba_bytes / M, (unsigned long long)t.target_n,
+           t.target_bytes / M, t.big_bytes / M);
 }
 
 // MKW_MEMORY and the knobs of every part of the memory layer, once the device class is known.

@@ -43,6 +43,8 @@ static int ninflight, cap_inflight;
 static Batch *spare;                  // completed batches whose command buffer and fence are reused
 static int nspare, cap_spare;
 static uint64_t next_seq, done_seq;   // batches handed out / completed (all batches up to done_seq)
+static VkDeviceSize stg_flight;       // staging the batches in flight hold (vk_upload_flush_over waits past a cap)
+static uint64_t stg_waits, stg_wait_ns, stg_peak;   // MKW_STAGING_MAX_MIB: waits for batches in flight, the most held
 static Dead *dead;
 static int ndead, cap_dead;
 static uint64_t tl_noted;             // newest part value vk_sync.c reported submitted
@@ -72,6 +74,7 @@ static void retire(VkCtx *c, int wait_all) {
         if (wait_all) vkWaitForFences(c->device, 1, &b->fence, VK_TRUE, UINT64_MAX);
         else if (vkGetFenceStatus(c->device, b->fence) != VK_SUCCESS) break;
         free_staging(c, b);
+        stg_flight -= b->stg_bytes < stg_flight ? b->stg_bytes : stg_flight;
         vk_uptime_done(b->ut, b->seq, b->stg_bytes, b->texels, b->calls);
         done_seq = b->seq;
         if (nspare == cap_spare) vk_mem_grow((void **)&spare, &cap_spare, sizeof *spare);
@@ -301,13 +304,62 @@ VkCommandBuffer vk_upload_begin_staging(VkDeviceSize size, VkBuffer *buf, void *
 // barrier, the GPU-only ones a clear of the whole image). Not inside a vk_upload_begin.
 #define UPLOAD_TEXELS (64ull << 20)
 #define UPLOAD_CALLS 128
+
+// MKW_STAGING_MAX_MIB=<MiB> (ours, D-064; 32 on the PS5, 0 = off elsewhere): the most staging one texture upload asks
+// for at a time and the most an open batch gathers before it is sent. vk_tex_upload.c splits an upload into pieces of
+// at most this much (whole levels and layers, and bands of block rows of a level that is larger), sending the batch
+// between them, and a caller that would put the batches in flight past four times it waits for the oldest first. The
+// PS5's 12 GiB of direct memory is shared with the game: Grand Prix cups died on a staging buffer of 89 MB for one
+// 8184x8168 BC6H texture with its 13 levels (gpc2, gpc3; the "186 MB" logged was vk_mem_relieve's 2 x size + 8 MiB),
+// and 4096x4096 ASTC textures stayed undecoded when their scratch buffer of 71 MB (blocks and RGBA8 of the top level,
+// outside MKW_GPU_MEM_LIMIT: vk_astc.c gives a region over one chunk a scratch of its own) was refused.
+VkDeviceSize vk_staging_max(void) {
+    static VkDeviceSize v = 1;   // 1: not read yet
+    VkDeviceSize m = __atomic_load_n(&v, __ATOMIC_RELAXED);
+    if (m != 1) return m;
+    const char *e = cfg_get("MKW_STAGING_MAX_MIB");
+#ifdef __PROSPERO__
+    long mib = e && *e ? atol(e) : 32;
+#else
+    long mib = e && *e ? atol(e) : 0;
+#endif
+    m = mib > 0 ? (VkDeviceSize)(mib < 4 ? 4 : mib) << 20 : 0;
+    if (m) rt_log("vk: staging: at most %llu MiB for one piece of a texture upload, batches in flight up to %llu MiB "
+                  "(MKW_STAGING_MAX_MIB)", (unsigned long long)(m >> 20), (unsigned long long)(4 * m >> 20));
+    __atomic_store_n(&v, m, __ATOMIC_RELAXED);
+    return m;
+}
+
 void vk_upload_flush_over(VkDeviceSize limit) {
+    VkDeviceSize max = vk_staging_max();
+    if (max && limit > max) limit = max;
     plat_once(&cmd_once, cmd_init, NULL);
     plat_rmutex_lock(&cmd_lock);
     int over = open_active && !depth &&
                (open_b.stg_bytes >= limit || open_b.texels >= UPLOAD_TEXELS || open_b.calls >= UPLOAD_CALLS);
     plat_rmutex_unlock(&cmd_lock);
     if (over) vk_upload_flush(0);
+    if (!max) return;
+    // The batches in flight hold their staging until the GPU is done with them: past 4 x max the oldest are waited for
+    // (the load of a course sent them faster than the GPU copied them). Their fences depend on nothing this thread
+    // holds, as vk_upload_flush(1)'s wait.
+    plat_rmutex_lock(&cmd_lock);
+    VkCtx *c = vk_ctx();
+    if (c && ninflight && stg_flight > 4 * max) {
+        uint64_t t0 = plat_now_ns();
+        while (ninflight && stg_flight > 2 * max) {
+            vkWaitForFences(c->device, 1, &inflight[0].fence, VK_TRUE, UINT64_MAX);
+            retire(c, 0);
+        }
+        collect_locked(c);
+        stg_wait_ns += plat_now_ns() - t0;
+        stg_waits++;
+        if (!(stg_waits & (stg_waits - 1)))
+            rt_log("vk: staging: %llu waits for batches in flight so far, %.1f ms in all; the most staging in flight "
+                   "%llu MiB (MKW_STAGING_MAX_MIB)", (unsigned long long)stg_waits, stg_wait_ns / 1e6,
+                   (unsigned long long)(stg_peak >> 20));
+    }
+    plat_rmutex_unlock(&cmd_lock);
 }
 
 uint64_t vk_upload_flush(int wait) {
@@ -335,6 +387,8 @@ uint64_t vk_upload_flush(int wait) {
         if (r != VK_SUCCESS) rt_fatal("vk: upload submit failed (%d)", (int)r);
         if (ninflight == cap_inflight) vk_mem_grow((void **)&inflight, &cap_inflight, sizeof *inflight);
         inflight[ninflight++] = open_b;
+        stg_flight += open_b.stg_bytes;
+        if (stg_flight > stg_peak) stg_peak = stg_flight;
         open_active = 0;
     }
     if (c && wait) {

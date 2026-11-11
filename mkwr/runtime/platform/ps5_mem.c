@@ -17,6 +17,7 @@
 // traps, GPU writes are copied back at the fence).
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
 #include <pthread_np.h>
@@ -53,6 +54,11 @@ typedef struct {
     uint8_t pinned[UNITS_PER_GIB / 8];  // imported by the GPU (ps5_mem_pin): never given back
     uint8_t watched[UNITS_PER_GIB / 8]; // in a watched reservation, write watch on (D-055)
     uint8_t zseen[UNITS_PER_GIB / 8];   // all zeroes at the reclaimer's last pass (MKW_PS5_ZERO_RECLAIM)
+    uint8_t ro[UNITS_PER_GIB / 8];      // MKW_PS5_SWAP: write-protected by us (ps5_mem_cold_begin); back_lock
+    uint8_t cold[UNITS_PER_GIB / 8];    // and unchanged since its stamp was given (ps5_mem_cold_commit): may be paged out
+    uint8_t swapped[UNITS_PER_GIB / 8]; // not backed: its content is in the swap file, slot phys[]
+    uint8_t recent[UNITS_PER_GIB / 8];  // paged in since the last pass: left alone for one pass
+    uint32_t stamp[UNITS_PER_GIB];      // of a cold unit: the commit that made it so
     uint32_t phys[UNITS_PER_GIB];       // the backing's direct memory offset >> 16, for giving it back
     uint8_t hprot[HPS_PER_GIB];         // per host page, the protection we last gave it (the protection cache below)
     uint8_t tracked;                    // a guest reservation (below PS_LIMIT, pstate applies)
@@ -75,6 +81,91 @@ static int is_backed(uint64_t a) { GibMap *g = gm(a); return g && unit_bit(g->ba
 // GPU access only where the GPU imports memory (ps5_mem_pin): the console refuses CPU+GPU mappings past a budget
 // (sceKernelMapDirectMemory ENOMEM at ~3 GiB of ours with RADV's own allocations; run 13, 2026-11-10).
 static int gpu_of(uint64_t a) { GibMap *g = gm(a); return g && unit_bit(g->pinned, a) ? GPU_RW : 0; }
+
+// ---- cold memory and the swap file (ours, D-064; MKW_PS5_SWAP=1, off by default). The PS5 GPU samples no ASTC, so
+// every texture is held twice: the game's storage (guest memory we back) and the BC image made from it, both out of
+// the one 12 GiB direct pool. After an upload the storage is only read again by the texture hash (MKW_TEX_HASH), by
+// an upload after an eviction, and by the game if it ever does. So the texture cache (vk_tex_upload.c) names it:
+//   ps5_mem_cold_begin   the 64 KiB units wholly inside the storage lose CPU write access (the ro bit; host_prot),
+//                        before the storage is hashed. A write from then on faults: cold_fault opens the units
+//                        around it again (ro and cold cleared) and the write retries. The kernel does not fault:
+//                        ps5_mem_touch opens what it is about to fill, as for the write watch.
+//   ps5_mem_cold_commit  after the hash matched what the image holds: units still write-protected become cold under
+//                        a stamp (units that all carry one stamp already keep it: two textures over one storage).
+//   ps5_mem_cold_check   every unit inside still carries that stamp (cold, or paged out): nothing wrote to them since
+//                        the hash, so only the ends outside whole units need hashing.
+// Under memory pressure (the zero reclaimer's pass) cold units are written to the swap file in runs of up to 1 MiB and
+// their direct memory is released; the unit is then unbacked like any lazy unit, and the first touch (the fault
+// handler, ps5_mem_touch for the kernel, ps5_mem_pin for the GPU) backs it again with its content read from the file
+// through the clearing window, before it is mapped, still write-protected and cold. Content is never lost or changed,
+// whoever reads it, so this is sound for any memory; the stamps only let the texture cache skip its hash.
+// Every bit, the slots and the protection that goes with them change under back_lock.
+#define SWAP_SLOTS_MAX (1u << 17)     // 8 GiB of 64 KiB slots
+#define SWAP_RUN 16u                  // units one pwrite carries, back_lock held: 1 MiB
+static int swap_fd = -1;
+static volatile int swap_on;          // the file is open (ps5_mem_reclaim_start)
+static uint64_t swap_map[SWAP_SLOTS_MAX / 64];   // a bit per slot in use
+static uint32_t swap_cap, swap_used, swap_next;  // slots allowed, in use, where the search starts
+static uint64_t swap_pass_bytes = 512ull << 20;  // MKW_PS5_SWAP_PASS_MIB: the most one pass pages out
+static uint32_t cold_seq;             // the last stamp given
+static volatile int64_t cold_units, swapped_units, ro_units;
+static uint64_t swap_out_bytes, swap_in_bytes, swap_out_ns, swap_in_ns, cold_opens, swap_errors, swap_full;
+static int is_ro(uint64_t a) { GibMap *g = gm(a); return g && unit_bit(g->ro, a); }
+static int is_swapped(uint64_t a) { GibMap *g = gm(a); return g && unit_bit(g->swapped, a); }
+static uint32_t *unit_stamp(uint64_t a) { return &gm(a)->stamp[(a >> 16) & (UNITS_PER_GIB - 1)]; }
+
+static int slot_alloc(uint32_t k) {   // k slots in a row, -1: none
+    for (int pass = 0; pass < 2; pass++) {
+        uint32_t from = pass ? 0 : swap_next, to = pass ? swap_next : swap_cap, run = 0;
+        if (to > swap_cap) to = swap_cap;
+        for (uint32_t i = from; i < to; i++) {
+            if (!(i & 63) && swap_map[i >> 6] == ~0ull) { i += 63, run = 0; continue; }
+            if (swap_map[i >> 6] >> (i & 63) & 1) { run = 0; continue; }
+            if (++run < k) continue;
+            uint32_t first = i + 1 - k;
+            for (uint32_t j = first; j <= i; j++) swap_map[j >> 6] |= 1ull << (j & 63);
+            swap_used += k, swap_next = i + 1;
+            return (int)first;
+        }
+    }
+    return -1;
+}
+
+static void slot_free(uint32_t i) {
+    if (i >= SWAP_SLOTS_MAX || !(swap_map[i >> 6] >> (i & 63) & 1)) return;
+    swap_map[i >> 6] &= ~(1ull << (i & 63));
+    swap_used--;
+    if (i < swap_next) swap_next = i;   // low slots first: the file stays as small as what is paged out
+}
+
+// The paged-out units of [va, va + n) read from the file into dst + (unit - va): the clearing window before the map
+// (zero_phys), or the units themselves when there is no window. back_lock held; runs in the fault handler: system
+// calls and the maps only.
+static void swap_fill(uint64_t dst, uint64_t va, uint64_t n) {
+    if (swap_fd < 0) return;
+    for (uint64_t u = va; u < va + n;) {
+        if (!is_swapped(u)) { u += UNIT; continue; }
+        uint32_t slot = *unit_phys(u);
+        uint64_t v = u + UNIT, done = 0, t0 = plat_now_ns();
+        while (v < va + n && is_swapped(v) && *unit_phys(v) == slot + (uint32_t)((v - u) >> 16)) v += UNIT;
+        char *p = (char *)(uintptr_t)(dst + (u - va));
+        while (done < v - u) {
+            ssize_t k = pread(swap_fd, p + done, (size_t)(v - u - done), (off_t)((uint64_t)slot * UNIT + done));
+            if (k < 0 && errno == EINTR) continue;
+            if (k <= 0) {   // the content is lost: said every time, the game will not survive it for long
+                char line[160];
+                snprintf(line, sizeof line, "platform: swap: reading %#llx+%#llx back failed (%zd, errno %d): zeroes instead",
+                         (unsigned long long)u, (unsigned long long)(v - u), k, errno);
+                ps5_log(line);
+                swap_errors++;
+                break;
+            }
+            done += (uint64_t)k;
+        }
+        swap_in_ns += plat_now_ns() - t0;
+        u = v;
+    }
+}
 
 static int maps_for(uint64_t a, uint64_t n, int tracked) {   // vm_lock held
     for (uint64_t g = a >> GIB_SHIFT; g <= (a + n - 1) >> GIB_SHIFT; g++) {
@@ -159,6 +250,7 @@ static int page_prot(uint64_t h) {
 static int host_prot(uint64_t h) {
     int p = page_prot(h);
     if ((p & PS5_KERNEL_PROT_CPU_WRITE) && is_watched(h) && is_armed(h)) p &= ~PS5_KERNEL_PROT_CPU_WRITE;
+    if ((p & PS5_KERNEL_PROT_CPU_WRITE) && is_ro(h)) p &= ~PS5_KERNEL_PROT_CPU_WRITE;   // D-064: a cold unit's write faults
     return p;
 }
 
@@ -325,8 +417,18 @@ static volatile uint64_t zero_win;   // 0: no window, clear in place
 // memory on scattered touches (Knockout Tour ran the 12 GiB pool dry at ~5.7 GiB backed, run 70), at more faults.
 static volatile uint64_t fault_chunk = CHUNK;
 static volatile uint64_t reclaim_addr;   // the unit the zero reclaimer holds read-only now (back_lock held), 0 none
+static volatile uint64_t reclaim_end;    // its end: a run of units while they are paged out (swap_pass)
+// MKW_PS5_HOLE_FILL (ours, D-064; default 1, "0" off): once the reclaimer has given units back, guest memory is backed
+// one 64 KiB unit at a time instead of one allocation per run. A direct allocation is one contiguous physical range,
+// so a fresh run of up to 2 MiB skips the 64 KiB holes the reclaimer left (2.3 GiB given back over a Grand Prix cup,
+// gpc3; only a unit touched again on its own went into one) and takes contiguous memory instead, until no block of
+// its size is left: by then nothing the GPU asks for fits either ("largest free block 1 MiB" while the game still
+// ran on single units, gpc3; 48 MiB when an 89 MB staging buffer was refused, gpc2). A unit takes the lowest free
+// address (UNVERIFIED: the kernel's search order, taken to be upward from the search start), so holes fill first and
+// what is free stays in large blocks. Costs four system calls a unit instead of a run (~3 ms for 2 MiB).
+static volatile int hole_fill = 1, holes_exist;
 static uint64_t zero_win_bytes, zero_place_bytes;   // back_lock
-static int zero_phys(int64_t phys, uint64_t n) {
+static int zero_phys(int64_t phys, uint64_t n, uint64_t va) {   // va: where it will be mapped (its paged-out units filled)
     uint64_t w = __atomic_load_n(&zero_win, __ATOMIC_RELAXED);
     if (!w) return 0;
     for (uint64_t off = 0; off < n; off += CHUNK) {
@@ -346,6 +448,7 @@ static int zero_phys(int64_t phys, uint64_t n) {
             return 0;
         }
         memset(at, 0, k);
+        if (va && __atomic_load_n(&swap_on, __ATOMIC_RELAXED)) swap_fill(w, va + off, k);   // D-064
         void *again = at;
         if (sceKernelReserveVirtualRange(&again, k, PS5_KERNEL_MAP_FIXED, UNIT) || again != at) {
             // The window may still map this memory: never used again (its address range is lost, nothing else).
@@ -371,6 +474,18 @@ static int back(uint64_t a, uint64_t n) {
         }
         uint64_t v = u;
         while (v < a + n && is_allowed(v) && !is_backed(v) && gpu_of(v) == gpu_of(u)) v += UNIT;
+        if (v - u > UNIT && u < PS_LIMIT && n <= CHUNK && __atomic_load_n(&holes_exist, __ATOMIC_RELAXED) &&
+            __atomic_load_n(&hole_fill, __ATOMIC_RELAXED))
+            v = u + UNIT;   // MKW_PS5_HOLE_FILL: a unit at a time, into the holes the reclaimer left (a fault's
+                            // block only: a large touch, a pool import or a file read, would hold the lock too long)
+        // D-064: a run with write-protected units (paged out cold) is mapped without write access, so no write slips
+        // in before apply_prot; the pages that are to be writable get it there (a fault meanwhile waits: access_ok).
+        int cw0 = PS5_KERNEL_PROT_CPU_WRITE, cw = cw0, paged = 0;
+        if (__atomic_load_n(&swap_on, __ATOMIC_RELAXED))
+            for (uint64_t w = u; w < v; w += UNIT) {
+                if (is_ro(w)) cw0 = 0;
+                if (is_swapped(w)) paged = 1;
+            }
         int64_t phys = 0;
         void *at = (void *)(uintptr_t)u;
         // A map can be refused (ENOMEM) for some physical ranges while others still map (run 15: 4.3 GiB free):
@@ -381,8 +496,9 @@ static int back(uint64_t a, uint64_t n) {
         for (; tries < 4; tries++) {
             ra = sceKernelAllocateDirectMemory(from, dmem_end, v - u, UNIT, PS5_KERNEL_DIRECT_TYPE_CPU, &phys);
             if (ra) break;
-            zeroed = zero_phys(phys, v - u);   // before the map: nothing reaches it uncleared
-            rm = sceKernelMapDirectMemory(&at, v - u, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE | gpu_of(u),
+            zeroed = zero_phys(phys, v - u, u);   // before the map: nothing reaches it uncleared
+            cw = zeroed ? cw0 : PS5_KERNEL_PROT_CPU_WRITE;   // not cleared: cleared (and filled) in place below
+            rm = sceKernelMapDirectMemory(&at, v - u, PS5_KERNEL_PROT_CPU_READ | cw | gpu_of(u),
                                           PS5_KERNEL_MAP_FIXED, phys, UNIT);
             if (!rm) break;
             refused[nref++] = phys;
@@ -402,8 +518,9 @@ static int back(uint64_t a, uint64_t n) {
             v = u + UNIT;
             at = (void *)(uintptr_t)u;
             ra = sceKernelAllocateDirectMemory(0, dmem_end, UNIT, UNIT, PS5_KERNEL_DIRECT_TYPE_CPU, &phys);
-            zeroed = ra ? 0 : zero_phys(phys, UNIT);
-            rm = ra ? 0 : sceKernelMapDirectMemory(&at, UNIT, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE | gpu_of(u),
+            zeroed = ra ? 0 : zero_phys(phys, UNIT, u);
+            cw = zeroed && is_ro(u) ? 0 : PS5_KERNEL_PROT_CPU_WRITE;
+            rm = ra ? 0 : sceKernelMapDirectMemory(&at, UNIT, PS5_KERNEL_PROT_CPU_READ | cw | gpu_of(u),
                                                    PS5_KERNEL_MAP_FIXED, phys, UNIT);
             if (!ra && rm) sceKernelReleaseDirectMemory(phys, UNIT);
             if (said < 14) {
@@ -417,10 +534,26 @@ static int back(uint64_t a, uint64_t n) {
             ok = 0;
             break;
         }
-        if (!zeroed) memset(at, 0, v - u), zero_place_bytes += v - u;
-        for (uint64_t w = u; w < v; w += UNIT) unit_set(gm(w)->backed, w), *unit_phys(w) = (uint32_t)((phys + (int64_t)(w - u)) >> 16);
+        if (!zeroed) {
+            memset(at, 0, v - u), zero_place_bytes += v - u;
+            if (paged) {   // no window: filled where another thread can already read it (zeroes for a moment)
+                static int said_place;
+                if (!said_place++) ps5_log("platform: swap: no clearing window, paged-out memory filled in place");
+                swap_fill(u, u, v - u);
+            }
+        }
+        for (uint64_t w = u; w < v; w += UNIT) {
+            GibMap *g = gm(w);
+            if (paged && unit_bit(g->swapped, w)) {   // its slot (phys[] until now) is free again
+                slot_free(*unit_phys(w));
+                unit_clear(g->swapped, w), unit_set(g->recent, w);
+                __atomic_sub_fetch(&swapped_units, 1, __ATOMIC_RELAXED);
+                swap_in_bytes += UNIT;
+            }
+            unit_set(g->backed, w), *unit_phys(w) = (uint32_t)((phys + (int64_t)(w - u)) >> 16);
+        }
         __atomic_add_fetch(&backed_bytes, (int64_t)(v - u), __ATOMIC_RELAXED);
-        hp_set(u, v, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE | gpu_of(u));   // as mapped
+        hp_set(u, v, PS5_KERNEL_PROT_CPU_READ | cw | gpu_of(u));   // as mapped
         apply_prot(u, v - u);
         u = v;
     }
@@ -443,11 +576,67 @@ static int back(uint64_t a, uint64_t n) {
     return ok;
 }
 
+// ---- cold units (D-064, see the top). back_lock held for all of these.
+// The unit is no longer write-protected or cold; with drop, what it holds in the swap file is forgotten too (the
+// memory is decommitted: its next touch backs zeroes). 1 when its protection must be applied again.
+static int cold_forget(uint64_t u, int drop) {
+    GibMap *g = gm(u);
+    if (!g) return 0;
+    int was = 0;
+    if (unit_bit(g->ro, u)) unit_clear(g->ro, u), __atomic_sub_fetch(&ro_units, 1, __ATOMIC_RELAXED), was = 1;
+    if (unit_bit(g->cold, u)) unit_clear(g->cold, u), __atomic_sub_fetch(&cold_units, 1, __ATOMIC_RELAXED);
+    unit_clear(g->recent, u);
+    if (drop && unit_bit(g->swapped, u)) {
+        slot_free(*unit_phys(u));
+        unit_clear(g->swapped, u);
+        __atomic_sub_fetch(&swapped_units, 1, __ATOMIC_RELAXED);
+    }
+    return was;
+}
+
+// Units [lo, hi) open for writing again: a write reached them (or the kernel or the GPU is about to write).
+static void cold_open_locked(uint64_t lo, uint64_t hi) {
+    int any = 0;
+    for (uint64_t u = lo; u < hi; u += UNIT) any |= cold_forget(u, 0);
+    if (any) apply_prot(lo, hi - lo), cold_opens++;
+}
+
+// [a, a + n) is about to be written without a fault (the kernel, the GPU): its write-protected units open first.
+static void cold_open(uint64_t a, uint64_t n) {
+    if (!n || a >= PS_LIMIT || !__atomic_load_n(&swap_on, __ATOMIC_RELAXED)) return;
+    uint64_t lo = a & ~(UNIT - 1), hi = (a + n + UNIT - 1) & ~(UNIT - 1), u = lo;
+    while (u < hi && !is_ro(u)) u += UNIT;
+    if (u == hi) return;
+    lock_back();
+    cold_open_locked(lo, hi);
+    unlock_back();
+}
+
+// A write fault on a write-protected unit whose pages ask for write access: the run of such units around it, up to
+// 2 MiB each way, opens (a texture rewritten in place faults once per run, not once per unit) and the write retries.
+// Signal-safe as ww_fault.
+static int cold_fault(uint64_t a) {
+    if (a >= PS_LIMIT || !is_ro(a) || !is_backed(a)) return 0;
+    uint64_t h = a & ~(HPG - 1), u = a & ~(UNIT - 1);
+    if (!(page_prot(h) & PS5_KERNEL_PROT_CPU_WRITE)) return 0;   // read-only for the game too: the fault hook's
+    lock_back();
+    uint64_t lo = u, hi = u + UNIT;
+    while (lo >= UNIT && u - lo < CHUNK && is_ro(lo - UNIT) && is_backed(lo - UNIT)) lo -= UNIT;
+    while (hi - u < CHUNK && is_ro(hi) && is_backed(hi)) hi += UNIT;
+    hp_set(h, h + HPG, -1);   // it faulted: whatever the cache says, the call is made
+    cold_open_locked(lo, hi);
+    if (!is_ro(u)) apply_prot(h, HPG);   // opened by another thread in between: the faulting page all the same
+    unlock_back();
+    return 1;
+}
+
 // Gives back the backing of the units wholly inside [a, a + n) (64 KiB aligned) that are backed and not pinned: the
 // mapping becomes a reservation again (a fixed reservation over it) and the direct memory is released, so a later
 // touch backs the unit afresh with zeroes. vm_lock held; the pages are already reserved in pstate.
 static void release(uint64_t a, uint64_t n) {
     lock_back();
+    if (__atomic_load_n(&swap_on, __ATOMIC_RELAXED))   // D-064: decommitted memory is neither cold nor paged out
+        for (uint64_t u = a; u < a + n; u += UNIT) cold_forget(u, 1);
     for (uint64_t u = a; u < a + n;) {
         GibMap *g = gm(u);
         if (!g || !unit_bit(g->backed, u) || unit_bit(g->pinned, u)) {
@@ -484,6 +673,8 @@ void ps5_mem_pin(const void *p, size_t n) {
     for (uint64_t u = lo; u < hi; u += UNIT)
         if (gm(u)) unit_set(gm(u)->pinned, u);
     lock_back();
+    if (__atomic_load_n(&swap_on, __ATOMIC_RELAXED))   // D-064: the GPU writes past the CPU protection: never cold
+        for (uint64_t u = lo; u < hi; u += UNIT) cold_forget(u, 0);
     apply_prot(lo, hi - lo);   // what was backed already gains GPU access
     unlock_back();
     plat_mutex_unlock(&vm_lock);
@@ -506,6 +697,7 @@ static void touch(const void *p, size_t n) {   // lazy units of [p, p + n) backe
 void ps5_mem_touch(const void *p, size_t n) {
     touch(p, n);
     uint64_t a = (uint64_t)(uintptr_t)p;
+    cold_open(a, n);   // D-064: the kernel answers EFAULT on a write-protected unit instead of faulting
     if (!n || a >= PS_LIMIT || ww_on <= 0) return;
     uint64_t lo = a & ~(UNIT - 1), hi = (a + n + UNIT - 1) & ~(UNIT - 1), u = lo;
     while (u < hi && !is_watched(u)) u += UNIT;
@@ -522,6 +714,84 @@ void ps5_mem_touch(const void *p, size_t n) {
 }
 
 int64_t ps5_mem_backed(void) { return __atomic_load_n(&backed_bytes, __ATOMIC_RELAXED); }
+
+// ---- cold memory: what the texture cache calls (D-064, see the top; vk_tex_upload.c). All three do nothing and
+// answer 0 unless MKW_PS5_SWAP is on.
+int ps5_mem_swap_on(void) { return __atomic_load_n(&swap_on, __ATOMIC_RELAXED); }
+
+static int cold_span(const void *p, size_t n, uint64_t *lo, uint64_t *hi) {   // the whole units inside [p, p + n)
+    uint64_t a = (uint64_t)(uintptr_t)p;
+    *lo = (a + UNIT - 1) & ~(UNIT - 1), *hi = (a + n) & ~(UNIT - 1);
+    return __atomic_load_n(&swap_on, __ATOMIC_RELAXED) && a + n <= PS_LIMIT && *lo < *hi;
+}
+
+// The whole units inside [p, p + n) lose write access (backed guest units that are neither GPU memory nor watched; a
+// unit that is not backed yet stays as it is, and the commit then gives no stamp). Before the caller reads them.
+void ps5_mem_cold_begin(const void *p, size_t n) {
+    uint64_t lo, hi;
+    if (!cold_span(p, n, &lo, &hi)) return;
+    uint64_t u = lo;
+    while (u < hi && is_ro(u)) u += UNIT;
+    if (u == hi) return;   // all of it already (the usual case at a texture's later checks)
+    lock_back();
+    int any = 0;
+    for (u = lo; u < hi; u += UNIT) {
+        GibMap *g = gm(u);
+        if (!g || !g->tracked || unit_bit(g->ro, u) || !unit_bit(g->backed, u) || unit_bit(g->pinned, u) ||
+            unit_bit(g->watched, u))
+            continue;
+        unit_set(g->ro, u);
+        __atomic_add_fetch(&ro_units, 1, __ATOMIC_RELAXED);
+        any = 1;
+    }
+    if (any) apply_prot(lo, hi - lo);
+    unlock_back();
+}
+
+// After the caller found the content to be what it holds: the stamp under which the whole units inside [p, p + n) are
+// cold from now on, 0 when one of them is not write-protected (written or opened since the begin, or never backed).
+// Units that all carry one stamp already keep it (another texture over the same storage holds it).
+uint32_t ps5_mem_cold_commit(const void *p, size_t n) {
+    uint64_t lo, hi;
+    if (!cold_span(p, n, &lo, &hi)) return 0;
+    lock_back();
+    uint32_t id = 0, common = 0;
+    int all = 1, same = 1;
+    for (uint64_t u = lo; u < hi && all; u += UNIT) {
+        GibMap *g = gm(u);
+        if (!g || !unit_bit(g->ro, u)) { all = 0; break; }
+        uint32_t st = unit_bit(g->cold, u) ? *unit_stamp(u) : 0;
+        if (u == lo) common = st;
+        else if (st != common) same = 0;
+    }
+    if (all && same && common) id = common;
+    else if (all) {
+        if (!++cold_seq) cold_seq = 1;
+        id = cold_seq;
+        for (uint64_t u = lo; u < hi; u += UNIT) {
+            GibMap *g = gm(u);
+            if (!unit_bit(g->cold, u)) unit_set(g->cold, u), __atomic_add_fetch(&cold_units, 1, __ATOMIC_RELAXED);
+            *unit_stamp(u) = id;
+        }
+    }
+    unlock_back();
+    return id;
+}
+
+// 1 when every whole unit inside [p, p + n) is still cold under that stamp (2: and some of it is paged out): no write
+// reached them since the commit. Reads the maps without the lock: a write that opens a unit right after the answer
+// is a write after the check, seen at the next one.
+int ps5_mem_cold_check(const void *p, size_t n, uint32_t stamp) {
+    uint64_t lo, hi;
+    if (!stamp || !cold_span(p, n, &lo, &hi)) return 0;
+    int out = 0;
+    for (uint64_t u = lo; u < hi; u += UNIT) {
+        GibMap *g = gm(u);
+        if (!g || !unit_bit(g->cold, u) || *unit_stamp(u) != stamp) return 0;
+        out |= unit_bit(g->swapped, u);
+    }
+    return 1 + out;
+}
 
 // A reservation at *addr exactly (fixed), or for untracked memory anywhere from 2^39 up (the guest's ranges lie below
 // it). Hints are passed without the fixed flag and the answer checked, as vmprobe2 measured them (hints below 1 TiB are
@@ -716,6 +986,19 @@ int plat_mem_decommit(uint64_t addr, uint64_t n) {
     // Whole units go back to the system; the partial ones at the ends (and pinned ones) are zeroed where backed, in
     // runs: made writable for the clear, then their pages take their states again.
     uint64_t ulo = (addr + UNIT - 1) & ~(UNIT - 1), uhi = (addr + n) & ~(UNIT - 1);
+    if (n && __atomic_load_n(&swap_on, __ATOMIC_RELAXED)) {
+        // D-064: the units only partly inside (the ends) are zeroed below where backed: paged in first, so the rest of
+        // their content stays, and open again (their content changes); release() forgets the whole ones.
+        uint64_t e0 = addr & ~(UNIT - 1), e1 = (addr + n - 1) & ~(UNIT - 1);
+        for (int i = 0; i < 2; i++) {
+            uint64_t u = i ? e1 : e0;
+            if ((i && e1 == e0) || (u >= addr && u + UNIT <= addr + n)) continue;
+            if (is_swapped(u)) back(u, UNIT);
+            lock_back();
+            if (cold_forget(u, 0)) apply_prot(u, UNIT);
+            unlock_back();
+        }
+    }
     if (ulo < uhi) release(ulo, uhi - ulo);
     uint64_t lo = addr & ~(HPG - 1), hi = (addr + n + HPG - 1) & ~(HPG - 1);
     lock_back();
@@ -937,8 +1220,8 @@ static void fault_handler_in(int sig, siginfo_t *si, void *uc) {
     int own_lock = __atomic_load_n(&back_owner, __ATOMIC_RELAXED) == (int32_t)pthread_getthreadid_np();
     if (own_lock) ps5_log("platform: a fault while this thread holds the backing lock: reported, not retried");
     if ((sig == SIGSEGV || sig == SIGBUS) && !own_lock) {
-        uint64_t ru = __atomic_load_n(&reclaim_addr, __ATOMIC_ACQUIRE);
-        if (ru && (a & ~(UNIT - 1)) == ru) {   // the reclaimer has it read-only for a moment: wait, then retry
+        uint64_t ru = __atomic_load_n(&reclaim_addr, __ATOMIC_ACQUIRE), re = __atomic_load_n(&reclaim_end, __ATOMIC_ACQUIRE);
+        if (ru && a >= ru && a < re) {   // the reclaimer has it read-only for a moment: wait, then retry
             lock_back();
             unlock_back();
             return;
@@ -947,14 +1230,19 @@ static void fault_handler_in(int sig, siginfo_t *si, void *uc) {
             uint64_t fc = __atomic_load_n(&fault_chunk, __ATOMIC_RELAXED), lo = a & ~(fc - 1);
             if (back(lo, fc)) {
                 if (write) ww_fault(a);   // a first write to an armed page: opened now, not at a second fault
+                if (write) cold_fault(a);   // D-064: paged in still write-protected: opened now too
                 return;
             }
         }
         if (access_ok(a, write) && seen != a) {
             seen = a;
+            // D-064: the thread that backs or opens it holds back_lock until the protection is applied (a run paged
+            // in is mapped without write access first): wait for it, so the retry does not fault again.
+            if (__atomic_load_n(&swap_on, __ATOMIC_RELAXED)) lock_back(), unlock_back();
             return;
         }
         seen = 0;
+        if (write && cold_fault(a)) return;   // a write to a cold unit (D-064)
         if (write && ww_fault(a)) return;   // the write watch (D-055)
     }
     if (sig == SIGSEGV && watch_fn && write && watch_fn(a, (uint64_t)rip)) return;
@@ -1042,7 +1330,7 @@ int plat_mem_readable(uint64_t addr, uint64_t n) {
     for (uint64_t a = addr & ~(HPG - 1); a < end; a += HPG) {
         GibMap *g = gm(a);
         if (g && (unit_bit(g->allowed, a) || unit_bit(g->backed, a))) {
-            if (!is_backed(a) || !(host_prot(a) & PS5_KERNEL_PROT_CPU_READ)) return 0;
+            if ((!is_backed(a) && !is_swapped(a)) || !(host_prot(a) & PS5_KERNEL_PROT_CPU_READ)) return 0;   // paged out: a read pages it in
             continue;
         }
         void *s = NULL, *e = NULL;
@@ -1164,6 +1452,186 @@ static int unit_zero(uint64_t a) {
 
 static uint64_t reclaimed_total;
 
+// Free direct memory in all (ours, D-064): sceKernelAvailableDirectMemorySize answers the largest free block of a
+// range, so the range is split around each answer until nothing is left or 512 questions were asked (~11 ms; *more
+// then says the total is a lower bound). What the stats called "free" was the largest block alone: a pool in pieces
+// looked empty. Asking about a part of the pool is UNVERIFIED on the console: if refused, the total is the first block.
+static void dmem_census(uint64_t *total, uint32_t *blocks, int *more) {
+    struct { int64_t lo, hi; } st[600];
+    int n = 0, asked = 0;
+    *total = 0, *blocks = 0;
+    st[n].lo = 0, st[n++].hi = dmem_end;
+    while (n && asked < 512) {
+        int64_t lo = st[--n].lo, hi = st[n].hi, at = 0;
+        size_t sz = 0;
+        asked++;
+        if (hi - lo < (int64_t)UNIT || sceKernelAvailableDirectMemorySize(lo, hi, UNIT, &at, &sz) || !sz) continue;
+        *total += sz, (*blocks)++;
+        if (at > lo) st[n].lo = lo, st[n++].hi = at;
+        if (at + (int64_t)sz < hi) st[n].lo = at + (int64_t)sz, st[n++].hi = hi;
+    }
+    *more = n != 0;
+}
+
+// ---- paging cold units out (D-064). A unit goes when it is cold, write-protected at the host too, backed, readable,
+// not GPU memory and was not paged in since the last pass. Runs of up to SWAP_RUN units of one GiB map: one pwrite,
+// one reservation over them, their direct memory released. A thread that touches the run meanwhile waits in the fault
+// handler (reclaim_addr, reclaim_end) and then finds it unbacked: its fault pages it in again.
+static int swap_candidate(const GibMap *m, uint64_t a) {
+    if (!unit_bit(m->cold, a) || !unit_bit(m->ro, a) || !unit_bit(m->backed, a) || unit_bit(m->pinned, a) ||
+        unit_bit(m->watched, a) || unit_bit(m->swapped, a) || unit_bit(m->recent, a))
+        return 0;
+    for (uint64_t h = a; h < a + UNIT; h += HPG) {
+        uint8_t p = __atomic_load_n(hp_at(h), __ATOMIC_RELAXED);
+        if (!(p & HP_KNOWN) || !(p & PS5_KERNEL_PROT_CPU_READ) || (p & PS5_KERNEL_PROT_CPU_WRITE)) return 0;
+    }
+    return 1;
+}
+
+static uint64_t swap_pass(uint64_t want) {
+    if (!__atomic_load_n(&swap_on, __ATOMIC_RELAXED) || !want) return 0;
+    uint64_t out = 0;
+    int full = 0;
+    for (uint64_t g = 0; g < (PS_LIMIT >> GIB_SHIFT) && out < want && !full; g++) {
+        GibMap *m = gib[g];
+        if (!m || !m->tracked) continue;
+        for (uint64_t u = 0; u < UNITS_PER_GIB && out < want && !full; u++) {
+            if (!m->cold[u >> 3]) { u |= 7; continue; }   // no cold unit among these eight
+            if (!(m->cold[u >> 3] >> (u & 7) & 1) || !(m->backed[u >> 3] >> (u & 7) & 1)) continue;
+            uint64_t a = (g << GIB_SHIFT) | (u << 16), e = a, end = (g + 1) << GIB_SHIFT;
+            lock_back();
+            if (unit_bit(m->recent, a)) {   // paged in since the last pass: once more around
+                unit_clear(m->recent, a);
+                unlock_back();
+                continue;
+            }
+            while (e < end && e - a < SWAP_RUN * UNIT && swap_candidate(m, e)) e += UNIT;
+            if (e == a) { unlock_back(); continue; }
+            int slot = slot_alloc((uint32_t)((e - a) >> 16));
+            if (slot < 0 && e - a > UNIT) e = a + UNIT, slot = slot_alloc(1);
+            if (slot < 0) {
+                full = 1, swap_full++;
+                unlock_back();
+                break;
+            }
+            __atomic_store_n(&reclaim_end, e, __ATOMIC_RELEASE);
+            __atomic_store_n(&reclaim_addr, a, __ATOMIC_RELEASE);
+            uint64_t t0 = plat_now_ns(), done = 0;
+            while (done < e - a) {   // the kernel reads the units through their read-only mapping
+                ssize_t k = pwrite(swap_fd, (const char *)(uintptr_t)a + done, (size_t)(e - a - done),
+                                   (off_t)((uint64_t)slot * UNIT + done));
+                if (k < 0 && errno == EINTR) continue;
+                if (k <= 0) break;
+                done += (uint64_t)k;
+            }
+            swap_out_ns += plat_now_ns() - t0;
+            void *at = (void *)(uintptr_t)a;
+            int ok = done == e - a;
+            if (ok && (sceKernelReserveVirtualRange(&at, e - a, PS5_KERNEL_MAP_FIXED, UNIT) || at != (void *)(uintptr_t)a)) {
+                // As release(): the mapping may be gone or not; nothing can be read back. Left as it is, backed in
+                // the maps: a fault on it would be a real one. Not seen on the console yet (UNVERIFIED).
+                static int said;
+                if (!said++) ps5_log("platform: swap: a run written out could not be reserved again (left backed)");
+                ok = 0;
+            }
+            if (ok) {
+                for (uint64_t w = a; w < e;) {   // direct memory in contiguous pieces
+                    uint64_t x = w + UNIT;
+                    while (x < e && *unit_phys(x) == *unit_phys(w) + (uint32_t)((x - w) >> 16)) x += UNIT;
+                    sceKernelReleaseDirectMemory((int64_t)*unit_phys(w) << 16, x - w);
+                    w = x;
+                }
+                for (uint64_t w = a; w < e; w += UNIT) {
+                    unit_clear(m->backed, w), unit_set(m->swapped, w);
+                    *unit_phys(w) = (uint32_t)slot + (uint32_t)((w - a) >> 16);
+                }
+                hp_set(a, e, -1);
+                __atomic_sub_fetch(&backed_bytes, (int64_t)(e - a), __ATOMIC_RELAXED);
+                __atomic_add_fetch(&swapped_units, (int64_t)((e - a) >> 16), __ATOMIC_RELAXED);
+                released_bytes += e - a, swap_out_bytes += e - a, out += e - a;
+            } else {
+                for (uint32_t i = 0; i < (uint32_t)((e - a) >> 16); i++) slot_free((uint32_t)slot + i);
+                if (done != e - a) {
+                    static int said;
+                    if (said++ < 4) {
+                        char line[160];
+                        snprintf(line, sizeof line, "platform: swap: writing %#llx+%#llx failed (errno %d): kept in memory",
+                                 (unsigned long long)a, (unsigned long long)(e - a), errno);
+                        ps5_log(line);
+                    }
+                    swap_errors++;
+                    if (swap_errors > 16) full = 1;   // the file does not take writes: no more this pass
+                }
+            }
+            __atomic_store_n(&reclaim_addr, 0, __ATOMIC_RELEASE);
+            unlock_back();
+            u += ((e - a) >> 16) - 1;
+        }
+    }
+    return out;
+}
+
+// The swap's line, when something changed since the last one (the reclaim thread, every period).
+static void swap_log(void) {
+    static uint64_t last_out, last_in, last_opens;
+    static int64_t last_cold;
+    if (!__atomic_load_n(&swap_on, __ATOMIC_RELAXED)) return;
+    lock_back();
+    uint64_t o = swap_out_bytes, i = swap_in_bytes, op = cold_opens, on = swap_out_ns, in = swap_in_ns, er = swap_errors;
+    uint32_t used = swap_used;
+    unlock_back();
+    int64_t cold_now = __atomic_load_n(&cold_units, __ATOMIC_RELAXED) >> 8;   // in 16 MiB steps
+    if (o == last_out && i == last_in && op == last_opens && cold_now == last_cold) return;
+    last_out = o, last_in = i, last_opens = op, last_cold = cold_now;
+    char line[320];
+    snprintf(line, sizeof line, "platform: swap: %lld MiB paged out now (%llu MiB out in %.0f ms, %llu MiB back in %.0f ms "
+             "so far), %lld MiB cold and %lld MiB write-protected (in memory or paged out), %llu write opens, %u MiB of "
+             "the file in use, %llu errors", (long long)(__atomic_load_n(&swapped_units, __ATOMIC_RELAXED) >> 4),
+             (unsigned long long)(o >> 20), on / 1e6, (unsigned long long)(i >> 20), in / 1e6,
+             (long long)(__atomic_load_n(&cold_units, __ATOMIC_RELAXED) >> 4),
+             (long long)(__atomic_load_n(&ro_units, __ATOMIC_RELAXED) >> 4), (unsigned long long)op, used >> 4,
+             (unsigned long long)er);
+    ps5_log(line);
+}
+
+// MKW_PS5_SWAP=1 (D-064, off by default): the swap file opened (MKW_PS5_SWAP_FILE, default swap.bin beside the game's
+// writable files; made anew at each start), MKW_PS5_SWAP_MIB the most it holds (3072, at most 8192), MKW_PS5_SWAP_PASS_MIB
+// the most one pass writes (512).
+static void swap_start(void) {
+    const char *e = getenv("MKW_PS5_SWAP"), *f = getenv("MKW_PS5_SWAP_FILE"), *c = getenv("MKW_PS5_SWAP_MIB"),
+               *q = getenv("MKW_PS5_SWAP_PASS_MIB");
+    if (!e || atoi(e) <= 0) return;
+    if (!__atomic_load_n(&zero_win, __ATOMIC_RELAXED)) {
+        ps5_log("platform: swap: no clearing window to page memory in through: off");
+        return;
+    }
+    char path[320];
+    if (f && *f) snprintf(path, sizeof path, "%s", f);
+    else {
+        char exe[256];
+        if (!plat_exe_path(exe, sizeof exe)) return;
+        char *slash = strrchr(exe, '/');
+        if (slash) *slash = 0;
+        snprintf(path, sizeof path, "%s/swap.bin", exe);
+    }
+    uint64_t mib = c && *c ? (uint64_t)atoll(c) : 3072;
+    if (mib > (uint64_t)SWAP_SLOTS_MAX >> 4) mib = (uint64_t)SWAP_SLOTS_MAX >> 4;
+    if (q && *q && atoll(q) > 0) swap_pass_bytes = (uint64_t)atoll(q) << 20;
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    char line[420];
+    if (fd < 0) {
+        snprintf(line, sizeof line, "platform: swap: %s could not be opened (errno %d): off", path, errno);
+        ps5_log(line);
+        return;
+    }
+    swap_fd = fd, swap_cap = (uint32_t)(mib << 4);
+    __atomic_store_n(&swap_on, 1, __ATOMIC_RELEASE);
+    snprintf(line, sizeof line, "platform: swap on (MKW_PS5_SWAP): cold texture storage is paged out to %s under memory "
+             "pressure, up to %llu MiB, %llu MiB a pass", path, (unsigned long long)mib,
+             (unsigned long long)(swap_pass_bytes >> 20));
+    ps5_log(line);
+}
+
 static uint64_t reclaim_below_mib = 1024;   // MKW_PS5_ZERO_RECLAIM_MIB: passes run only below this much free memory
 
 static void reclaim_pass(void) {
@@ -1195,6 +1663,7 @@ static void reclaim_pass(void) {
             if (!(m->zseen[u >> 3] & bit)) { m->zseen[u >> 3] |= bit; continue; }   // zero twice in a row first
             lock_back();
             if (!unit_bit(m->backed, a) || unit_bit(m->pinned, a)) { unlock_back(); continue; }
+            __atomic_store_n(&reclaim_end, a + UNIT, __ATOMIC_RELEASE);
             __atomic_store_n(&reclaim_addr, a, __ATOMIC_RELEASE);
             int done = 0;
             if (!sceKernelMprotect((void *)(uintptr_t)a, UNIT, PS5_KERNEL_PROT_CPU_READ)) {
@@ -1219,11 +1688,29 @@ static void reclaim_pass(void) {
         }
     }
     reclaimed_total += freed;
-    char line[200];
+    // D-064: then cold units to the swap file, until 256 MiB over the mark are free (an emergency: a whole pass)
+    uint64_t paged = 0;
+    if (__atomic_load_n(&swap_on, __ATOMIC_RELAXED)) {
+        uint64_t have = (uint64_t)avail + freed, mark = reclaim_below_mib > (1u << 20) ? UINT64_MAX : (reclaim_below_mib + 256) << 20;
+        uint64_t want = mark == UINT64_MAX ? swap_pass_bytes : mark > have ? mark - have : 0;
+        paged = swap_pass(want < swap_pass_bytes ? want : swap_pass_bytes);
+        reclaimed_total += paged;
+    }
+    if (freed || paged) __atomic_store_n(&holes_exist, 1, __ATOMIC_RELAXED);   // MKW_PS5_HOLE_FILL: back() fills them
+    char line[260];
     snprintf(line, sizeof line, "platform: zero reclaim: %llu MiB given back this pass (%llu MiB in all), %llu MiB changed "
-             "meanwhile, %lld MiB backed now (%zu MiB free before), %.0f ms", (unsigned long long)(freed >> 20), (unsigned long long)(reclaimed_total >> 20),
+             "meanwhile, %lld MiB backed now (largest free block %zu MiB before), %.0f ms; %llu MiB paged out (MKW_PS5_SWAP)",
+             (unsigned long long)(freed >> 20), (unsigned long long)(reclaimed_total >> 20),
              (unsigned long long)(kept >> 20), (long long)(__atomic_load_n(&backed_bytes, __ATOMIC_RELAXED) >> 20),
-             avail >> 20, (plat_now_ns() - t0) / 1e6);
+             avail >> 20, (plat_now_ns() - t0) / 1e6, (unsigned long long)(paged >> 20));
+    ps5_log(line);
+    uint64_t total = 0;
+    uint32_t blocks = 0;
+    int more = 0;
+    dmem_census(&total, &blocks, &more);
+    snprintf(line, sizeof line, "platform: direct memory free now: %s%llu MiB in %u blocks%s (hole filling %s; MKW_PS5_HOLE_FILL)",
+             more ? "at least " : "", (unsigned long long)(total >> 20), blocks, more ? " and more, smaller ones" : "",
+             __atomic_load_n(&hole_fill, __ATOMIC_RELAXED) ? "on" : "off");
     ps5_log(line);
 }
 
@@ -1232,6 +1719,7 @@ static void reclaim_main(void *arg) {
     for (;;) {
         plat_sleep_ns((uint64_t)period * 1000000000ull);
         reclaim_pass();
+        swap_log();
     }
 }
 
@@ -1240,6 +1728,10 @@ void ps5_mem_reclaim_start(void) {
     const char *e = getenv("MKW_PS5_ZERO_RECLAIM"), *b = getenv("MKW_PS5_ZERO_RECLAIM_MIB");
     unsigned period = e && *e ? (unsigned)atoi(e) : 10;
     if (b && *b) reclaim_below_mib = (uint64_t)atoll(b);
+    const char *hf = getenv("MKW_PS5_HOLE_FILL");
+    if (hf && !strcmp(hf, "0")) __atomic_store_n(&hole_fill, 0, __ATOMIC_RELAXED);
+    swap_start();
+    if (!period && swap_on) period = 10;   // the swap's passes are the reclaimer's
     if (period) plat_thread_spawn(reclaim_main, (void *)(uintptr_t)period, "ps5 reclaim", 0);
 }
 
