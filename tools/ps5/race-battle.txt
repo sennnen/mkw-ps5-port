@@ -1,12 +1,15 @@
-# MKW_INPUT_SCRIPT: Battle (Single Player, the fifth mode), then A every 5 s
+# MKW_INPUT_SCRIPT: Battle (Single Player, the last mode: six DOWNs from anywhere), then A every 5 s
 TitleWait+40 A 6
-TitleMenuMain+60 A 6
-TitleMenuMain+180 DOWN 6
-TitleMenuMain+210 DOWN 6
+TitleMenuMain+60 UP 6
+TitleMenuMain+90 UP 6
+TitleMenuMain+120 A 6
 TitleMenuMain+240 DOWN 6
-TitleMenuMain+270 DOWN 6
-TitleMenuMain+330 A 6
-1500 A 6
+TitleMenuMain+265 DOWN 6
+TitleMenuMain+290 DOWN 6
+TitleMenuMain+315 DOWN 6
+TitleMenuMain+340 DOWN 6
+TitleMenuMain+365 DOWN 6
+TitleMenuMain+420 A 6
 1800 A 6
 2100 A 6
 2400 A 6

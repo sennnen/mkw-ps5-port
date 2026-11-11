@@ -40,7 +40,7 @@ static int format_compressed(VkFormat f) {   // vkCmdClearColorImage takes no bl
 static int bind_pool_memory(VkCtx *c, Tex *e, VkImage img) {
     VkMemoryRequirements req;
     vkGetImageMemoryRequirements(c->device, img, &req);
-    VkMemSpan sp;
+    VkMemSpan sp = {0};
     static int said;   // why a bind is refused, the first few times (ours, PS5 run 76)
     int why = 0;
     VmaAllocationInfo info = {0};

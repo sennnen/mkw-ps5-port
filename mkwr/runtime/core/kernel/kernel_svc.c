@@ -338,7 +338,8 @@ int kern_svc(Cpu *c, uint32_t imm) {
             t->wobj = addr;
             r = addr_block(t, q, (int64_t)x[3]);
         }
-        plat_mutex_unlock(q.m);
+        if (q.m == &G) unlock();   // MKW_ADDR_QUEUES=0: G's deferred signals go out with it (MKW_KWAKE_DEFER)
+        else plat_mutex_unlock(q.m);
         x[0] = r;
         return 1;
     }
@@ -382,7 +383,8 @@ int kern_svc(Cpu *c, uint32_t imm) {
                 }
             }
         if (nwk) kw_hold(nwk);
-        plat_mutex_unlock(q.m);
+        if (q.m == &G) unlock();   // MKW_ADDR_QUEUES=0: the wakes above may be deferred signals under G
+        else plat_mutex_unlock(q.m);
         if (nwk && direct) {
             lock();
             for (int i = 0; i < nwk; i++)

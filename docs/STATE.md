@@ -34,7 +34,8 @@ What works on the console (PPSA99203, `tools/ps5/build-mkwr.sh` then `run-title.
   speed in Free Roam (run 66) but a VS race then runs short of direct memory (run 67: the 33 MB screenshot buffer was
   refused). The title heap (malloc, ps5platform/heap.h) shares the 12 GiB direct pool with the guest memory we back
   (~5.1 GiB in a race) and the GPU (MKW_GPU_MEM_LIMIT 5120): `platform: title heap ...` with MKW_PS5_STATS.
-- The console's run settings are built-in defaults since 2026-11-11 (ps5_sys.c `ps5_defaults`, below env.txt):
+- The console's run settings are built-in defaults since 2026-11-11 (the menu's rows FPS, RESOLUTION, ASYNC_PREEMPT,
+  PIPE_PREBUILD in cfg.c's table under `PS5_OR`; the others in ps5_sys.c `ps5_defaults`, below env.txt):
   MESH_COMPUTE=1, PIPE_PREBUILD=0, VRAM_HEADROOM=0, ASYNC_PREEMPT=2, FPS=30, SPARSE_MIB=1536, GPU_MEM_LIMIT=6144
   RESOLUTION=1440, TEX_HASH=8 (at 1 the title idled at 0.3-0.6x, run 88) (GPU_MEM_LIMIT 5120 since run 46: at 6144 the title heap ran out after 40 s of a VS race).
 - DualSense light bar set red at pad open (MKW_PS5_LIGHTBAR; the call returns 0; the colour is UNVERIFIED by eye).
@@ -50,7 +51,9 @@ Broken / to do:
 - The menus' blurred backdrops (mode select, character and kart select) show strong purple/teal tints. Not the BC7/BC1
   re-encoding, not stale aliases (MKW_TEX_ALIAS_SYNC=1 the same, D-059); may be the game's own styling: UNVERIFIED,
   needs a Switch 2 capture of the mode-select menu to compare.
-- Knockout Tour runs the 12 GiB direct pool dry after its rally (back in the menus, ~7-8 min): D-059.
+- Knockout Tour runs the 12 GiB direct pool dry after its rally (back in the menus, ~7-8 min): D-059. Free Roam for
+  20 min reaches 5.8 GiB of guest memory and the title heap falls back to libc a few times (run 92): long sessions
+  sit near the same limit.
 - Soft close-up textures: the 8192x8192x68 material arrays (4 x 1450 MiB BC7, 2 x 5802 MiB BC6H) still leave out
   their top level (MKW_SPARSE_SKIP; only images of 512 MiB or more since D-058, so no renders are dropped any more).
   Keeping the BC7 arrays whole (MKW_SPARSE_SKIP_MIB=2048) hits the 32 GiB mapping limit (runs 49, 57): RADV's zero
