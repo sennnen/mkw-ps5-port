@@ -90,3 +90,14 @@ HOST_OVERRIDE("_ZN2nn3nsd9ResolveExEPNS0_4FqdnERKS1_", ov_nsd_none);
 
 // ---- nn::prepo: play reports are built by the SDK's own code and never sent.
 HOST_OVERRIDE("_ZN2nn5prepo28RequestImmediateTransmissionEv", ov_ok);
+
+// ---- nn::socket (ours, PS5 run 81): its initialization opens the bsd service over IPC, which the runtime does not
+// serve (SVC 0x1F: the Online Play menu stopped the game). Answered as a socket library that cannot start, like the
+// console with no network above. The game reaches it through the public
+// entry points (a GOT override catches calls between modules only), so those are answered too.
+#define SOCKET_R_UNAVAILABLE (27u | (1u << 9))   // module 27 (socket); description is a hypothesis
+static void ov_socket_unavailable(Cpu *c) { ret_x(c, SOCKET_R_UNAVAILABLE); }
+HOST_OVERRIDE("_ZN2nn6socket6detail10InitializeEi", ov_socket_unavailable);
+HOST_OVERRIDE("_ZN2nn6socket10InitializeERKNS0_6ConfigE", ov_socket_unavailable);
+HOST_OVERRIDE("_ZN2nn6socket10InitializeEPvmmi", ov_socket_unavailable);
+
