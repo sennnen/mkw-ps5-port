@@ -264,7 +264,12 @@ int plat_fs_rename(const char *from, const char *to, int durable) {
     return PLAT_FS_OK;
 }
 
-int plat_fs_link(const char *existing, const char *path) { return link(existing, path) ? fs_err(errno) : PLAT_FS_OK; }
+// No hard links for a title: link() is not exported to it (its import resolves to address 0: a fresh profile's first
+// save backup called it and the title faulted, run 96). The callers copy instead (fs_host.c).
+int plat_fs_link(const char *existing, const char *path) {
+    (void)existing, (void)path;
+    return PLAT_FS_ERROR;
+}
 
 int plat_fs_links(const char *path) {
     struct stat st;
