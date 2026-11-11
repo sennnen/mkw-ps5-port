@@ -320,6 +320,9 @@ static int ww_open_locked(uint64_t a, uint64_t n, int apply) {
 // reservation mapped over each piece in turn and reserved again, and only then mapped at its place: a thread reaching
 // it before then faults and waits for back_lock. MKW_PS5_ZERO_WINDOW=0 clears in place (the old way). back_lock held.
 static volatile uint64_t zero_win;   // 0: no window, clear in place
+// MKW_PS5_FAULT_KB (default 2048, ours): what one fault backs, a power of two from 64 KiB; smaller wastes less direct
+// memory on scattered touches (Knockout Tour ran the 12 GiB pool dry at ~5.7 GiB backed, run 70), at more faults.
+static volatile uint64_t fault_chunk = CHUNK;
 static uint64_t zero_win_bytes, zero_place_bytes;   // back_lock
 static int zero_phys(int64_t phys, uint64_t n) {
     uint64_t w = __atomic_load_n(&zero_win, __ATOMIC_RELAXED);
@@ -607,6 +610,11 @@ int plat_mem_reserve(uint64_t addr, uint64_t n, int watch) {
     if (!zero_said++) {
         const char *e = getenv("MKW_PS5_ZERO_WINDOW");
         if (e && !strcmp(e, "0")) __atomic_store_n(&zero_win, 0, __ATOMIC_RELAXED);
+        const char *f = getenv("MKW_PS5_FAULT_KB");
+        uint64_t kb = f && *f ? (uint64_t)atoll(f) : 2048;
+        uint64_t fc = UNIT;
+        while (fc < CHUNK && fc < kb << 10) fc <<= 1;
+        __atomic_store_n(&fault_chunk, fc, __ATOMIC_RELAXED);
         char line[160];
         snprintf(line, sizeof line, "platform: fresh direct memory cleared %s (MKW_PS5_ZERO_WINDOW)",
                  __atomic_load_n(&zero_win, __ATOMIC_RELAXED) ? "through a window before it is mapped" : "in place after the map");
@@ -928,8 +936,8 @@ static void fault_handler_in(int sig, siginfo_t *si, void *uc) {
     if (own_lock) ps5_log("platform: a fault while this thread holds the backing lock: reported, not retried");
     if ((sig == SIGSEGV || sig == SIGBUS) && !own_lock) {
         if (is_allowed(a) && !is_backed(a)) {
-            uint64_t lo = a & ~(CHUNK - 1);
-            if (back(lo, CHUNK)) {
+            uint64_t fc = __atomic_load_n(&fault_chunk, __ATOMIC_RELAXED), lo = a & ~(fc - 1);
+            if (back(lo, fc)) {
                 if (write) ww_fault(a);   // a first write to an armed page: opened now, not at a second fault
                 return;
             }
@@ -1049,3 +1057,34 @@ void *plat_aligned_alloc(size_t size, size_t align) {
 }
 
 void plat_aligned_free(void *p) { free(p); }
+
+// MKW_PS5_MAP_PROBE=1 (ours, diagnostics): with each stats line, how many more bytes the process could map (views of
+// one 2 MiB block until refused, at most 12 GiB, then unmapped) and the direct memory still free, to tell the 32 GiB
+// mapping limit from the 12 GiB direct pool when an allocation fails (runs 67, 69). Costs ~0.1-0.3 s each time.
+void ps5_mem_probe_log(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("MKW_PS5_MAP_PROBE"); on = e && atoi(e) > 0; }
+    if (!on) return;
+    static int64_t blk = -1;
+    if (blk < 0 && sceKernelAllocateDirectMemory(0, dmem_end, CHUNK, CHUNK, PS5_KERNEL_DIRECT_TYPE_CPU, &blk)) blk = -2;
+    if (blk < 0) return;
+    const uint64_t span = 12ull << 30;
+    void *base = NULL;
+    base = (void *)(uintptr_t)0x7000000000ull;   // a hint clear of the guest, the heap and the driver (heap.h)
+    if (sceKernelReserveVirtualRange(&base, span, 0, CHUNK)) { ps5_log("platform: map probe: no 12 GiB reservation"); return; }
+    uint64_t n = 0;
+    int rm = 0;
+    for (; (n + 1) * CHUNK <= span; n++) {
+        void *at = (char *)base + n * CHUNK;
+        rm = sceKernelMapDirectMemory(&at, CHUNK, PS5_KERNEL_PROT_CPU_READ, PS5_KERNEL_MAP_FIXED, blk, CHUNK);
+        if (rm) break;
+    }
+    sceKernelMunmap(base, span);
+    int64_t st = 0;
+    size_t avail = 0;
+    sceKernelAvailableDirectMemorySize(0, dmem_end, UNIT, &st, &avail);
+    char line[200];
+    snprintf(line, sizeof line, "platform: map probe: %llu MiB more could be mapped%s; direct memory largest free block %zu MiB",
+             (unsigned long long)(n * CHUNK >> 20), rm ? "" : " (or more: the probe stops at 12 GiB)", avail >> 20);
+    ps5_log(line);
+}

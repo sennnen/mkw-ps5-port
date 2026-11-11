@@ -214,6 +214,7 @@ static void stats_main(void *arg) {
         plat_sleep_ns((uint64_t)period * 1000000000ull);
         ps5_syscall_cost_log("stats");
         ps5_futex_log();
+        ps5_mem_probe_log();
     }
 }
 

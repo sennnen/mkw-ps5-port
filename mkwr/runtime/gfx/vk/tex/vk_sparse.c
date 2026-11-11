@@ -40,7 +40,8 @@
 
 #define PAGE NVN_VPOOL_PAGE
 #define BLOCK_SLOTS 256   // 16 MiB of 64 KiB slots
-#define SMALL_SPARSE (4u << 20)   // storage of an image that gets slots past MKW_SPARSE_MIB
+#define SMALL_SPARSE (4u << 20)
+static volatile int64_t live_vsize;   // bytes of sparse images alive (their VkMemoryRequirements sizes)   // storage of an image that gets slots past MKW_SPARSE_MIB
 
 typedef struct SlotBlock {
     VkBuffer buf;                 // over the whole block, for the zero fill
@@ -71,6 +72,7 @@ typedef struct SparseImg {
     VkFormat fmt;
     uint32_t w, h, layers, nlev;  // NVN level 0; nlev: levels bound per tile (whole NVN tiles and below the Vulkan mip
                                   // tail). Levels here are NVN's: Vulkan level = level - skip
+    uint64_t vsize;               // the Vulkan image's size (live_vsize)
     uint32_t skip;                // NVN levels the Vulkan image leaves out (MKW_SPARSE_SKIP); tiles from level skip
     uint32_t ntw, nth;            // NVN tile in texels
     uint32_t gw, gh;              // Vulkan sparse block in texels
@@ -522,6 +524,13 @@ int vk_sparse_create(const VkImageCreateInfo *ci0, const nvn_texdesc *d, uint64_
     }
     VkMemoryRequirements mr;
     vkGetImageMemoryRequirements(c->device, s->img, &mr);
+    {   // the virtual size of the sparse images alive: on the PS5 each is zero-mapped whole (the 32 GiB mapping limit)
+        s->vsize = mr.size;
+        int64_t t = __atomic_add_fetch(&live_vsize, (int64_t)mr.size, __ATOMIC_RELAXED);
+        if ((t - (int64_t)mr.size) >> 30 != t >> 30)
+            rt_log("vk: sparse: %lld MiB of sparse images alive (this one %ux%u x%u, %llu MiB)", (long long)(t >> 20),
+                   ci.extent.width, ci.extent.height, ci.arrayLayers, (unsigned long long)(mr.size >> 20));
+    }
     uint32_t nr = 1;
     VkSparseImageMemoryRequirements sr;
     vkGetImageSparseMemoryRequirements(c->device, s->img, &nr, &sr);
@@ -585,6 +594,10 @@ uint64_t vk_sparse_destroy(VkImage img) {
             if (ndying_tails == cdying_tails) grow((void **)&dying_tails, &cdying_tails, sizeof *dying_tails);
             dying_tails[ndying_tails++] = s->tail_alloc;
         }
+        int64_t t = __atomic_sub_fetch(&live_vsize, (int64_t)s->vsize, __ATOMIC_RELAXED);
+        if ((t + (int64_t)s->vsize) >> 30 != t >> 30)
+            rt_log("vk: sparse: %lld MiB of sparse images alive (one of %llu MiB destroyed)", (long long)(t >> 20),
+                   (unsigned long long)(s->vsize >> 20));
         free(s->bound);
         free(s->dirty);
         free(s->dl);
