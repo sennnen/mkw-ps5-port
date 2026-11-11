@@ -25,6 +25,9 @@
 // before the submission (vk_draw_internal.h upd_note).
 // MKW_DUMP_SKIP_RUNS=1: a render pass with the same targets as the render pass before it is logged but not copied
 // (the terrain decals draw one pass each into the G-buffer and would use up both caps).
+// MKW_DUMP_PASSES=a-b[,c-d...] (ours, up to 8 ranges): only the passes and dispatches numbered so in passes.txt copy
+// their images; all are still listed. The PS5 writes a 2560x1440 PNG in ~0.65 s and a frame has 200+ passes with
+// 6144x6144 and 4096x4096 targets among them: the first menu dump was cut off after pass 25 by the run's time limit.
 // The parts: vk_dump_img.c (formats, image copies and PNGs) and vk_dump_buf.c (MKW_DUMP_BUF), sharing
 // vk_dump_internal.h.
 #include <math.h>
@@ -436,8 +439,28 @@ static uint64_t targets_sig(const VkExec *ex) {
 }
 
 // Sets pass_skip for the pass or dispatch being logged and counts it when it copies.
+static int pass_wanted(int n) {
+    static int nr = -1, lo[8], hi[8];
+    if (nr < 0) {
+        nr = 0;
+        const char *e = cfg_get("MKW_DUMP_PASSES");
+        for (char *q = (char *)e; q && *q && nr < 8;) {
+            lo[nr] = hi[nr] = (int)strtol(q, &q, 10);
+            if (*q == '-') hi[nr] = (int)strtol(q + 1, &q, 10);
+            nr++;
+            if (*q != ',') break;
+            q++;
+        }
+    }
+    if (!nr) return 1;
+    for (int i = 0; i < nr; i++)
+        if (n >= lo[i] && n <= hi[i]) return 1;
+    return 0;
+}
+
 static void pass_decide(int same_targets) {
     if (frame_now() != dump_frame) copied = 0;
+    if (!luts_only && !pass_wanted(seq)) { pass_skip = "not in MKW_DUMP_PASSES"; return; }
     pass_skip = luts_only ? "volumes only" : copied >= MAX_PASSES ? "pass cap" : same_targets ? "same targets as the previous pass" : NULL;
     if (!pass_skip) copied++;
 }

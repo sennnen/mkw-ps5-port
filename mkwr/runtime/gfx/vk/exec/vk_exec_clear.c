@@ -117,7 +117,8 @@ void clear_color(VkExec *ex, const p_clear_color *c) {
     clear_attachment(ex, &a);
 }
 
-// MKW_DEPTH_EXPAND (ours; PS5 default 1, elsewhere 0; 2: layered targets too; 0 off). The PS5's GPU is the one chip
+// MKW_DEPTH_EXPAND (ours; default 0; 1: single-layer targets, 2: layered targets too). NOT the cause of the menu
+// backdrop tint after all (see depth_expand_mode); kept as a knob for the chip bug below. The PS5's GPU is the one chip
 // family (CHIP_GFX1013, with GFX8) Mesa flags has_htile_tc_z_clear_bug: when every fragment a draw puts in a tile
 // that HTILE still holds as "cleared" is discarded, the depth test still widens the tile's Z range, which can flip
 // the bit texture reads take the tile's clear value from (ac_gpu_info.c; RADV has no workaround, and keeps a GENERAL
@@ -161,11 +162,9 @@ static int depth_expand_mode(void) {
     static int mode = -1;
     if (mode < 0) {
         const char *e = cfg_get("MKW_DEPTH_EXPAND");
-#ifdef __PROSPERO__
-        mode = e && *e ? atoi(e) : 1;
-#else
+        // Off by default everywhere since the bd1 run: without HTILE at all (MKW_DEPTH_HTILE=0) the menu backdrops kept
+        // their tint, so the chip's bug is not what they show, and the write-out costs a pass per clear.
         mode = e && *e ? atoi(e) : 0;
-#endif
         if (mode) rt_log("vk: depth targets are written out after a whole clear%s (MKW_DEPTH_EXPAND=%d: texture reads "
                          "of cleared HTILE tiles)", mode > 1 ? ", layered ones too" : "", mode);
     }
