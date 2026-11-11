@@ -439,9 +439,18 @@ static uint32_t skip_cfg(void) {
 // and masks hold nearly all the virtual range (an 8192x8192x68 BC7 array is 4.3 GiB of it), the 512x512 ones (foliage
 // maps) a few MiB, and they keep their detail. At least 2048 texels stay on the short side, at least one level and
 // every level below the tiles (tiled: NVN levels with whole tiles; the skipped ones must be among them).
-static uint32_t skip_for(const VkImageCreateInfo *ci, uint32_t tiled) {
+// MKW_SPARSE_SKIP_MIB (default 512, ours): only images whose storage is at least this big skip levels. The arrays
+// that fill the mapping limit are GiBs; a single 8192x8192 layer the game renders into (its top level, every frame:
+// ~2000 dropped targets a minute with every 4096+ image skipping) keeps its levels.
+static uint32_t skip_for(const VkImageCreateInfo *ci, uint32_t tiled, uint64_t size) {
     uint32_t n = skip_cfg(), side = ci->extent.width < ci->extent.height ? ci->extent.width : ci->extent.height;
     if (side < 4096) return 0;
+    static int64_t min_mib = -1;
+    if (min_mib < 0) {
+        const char *e = cfg_get("MKW_SPARSE_SKIP_MIB");
+        min_mib = e && *e ? atoll(e) : 512;
+    }
+    if (size < (uint64_t)min_mib << 20) return 0;
     while (n && (n >= ci->mipLevels || n > tiled || (side >> n) < 2048)) n--;
     return n;
 }
@@ -482,7 +491,10 @@ int vk_sparse_create(const VkImageCreateInfo *ci0, const nvn_texdesc *d, uint64_
     if (!s) rt_fatal("vk: out of memory (sparse image)");
     s->addr = addr, s->size = size, s->fmt = ci.format, s->aspect = fp[0].aspectMask;
     s->w = ci.extent.width, s->h = ci.extent.height, s->layers = ci.arrayLayers;
-    s->skip = lay[0] > 0 ? skip_for(&ci, (uint32_t)lay[0]) : 0;
+    s->skip = lay[0] > 0 ? skip_for(&ci, (uint32_t)lay[0], size) : 0;
+    if (s->skip && plat_inc32(&nwarn) <= 24)
+        rt_log("vk: sparse: %ux%u x%u (VkFormat %d, %llu MiB, usage %#x) leaves out %u level(s) (MKW_SPARSE_SKIP)", s->w,
+               s->h, s->layers, (int)ci.format, (unsigned long long)(size >> 20), ci.usage, s->skip);
     s->ntw = (uint32_t)lay[1], s->nth = (uint32_t)lay[2];
     s->gw = fp[0].imageGranularity.width, s->gh = fp[0].imageGranularity.height;
     if (!s->gw || !s->gh || s->ntw % s->gw || s->nth % s->gh || lay[0] > 16) {

@@ -4,7 +4,8 @@
 // in the order the system lists them; ids are slot + 1. The pad library's prototypes, constants and the ScePadData
 // layout are the public PS4/PS5 homebrew ones the earlier PS5 runtime used (D-044; UNVERIFIED in parts: the first
 // reads of each pad are logged raw). The face buttons report their PlayStation labels, so the game's button icons
-// and input.c's layout follow (Cross is south, as SDL maps a DualSense).
+// and input.c's layout follow (Cross is south, as SDL maps a DualSense). The light bar is set as each pad opens
+// (MKW_PS5_LIGHTBAR, default red) and the adaptive triggers when MKW_PS5_TRIGGERS asks (default off, UNVERIFIED layout).
 //
 // Audio: a thread pulls 256-frame grains from the stream's callback and hands them to one port of the system output
 // (48 kHz, 16-bit stereo; sceAudioOutOutput blocks until the previous grain is taken, which paces it), as the earlier
@@ -25,6 +26,33 @@ int scePadClose(int32_t handle);
 int scePadReadState(int32_t handle, void *data);
 int scePadSetVibration(int32_t handle, const void *param);   // {u8 large motor, u8 small motor}
 int scePadSetMotionSensorState(int32_t handle, bool enable);
+// The light bar: {r, g, b, reserved}, as the PS4 homebrew headers have it (OpenOrbis OrbisPadColor; UNVERIFIED on the
+// PS5's libScePad, which exports the same name).
+typedef struct { uint8_t r, g, b, reserved; } ScePadLightBarParam;
+int scePadSetLightBar(int32_t handle, const ScePadLightBarParam *param);
+// The adaptive triggers (DualSense only). No header for them on this Mac: the layout below is the one public
+// reverse-engineered PS5 headers give (written from that description, not copied), UNVERIFIED, so MKW_PS5_TRIGGERS is
+// off by default. Per trigger a 4-byte mode, 4 bytes of padding and a 48-byte parameter union; positions 0..9 along the
+// travel, feedback strength 1..8, vibration amplitude 1..8 and frequency 1..255 Hz.
+enum { PAD_TE_OFF = 0, PAD_TE_FEEDBACK = 1, PAD_TE_WEAPON = 2, PAD_TE_VIBRATION = 3 };
+enum { PAD_TE_MASK_L2 = 0x1, PAD_TE_MASK_R2 = 0x2 };   // command[0] is L2, command[1] R2
+typedef struct {
+    int32_t mode;
+    uint8_t pad0[4];
+    union {
+        uint8_t raw[48];
+        struct { uint8_t position, strength; } feedback;
+        struct { uint8_t start, end, strength; } weapon;
+        struct { uint8_t position, amplitude, frequency; } vibration;
+    } u;
+} ScePadTriggerEffectCommand;
+typedef struct {
+    uint8_t trigger_mask;
+    uint8_t pad0[7];
+    ScePadTriggerEffectCommand command[2];
+} ScePadTriggerEffectParam;
+_Static_assert(sizeof(ScePadTriggerEffectCommand) == 56 && sizeof(ScePadTriggerEffectParam) == 120, "trigger effect");
+int scePadSetTriggerEffect(int32_t handle, const ScePadTriggerEffectParam *param);
 int sceUserServiceInitialize(const void *params);
 int sceUserServiceGetInitialUser(int32_t *user_id);
 int sceUserServiceGetLoginUserIdList(int32_t *list);
@@ -64,11 +92,80 @@ static struct {
     int reads, connected;
     uint8_t d[512];          // the last ScePadData
     uint64_t rumble_until;   // ns; 0 none
+    uint64_t trig_until;     // ns: the trigger vibration (SDL_RumbleGamepadTriggers) ends, back to the resistance; 0 none
+    int trig_amp;            // the trigger vibration amplitude last sent (1..8), 0 the resistance
     SDL_Gamepad g;
 } pads[MAX_PADS];
 static PlatMutex pad_lock = PLAT_MUTEX_INIT;
 static int pads_ready;
 static uint64_t scan_ns;
+
+// ---- the DualSense's own features (read once, under pad_lock)
+// MKW_PS5_LIGHTBAR: the light bar while the game runs. Unset: red; "player": the PlayStation player colours by slot
+// (blue, red, green, pink); RRGGBB in hex; "0" or "off": left as the system sets it (SDL_SetGamepadLED is ignored too).
+static int lightbar_rgb(int slot) {   // 0xRRGGBB, -1 off
+    static const int player[MAX_PADS] = {0x0000ff, 0xff0000, 0x00ff00, 0xff00c0};
+    const char *e = getenv("MKW_PS5_LIGHTBAR");
+    if (!e || !*e) return 0xe60012;
+    if (!strcmp(e, "0") || !strcmp(e, "off")) return -1;
+    if (!strcmp(e, "player")) return player[slot];
+    char *end;
+    long v = strtol(e[0] == '#' ? e + 1 : e, &end, 16);
+    return *end || v < 0 || v > 0xffffff ? 0xe60012 : (int)v;
+}
+
+static void lightbar_set(int s, int rgb) {
+    if (rgb < 0 || pads[s].handle < 0) return;
+    ScePadLightBarParam p = {(uint8_t)(rgb >> 16), (uint8_t)(rgb >> 8), (uint8_t)rgb, 0};
+    int r = scePadSetLightBar(pads[s].handle, &p);
+    static int logged;
+    if (logged++ < 4) {
+        char line[80];
+        snprintf(line, sizeof line, "sdl: pad %d light bar %06x -> %#x", s, rgb, r);
+        ps5_log(line);
+    }
+}
+
+// MKW_PS5_TRIGGERS (default off, the layout is UNVERIFIED): "1" a steady resistance on R2 (ZR, hop and drift here) from
+// a quarter of its travel and a lighter one on L2 (ZL, the item); "rpos,rstr,lpos,lstr" sets both (position 0..9,
+// strength 1..8; a strength of 0 leaves that trigger free). While it is on, SDL_RumbleGamepadTriggers (MKW_RUMBLE_TRIGGERS,
+// the menu's trigger vibration) vibrates the triggers instead for its duration.
+static int trig_on = -1, trig_cfg[4] = {2, 4, 2, 2};
+static int triggers_enabled(void) {
+    if (trig_on < 0) {
+        const char *e = getenv("MKW_PS5_TRIGGERS");
+        int v[4];
+        trig_on = e && *e && strcmp(e, "0");
+        if (trig_on && sscanf(e, "%d,%d,%d,%d", &v[0], &v[1], &v[2], &v[3]) == 4)
+            for (int i = 0; i < 4; i++) trig_cfg[i] = v[i] < 0 ? 0 : v[i] > (i & 1 ? 8 : 9) ? (i & 1 ? 8 : 9) : v[i];
+    }
+    return trig_on;
+}
+
+static void trig_command(ScePadTriggerEffectCommand *c, int pos, int str, int amp) {
+    memset(c, 0, sizeof *c);
+    if (amp) c->mode = PAD_TE_VIBRATION, c->u.vibration.position = 0, c->u.vibration.amplitude = (uint8_t)amp,
+             c->u.vibration.frequency = 35;   // a low buzz (UNVERIFIED feel)
+    else if (str) c->mode = PAD_TE_FEEDBACK, c->u.feedback.position = (uint8_t)pos, c->u.feedback.strength = (uint8_t)str;
+    else c->mode = PAD_TE_OFF;
+}
+
+static void triggers_set(int s, int amp) {   // amp 0: the resistance; 1..8: vibrate both
+    if (!triggers_enabled() || pads[s].handle < 0) return;
+    ScePadTriggerEffectParam p;
+    memset(&p, 0, sizeof p);
+    p.trigger_mask = PAD_TE_MASK_L2 | PAD_TE_MASK_R2;
+    trig_command(&p.command[0], trig_cfg[2], trig_cfg[3], amp);
+    trig_command(&p.command[1], trig_cfg[0], trig_cfg[1], amp);
+    int r = scePadSetTriggerEffect(pads[s].handle, &p);
+    pads[s].trig_amp = amp;
+    static int logged;
+    if (logged++ < 4) {
+        char line[96];
+        snprintf(line, sizeof line, "sdl: pad %d trigger effect (vibration %d) -> %#x", s, amp, r);
+        ps5_log(line);
+    }
+}
 
 static void pad_open(int s, int32_t user) {
     int32_t h = scePadOpen(user, 0, 0, NULL);
@@ -77,7 +174,10 @@ static void pad_open(int s, int32_t user) {
     ps5_log(line);
     if (h < 0) return;
     pads[s].user = user, pads[s].handle = h, pads[s].reads = 0, pads[s].connected = 0;
+    pads[s].trig_until = 0, pads[s].trig_amp = 0;
     scePadSetMotionSensorState(h, true);
+    lightbar_set(s, lightbar_rgb(s));
+    triggers_set(s, 0);
 }
 
 static void scan(void) {   // pad_lock held: each logged-in user's pad keeps its slot; the first user gets slot 0
@@ -138,6 +238,10 @@ static void read_all(void) {   // pad_lock held
             uint8_t v[2] = {0, 0};
             scePadSetVibration(pads[s].handle, v);
             pads[s].rumble_until = 0;
+        }
+        if (pads[s].trig_until && now >= pads[s].trig_until) {
+            pads[s].trig_until = 0;
+            if (pads[s].trig_amp) triggers_set(s, 0);
         }
     }
 }
@@ -253,9 +357,30 @@ bool SDL_RumbleGamepad(SDL_Gamepad *g, Uint16 low, Uint16 high, Uint32 ms) {
     return ok;
 }
 
+// Only with MKW_PS5_TRIGGERS on: both triggers vibrate with the stronger value (amplitude 1..8), sent only when it
+// changes (a call per frame would cost a system call each); the resistance comes back when ms runs out or on 0.
 bool SDL_RumbleGamepadTriggers(SDL_Gamepad *g, Uint16 l, Uint16 r, Uint32 ms) {
-    (void)g, (void)l, (void)r, (void)ms;
-    return false;   // the adaptive triggers: not yet (docs/PS5_NATIVE.md)
+    if (!g) return false;
+    plat_mutex_lock(&pad_lock);
+    int s = g->slot, ok = 0;
+    if (pads[s].handle >= 0 && triggers_enabled()) {
+        unsigned v = l > r ? l : r;
+        int amp = ms ? (int)((v * 8u + 65534u) / 65535u) : 0;
+        if (amp != pads[s].trig_amp) triggers_set(s, amp);
+        pads[s].trig_until = amp ? plat_now_ns() + (uint64_t)ms * 1000000u : 0;
+        ok = 1;
+    }
+    plat_mutex_unlock(&pad_lock);
+    return ok;
+}
+
+bool SDL_SetGamepadLED(SDL_Gamepad *g, Uint8 red, Uint8 green, Uint8 blue) {
+    if (!g) return false;
+    plat_mutex_lock(&pad_lock);
+    int s = g->slot, ok = pads[s].handle >= 0 && lightbar_rgb(s) >= 0;
+    if (ok) lightbar_set(s, red << 16 | green << 8 | blue);
+    plat_mutex_unlock(&pad_lock);
+    return ok;
 }
 
 bool SDL_GamepadHasSensor(SDL_Gamepad *g, SDL_SensorType t) { return g && (t == SDL_SENSOR_ACCEL || t == SDL_SENSOR_GYRO); }

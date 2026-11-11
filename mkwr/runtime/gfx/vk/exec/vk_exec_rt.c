@@ -78,6 +78,12 @@ static void resolve_target(const tex_t *t, const view_t *v, int has_v, int depth
     }
     uint32_t level = has_v && v->set_levels ? v->base_level : 0;
     if (!vk_tex_level(img, level, &level)) {   // a level the image left out (MKW_SPARSE_SKIP)
+        static int said;
+        if (said < 8) {
+            said++;
+            rt_log("vk: sparse: render target at level %u of a %ux%u x%u image (format %#x) whose level was left out",
+                   has_v && v->set_levels ? v->base_level : 0, t->d.width, t->d.height, img->layers, t->d.format);
+        }
         vk_sparse_dropped(VK_SKIPPED_TARGET);
         return;
     }

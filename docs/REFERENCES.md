@@ -94,6 +94,16 @@ against the binary or hardware.
   knowledge of the PS4 SDK as documented by public homebrew SDKs (OpenOrbis-style headers), not
   re-fetched and no code copied. All UNVERIFIED on the PS5 until the console's logs confirm them
   (platform/ps5 logs the first raw pad reads for that).
+- DualSense light bar and adaptive triggers (platform/ps5_sdl.c, `MKW_PS5_LIGHTBAR`,
+  `MKW_PS5_TRIGGERS`): the names `scePadSetLightBar` and `scePadSetTriggerEffect` are exported by
+  the payload SDK's `target/lib/libScePad.so` stub (`llvm-nm -D`); no header has them. The light bar
+  parameter {r, g, b, reserved} is prior knowledge of the PS4 homebrew headers (OpenOrbis
+  `OrbisPadColor`). The trigger-effect parameter (a mask byte, 7 bytes of padding, then L2 and R2
+  commands of a 4-byte mode, 4 bytes of padding and a 48-byte union: feedback {position 0..9,
+  strength 1..8}, weapon, vibration {position, amplitude 1..8, frequency}; mode 1 feedback, 3
+  vibration) is prior knowledge of public reverse-engineered PS5 pad headers, not re-fetched, no
+  local copy to compare, no code copied. Both UNVERIFIED on the console; the trigger switch is off by
+  default for that reason.
 - nn::hid (Switch 1) as documented by public homebrew (libnx headers, switchbrew): npad button
   bit order, the 40-byte npad state, the 96-byte SixAxisSensorState field order and units,
   VibrationValue {amplitude/frequency low, high}, the IHidServer SendVibrationValues buffers.
