@@ -81,6 +81,8 @@ static const char *const ps5_defaults[][2] = {
     {"MKW_GPU_MEM_LIMIT", "5120"},   // 6144 left the host heap too little in a 24-racer VS race (run 46)
     {"MKW_RESOLUTION", "1440"},   // the game's own docked size (the window was 1080 lines when the patch read it); 2160 runs
                                   // at full speed too but leaves the VS races short of direct memory (run 67)
+    {"MKW_TEX_HASH", "8"},         // hash untracked texture storage at every 8th check: at 1 the replay thread hashed
+                                   // ~30 GiB a stats interval and the title idled at 0.3-0.6x (run 88)
     {"MKW_SKIP_MOVIES", "0"},
 };
 

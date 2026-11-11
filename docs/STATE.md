@@ -36,7 +36,7 @@ What works on the console (PPSA99203, `tools/ps5/build-mkwr.sh` then `run-title.
   (~5.1 GiB in a race) and the GPU (MKW_GPU_MEM_LIMIT 5120): `platform: title heap ...` with MKW_PS5_STATS.
 - The console's run settings are built-in defaults since 2026-11-11 (ps5_sys.c `ps5_defaults`, below env.txt):
   MESH_COMPUTE=1, PIPE_PREBUILD=0, VRAM_HEADROOM=0, ASYNC_PREEMPT=2, FPS=30, SPARSE_MIB=1536, GPU_MEM_LIMIT=6144
-  RESOLUTION=1440 (GPU_MEM_LIMIT 5120 since run 46: at 6144 the title heap ran out after 40 s of a VS race).
+  RESOLUTION=1440, TEX_HASH=8 (at 1 the title idled at 0.3-0.6x, run 88) (GPU_MEM_LIMIT 5120 since run 46: at 6144 the title heap ran out after 40 s of a VS race).
 - DualSense light bar set red at pad open (MKW_PS5_LIGHTBAR; the call returns 0; the colour is UNVERIFIED by eye).
 - The platform layer, checked piece by piece by `titles/platprobe` (DECISIONS D-055).
 
