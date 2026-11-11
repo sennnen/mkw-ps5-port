@@ -45,6 +45,8 @@ What works on the console (PPSA99203, `tools/ps5/build-mkwr.sh` then `run-title.
 - The platform layer, checked piece by piece by `titles/platprobe` (DECISIONS D-055).
 
 Broken / to do:
+- Since D-061 the zero-unit reclaimer gives back all-zero guest memory when less than 1 GiB is free: Knockout Tour
+  lasted 12 min with three rallies (h4). Free memory still runs as low as ~110 MiB there.
 - **Long sessions run out of memory.** The guest's backed memory only grows (to 6.5 GiB after ~17 min of Free Roam,
   run 94) while the GPU and the title heap share the same 12 GiB direct pool; then a malloc fails ("nvn: command copy
   allocation"). Run 75 lasted 25 min, run 94 died at ~17 min. MKW_GPU_MEM_LIMIT is 4608 by default since then (half a

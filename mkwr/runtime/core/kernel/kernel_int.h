@@ -171,6 +171,7 @@ extern uint64_t g_kw_core, g_kw_grant, g_kw_sync_skip;   // kernel.c: MKW_KWAKE_
 int sync_ready(const RtThread *w);   // kernel_svc.c: whether WaitSynchronization's waiter w would end its wait now
 int wake_to_core(RtThread *t);   // kernel_cores.c: MKW_KWAKE_CORE; 1 when t needs no signal now
 int kw_core_on(void);   // kernel_cores.c
+void kw_host_prio(RtThread *t);   // kernel.c: MKW_GUEST_HOST_PRIO
 typedef struct { PlatMutex *m; RtThread **list; } AddrQueue;   // the lock and wait list of one address
 AddrQueue addr_queue(uint64_t addr);   // kernel.c
 uint32_t addr_block(RtThread *t, AddrQueue q, int64_t ns);   // kernel.c, holding q.m

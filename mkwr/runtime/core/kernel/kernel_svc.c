@@ -190,6 +190,7 @@ int kern_svc(Cpu *c, uint32_t imm) {
         if (t) t->prio = (int)x[1];
         x[0] = t ? R_OK : R_BAD_HANDLE;
         unlock();
+        if (t) kw_host_prio(t);
         return 1;
     }
     case 0x0E: {   // GetThreadCoreMask(w2 handle -> w1 core, x2 mask)

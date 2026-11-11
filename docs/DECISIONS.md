@@ -1388,3 +1388,22 @@ How the port of D-054 is put together (file by file in `mkwr/UPSTREAM.md`):
   and the shared 12 GiB direct pool ran dry with 5120. Accepted cost: more texture trims on heavy courses.
 - Online Play and Wireless Play no longer stop the game (nn::socket initialization answered unavailable; every
   nn::err dialog dismissed).
+
+## D-061 (2026-11-11) Fresh-profile harness, the zero-unit reclaimer, PS5 user names, no frame generation
+
+- **Harness** (`tools/ps5/harness.sh`): each scripted run gets a new profile directory (`MKW_PROFILE_DIR`) and a new
+  screenshot directory, because the game saves its menu cursors (scripts went astray) and FTP can neither overwrite
+  nor delete what the title wrote. A fresh save has Smart Steering on and Auto-Accelerate off; the first boot plays an
+  opening event (~35 s). Fresh profiles needed `plat_fs_link` to stop calling `link()`, which titles do not have.
+- **Zero-unit reclaimer** (ps5_mem.c, `MKW_PS5_ZERO_RECLAIM`, default every 10 s below 1 GiB of free direct memory):
+  a backed, unpinned, read-write 64 KiB unit that held only zeroes at two passes in a row is made read-only under
+  back_lock, checked again and released; a thread touching it meanwhile waits in the fault handler and retries;
+  file reads and writes retry once after EFAULT. Always on, it only churned (the game re-touches the units: 0.96x);
+  under pressure it gave back 1.9 GiB in a Knockout Tour and the mode now lasts (run h4: three rallies, 12 min).
+- **PS5 user**: the starting PS5 user's name is the game's nickname (sceUserServiceGetUserName; MKW only asks for one
+  account and a nickname); pads follow the login order. The PS5 system keyboard (libSceImeDialog, loaded at first use)
+  replaces the Switch one behind `MKW_PS5_IME=1`, off until seen working (its parameter layout is the PS4 one).
+- **120 Hz / VRR**: the user wants rendered frames only (no frame generation). MKW's simulation steps at a fixed 60 Hz
+  (present interval 1 or 2 ticks), so 120 distinct frames would need the game's physics stepped at 120 Hz; a 120 Hz
+  output mode (param.json attribute3 0x80040 + `MKW_PS5_REFRESH=120`) only repeats frames, and VRR does not help a
+  game that slows down when a frame is late.

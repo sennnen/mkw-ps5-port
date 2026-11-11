@@ -416,10 +416,21 @@ static PlatIntr *ap_open_self(void) {
     return h;
 }
 
+// MKW_GUEST_HOST_PRIO (ours, D-061; default off): a guest thread's Horizon priority (28 best .. 59) picks its host
+// priority, so on a console where every wake is a costly system call the game's urgent threads (priority <= 40) get
+// a CPU before the others. Applied by the thread itself (thread start, SetThreadPriority on itself).
+void kw_host_prio(RtThread *t) {
+    static int on = -1;
+    if (on < 0) on = rt_knob("GUEST_HOST_PRIO", "0");
+    if (!RT_KNOB_ON(on) || t != tcur) return;
+    plat_thread_priority(t->prio <= 40 ? PLAT_PRIO_ABOVE_NORMAL : PLAT_PRIO_NORMAL);
+}
+
 void thread_main(void *p) {
     RtThread *t = p;
     tcur = t;
     t->tid = plat_thread_id();
+    kw_host_prio(t);
     PlatIntr *self = ap_open_self();
     lock();
     t->hthr = self;

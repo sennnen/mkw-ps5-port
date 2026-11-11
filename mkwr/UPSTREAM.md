@@ -49,3 +49,4 @@ listed here.
 | `runtime/core/base/cfg.c` | `PS5_OR`: on the PS5 the settings table defaults FPS to 30, RESOLUTION to 1440, ASYNC_PREEMPT to 2 and PIPE_PREBUILD to 0 | what the console runs well with (D-057, D-059); in the table, the settings menu keeps them editable and mkw.ini overrides them |
 | `tools/build/build.py` | `swkbd_sdl` in `PS5_SKIP` | `swkbd_ps5.c` is the PS5's front end |
 | `runtime/sdk/ov/ov_system.c` | `GetNickname`: `MKW_NICKNAME`, else on the PS5 the name of the user who started the title (`ps5_user`, `MKW_PS5_USER_NAME=0` keeps "Local"), cut to 10 characters / 32 bytes | the PS5 user's name in the game, as a Switch nickname |
+| `runtime/core/kernel/kernel.c`, `kernel_svc.c`, `kernel_int.h`, `core/base/cfg.c` | `MKW_GUEST_HOST_PRIO` (default off): a guest thread of priority 40 or better runs at an above-normal host priority | an A/B for the PS5, where each wake is a costly system call (D-061) |
