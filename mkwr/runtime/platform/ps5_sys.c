@@ -206,7 +206,9 @@ static void lq_main(void *arg) {
     }
 }
 
+static int log_quiet;   // below: MKW_LOG, read at the first line
 static void ps5_log_start(void) {
+    log_quiet = -1;   // the first line ("PS5 title start") set it before env.txt was read: MKW_LOG again, now set
     const char *e = getenv("MKW_PS5_LOG_ASYNC");
     const char *lv = getenv("MKW_LOG");
     if (!(lv && !strcmp(lv, "verbose")))
