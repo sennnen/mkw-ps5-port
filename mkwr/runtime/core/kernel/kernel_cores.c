@@ -307,9 +307,10 @@ int kern_core_away(void) {
     if (!t || t->cur_core < 0) return 0;
     lock();
     core_put(t);
+    // the caller as an exe RVA (mkw.map), set before acct so MKW_CRIT's event entering the host call carries it (it
+    // carried the previous wait's object: crit1's host time showed as guest addresses)
+    if (rt_trace & RT_TRACE_SCHED) t->wobj = (uintptr_t)__builtin_return_address(0) - plat_exe_base();
     acct(t, S_HOST);
-    if (rt_trace & RT_TRACE_SCHED)   // the caller as an exe RVA (mkw.map)
-        t->wobj = (uintptr_t)__builtin_return_address(0) - plat_exe_base();
     unlock();
     return 1;
 }

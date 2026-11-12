@@ -1748,6 +1748,17 @@ MKW_FPS=60), d72a (Grand Prix, 30 fps), p60 (profile) and the code. Ranked by me
 - Counters added: `frametime: mean per frame` (replay, pipeline, texture, astc, fence, drain, pacing per average
   frame, not just the worst ones); `platform: runtime yields/sleeps a second`, nanosleep 100 us / 1 ms and
   sched_yield real cost; voluntary/involuntary switches a second; `vk: texture hash ... checks left to the backoff`.
+- **Run crit1** (MKW_CRIT frames 5000-5300 of a VS race at MKW_FPS=60, MKW_REPLAY_PAR=1, MKW_FRAME_STEP=1, the build
+  before these changes; tools/run/crit_path.py): mean interval 28.4 ms, of which on the critical path 16.8 ms are
+  host calls, 9.6 ms guest code running, 1.0 ms waiting for a virtual core and 0.8 ms wake latency. So the kernel's
+  wake storm is NOT what limits 60 fps. The host time is one call: `nvnQueueSubmitCommands` on the game's four
+  render workers (0x105e-0x1061), ~8 ms a call, ~16 ms a frame on the path: MKW_SUBMIT_CATCHUP=prev waiting for the
+  replay and GPU of the submit before. The present thread adds 3.2 ms (QueuePresentTexture 1.6, its own wait 1.7). The
+  frame is therefore paced by the replay (+ GPU) of the previous submit: replay speed is the lever (the hash backoff
+  takes ~4 ms of it; the texture checks also run under the texture lock that the chunk threads share). Earlier
+  catch-up=0 gave the same fps (D-066): the replay is the slowest stage either way.
+- Diagnostic fix: `kern_core_away` set the host call's site (wobj) after recording the state change, so MKW_CRIT's
+  host intervals carried the previous wait's object; the site is now set first.
 - UNVERIFIED on the console: all of the above. A/B runs in the hand-over (pf0 baseline with the three switches off,
   pf1 all on, at 60 and 30 fps).
 
