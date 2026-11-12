@@ -395,6 +395,8 @@ uint64_t vk_upload_flush(int wait) {
                                             .signalSemaphoreValueCount = 1, .pSignalSemaphoreValues = &so.signal};
         if (so.ssem) si.pNext = &tl, si.signalSemaphoreCount = 1, si.pSignalSemaphores = &so.ssem;
         if (so.ssem && so.wait) si.waitSemaphoreCount = 1, si.pWaitSemaphores = &so.wsem, si.pWaitDstStageMask = &ws;
+        vk_queue_order_done();   // MKW_QUEUE_SPLIT: its order value is taken; the submit goes out under the sending lock
+        if (so.ssem) vk_queue_check_order(0, so.signal, "upload batch");
         uint64_t cn0 = vk_census_on ? kern_now_ns() : 0;
         VkResult r = vkQueueSubmit(c->gfx_queue, 1, &si, open_b.fence);
         if (cn0) VK_CENSUS(VK_CN_QSUBMIT), VK_CENSUS_ADD(VK_CN_QSUBMIT_NS, kern_now_ns() - cn0);

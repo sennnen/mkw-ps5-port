@@ -675,6 +675,7 @@ static int order_on(void) {
 // queue lock and waiting for sp_lock, a texture creation holding sp_lock and waiting for cmd_lock, and nvnSyncWait's
 // write-back holding cmd_lock and waiting for the queue lock.
 void vk_sparse_lock(void) { plat_mutex_lock(&sp_lock); }
+int vk_sparse_binds_pending(void) { return ndirty || ntail_pending; }   // sp_lock held
 void vk_sparse_unlock(void) { plat_mutex_unlock(&sp_lock); }
 
 // binds != 0: sp_lock held (vk_sparse_lock, taken before the queue lock).
@@ -740,6 +741,7 @@ VkSparseOrder vk_sparse_order(uint64_t fence, int binds) {
         if (on_) bind_val = sig;
         else binary_pending = 1;
         uint64_t t0 = plat_now_ns();
+        if (on_) vk_queue_check_order(0, sig, "sparse binds");
         VkResult r = vkQueueBindSparse(c->gfx_queue, 1, &bi, VK_NULL_HANDLE);
         uint64_t dt = plat_now_ns() - t0;
         if (r != VK_SUCCESS) {

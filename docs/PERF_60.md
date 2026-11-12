@@ -793,6 +793,41 @@ wait for them). The queue lock g_ql (2.8-6.2 s a minute) is not touched.
   are read at the recording as before, so a quiet race costs nothing and a texture rewritten per frame is taken exactly.
   Old behaviour for an A/B: `MKW_TEX_AT_SUBMIT=0 MKW_TEX_HASH_UNLOCK=256`.
 
+## (p) The queue lock and the game's registrations (D-111)
+
+**Who waited on whom** (st4's lock report, symbolized; ms per one-minute profiler period): g_ql was held, so that others
+slept, by `submit_main` ~3 700 ms, the submit thread sending the replay's parts (each `vkQueueSubmit2` ~0.3 ms on RADV
+PS5) with the queue lock held; the waiters were the replay thread itself, `vk_sync_submit` ~2 760 ms and
+`vk_sync_split_with` ~840 ms, which take the lock only to give their part its place in queue order (the sparse order
+values and a slot in the parts ring), and `submit_main` ~340 ms. In other words, the replay thread waited ~0.8 ms a frame for
+the thread that exists to take submits off it. In addition, the last part of each submission was sent by the replay thread
+itself, and every taker of the lock first sent whatever parts were waiting (the replay included).
+
+**`MKW_QUEUE_SPLIT`** (PS5 1, elsewhere 0; =2 checks the order of what is sent; gfx_present.c, vk_sync.c): the queue lock
+only orders, a second lock (g_vkq) sends.
+- The parts ring is single producer / single consumer with growing counters: the producer appends under the order lock
+  (g_ql), the consumer sends under the sending lock. The submit thread sends holding g_vkq alone, so the replay
+  appending meanwhile never waits for a `vkQueueSubmit2`.
+- The replay takes the order lock without sending (`vk_queue_order_lock`) when no sparse bind is pending; a pending bind
+  is a queue call of its own, so then it takes both as before. The submission's last part goes through the ring too:
+  the replay thread no longer calls `vkQueueSubmit2` at all.
+- Whoever calls the queue itself (`vk_queue_lock`: the present's blit and `vkQueuePresentKHR`, upload batches, sparse
+  binds, waits for idle) takes both locks, sends the ring first, takes its order values, and lets the order lock go
+  before the slow call (`vk_queue_order_done`: present, blit, upload batch). Correct because what is appended after its
+  order point can only be sent by the next g_vkq holder, after its call. Lock order: g_ql before g_vkq; the submit thread
+  never takes g_ql.
+- `=2`: every send checks that its value never goes below one already sent and that the sparse order values it signals
+  strictly rise (parts, upload batches, sparse binds); out-of-order sends are logged (`vk: queue order check`).
+
+**`MKW_REG_QUEUED`** now PS5 default 1: the game's `vk_texture_register` waited 1.5-2.1 s a period on tex_lock (st3/st4).
+Queued, the game's thread appends an item and the replay applies it between submissions, in the console's order (D-093's
+lr1/lr2 ran with it: no flashes, no late reads). Registrations do not wake an idle replay thread (lazy, at most 64 owed),
+since only the next submission needs them; a drain wakes it as before.
+
+Not done: per-draw costs (c0 refilled per draw ~0.7 us, a snapshot lookup per uniform block ~0.9 us: ~3 ms of CPU a frame
+over the chunk threads, not on one thread's path); per-entry texture locks (registrations no longer contend; the chunks'
+remaining lookups are short since D-109).
+
 ## Ranked plan (expected ms a frame on the path, risk)
 
 1. **System-call cost** (section c; D-086 took ~6 fps of it in our code, section f; what is left: ~250 futex waits and

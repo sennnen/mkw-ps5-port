@@ -101,7 +101,16 @@ void vk_present_steps(int steps);   // the steps of the frame the next flip show
 // rebuild do. Recursive.
 void vk_queue_lock(void);
 void vk_queue_unlock(void);
-void vk_sync_parts_flush(void);   // queue lock held: the parts waiting for the submit thread to the queue (vk_sync.c)
+void vk_sync_parts_flush(void);   // sending lock held: the parts waiting for the submit thread to the queue (vk_sync.c)
+// MKW_QUEUE_SPLIT (gfx_present.c, D-111): the queue lock orders, a second lock sends.
+int vk_queue_split(void);              // 0 one lock as before; 1 split; 2 split, order of sends checked
+void vk_queue_order_done(void);        // after vk_queue_lock, order values taken: the order lock goes, the sending stays
+void vk_queue_order_lock(void);        // a place in queue order only (no queue call): the ring, order values
+void vk_queue_order_unlock(void);
+void vk_queue_send_lock(void);         // the sending lock alone (the submit thread)
+void vk_queue_send_unlock(void);
+void vk_queue_check_order(uint64_t fence, uint64_t order_signal, const char *what);   // MKW_QUEUE_SPLIT=2, sending lock held
+int vk_sparse_binds_pending(void);     // sp_lock held: vk_sparse_order(..., 1 or 2) would bind (a queue call)
 // Copy of the last presented swapchain image, for probes: on, the next presents read the image back into a host buffer
 // and wait for the GPU. *px stays valid until the next present; the format is the swapchain's. Returns 0 with no frame.
 // The rectangle {x, y, w, h} of a dw x dh swapchain image a cw x ch picture is presented in (gfx_present.c,

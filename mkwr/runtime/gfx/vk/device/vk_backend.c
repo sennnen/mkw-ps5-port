@@ -548,7 +548,10 @@ static uint64_t replay_enqueue(ReplayItem *it) {
     if (it->kind == RI_SUBMIT) vk_tl_sub(it->value);   // before the replay thread can take it
     rq[(rq_head + rq_n) % RQ_CAP] = *it;
     rq_n++;
-    if (it->kind != RI_SUBMIT && it->kind != RI_PRESENT && replay_lazy() && ++r_owed < LAZY_MAX) {
+    // A registration matters only before the next submission, which wakes the replay (D-111: ~90 a frame queued with
+    // MKW_REG_QUEUED; waking an idle replay thread for each would cost a system call each): lazy like MKW_REPLAY_LAZY.
+    int lazy = replay_lazy() || it->kind == RI_TEXREG || it->kind == RI_SAMPREG;
+    if (it->kind != RI_SUBMIT && it->kind != RI_PRESENT && lazy && ++r_owed < LAZY_MAX) {
         // no wake: replay_kick, the next submission or present, or the replay thread already at work
     } else {
         r_owed = 0;
@@ -692,9 +695,21 @@ static int vk_be_pool_map_virtual(pool_t *v, int n, const void *requests) {
 // registered in queue order, as releases are. Applied at once, a replay a few submits behind the game resolved a slot
 // to what the game registered there for a later frame: a target not rendered yet has no image and binds a stand-in
 // (the title's shadow map did the same between chunks, grabacion-paralela).
+// PS5 default 1 since D-111: st3/st4 had the game's threads asleep 1.5-2.1 s a minute on tex_lock in vk_texture_register
+// (behind the chunks' checks), which delays the game's next submit; queued, the game's thread only appends an item and
+// the replay thread applies it between submissions, in the console's order. Ran clean in lr1/lr2 (D-093: no flashes, no
+// late reads). MKW_REG_QUEUED=0: applied at once, as before.
 static int reg_queued(void) {
     static int on = -1;
-    if (on < 0) on = cfg_get("MKW_REG_QUEUED") && atoi(cfg_get("MKW_REG_QUEUED"));
+    if (on < 0) {
+        const char *e = cfg_get("MKW_REG_QUEUED");
+#ifdef __PROSPERO__
+        on = e && *e ? atoi(e) : 1;
+#else
+        on = e && *e ? atoi(e) : 0;
+#endif
+        if (on) rt_log("vk: texture and sampler registrations applied by the replay in queue order (MKW_REG_QUEUED)");
+    }
     return on && gfx_replay_async();
 }
 // MKW_REG_LATE=1 (a measurement): with the registrations applied at once, which lookups of the replay see one made after

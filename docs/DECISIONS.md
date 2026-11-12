@@ -3028,3 +3028,15 @@ had saved its pipeline files; bk1 (the same build, a fresh cache folder that too
   30/31 (the PS5's vertex-order tags), a union over `MKW_VS_OUTS_MAX` (24) locations gives the pair its own inputs, a
   pair self-check logs an unwritten fragment input, and the widest union is logged at start
   (`tools/ps5/pipeline-seed.sh vsouts FILE` reads a unions file).
+
+## D-111 (2026-11-12) The queue lock orders, a second lock sends (MKW_QUEUE_SPLIT); registrations queued by default
+
+- st4's lock report: the submit thread held g_ql ~3.7 s a minute while sending the replay's parts, and the replay waited
+  ~3.6 s a minute on it (`vk_sync_submit`, `vk_sync_split_with`) only to take its place in queue order. `MKW_QUEUE_SPLIT`
+  (PS5 1; =2 order checks): g_ql orders (ring slot, sparse order values), g_vkq guards VkQueue calls; the parts ring is
+  single producer / single consumer; the submit thread sends under g_vkq alone; the replay takes only g_ql unless a sparse
+  bind is pending; the submission's last part goes through the ring; the present, the blit and upload batches drop g_ql
+  before their queue call (vk_queue_order_done). docs/PERF_60.md (p).
+- `MKW_REG_QUEUED` PS5 default 1 (registrations applied by the replay between submissions; the game's threads no longer
+  wait on tex_lock to register); registrations queue without waking an idle replay thread.
+- Built, UNVERIFIED on the console. Back: `MKW_QUEUE_SPLIT=0 MKW_REG_QUEUED=0`.

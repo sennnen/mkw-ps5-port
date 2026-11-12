@@ -39,12 +39,70 @@
 // Taking it sends the parts waiting for the submit thread first (vk_sync.c, MKW_SUBMIT_THREAD): what the taker submits
 // comes after them in queue order.
 static PlatRMutex g_ql;
+// MKW_QUEUE_SPLIT (ours, D-111; PS5 default 1, elsewhere 0; 2 also checks the order of what is sent): g_ql orders,
+// g_vkq sends. st4: the submit thread held g_ql 2-4.5 s a minute while it sent the replay's parts (vkQueueSubmit2 ~0.3 ms
+// each on RADV PS5), and the replay waited 2.8-6.2 s a minute on it only to take its part's place in queue order. Now:
+// - g_ql (vk_queue_order_lock) is held only to take a place: the order values (vk_sparse_order) and a slot in the parts
+//   ring (vk_sync.c), which needs no flush: whoever sends next sends the ring first;
+// - g_vkq is held by whoever calls the VkQueue (external synchronisation): the submit thread sends the ring holding g_vkq
+//   alone, so the replay appending meanwhile does not wait;
+// - an operation that calls the queue itself (vk_queue_lock: a present, a blit, an upload batch, sparse binds, a wait
+//   for idle) takes both, sends the ring first, takes its order values, and may let g_ql go before the slow call
+//   (vk_queue_order_done): what is appended after it is sent only by the next g_vkq holder, after it.
+// Lock order: g_ql before g_vkq. 0: one lock as before (g_ql held across every queue call).
+static PlatRMutex g_vkq;
+static _Thread_local int ql_early;   // this thread let g_ql go early (vk_queue_order_done) and holds g_vkq only
+int vk_queue_split(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = cfg_get("MKW_QUEUE_SPLIT");
+#ifdef __PROSPERO__
+        int d = 1;
+#else
+        int d = 0;
+#endif
+        int x = e && *e ? atoi(e) : d;
+        if (x) rt_log("vk: the queue lock orders, a second lock sends (MKW_QUEUE_SPLIT=%d%s)", x,
+                      x == 2 ? ": the order of what is sent checked" : "");
+        __atomic_store_n(&v, x, __ATOMIC_RELEASE);
+    }
+    return v;
+}
 // noinline: MKW_LOCK_PROF names the caller of this wrapper (D-108: 3-6 s a minute of waits on it, st3, unattributed).
 __attribute__((noinline)) void vk_queue_lock(void) {
     plat_rmutex_lock_from(&g_ql, (uintptr_t)__builtin_return_address(0));
+    if (vk_queue_split()) plat_rmutex_lock_from(&g_vkq, (uintptr_t)__builtin_return_address(0));
     vk_sync_parts_flush();
 }
-void vk_queue_unlock(void) { plat_rmutex_unlock(&g_ql); }
+void vk_queue_unlock(void) {
+    if (!vk_queue_split()) {
+        plat_rmutex_unlock(&g_ql);
+        return;
+    }
+    if (ql_early && g_vkq.depth == 1) ql_early = 0;   // g_ql was let go at vk_queue_order_done
+    else plat_rmutex_unlock(&g_ql);
+    plat_rmutex_unlock(&g_vkq);
+}
+// After vk_queue_lock, once the caller's place and order values are taken: g_ql goes, g_vkq stays for the queue call.
+// Only for the outermost hold (a nested one keeps both).
+void vk_queue_order_done(void) {
+    if (!vk_queue_split() || ql_early || g_ql.depth != 1 || g_vkq.depth != 1) return;
+    ql_early = 1;
+    plat_rmutex_unlock(&g_ql);
+}
+// Only a place in queue order (the ring; sparse order values without binds): g_ql alone when split.
+__attribute__((noinline)) void vk_queue_order_lock(void) {
+    if (!vk_queue_split()) {
+        plat_rmutex_lock_from(&g_ql, (uintptr_t)__builtin_return_address(0));
+        vk_sync_parts_flush();
+        return;
+    }
+    plat_rmutex_lock_from(&g_ql, (uintptr_t)__builtin_return_address(0));
+}
+void vk_queue_order_unlock(void) { plat_rmutex_unlock(&g_ql); }
+// The sending lock alone (the submit thread's flush when split).
+__attribute__((noinline)) void vk_queue_send_lock(void) { plat_rmutex_lock_from(&g_vkq, (uintptr_t)__builtin_return_address(0)); }
+void vk_queue_send_unlock(void) { plat_rmutex_unlock(&g_vkq); }
 
 // ---- window state shared with the back end
 static VkSurfaceKHR g_surface;
@@ -265,6 +323,7 @@ static void flip_locked(void) {
                            .pWaitSemaphores = &g_render_done[g_flip_idx], .swapchainCount = 1, .pSwapchains = &g_sc,
                            .pImageIndices = &g_flip_idx};
     vk_queue_lock();
+    vk_queue_order_done();   // MKW_QUEUE_SPLIT: the ring is sent; appends meanwhile go after this present
     VkResult r = vkQueuePresentKHR(vk_ctx()->gfx_queue, &pi);
     vk_queue_unlock();
     if ((r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) && gfx_flip_record) gfx_flip_record(g_flip_steps);   // D-095
@@ -675,6 +734,7 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
                         .commandBufferInfoCount = 1, .pCommandBufferInfos = &cbi, .signalSemaphoreInfoCount = 1,
                         .pSignalSemaphoreInfos = &sig};
     vk_queue_lock();
+    vk_queue_order_done();   // MKW_QUEUE_SPLIT (the blit takes no order values)
     uint64_t cn0 = vk_census_on ? kern_now_ns() : 0;
     r = vkQueueSubmit2(c->gfx_queue, 1, &si, g_fence[slot]);
     if (cn0) VK_CENSUS(VK_CN_QSUBMIT), VK_CENSUS_ADD(VK_CN_QSUBMIT_NS, kern_now_ns() - cn0);
