@@ -340,6 +340,54 @@ static void tex_lock_once(int *locked) {
     if (pd_on) td_stat[6] += __rdtsc() - t;
 }
 
+// MKW_TEX_LEASE / MKW_TEX_BIND_CHECK=N (vk_tex_slots.c "texture leases"): counts of leased first bindings, and the check.
+static struct { uint64_t leased, verified, bad_up, bad_desc, frame0, logged; int n; } LC;
+static void lease_log(void) {
+    uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), l = __atomic_load_n(&LC.logged, __ATOMIC_RELAXED);
+    if (f < l + 300 || !__atomic_compare_exchange_n(&LC.logged, &l, f, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
+    if (!l) return;   // the first call only starts the clock
+    rt_log("vk: texture leases in the last %llu frames: %llu first bindings without the lock; checked %llu, %llu uploaded "
+           "while leased, %llu with another descriptor (MKW_TEX_LEASE, MKW_TEX_BIND_CHECK)", (unsigned long long)(f - l),
+           (unsigned long long)__atomic_exchange_n(&LC.leased, 0, __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_exchange_n(&LC.verified, 0, __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&LC.bad_up, __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&LC.bad_desc, __ATOMIC_RELAXED));
+}
+// The check of a leased binding (mode 2): for MKW_TEX_BIND_CHECK presented frames, the locked lookup runs as well (it
+// must upload nothing) and the descriptor is resolved again (it must equal the memo's). Returns 1 when the binding still
+// counts as leased (its lookup made here), 0 when the check window is over (the caller takes the locked lookup).
+static int lease_check(VkExec *ex, const GfxShaderRes *r, uint64_t h, int separate, VkDescriptorImageInfo memo, int *locked) {
+    if (!LC.n) {
+        const char *c = cfg_get("MKW_TEX_BIND_CHECK");
+        LC.n = c && atoi(c) > 0 ? atoi(c) : 600;
+    }
+    uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), z = 0;
+    __atomic_compare_exchange_n(&LC.frame0, &z, f + 1, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+    uint64_t f0 = __atomic_load_n(&LC.frame0, __ATOMIC_RELAXED) - 1;
+    if (f - f0 >= (uint64_t)LC.n) {
+        static int said;
+        if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
+            rt_log("vk: texture bind check over after %d frames: %llu uploaded while leased, %llu with another descriptor; "
+                   "the leases are left unused from here (MKW_TEX_BIND_CHECK)", LC.n,
+                   (unsigned long long)__atomic_load_n(&LC.bad_up, __ATOMIC_RELAXED),
+                   (unsigned long long)__atomic_load_n(&LC.bad_desc, __ATOMIC_RELAXED));
+        return 0;
+    }
+    __atomic_add_fetch(&LC.verified, 1, __ATOMIC_RELAXED);
+    if (vk_texture_lease_verify((int)(h & 0xfffff))) __atomic_add_fetch(&LC.bad_up, 1, __ATOMIC_RELAXED);
+    VkDescriptorImageInfo full;
+    VkImage image;
+    tex_lock_once(locked);
+    tex_info_full(ex, r, h, 0, separate, &full, &image);
+    if (full.sampler != memo.sampler || full.imageView != memo.imageView) {
+        static int nlog;
+        __atomic_add_fetch(&LC.bad_desc, 1, __ATOMIC_RELAXED);
+        if (nlog++ < 16) rt_log("vk: texture bind check: handle %#llx resolves to another descriptor than its memo",
+                                (unsigned long long)h);
+    }
+    return 1;
+}
+
 // locked: whether this thread holds the texture lock; taken here when a lookup needs it, released by the caller.
 static void tex_info(VkExec *ex, const GfxShaderRes *r, uint64_t h, int storage, int separate, VkDescriptorImageInfo *out,
                      int *locked) {
@@ -353,6 +401,7 @@ static void tex_info(VkExec *ex, const GfxShaderRes *r, uint64_t h, int storage,
         return;
     }
     uint64_t th = pd_on ? __rdtsc() : 0;
+    lease_log();
     uint32_t gen = vk_texture_slots_gen(), ep = vk_texture_epoch(), sg = vk_sampler_gen();   // before any lookup
     typeof(TD[0]) *m = &TD[(h * 0x9E3779B97F4A7C15ull ^ (uint64_t)r->type << 7 ^ (uint64_t)separate) >> 51];
     if (m->valid && m->h == h && m->type == r->type && m->separate == separate && m->sgen == sg &&
@@ -364,8 +413,15 @@ static void tex_info(VkExec *ex, const GfxShaderRes *r, uint64_t h, int storage,
             static int chk = -1;
             if (chk < 0) chk = !cfg_get("MKW_TEX_CHECKED") || strcmp(cfg_get("MKW_TEX_CHECKED"), "0") != 0;
             if (!chk || !vk_texture_checked((int)(h & 0xfffff), ep)) {
-                tex_lock_once(locked);
-                vk_texture_by_id_locked((int)(h & 0xfffff), NULL, NULL);
+                int lm = chk ? vk_texture_lease_mode() : 0;   // MKW_TEX_LEASE: a lookup that would change nothing
+                int ls = lm > 0 && vk_texture_leased((int)(h & 0xfffff), ep);
+                if (ls && lm == 2) ls = lease_check(ex, r, h, separate, m->out, locked);
+                if (ls) {
+                    __atomic_add_fetch(&LC.leased, 1, __ATOMIC_RELAXED);
+                } else {
+                    tex_lock_once(locked);
+                    vk_texture_by_id_locked((int)(h & 0xfffff), NULL, NULL);
+                }
             }
             m->epoch = ep;
             td_stat[1]++;

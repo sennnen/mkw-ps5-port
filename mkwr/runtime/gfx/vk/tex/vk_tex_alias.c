@@ -191,7 +191,7 @@ Tex *entry_of(const tex_t *t) {
         e->released = 0, nreleased--, rel_unlink(e), tex_gen_bump(k.addr);
         // D-094: while released its storage may have been given to another texture's data (streaming): the next
         // check hashes it whatever the interval and its backoff say (MKW_TEX_HASH)
-        if (!e->pub.gpu_owned) e->hash_now = 1;
+        if (!e->pub.gpu_owned) e->hash_now = 1, tex_lease_drop(k.addr);
     }
     e->t = *t;
     return e;

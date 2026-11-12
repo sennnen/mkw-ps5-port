@@ -2833,3 +2833,35 @@ copy. Audit and record: `docs/CLEAN_REPO.md` (an engineering record, not legal a
   `unlock_ids.c`, the NVN2 driver answers of `nvn2_devinfo.inc`, import name lists, internal node and texture names and
   hashes, the game's name in documents and identifiers, console operational notes still in tracked docs, the fPKG and
   fake-signing tools the scripts fetch and run, tag-only pins of some library downloads.
+
+## D-105 (2026-11-12) Texture leases: a draw's first binding of a slot in a submission without the texture lock (MKW_TEX_LEASE)
+
+- **What the lock guarded on the draw path** (vk_exec_bind.c tex_info, vk_tex_slots.c vk_texture_by_id_locked): memo hits
+  (5-6 a draw) were already lock-free; the lock was taken for a slot's first binding in a submission on each recording
+  thread (0.4-0.8 a draw, unless another chunk had checked it: `vk_texture_checked`) and for memo misses (0.1-0.5 a draw).
+  That first lookup (a) re-resolves the slot when its address's entries changed, (b) runs the entry's freshness check
+  (`make_fresh_snap`: nothing for render targets and other never-uploaded storage; on the PS5 untracked storage counts a
+  check towards its hash interval, MKW_TEX_HASH/_MAX/_MS, hashing and uploading only when due), (c) stamps the entry in use
+  for this submission (`seen`: evictions and destroy_idle keep such an entry for the submission). rc1: 0.3-1.5 us a draw
+  waiting for the lock.
+- **Change** (PS5 default on, `MKW_TEX_LEASE=0` the old path; vk_tex_slots.c "texture leases"): a first lookup whose check
+  did nothing grants the slot a lease of k submissions (32 for never-uploaded entries; for untracked storage the checks
+  left before the hash is due by count, at most 32, and only until it is due by time). A leased first binding skips the
+  lock. **Invariant**: a leased binding gets exactly what the locked lookup would have given: the same image and view (the
+  descriptor memo's own validation, unchanged), a freshness check that would have done nothing, and the in-use stamp.
+  Ensured by: the lease ends at a registration of the slot (cleared), at any change of its address's entries (agen: created,
+  dropped, released, taken back), at anything that makes the next check do work (`tex_lease_drop`: an upload, WriteTexels,
+  D-094's take-back hash, D-078's exact set), at the hash's due time; the skipped checks are counted at the grant, so the
+  next hash comes at the same binding as before or earlier; `seen_until` covers the lease and every eviction and
+  destroy_idle treats a covered entry as in use (destroy waits for the submission being recorded). D-103's baked-static
+  sample runs only when a hash is due: unchanged. Guard mode (`MKW_GPU_GUARD`) grants no lease.
+- **`MKW_TEX_BIND_CHECK=N`**: leases are granted without counting ahead; for N presented frames from the first leased
+  binding, every leased binding also takes the locked lookup (which must upload nothing: an upload means a missed
+  invalidation) and resolves its descriptor again (which must equal the memo's); after N frames leases go unused. Lines
+  `vk: texture leases in the last N frames` (leased, checked, uploaded while leased, other descriptor) and `vk: texture bind
+  check over`. Memory: two 8 MiB tables per slot id.
+- Not done (measured small or not cheap): c0 (0.7 us a draw: refilled per draw because the base instance is in it) and
+  the uniform blocks (0.9 us: a snapshot lookup per block); the memo misses after re-registrations (each recording
+  thread misses once per re-registered slot).
+- UNVERIFIED on the console. Runs asked: tbc (`MKW_TEX_BIND_CHECK=20000`, the whole run checked), tl1 (default,
+  `MKW_REUSE_CENSUS=1`, 60 fps video), tl0 (`MKW_TEX_LEASE=0 MKW_REUSE_CENSUS=1`).

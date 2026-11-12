@@ -16,6 +16,96 @@
 #include "vk_tex_internal.h"
 #include "platform/platform.h"
 
+// ---------------------------------------------------------------- texture leases (MKW_TEX_LEASE)
+// A draw binding's first lookup of a slot in a submission (vk_texture_by_id_locked: the slot's entry, its freshness
+// check, the entry's in-use stamp) takes the texture lock; on the chunk threads of MKW_REPLAY_PAR that lock was the
+// queue (census rc1: 0.3-1.5 us a draw waiting for it). Most of those lookups change nothing: the entry is a render
+// target or other storage never uploaded (nothing to check), or its untracked storage is inside its hash interval
+// (MKW_TEX_HASH: the check only counts). Such a lookup gives the slot a lease: the next k submissions bind it without the
+// lock (vk_texture_leased, from vk_exec_bind.c's descriptor memo), as long as
+//   - the slot was not registered again (the lease is cleared) and its address's entries did not change (agen: an
+//     entry created, dropped, released or taken back), so the slot resolves to the same entry;
+//   - nothing made the entry's next check do work (lgen, tex_lease_drop: an upload, WriteTexels, D-094's take-back hash,
+//     D-078's exact set);
+//   - for untracked storage, the hash was not due by count (the k checks are counted at the grant, so the next locked
+//     check comes at the same binding or earlier) nor by time (hash_t + MKW_TEX_HASH_MS);
+//   - the entry stays in use: seen_until covers the lease, and every path that destroys or evicts an entry treats a
+//     covered entry as looked up in this submission (destroy_idle waits for the submission, the evictions skip it).
+// So a leased binding gets what the locked lookup would have given: the same image and view (the memo, validated as
+// before), and a check that would have done nothing. MKW_TEX_BIND_CHECK=N proves it for N presented frames: every leased
+// binding takes the locked lookup too, which must upload nothing, and the descriptor is resolved again and compared.
+static void lease_cfg(void) {   // tex_lock held
+    if (tex_lease_mode >= 0) return;
+    const char *e = cfg_get("MKW_TEX_LEASE"), *c = cfg_get("MKW_TEX_BIND_CHECK");
+#ifdef __PROSPERO__
+    int on = !e || !*e || atoi(e) != 0;
+#else
+    int on = e && atoi(e) != 0;
+#endif
+    int chk = c && atoi(c) > 0;
+    if (on || chk) {
+        uint64_t *a = calloc(1 << 20, sizeof *a), *b = calloc(1 << 20, sizeof *b);
+        if (!a || !b) rt_fatal("vk: out of memory for texture leases");
+        __atomic_store_n(&slease_x, b, __ATOMIC_RELEASE);
+        __atomic_store_n(&slease, a, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&tex_lease_mode, chk ? 2 : on ? 1 : 0, __ATOMIC_RELEASE);
+    rt_log("vk: texture leases %s (MKW_TEX_LEASE%s)", chk ? "checked: every leased binding is looked up as well" : on ? "on: "
+           "a slot whose lookup would change nothing binds without the texture lock for a few submissions" : "off",
+           chk ? ", MKW_TEX_BIND_CHECK" : "");
+}
+
+static void lease_grant(int id, const TexSlot *s, Tex *e) {   // tex_lock held, after the slot's check in this submit
+    uint32_t k = tex_lease_k;
+    if (!k || !slease || vk_guard_on()) return;
+    uint32_t until = submit_epoch + k, ai = (uint32_t)(sinfo[id] & 0xffff);
+    if (!until) return;   // wrapped: no lease across the wrap
+    __atomic_store_n(&slease[id], 0, __ATOMIC_RELEASE);   // readers that see 0 or a torn pair find no lease
+    __atomic_store_n(&slease_x[id], (uint64_t)__atomic_load_n(&lgen[ai], __ATOMIC_RELAXED) << 32 | tex_lease_tms, __ATOMIC_RELEASE);
+    __atomic_store_n(&slease[id], (uint64_t)until << 32 | s->cgen, __ATOMIC_RELEASE);
+    if (!e->seen_until || (int32_t)(e->seen_until - until) < 0) e->seen_until = until;
+}
+
+// Unlocked: slot id may be bound in submit ep without its lookup (above).
+int vk_texture_leased(int id, uint32_t ep) {
+    uint64_t *L = __atomic_load_n(&slease, __ATOMIC_ACQUIRE), *X = __atomic_load_n(&slease_x, __ATOMIC_ACQUIRE);
+    if (!L || !X || id < 0 || id >= (1 << 20)) return 0;
+    uint64_t a = __atomic_load_n(&L[id], __ATOMIC_ACQUIRE);
+    if (!a || (int32_t)((uint32_t)(a >> 32) - ep) < 0) return 0;
+    uint64_t x = __atomic_load_n(&X[id], __ATOMIC_ACQUIRE);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&L[id], __ATOMIC_ACQUIRE) != a) return 0;
+    const uint64_t *S = __atomic_load_n(&sinfo, __ATOMIC_ACQUIRE);
+    if (!S) return 0;
+    uint64_t si = __atomic_load_n(&S[id], __ATOMIC_ACQUIRE);
+    uint32_t ai = (uint32_t)(si & 0xffff);
+    if ((uint32_t)a != __atomic_load_n(&agen[ai], __ATOMIC_ACQUIRE)) return 0;
+    if ((uint32_t)(x >> 32) != __atomic_load_n(&lgen[ai], __ATOMIC_ACQUIRE)) return 0;
+    uint32_t tms = (uint32_t)x;
+    return !tms || (int32_t)(tms - (uint32_t)(plat_now_ns() / 1000000u)) > 0;
+}
+
+int vk_texture_lease_mode(void) { return __atomic_load_n(&tex_lease_mode, __ATOMIC_ACQUIRE); }
+
+// MKW_TEX_BIND_CHECK: the locked lookup of a leased binding; 1 when it uploaded (a lease that should not have been).
+int vk_texture_lease_verify(int id) {
+    lock();
+    uint64_t u0 = n_uploads + n_reuploads;
+    const VkTexImage *r = vk_texture_by_id_locked(id, NULL, NULL);
+    int bad = n_uploads + n_reuploads != u0;
+    if (bad) {
+        static int nlog;
+        if (nlog++ < 16) {
+            const TexSlot *s = &tslots[id];
+            rt_log("vk: texture bind check: slot %d (%#llx fmt %#x %ux%u) uploaded while leased (epoch %u)", id,
+                   (unsigned long long)(uintptr_t)s->t.mem, s->t.d.format, s->t.d.width, s->t.d.height, submit_epoch);
+        }
+    }
+    (void)r;
+    unlock();
+    return bad;
+}
+
 // ---------------------------------------------------------------- descriptor slots
 void vk_texture_register(int id, const tex_t *t, const view_t *v) {
     if (id < 0 || id >= (1 << 20)) rt_fatal("vk: texture slot %d out of range", id);
@@ -38,6 +128,8 @@ void vk_texture_register(int id, const tex_t *t, const view_t *v) {
         __atomic_store_n(&schk, c, __ATOMIC_RELEASE);
     }
     __atomic_store_n(&schk[id], 0, __ATOMIC_RELEASE);
+    lease_cfg();
+    if (slease) __atomic_store_n(&slease[id], 0, __ATOMIC_RELEASE);   // MKW_TEX_LEASE: the slot names something else
     TexSlot *s = &tslots[id];
     s->t = *t;
     s->used = 1;
@@ -221,10 +313,14 @@ restart:
     if (e && s->cepoch != submit_epoch) {
         if (!e->uploaded || e->checked != submit_epoch) {
             tex_hash_may_unlock = !again;
+            tex_lease_want = tex_lease_mode > 0, tex_lease_k = 0;   // MKW_TEX_LEASE: whether the check could be skipped
             int redo = make_fresh_snap(e);
+            tex_lease_want = 0;
             tex_hash_may_unlock = 0;
             if (redo) { again = 1; goto restart; }   // e or the slot may have changed while the lock was dropped
             e->checked = submit_epoch;
+            if (e->uploaded || !e->pub.mirrored || e->pub.gpu_owned) lease_grant(id, s, e);
+            tex_lease_k = 0;
         }
         s->cepoch = submit_epoch;
         __atomic_store_n(&schk[id], (uint64_t)submit_epoch << 32 | s->cgen, __ATOMIC_RELEASE);

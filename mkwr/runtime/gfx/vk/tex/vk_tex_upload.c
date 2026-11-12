@@ -178,6 +178,7 @@ static uint64_t up_banded, up_bands, up_chunks;   // uploads with bands, the ext
 
 static void upload(Tex *e) {
     static volatile int32_t n_bad, n_undecoded;
+    tex_lease_drop(e->pub.addr);   // MKW_TEX_LEASE: the hash interval starts again
     if (tracing(e->pub.addr))
         rt_log("vk: trace %#llx: upload %u of entry %p (%ux%u target %d), submit epoch %u", (unsigned long long)e->pub.addr,
                e->n_up + 1, (void *)e, e->t.d.width, e->t.d.height, e->t.d.target, submit_epoch);
@@ -519,6 +520,7 @@ static void exact_take(Tex *e, uint8_t why) {
     uint8_t was = e->hash_exact;
     e->hash_exact |= why;
     if (was) return;
+    tex_lease_drop(e->pub.addr);   // MKW_TEX_LEASE: hashed at every check from now on
     vk_late_cmp_tex_exact((uint64_t)(uintptr_t)e->t.mem, e->t.L.size);   // MKW_LATE_READ_CMP: hashed at each submit too
     static volatile int32_t n_taken;
     int32_t k = plat_inc32(&n_taken);
@@ -654,6 +656,17 @@ static int refresh(Tex *e, int ch) {
         }
         if (!due) {
             H.lazy++;
+            // MKW_TEX_LEASE: the next eff - 1 - c checks are lazy too, and none is due by time before hash_t + hash_ms:
+            // the slot may skip them, which are counted now (a lease ends at a submission, not at a binding, so the
+            // hash comes at the same binding or earlier than counted one by one). Under MKW_TEX_BIND_CHECK the checks
+            // still run, so nothing is counted ahead.
+            if (tex_lease_want && eff > c + 1 && e->hash_t) {
+                uint32_t k = eff - 1 - c;
+                if (k > 32) k = 32;
+                if (tex_lease_mode == 1) e->hash_n += k;
+                tex_lease_k = k, tex_lease_tms = (uint32_t)((e->hash_t + (uint64_t)hash_ms * 1000000u) / 1000000u);
+                if (!tex_lease_tms) tex_lease_tms = 1;
+            }
             hash_log();
             return 0;
         }
@@ -739,7 +752,10 @@ void make_fresh(Tex *e) {
 // vk_mem_changed_snap) instead of a system call per texture. A write the snapshot of the texture's region missed (made
 // after it, during this replay) keeps its write-watch bit and is caught by the next submission's snapshot.
 int make_fresh_snap(Tex *e) {
-    if (!e->pub.mirrored || e->pub.gpu_owned) return 0;
+    if (!e->pub.mirrored || e->pub.gpu_owned) {   // never uploaded from storage: nothing to check, ever
+        if (tex_lease_want) tex_lease_k = 32, tex_lease_tms = 0;
+        return 0;
+    }
     uint32_t now;
     n_checks++;
     int ch = vk_mem_changed_snap(e->pub.addr, e->t.L.size, e->uploaded ? e->wgen : 0, submit_epoch, &now);

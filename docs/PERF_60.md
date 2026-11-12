@@ -703,6 +703,8 @@ for it) if those are done and the replay is still the limit (two-player split sc
 8. **Replay CPU per draw** (section n): `MKW_DYN_DIFF=1` now the PS5 default (rc2: ~1.7 ms of chunk CPU a frame, +1 fps);
    next the texture lock contention and first-binding checks (0.3-1.5 us a draw), then bind_resources' uniform and c0
    work; per-draw reuse measured at ~3 ms of chunk CPU a frame for a flash-prone mechanism: on file, not built.
+   Texture leases (`MKW_TEX_LEASE`, D-105, built): a slot's first binding in a submission without the texture lock when
+   its lookup would change nothing; expected most of rc1's 0.3-1.5 us a draw of lock waits.
 
 Ideas from other projects (GPL sources, ideas only, no code; docs/REFERENCES.md): Hookshot reached the same reading
 of the same architecture (not GPU-bound, no thread saturated, the frame paced by hand-offs) and recorded every blocking

@@ -80,6 +80,16 @@ uint64_t *sinfo;
 // 32-63) and the agen its entry was resolved under (bits 0-31); 0 after a registration. Fixed-size like sinfo.
 uint64_t *schk;
 uint32_t reg_serial;
+int tex_lease_mode = -1;
+uint64_t *slease, *slease_x;
+uint32_t lgen[AGEN_N];
+_Thread_local int tex_lease_want;
+_Thread_local uint32_t tex_lease_k, tex_lease_tms;
+
+void tex_lease_drop(uint64_t addr) {
+    uint32_t *g = &lgen[agen_idx(addr)];
+    __atomic_store_n(g, *g + 1, __ATOMIC_RELEASE);
+}
 
 uint32_t agen_idx(uint64_t addr) { return (uint32_t)(addr * 0x9E3779B97F4A7C15ull >> 52); }
 

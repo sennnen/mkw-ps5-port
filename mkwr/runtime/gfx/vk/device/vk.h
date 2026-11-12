@@ -446,6 +446,11 @@ VkSampler vk_sampler_by_id_locked(int id);
 VkSampler vk_sampler_point_by_id_locked(int id);
 uint32_t vk_texture_slots_gen(void);
 int vk_texture_checked(int id, uint32_t ep);   // unlocked: slot id's check in submit ep still stands (vk_tex_slots.c)
+// MKW_TEX_LEASE (vk_tex_slots.c): unlocked: slot id may be bound in submit ep without its locked lookup; the mode (0 off,
+// 1 on, 2 checked: MKW_TEX_BIND_CHECK); the locked lookup of a leased binding for the check (1: it uploaded).
+int vk_texture_leased(int id, uint32_t ep);
+int vk_texture_lease_mode(void);
+int vk_texture_lease_verify(int id);
 // What vk_texture_by_id(id) returns can change only when this does: the slot is registered again, or a texture entry at
 // its storage address is created, dropped, released or taken back into use. Unlocked; read it before the lookup it
 // guards (a lookup may create an entry). 0 when the slot was never registered: nothing is kept under 0.

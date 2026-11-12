@@ -232,7 +232,7 @@ void vk_write_texels(const tex_t *t, const view_t *v, const NVNcopyRegion *r, co
             log_limited(&n_bad, "WriteTexels: region outside level %u of texture %#llx", g.level, (unsigned long long)e->pub.addr);
         vk_guest_written((uintptr_t)t->mem, t->L.size);
         if (e->pub.gpu_owned) image_texels(e, &g, r, (uint8_t *)src, 1);
-        else if (e->uploaded) e->wt_n++;
+        else if (e->uploaded) e->wt_n++, tex_lease_drop(e->pub.addr);   // MKW_TEX_LEASE: the next check uploads
     } else if (e) {
         image_texels(e, &g, r, (uint8_t *)src, 1);
     }

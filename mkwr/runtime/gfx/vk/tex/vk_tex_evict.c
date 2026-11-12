@@ -33,7 +33,7 @@ VkResult evict_idle(VkCtx *c, const VkImageCreateInfo *ci, const VmaAllocationCr
         for (uint32_t i = 0; i < by_key.cap && n < 64; i++) {
             Tex *e = by_key.vals ? by_key.vals[i] : NULL;
             if (e && e->alloc && e->pub.mirrored && !e->pub.gpu_owned && !e->gpu_dirty && !e->released &&
-                (uint32_t)(submit_epoch - e->seen) > EVICT_IDLE)
+                (uint32_t)(submit_epoch - e->seen) > EVICT_IDLE && !tex_lease_live(e))
                 cand[n++] = e;
         }
         if (!n) break;
@@ -83,7 +83,7 @@ int vk_texture_trim(uint64_t bytes) {
     for (uint32_t i = 0; i < by_key.cap && freed < bytes; i++) {
         Tex *e = by_key.vals ? by_key.vals[i] : NULL;
         if (!e || !e->alloc || !e->pub.mirrored || e->pub.gpu_owned || e->gpu_dirty || e->released ||
-            (uint32_t)(submit_epoch - e->seen) <= EVICT_IDLE)
+            (uint32_t)(submit_epoch - e->seen) <= EVICT_IDLE || tex_lease_live(e))
             continue;
         VmaAllocationInfo vi = {0};
         vmaGetAllocationInfo(c->vma, e->alloc, &vi);
@@ -366,7 +366,7 @@ void destroy_tex(Tex *e) {
 // address (entry_of) was still named by the part being recorded, and its view went with the parts already sent only
 // (MKW_GPU_GUARD stack, gstack1 08/11/2026). Then it waits for that submission (the replay records one at a time).
 void destroy_idle(Tex *e) {
-    if (e->seen == submit_epoch) {
+    if (e->seen == submit_epoch || tex_lease_live(e)) {   // MKW_TEX_LEASE: a chunk may bind it without a lookup
         vk_mem_defer_fence(vk_sync_issued() + 1);
         destroy_tex(e);
         vk_mem_defer_fence(0);

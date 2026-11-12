@@ -27,6 +27,7 @@ typedef struct Tex {
     uint32_t wgen;                // page generation of the last upload check
     uint32_t checked;             // submit_epoch of the last check from a draw binding
     uint32_t seen;                // submit_epoch of the last lookup of any kind (evict_idle: idle since then)
+    uint32_t seen_until;          // MKW_TEX_LEASE: a slot of it may be bound without a lookup up to this submit_epoch
     int uploaded, released;
     uint32_t n_up;                // uploads of this entry (vk_texture_debug)
     int last_ch;                  // last vk_mem_changed result of make_fresh: 1 written, 0 clean, -1 not tracked
@@ -95,6 +96,16 @@ extern int nowned, cowned;
 extern uint64_t max_owned, gpu_writes, n_checks;
 extern uint32_t agen[AGEN_N];
 extern uint64_t *sinfo, *schk;
+// MKW_TEX_LEASE (vk_tex_slots.c): per slot id, a lease to bind the slot's entry without the texture lock up to an epoch.
+extern int tex_lease_mode;                    // 0 off, 1 on, 2 on with MKW_TEX_BIND_CHECK (no hash pre-count)
+extern uint64_t *slease, *slease_x;           // until epoch << 32 | agen; lease generation << 32 | time limit (ms)
+extern uint32_t lgen[AGEN_N];                 // per address hash, like agen: bumped when a lease must end
+extern _Thread_local int tex_lease_want;      // vk_texture_by_id_locked asks make_fresh_snap for a lease
+extern _Thread_local uint32_t tex_lease_k, tex_lease_tms;   // its answer: submissions (0 none) and time limit (0 none)
+void tex_lease_drop(uint64_t addr);           // tex_lock held: leases of slots at this address end
+static inline int tex_lease_live(const struct Tex *e) {   // a lease covers this submission: the entry is in use
+    return e->seen_until && (int32_t)(e->seen_until - submit_epoch) >= 0;
+}
 void tex_init(void *p);
 void tex_storage_log(void);   // vk_texture.c: guest storage and images by encoding, one line (D-064)
 uint32_t agen_idx(uint64_t addr);
