@@ -126,6 +126,7 @@ extern uint32_t nvn_sub_sp_reports, nvn_sub_reports, nvn_sub_events, nvn_sub_wai
 #define NVN_EARLY_MAX 4096
 typedef struct { uint64_t addr, size; int kind; } NvnEarlyDst;   // MKW_EARLY_READ: a submit's GPU write destinations
 extern NvnEarlyDst nvn_sub_dst[NVN_EARLY_MAX];
+int nvn_late_cmp_on(void);   // MKW_LATE_READ_CMP (vk_late_cmp.c): the submit walk lists the GPU's destinations for it too
 extern int nvn_sub_ndst;
 extern volatile uint32_t *nvn_sub_event_val[64];
 int nvn_report_at_submit(void);   // MKW_REPORT_AT_SUBMIT (nvn_api_cmd.c)   // the submission being prepared (nvn_api_cmd.c)

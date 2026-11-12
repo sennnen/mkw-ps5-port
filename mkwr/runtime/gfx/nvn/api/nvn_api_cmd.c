@@ -510,6 +510,13 @@ NvnEarlyDst nvn_sub_dst[NVN_EARLY_MAX];
 int nvn_sub_ndst;
 static int early_watch;
 
+// MKW_LATE_READ_CMP (vk_late_cmp.c, D-093) reads the same list: what the GPU itself writes is not a late-read change.
+int nvn_late_cmp_on(void) {
+    static int on = -1;
+    if (on < 0) on = cfg_get("MKW_LATE_READ_CMP") && atoi(cfg_get("MKW_LATE_READ_CMP")) > 0;
+    return on;
+}
+
 static void early_note(uint64_t a, uint64_t n, int kind) {
     if (!a || !n || nvn_sub_ndst == NVN_EARLY_MAX || nvn_gpu_only(a)) return;
     nvn_sub_dst[nvn_sub_ndst++] = (NvnEarlyDst){a, n, kind};
@@ -536,6 +543,16 @@ static void early_op(uint32_t op, const uint8_t *a) {
         break;
     }
     case OP_UPDATE_UB: early_note(((const p_update_ub *)a)->dst, ((const p_update_ub *)a)->size, 5); break;
+    case OP_SIGNAL_EVENT: {   // MKW_EARLY_READ_EVENTS (PS5 default 1, D-093): the event's word, written when the submit is done
+        static int ev = -1;
+#ifdef __PROSPERO__
+        if (ev < 0) ev = rt_knob("EARLY_READ_EVENTS", "1");
+#else
+        if (ev < 0) ev = rt_knob("EARLY_READ_EVENTS", "0");
+#endif
+        if (ev) early_note((uint64_t)(uintptr_t)((const p_signal_event *)a)->val, 4, 6);
+        break;
+    }
     default: break;
     }
 }
@@ -608,7 +625,7 @@ static int resolve_deferred(const uint8_t *p, int depth) {   // returns the defe
 
 void nvn_submit_prepare(const uint64_t *handles, int n) {
     nvn_sub_sp_reports = nvn_sub_reports = nvn_sub_events = nvn_sub_waits = 0;
-    nvn_sub_ndst = 0, early_watch = mem_early_on();
+    nvn_sub_ndst = 0, early_watch = mem_early_on() || nvn_late_cmp_on();
     uint64_t now = __atomic_add_fetch(&nsubmits, 1, __ATOMIC_RELAXED);
     for (int i = 0; i < n; i++) copy_touch(handles[i], now, "QueueSubmitCommands");
     for (int i = 0; i < n; i++) resolve_deferred((const uint8_t *)(uintptr_t)handles[i], 0);
@@ -618,7 +635,7 @@ void nvn_submit_prepare(const uint64_t *handles, int n) {
 // deferred binds (or is not known to hold none), this submission gets a clone, resolved here and freed after its replay.
 void nvn_submit_prepare_async(const uint64_t *handles, uint64_t *out, int n) {
     nvn_sub_sp_reports = nvn_sub_reports = nvn_sub_events = nvn_sub_waits = 0;
-    nvn_sub_ndst = 0, early_watch = mem_early_on();
+    nvn_sub_ndst = 0, early_watch = mem_early_on() || nvn_late_cmp_on();
     uint64_t now = __atomic_add_fetch(&nsubmits, 1, __ATOMIC_RELAXED);
     uint64_t replayed = gfx_replayed_submits();
     plat_mutex_lock(&copy_lock);

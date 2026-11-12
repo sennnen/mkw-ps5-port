@@ -16,10 +16,15 @@
 #include "memory_int.h"
 
 #define PAGE 0x1000ull
-#define EW_KINDS 6
+#define EW_KINDS 7
+#define EW_EVENT 6
+#define KIND_FILL 0xf   // a page watched only because it shares a watch block with a watched one: no count, no wait
 #define EW_FIRST 12
 
-static const char *const kind_name[EW_KINDS] = {"counter", "copy", "texture to buffer", "clear", "storage buffer", "uniform update"};
+static const char *const kind_name[EW_KINDS] = {"counter", "copy", "texture to buffer", "clear", "storage buffer", "uniform update", "event"};
+// What one watch covers (plat_mem_watch_page): a page on Linux; on the PS5 a 16 KiB host page, four pages watched and
+// released together (D-093): a block's pages are all watched (trapped == 2) or none are.
+static uint64_t wpage = PAGE;
 int64_t mem_early_pages;
 static uint64_t *meta;   // per guest page: fence << 8 | kind << 4 | protection before the watch; mapped lazily
 // MKW_EARLY_READ=3: per guest page, the last submit listed as writing it and the one before. On the console a read
@@ -57,10 +62,11 @@ static uint32_t nring;
 static struct { uint64_t pc, n; } rt_pc[8];   // frz_lock: where the runtime's own touches come from (a fault each)
 
 // MKW_EARLY_READ: 3 by default on Linux, where with MKW_SHADOW_CPU_WINS it stands for MKW_SUBMIT_CATCHUP (mc1:
-// as few cacti and cheaper); off on Windows, which has no read traps (win32.c).
+// as few cacti and cheaper); off on Windows, which has no read traps (win32.c). On the PS5 off unless set (D-093): a
+// fault there costs ~120-170 us and each watch a protection change; it pairs with a relaxed MKW_SUBMIT_CATCHUP.
 static int early_cfg(void) {
     const char *e = cfg_get("MKW_EARLY_READ");
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__PROSPERO__)
     if (!e) e = "3";
 #endif
     return e ? atoi(e) : 0;
@@ -69,8 +75,12 @@ static int early_cfg(void) {
 int mem_early_on(void) {
     static int on = -1;
     if (on < 0) {
-        on = early_cfg() && mem_trap_init();
+        on = early_cfg() && mem_watch_init();
         wait_mode = on ? early_cfg() - 1 : 0;   // 1 for N, 2 for the previous writer
+        if (on) {
+            wpage = plat_mem_watch_page();
+            if (wpage < PAGE || (wpage & (wpage - 1)) || wpage > 16 * PAGE) wpage = PAGE;
+        }
         if (wait_mode < 0 || wait_mode > 2) wait_mode = 0;
         if (on && (!(meta = plat_mem_alloc(RT_ADDRESS_LIMIT / PAGE * sizeof *meta)) ||
                    !(gpu_wrote = plat_mem_alloc(RT_ADDRESS_LIMIT / PAGE * sizeof *gpu_wrote)) ||
@@ -78,9 +88,10 @@ int mem_early_on(void) {
                    !(mem_prevf = plat_mem_alloc(RT_ADDRESS_LIMIT / PAGE * sizeof *mem_prevf)) ||
                    !(wmask = plat_mem_alloc(RT_ADDRESS_LIMIT / PAGE * sizeof *wmask))))
             on = 0;
-        if (on) rt_log("mem: early-read watch on (MKW_EARLY_READ=%d): what a submit's GPU work writes is watched until touched%s",
-                       wait_mode + 1, wait_mode == 1 ? "; an early read of bytes the GPU writes waits for that submit"
-                                      : wait_mode == 2 ? "; an early read waits for the previous submit writing them" : "");
+        if (on) rt_log("mem: early-read watch on (MKW_EARLY_READ=%d, %llu KiB blocks): what a submit's GPU work writes is "
+                       "watched until touched%s", wait_mode + 1, (unsigned long long)(wpage >> 10),
+                       wait_mode == 1 ? "; an early read of bytes the GPU writes waits for that submit"
+                       : wait_mode == 2 ? "; an early read waits for the previous submit writing them" : "");
     }
     return on;
 }
@@ -183,18 +194,30 @@ void mem_early_invalidate(uint64_t a, uint64_t n) {
     if (!n || wait_mode != 2 || !wmask || !RT_KNOB_ON(on) || !watched(a, n) || !mem_fence_done || mem_fence_early) return;
     uint64_t done = mem_fence_done();
     plat_mutex_lock(&frz_lock);
-    for (uint64_t p = a & ~(PAGE - 1); p < a + n; p += PAGE) {
-        if (trapped[p / PAGE] != 2 || mem_prevf[p / PAGE] <= done) continue;
-        uint64_t lo = p > a ? p : a, hi = p + PAGE < a + n ? p + PAGE : a + n, want = 0;
-        for (uint64_t x = lo & ~63ull; x < hi; x += 64) want |= 1ull << (x % PAGE / 64);
-        plat_mutex_lock(&wm_lock);
-        const WMask *w = &wmask[p / PAGE];
-        uint64_t f = mem_prevf[p / PAGE];
-        int known = w->f[0] == f || w->f[1] == f;
-        uint64_t m = w->f[0] == f ? w->m[0] : w->m[1];
-        plat_mutex_unlock(&wm_lock);
-        if (!known || (m & want)) continue;
-        mem_early_release_locked(p, 0);
+    for (uint64_t b = a & ~(wpage - 1); b < a + n; b += wpage) {
+        // A block (wpage > PAGE: the PS5's host page) is released only when none of its watched pages still needs its
+        // watch: each either has its pending writer done or is read here and that writer writes none of these bytes.
+        int any = 0, keep = 0;
+        for (uint64_t p = b; p < b + wpage && !keep; p += PAGE) {
+            if (trapped[p / PAGE] != 2) continue;
+            any = 1;
+            if (mem_prevf[p / PAGE] <= done) continue;
+            if (p + PAGE <= a || p >= a + n) {   // not read here: still pending (only with wpage > PAGE)
+                keep = 1;
+                continue;
+            }
+            uint64_t lo = p > a ? p : a, hi = p + PAGE < a + n ? p + PAGE : a + n, want = 0;
+            for (uint64_t x = lo & ~63ull; x < hi; x += 64) want |= 1ull << (x % PAGE / 64);
+            plat_mutex_lock(&wm_lock);
+            const WMask *w = &wmask[p / PAGE];
+            uint64_t f = mem_prevf[p / PAGE];
+            int known = w->f[0] == f || w->f[1] == f;
+            uint64_t m = w->f[0] == f ? w->m[0] : w->m[1];
+            plat_mutex_unlock(&wm_lock);
+            if (!known || (m & want)) keep = 1;
+        }
+        if (!any || keep) continue;
+        mem_early_release_locked(b, 0);
         range_skips++;
     }
     plat_mutex_unlock(&frz_lock);
@@ -205,34 +228,57 @@ void mem_early_watch(uint64_t a, uint64_t n, uint64_t fence, int kind) {
     static int skip = -1;   // MKW_EARLY_READ_SKIP (default 1; "ab"): the rule below
     if (skip < 0) skip = rt_knob("EARLY_READ_SKIP", "1");
     uint64_t done = wait_mode == 2 && mem_fence_done && RT_KNOB_ON(skip) ? mem_fence_done() : 0;
+    // An event is written by the completion thread when its submit is done (vk_exec_xfer.c event_cb): its bytes are the
+    // GPU's from the start, as the replay never reports them (D-093).
+    if (kind == EW_EVENT) mem_early_gpu_wrote(a, n, 0);
     plat_mutex_lock(&frz_lock);
-    for (uint64_t p = a & ~(PAGE - 1); p < a + n; p += PAGE) {
-        if (mem_lastf[p / PAGE] != fence) mem_prevf[p / PAGE] = mem_lastf[p / PAGE], mem_lastf[p / PAGE] = fence;
-        // =3 waits only for the previous writer: with it finished, no read of the page can wait, and a watch would only
-        // cost faults (cwb3: ~37,000 touches and 12 waits every 600 frames; the kernel went from 13 to 16-19 % of the
-        // game thread).
-        // (MKW_FENCE_EARLY: this fence's own bytes may be read after its early release)
-        if (done && mem_prevf[p / PAGE] <= done && !mem_fence_early) continue;
-        uint8_t t = trapped[p / PAGE];
-        if (t == 1) continue;   // the GPU's bytes of an earlier fence are still pending: a read trap already
-        if (t == 3) mem_base_fill_locked(p), t = 0;   // a base's page: its bytes go to the base, then it is watched
-        // With waits, only pages the GPU has written in earlier frames (a frame repeats the last one): a bound storage
-        // buffer the shader only reads costs a fault per touch, by the game and by the shadow sync (ews1: ~270 a frame).
-        if (wait_mode && !gpu_wrote[p / PAGE]) continue;
-        if (t == 2) {           // watched already: the newer submit's fence
-            meta[p / PAGE] = fence << 8 | (meta[p / PAGE] & 0xff);
+    for (uint64_t b = a & ~(wpage - 1); b < a + n; b += wpage) {
+        uint64_t lo = b > (a & ~(PAGE - 1)) ? b : a & ~(PAGE - 1), hi = b + wpage < a + n ? b + wpage : a + n;
+        int want = 0, have = 0;
+        for (uint64_t p = lo; p < hi; p += PAGE) {
+            if (mem_lastf[p / PAGE] != fence) mem_prevf[p / PAGE] = mem_lastf[p / PAGE], mem_lastf[p / PAGE] = fence;
+            // =3 waits only for the previous writer: with it finished, no read of the page can wait, and a watch would
+            // only cost faults (cwb3: ~37,000 touches and 12 waits every 600 frames; the kernel went from 13 to 16-19 %
+            // of the game thread).
+            // (MKW_FENCE_EARLY: this fence's own bytes may be read after its early release)
+            if (done && mem_prevf[p / PAGE] <= done && !mem_fence_early) continue;
+            uint8_t t = trapped[p / PAGE];
+            if (t == 1) continue;   // the GPU's bytes of an earlier fence are still pending: a read trap already
+            if (t == 3) mem_base_fill_locked(p), t = 0;   // a base's page: its bytes go to the base, then it is watched
+            // With waits, only pages the GPU has written in earlier frames (a frame repeats the last one): a bound
+            // storage buffer the shader only reads costs a fault per touch, by the game and by the shadow sync (ews1:
+            // ~270 a frame).
+            if (wait_mode && !gpu_wrote[p / PAGE]) continue;
+            if (t == 2) {           // watched already: the newer submit's fence (and its kind, for a filler page)
+                uint64_t low = meta[p / PAGE] & 0xff;
+                if ((low >> 4) == KIND_FILL) low = (uint64_t)kind << 4 | (low & 0xf);
+                meta[p / PAGE] = fence << 8 | low;
+                have = 1;
+                continue;
+            }
+            want = 1;
+        }
+        if (!want || have) continue;   // (a block's pages are watched together: one watched means all are)
+        // Every page of the block committed and accessible, none trapped otherwise. With wpage > PAGE read-write only:
+        // a read-only page there is a frozen region's, whose thaw would not see the watched ones.
+        int ok = 1, st[16];
+        for (uint64_t p = b, i = 0; p < b + wpage && ok; p += PAGE, i++) {
+            uint64_t end;
+            st[i] = plat_mem_state(p, p + PAGE, &end);
+            ok = trapped[p / PAGE] == 0 && (st[i] == PLAT_PROT_RW || (wpage == PAGE && st[i] == PLAT_PROT_READ));
+        }
+        if (!ok) continue;   // a hole, a guest protection, another trap
+        for (uint64_t p = b, i = 0; p < b + wpage; p += PAGE, i++) {
+            int mine = p + PAGE > a && p < a + n;   // written by this submit; the others share the block only
+            trapped[p / PAGE] = 2;
+            meta[p / PAGE] = (mine ? fence : 0) << 8 | (uint64_t)(mine ? kind : KIND_FILL) << 4 | (uint64_t)st[i];
+        }
+        if (!plat_mem_protect(b, wpage, PLAT_PROT_NONE)) {
+            for (uint64_t p = b; p < b + wpage; p += PAGE) trapped[p / PAGE] = 0;
+            (void)plat_mem_protect(b, wpage, st[0]);   // what was taken goes back (one state: read-write)
             continue;
         }
-        uint64_t end;
-        int st = plat_mem_state(p, p + PAGE, &end);
-        if (st != PLAT_PROT_RW && st != PLAT_PROT_READ) continue;   // a hole or a guest protection
-        trapped[p / PAGE] = 2;
-        meta[p / PAGE] = fence << 8 | (uint64_t)kind << 4 | (uint64_t)st;
-        if (!plat_mem_protect(p, PAGE, PLAT_PROT_NONE)) {
-            trapped[p / PAGE] = 0;
-            continue;
-        }
-        mem_early_pages++;
+        mem_early_pages += (int64_t)(wpage / PAGE);
     }
     plat_mutex_unlock(&frz_lock);
 }
@@ -241,9 +287,17 @@ uint64_t mem_early_release_locked(uint64_t a, int access) {
     uint64_t p = a & ~(PAGE - 1);
     uint64_t m = meta[p / PAGE], fence = m >> 8;
     int kind = (int)(m >> 4 & 0xf);
-    if (!plat_mem_protect(p, PAGE, (int)(m & 0xf))) rt_fatal("memory: early-read watch: page %#llx kept no access", (unsigned long long)p);
-    trapped[p / PAGE] = 0;
-    mem_early_pages--;
+    if (wpage == PAGE) {
+        if (!plat_mem_protect(p, PAGE, (int)(m & 0xf))) rt_fatal("memory: early-read watch: page %#llx kept no access", (unsigned long long)p);
+        trapped[p / PAGE] = 0;
+        mem_early_pages--;
+    } else {   // the whole block goes back (all its pages were read-write: mem_early_watch)
+        uint64_t b = a & ~(wpage - 1);
+        if (!plat_mem_protect(b, wpage, PLAT_PROT_RW))
+            rt_fatal("memory: early-read watch: block %#llx kept no access", (unsigned long long)b);
+        for (uint64_t q = b; q < b + wpage; q += PAGE)
+            if (trapped[q / PAGE] == 2) trapped[q / PAGE] = 0, mem_early_pages--;
+    }
     if (!access || kind >= EW_KINDS) return 0;
     uint64_t done = mem_fence_done ? mem_fence_done() : 0;
     int early = fence > done, who = !tcur ? 3 : !early ? 2 : plat_fault_write;
@@ -343,3 +397,12 @@ void mem_early_log(uint64_t frame) {   // every frame
 }
 
 int mem_early_waits(void) { return mem_early_on() > 0 && wait_mode; }
+
+// A page of [a, a+n) is watched now (MKW_LATE_READ_CMP leaves such bytes alone: a touch would lift the watch, and on a
+// game thread count as its read). Without the lock: a hint.
+int mem_early_watched(uint64_t a, uint64_t n) {
+    if (!n || mem_early_on() <= 0 || !mem_early_pages || !watched(a, n)) return 0;
+    for (uint64_t p = a & ~(PAGE - 1); p < a + n; p += PAGE)
+        if (__atomic_load_n(&trapped[p / PAGE], __ATOMIC_RELAXED) == 2) return 1;
+    return 0;
+}

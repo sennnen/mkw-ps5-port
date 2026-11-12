@@ -179,6 +179,8 @@ int plat_mem_peek(void *dst, uint64_t addr, size_t n) {
     return fd >= 0 && pread(fd, dst, n, (off_t)addr) == (ssize_t)n;
 }
 
+uint64_t plat_mem_watch_page(void) { return 0x1000; }
+
 static int self_mem(void) {   // /proc/self/mem, once: -1 when it cannot write through a no-access page
     static int fd = -2;
     if (fd == -2) {

@@ -1500,11 +1500,27 @@ int plat_mem_protect(uint64_t addr, uint64_t n, int prot) {
     GibMap *g = gm(addr);
     if (!g) return 0;
     plat_mutex_lock(&vm_lock);
+    int ok = 1;
     if (g->tracked && addr + n <= PS_LIMIT) {
         ps_set(addr, n, (uint8_t)(PS_NONE + prot));
         lock_back();
         if (prot == PLAT_PROT_RW) ww_arm(addr, n);   // pages made writable start unwritten (a thaw: the write retries)
         apply_prot(addr, n);
+        // No access asked for (an access watch, D-093): every backed host page wholly inside must have taken it, or a
+        // watch would silently let reads through (a failed sceKernelMprotect leaves the cache unknown).
+        if (prot == PLAT_PROT_NONE)
+            for (uint64_t h = (addr + HPG - 1) & ~(HPG - 1); h + HPG <= addr + n; h += HPG)
+                if (is_backed(h) && __atomic_load_n(hp_at(h), __ATOMIC_RELAXED) != ((host_prot(h) | gpu_of(h)) | HP_KNOWN)) {
+                    static volatile int32_t said;
+                    if (plat_inc32(&said) <= 4) {
+                        char line[160];
+                        snprintf(line, sizeof line, "platform: no-access protection of %#llx not taken (protection %#x)",
+                                 (unsigned long long)h, host_prot(h) | gpu_of(h));
+                        ps5_log(line);
+                    }
+                    ok = 0;
+                    break;
+                }
         unlock_back();
     } else {
         // plat_mem_alloc memory: backed now, then the host pages wholly inside the range take the protection (the
@@ -1521,7 +1537,7 @@ int plat_mem_protect(uint64_t addr, uint64_t n, int prot) {
     }
     mp_log();
     plat_mutex_unlock(&vm_lock);
-    return 1;
+    return ok;
 }
 
 int plat_mem_replace_anon(uint64_t addr, uint64_t n) { (void)addr, (void)n; return 0; }   // placed maps: Linux only
@@ -1529,6 +1545,19 @@ int plat_mem_replace_anon(uint64_t addr, uint64_t n) { (void)addr, (void)n; retu
 int plat_mem_poke(uint64_t addr, const void *src, size_t n) { (void)addr, (void)src, (void)n; return 0; }
 
 int plat_mem_peek(void *dst, uint64_t addr, size_t n) { return plat_mem_read(addr, dst, n); }
+
+// An access watch (MKW_EARLY_READ, D-093): a host page whose four 4 KiB pages are all made inaccessible faults on any
+// CPU access and the fault reaches the hook (fault_handler_in: not lazy, not allowed by host_prot, not a write-watch or
+// cold-unit write); a pinned page keeps its GPU access (prot_run adds gpu_of). Only a whole host page can be watched:
+// one of four pages made inaccessible leaves the host page as permissive as its neighbours. MKW_PS5_WATCH=0: none.
+uint64_t plat_mem_watch_page(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("MKW_PS5_WATCH");
+        on = !e || atoi(e) != 0;
+    }
+    return on ? HPG : 0;
+}
 
 int plat_mem_state(uint64_t addr, uint64_t limit, uint64_t *end) {
     if (!pstate || addr >= PS_LIMIT || !gm(addr) || !gm(addr)->tracked) {

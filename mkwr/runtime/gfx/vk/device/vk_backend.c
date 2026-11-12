@@ -664,12 +664,15 @@ static uint64_t vk_be_submit(const uint64_t *handles, int n) {
     ReplayItem it = {.kind = RI_SUBMIT, .n = n, .submit_no = nvn_submit_count()};
     vk_mem_shadow_capture(it.submit_no);   // before the replay can sync for it
     vk_usnap_take(handles, n);              // MKW_USNAP_AT_SUBMIT: the uniform blocks as the submit finds them
+    void *lc = vk_late_cmp_take(handles, n);   // MKW_LATE_READ_CMP: the bytes the replay will read, as found now
     if (n > 0) {
         it.h = malloc(sizeof *it.h * (size_t)n);
         if (!it.h) rt_fatal("vk: out of memory (replay queue)");
         memcpy(it.h, handles, sizeof *it.h * (size_t)n);
     }
-    return replay_enqueue(&it);
+    uint64_t v = replay_enqueue(&it);
+    vk_late_cmp_queued(lc, v);
+    return v;
 }
 static uint64_t vk_be_submit_held(void **slot) {
     vk_sync_start();

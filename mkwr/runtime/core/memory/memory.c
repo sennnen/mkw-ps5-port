@@ -217,6 +217,14 @@ int mem_trap_init(void) {   // memory_int.h
     return trap_ok > 0;
 }
 
+// Access watches alone (MKW_EARLY_READ, memory_early.c): the trap map, and protection changes whose faults reach
+// thaw_fault. Where plat_mem_poke works (Linux) the read traps above give it; the PS5 has no poke (so no read traps and
+// no base traps) but watches whole 16 KiB host pages (plat_mem_watch_page, D-093).
+int mem_watch_init(void) {   // memory_int.h
+    if (mem_trap_init()) return 1;
+    return trapped && plat_mem_watch_page() > 0;
+}
+
 int mem_trap(uint64_t a, uint64_t n, const void *src) {
     if (!n || !watched(a, n)) return 0;
     if (!mem_trap_init()) return 0;

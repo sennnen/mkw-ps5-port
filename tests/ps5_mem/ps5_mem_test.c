@@ -515,6 +515,17 @@ static void reclaimer(void *arg) {
     __atomic_sub_fetch(&running, 1, __ATOMIC_RELEASE);
 }
 
+static volatile int watch_faults;
+static uint64_t watch_block;
+// The access in a leaf of its own: the handler reads the word at the stack pointer (the caller's return address),
+// which in main would be one of ASan's red zones.
+static __attribute__((noinline)) uint8_t watch_read(uint64_t a) { return *(volatile uint8_t *)(uintptr_t)a; }
+static int watch_hook(uint64_t a) {   // the fault hook of the access-watch check (memory.c's thaw_fault on the console)
+    if (!watch_block || a < watch_block || a >= watch_block + HPG) return 0;
+    __atomic_add_fetch(&watch_faults, 1, __ATOMIC_RELAXED);
+    return plat_mem_protect(watch_block, HPG, PLAT_PROT_RW);
+}
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "plain";
     int seconds = argc > 2 ? atoi(argv[2]) : 20;
@@ -556,6 +567,26 @@ int main(int argc, char **argv) {
         ver[p] = 1;
         gen(buf, p, 1);
         memcpy((void *)(uintptr_t)pa(p), buf, PG);
+    }
+    // D-093: an access watch (MKW_EARLY_READ on the PS5): a whole host page made inaccessible faults on a read, the
+    // fault reaches the hook, which gives the access back; one 4 KiB page of four alone is not watched.
+    {
+        if (plat_mem_watch_page() != HPG) { fprintf(stderr, "watch page %llu\n", (unsigned long long)plat_mem_watch_page()); return 2; }
+        uint64_t b = pa(0);
+        plat_mem_fault_hook(watch_hook);
+        int ok = plat_mem_protect(b, PG, PLAT_PROT_NONE);
+        uint8_t v = watch_read(b);   // the host page is still readable: no fault
+        ok &= __atomic_load_n(&watch_faults, __ATOMIC_RELAXED) == 0 && plat_mem_protect(b, PG, PLAT_PROT_RW);
+        ok &= plat_mem_protect(b, HPG, PLAT_PROT_NONE);
+        watch_block = b;
+        uint8_t w = watch_read(b + 2 * PG + 5);   // faults; the hook opens the block
+        gen(buf, 0, 1);
+        uint8_t want0 = buf[0];
+        gen(buf, 2, 1);
+        ok &= __atomic_load_n(&watch_faults, __ATOMIC_RELAXED) == 1 && v == want0 && w == buf[5];
+        plat_mem_fault_hook(NULL);
+        if (!ok) { fprintf(stderr, "access watch: FAIL (faults %d)\n", (int)watch_faults); return 1; }
+        fprintf(stderr, "access watch: a 16 KiB block faulted once and was opened by the hook\n");
     }
     // First the passes only follow (MKW_PS5_ZERO_RECLAIM_MIB between the free memory and half of it): no packing.
     int64_t st = 0;

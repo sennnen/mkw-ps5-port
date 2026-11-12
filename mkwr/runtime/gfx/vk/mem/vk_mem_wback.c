@@ -140,6 +140,7 @@ static void wb_order_note(uint64_t addr, uint64_t size, uint64_t fence) {
 
 void vk_mem_gpu_pending(uint64_t addr, uint64_t size) {
     mem_early_gpu_wrote(addr, size, vk_exec_recording_fence());   // MKW_EARLY_READ
+    vk_late_cmp_gpu_write(addr, size, vk_exec_recording_fence());   // MKW_LATE_READ_CMP
     if (!shadow_on || !size) return;
     uint8_t *base = lost_base(addr, size);
     if (merge_mode < 0) {

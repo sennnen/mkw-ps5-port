@@ -346,6 +346,12 @@ void vk_astc_release(void);             // vk_device.c, before the device goes: 
 typedef struct { uint32_t w, h, slices, level, layer; } VkTexpreRegion;   // one region of an upload, in upload order
 int vk_texpre_on(void);
 uint64_t vk_texpre_hash(const void *p, uint64_t n);
+// MKW_LATE_READ_CMP (diag/vk_late_cmp.c, D-093): a submission's vertex, index, storage, indirect and copy-source chunks
+// hashed at the submit (take, before it is queued) and again at its fence (queued); GPU writes told apart.
+int vk_late_cmp_on(void);
+void *vk_late_cmp_take(const uint64_t *handles, int n);
+void vk_late_cmp_queued(void *take, uint64_t fence);
+void vk_late_cmp_gpu_write(uint64_t a, uint64_t n, uint64_t fence);
 uint64_t vk_texpre_region_bytes(const VkTexpreRegion *r);   // BC7 bytes of a region
 int vk_texpre_has(uint64_t h);          // 1: the directory held BC7 for h when it was listed
 int vk_texpre_load(uint64_t h, void *dst, uint64_t size);   // 1: dst holds the size bytes of BC7 stored for h

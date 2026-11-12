@@ -201,6 +201,9 @@ int plat_mem_replace_anon(uint64_t addr, uint64_t n);      // fresh read-write p
 // kernel would; no fault reaches the hooks. 1 on success; 0 where the platform cannot (Windows).
 int plat_mem_poke(uint64_t addr, const void *src, size_t n);
 int plat_mem_peek(void *dst, uint64_t addr, size_t n);      // reads through the protection (Linux; Windows: memcpy)
+// The span a no-access protection of committed guest pages really covers, when such a page's reads and writes reach
+// the fault hook (an access watch, MKW_EARLY_READ): 0x1000 on Linux, the 16 KiB host page on the PS5, 0 on Windows.
+uint64_t plat_mem_watch_page(void);
 int64_t plat_threads_cpu_ns_named(const char *name);   // CPU time of this process's threads so named; -1 unknown
 // A write-fault hook that runs before the others and also gets the faulting host instruction (diagnostic write
 // watches, nvn2.c MKW_GEN_WATCH); 1: handled, the write retries.

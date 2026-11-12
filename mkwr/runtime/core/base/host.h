@@ -184,6 +184,7 @@ int64_t mem_base_pages(void);                              // pages base-trapped
 // (fence: its value) until first touched, counting the game's touches before the GPU finished it.
 int mem_early_on(void);
 int mem_early_waits(void);   // an early read of what the GPU writes waits (MKW_EARLY_READ 2 or 3)
+int mem_early_watched(uint64_t a, uint64_t n);   // a page of [a, a+n) is watched now (a hint, no lock)
 // MKW_FENCE_EARLY (nvn_api_core.c nvnSyncWait): the game's fence waits end once the submit is recorded, before its GPU
 // work; mem_early_rel is the newest fence so released. An early read then also waits for a writer up to it (the console
 // game finds its bytes there after the wait), and the shadow copy waits for its GPU (vk_sync.c prologue).
