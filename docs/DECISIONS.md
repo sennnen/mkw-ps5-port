@@ -3122,3 +3122,12 @@ it was paused etaHEN's `enable_kstuff_on_close` did not run: every later fake-si
 - Next: persist and seed the cache (lap 1), then spread a chunk's texture work.
 - (D-116, later) The alpha cache is kept in `astc-alpha.bin` beside the pipeline cache (ac2/ac3: race misses ~550 ->
   ~121). Lap 1's slow frames remain: texture creation and first uploads, the next target.
+
+## D-117: the alpha cache seeded from the texture bake; streamed textures' first uploads staged without the lock (2026-11-12)
+
+- `astc-alpha.seed.bin` from texbake.pak's index (tools/ps5/alpha-seed.py, staged by build-mkwr.sh; content-derived,
+  never committed): 0 alpha decodes in a race on a fresh cache, verified against the console's own answers (0 differ).
+- The no-hash upload path of `refresh` stages outside tex_lock like D-115's.
+- Tried and left off by default (measured worse or equal): `MKW_TEX_PREPASS` (new slots prepared by all threads
+  before the chunks: entry creation is serial under tex_lock, so it delayed every chunk) and `MKW_UPLOAD_SEAL`.
+- Result (q0/q2): race at 59.8-59.9 fps, 1% low 51-58, 3-12 frames a minute over 25 ms (was 16-39, 1% low 38-48).

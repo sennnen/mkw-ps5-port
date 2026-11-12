@@ -890,9 +890,29 @@ counts is mostly the hash (~20 us a texture). Lap 1 (the race's first minute) ke
 (ac1-ac3): its slow chunks are the creation and first upload of the textures streamed in, not the alpha decision.
 Laps 2-3 in ac3: 59.8-59.9 fps, 1% low 46-49, 14-21 frames a minute over 25 ms.
 
-Next: the creation and first upload of streamed textures off the one chunk that meets them (the other chunk threads
-are idle meanwhile), e.g. new slots of a submission resolved by all chunk threads before the chunks start; a seed of
-the alpha cache from the texture bake's scan (content-derived: built, never committed) for a fresh install.
+## (s) Lap 1: the alpha cache seeded, first uploads staged without the lock (pp0/pp1, q0-q2, D-117)
+
+Built and measured on one build (race-vs-fresh, 60 fps, `MKW_SLOW_REC_MS=20`; minutes 2-5 are the race):
+- **`astc-alpha.seed.bin`** (tools/ps5/alpha-seed.py, staged into game/ by build-mkwr.sh when a texbake.pak exists):
+  the BC1/BC7 answer of every ASTC texture the runtime asks about (20 118), from the texture bake's index (its kind,
+  keyed by the same XXH3 of the storage). Checked against the console's own cache: 1 904 of its 1 910 answers in the
+  seed, 0 disagreeing. Loaded beside astc-alpha.bin (/app0/game first on the PS5), kept in memory only. q0/q2: 0
+  misses in the race (ac3: 125).
+- **First uploads without the lock**: `refresh`'s path with no hash (a texture never uploaded, or written per the
+  write watch) stages its storage outside tex_lock as MKW_TEX_UP_UNLOCK does after a hash (16 KiB and up, GPU-decoded
+  ASTC of one chunk), with the same generation check (a change meanwhile: the lookup is made again).
+- **`MKW_TEX_PREPASS`** (default 0): the submission's slots whose entry is still to be made, never uploaded or taken back,
+  prepared by every recording thread before the chunks. Worse: the entries are made under tex_lock one at a time and
+  the chunks started 15-107 ms late (pp1; q1 race 1% low 34-39, 43-56 frames a minute over 25 ms). Kept as a switch.
+- **`MKW_UPLOAD_SEAL`** (default 0): a full upload batch closed and queued for the next flush instead of sent by the
+  recording thread under cmd_lock. q2 (on) and q0 (off) the same within noise. Kept as a switch.
+
+| race minutes 2-5 | q1 prepass + seal | q2 seal | q0 neither | pp0 (no seed, no unlocked first uploads) |
+|---|---|---|---|---|
+| mean fps | 58.9-59.4 | 59.9 | 59.8-59.9 | 59.3-59.8 |
+| 1% low | 34-39 | 52-56 | 51-58 | 38-48 |
+| frames over 25 ms a minute | 43-56 | 4-12 | 3-11 | 16-39 |
+
 
 ## Ranked plan (expected ms a frame on the path, risk)
 

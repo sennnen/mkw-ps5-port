@@ -221,9 +221,10 @@ static int ac_loaded;
 static char ac_path[PLAT_PATH_MAX + 32];
 #define AC_MAGIC "MKWAAC01"
 
-static void ac_put(uint64_t k, uintptr_t v) {   // ac_lock held
+static void ac_put(uint64_t k, uintptr_t v, int keep) {   // ac_lock held; keep: written to astc-alpha.bin
     if (nvn_hm_get(&ac_map, &k)) return;
     nvn_hm_put(&ac_map, &k, (void *)v);
+    if (!keep) return;
     if (ac_n == ac_cap) {
         size_t cap = ac_cap ? ac_cap * 2 : 4096;
         void *p = realloc(ac_rec, cap * sizeof *ac_rec);
@@ -247,11 +248,40 @@ static void ac_load(void) {   // ac_lock held; once
         for (uint64_t at = 8; at + 16 <= size; at += 16) {
             uint64_t r[2];
             memcpy(r, d + at, 16);
-            if (r[1] == 1 || r[1] == 2) ac_put(r[0], (uintptr_t)r[1]);
+            if (r[1] == 1 || r[1] == 2) ac_put(r[0], (uintptr_t)r[1], 1);
         }
     }
     free(d);
     ac_saved = ac_loaded_n = ac_n;
+    // D-117: the seed (tools/ps5/alpha-seed.py, from the texture bake's index) in the title's game/ folder or beside
+    // the cache: in the map, not written back
+    size_t seeded = 0;
+    char seed[sizeof ac_path];
+    const char *dirs[2] = {
+#ifdef __PROSPERO__
+        "/app0/game",
+#else
+        NULL,
+#endif
+        NULL};
+    char own[sizeof ac_path];
+    snprintf(own, sizeof own, "%s", ac_path);
+    char *oc = plat_last_sep(own);
+    if (oc) *oc = 0, dirs[1] = own;
+    for (int i = 0; i < 2 && !seeded; i++) {
+        if (!dirs[i]) continue;
+        snprintf(seed, sizeof seed, "%s/astc-alpha.seed.bin", dirs[i]);
+        uint64_t ss = 0;
+        uint8_t *sd = plat_file_read(seed, &ss);
+        if (sd && ss >= 8 && !memcmp(sd, AC_MAGIC, 8))
+            for (uint64_t at = 8; at + 16 <= ss; at += 16) {
+                uint64_t r[2];
+                memcpy(r, sd + at, 16);
+                if (r[1] == 1 || r[1] == 2) ac_put(r[0], (uintptr_t)r[1], 0), seeded++;
+            }
+        free(sd);
+        if (seeded) rt_log("vk: ASTC alpha cache seed %s: %zu answers", seed, seeded);
+    }
     rt_log("vk: ASTC alpha cache %s: %zu answers loaded (MKW_ASTC_ALPHA_CACHE)", ac_path, ac_n);
 }
 
@@ -277,7 +307,18 @@ void vk_tex_alpha_save(void) {
     rt_log("vk: ASTC alpha cache %s: %zu answers (%zu loaded at start)%s", path, n, ac_loaded_n, ok ? "" : ": NOT written");
 }
 
+// The answers this thread found last (D-117): vk_tex_alpha_warm takes them without the texture lock just before the
+// slot's entry is made under it, which then reads them instead of scanning and hashing the same storage again.
+static _Thread_local struct { const uint8_t *mem; uint64_t size, t; int opaque, alpha; } am;
+static int memo_fresh(const uint8_t *mem, uint64_t size) {
+    return am.mem == mem && am.size == size && plat_now_ns() - am.t < 2000000;   // 2 ms: the same lookup
+}
+static int opaque_memo(const uint8_t *mem, uint64_t size) {
+    if (memo_fresh(mem, size) && am.opaque >= 0) return am.opaque;
+    return astc_opaque(mem, size);
+}
 static int alpha_one_cached(const uint8_t *mem, uint64_t size, int bw, int bh) {
+    if (memo_fresh(mem, size) && am.alpha >= 0) return am.alpha;
     static int on = -1;
     if (on < 0) on = !cfg_get("MKW_ASTC_ALPHA_CACHE") || atoi(cfg_get("MKW_ASTC_ALPHA_CACHE")) != 0;
     if (!on) return astc_alpha_one(mem, size, bw, bh);
@@ -289,10 +330,25 @@ static int alpha_one_cached(const uint8_t *mem, uint64_t size, int bw, int bh) {
     if (v) return __atomic_add_fetch(&ac_hit, 1, __ATOMIC_RELAXED), (int)(v - 1);
     int a = astc_alpha_one(mem, size, bw, bh);
     plat_mutex_lock(&ac_lock);
-    ac_put(h, (uintptr_t)(a + 1));
+    ac_put(h, (uintptr_t)(a + 1), 1);
     plat_mutex_unlock(&ac_lock);
     __atomic_add_fetch(&ac_miss, 1, __ATOMIC_RELAXED);
     return a;
+}
+
+// D-117: the BC1 decision's storage reads for a texture about to get its entry, made without the texture lock by the
+// thread that will make the entry (vk_texture_prepare_slot): ASTC of CPU storage under 4096 a side, not sparse.
+void vk_tex_alpha_warm(const tex_t *t) {
+    const nvn_texdesc *d = &t->d;
+    if (!t->mem || !t->L.size || d->format < 0x79 || d->format > 0x94 || d->width >= 4096 || d->height >= 4096 ||
+        (d->flags & NVN_TEXTURE_FLAGS_SPARSE))
+        return;
+    int bw = 0, bh = 0;
+    if (!nvn_fmt_bpb(d->format, &bw, &bh)) return;
+    int op = astc_opaque(t->mem, t->L.size);
+    am.mem = NULL;
+    int a = op ? -1 : alpha_one_cached(t->mem, t->L.size, bw, bh);
+    am.mem = t->mem, am.size = t->L.size, am.t = plat_now_ns(), am.opaque = op, am.alpha = a;
 }
 
 // Texture memory made before play (MKW_VK_TEX_POOL_MIN=<blocks>, default half the VRAM, 0 off; by default on discrete
@@ -462,7 +518,7 @@ Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
         static int bc1_big = -1;
         if (bc1_big < 0) bc1_big = cfg_get("MKW_ASTC_BC1_BIG") && atoi(cfg_get("MKW_ASTC_BC1_BIG")) > 0;
         int w = !bc1_big && (d->width >= 4096 || d->height >= 4096) ? 1 : !t->mem ? 2 : nvn_gpu_only(k->addr) ? 3
-              : d->flags & NVN_TEXTURE_FLAGS_SPARSE ? 4 : !astc_opaque(t->mem, t->L.size) ? 5 : 0;
+              : d->flags & NVN_TEXTURE_FLAGS_SPARSE ? 4 : !opaque_memo(t->mem, t->L.size) ? 5 : 0;
         int bw = 0, bh = 0;
         uint64_t t0 = plat_now_ns();
         if (w == 5 && nvn_fmt_bpb(d->format, &bw, &bh) && alpha_one_cached(t->mem, t->L.size, bw, bh))

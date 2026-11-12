@@ -354,6 +354,63 @@ VkDeviceSize vk_staging_max(void) {
     return m;
 }
 
+// MKW_UPLOAD_SEAL (ours, D-117; default 0): a batch that reaches its limits in vk_upload_flush_over is only closed
+// ("sealed") and queued here; the next vk_upload_flush sends the sealed batches in order, then the open one. A send
+// takes the queue's sending lock (g_vkq), which the present holds through vkQueuePresentKHR and the submit thread
+// through its sends: a recording thread that sent a full batch itself held cmd_lock meanwhile, and every other thread
+// that uploaded waited for it (ac1-ac3: cmd_lock waits of 3-15 ms from vk_upload_flush_over and vk_upload_begin in
+// the slow recordings). Queue order is unchanged: batches are sent in sequence order, before whatever the next
+// vk_upload_flush precedes. Sealed staging is capped at twice MKW_STAGING_MAX_MIB (64 MiB when it is 0): past it the
+// flush sends as before (a course load).
+static Batch *sealed;
+static int nsealed, cap_sealed;
+static VkDeviceSize stg_sealed;
+static uint64_t n_sealed;
+
+static void seal_open(VkCtx *c) {   // cmd_lock held, open_active
+    for (int i = 0; i < open_b.nstg; i++) vmaFlushAllocation(c->vma, open_b.stg[i].alloc, 0, VK_WHOLE_SIZE);
+    vk_uptime_end(open_b.cb, open_b.ut);
+    vk_crumb_end(open_b.cb, VK_CRUMB_UPLOAD, open_b.crumb);
+    vkEndCommandBuffer(open_b.cb);
+    if (nsealed == cap_sealed) vk_mem_grow((void **)&sealed, &cap_sealed, sizeof *sealed);
+    sealed[nsealed++] = open_b;
+    stg_sealed += open_b.stg_bytes;
+    open_active = 0;
+}
+
+static void send_batch(VkCtx *c, Batch *b) {   // cmd_lock held; b sealed
+    VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &b->cb};
+    vk_queue_lock();
+    VkSparseOrder so = vk_sparse_order(0, 0);   // ordered with the sparse binds like every graphics-queue submission
+    VkPipelineStageFlags ws = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    VkTimelineSemaphoreSubmitInfo tl = {.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+                                        .waitSemaphoreValueCount = so.wait ? 1u : 0u, .pWaitSemaphoreValues = &so.wait,
+                                        .signalSemaphoreValueCount = 1, .pSignalSemaphoreValues = &so.signal};
+    if (so.ssem) si.pNext = &tl, si.signalSemaphoreCount = 1, si.pSignalSemaphores = &so.ssem;
+    if (so.ssem && so.wait) si.waitSemaphoreCount = 1, si.pWaitSemaphores = &so.wsem, si.pWaitDstStageMask = &ws;
+    vk_queue_order_done();   // MKW_QUEUE_SPLIT: its order value is taken; the submit goes out under the sending lock
+    if (so.ssem) vk_queue_check_order(0, so.signal, "upload batch");
+    uint64_t cn0 = vk_census_on ? kern_now_ns() : 0;
+    VkResult r = vkQueueSubmit(c->gfx_queue, 1, &si, b->fence);
+    if (cn0) VK_CENSUS(VK_CN_QSUBMIT), VK_CENSUS_ADD(VK_CN_QSUBMIT_NS, kern_now_ns() - cn0);
+    vk_queue_unlock();
+    if (r == VK_ERROR_DEVICE_LOST) vk_exec_recent_log();
+    if (r != VK_SUCCESS) rt_fatal("vk: upload submit failed (%d)", (int)r);
+    if (ninflight == cap_inflight) vk_mem_grow((void **)&inflight, &cap_inflight, sizeof *inflight);
+    inflight[ninflight++] = *b;
+    stg_flight += b->stg_bytes;
+    if (stg_flight > stg_peak) stg_peak = stg_flight;
+}
+
+static int seal_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        v = rt_knob("UPLOAD_SEAL", "0");   // default 0: q2 (on) and q0 (off) the same within noise (D-117)
+        if (v > 0) rt_log("vk: full upload batches are closed and sent with the next flush (MKW_UPLOAD_SEAL)");
+    }
+    return v > 0;
+}
+
 void vk_upload_flush_over(VkDeviceSize limit) {
     VkDeviceSize max = vk_staging_max();
     if (max && limit > max) limit = max;
@@ -361,6 +418,12 @@ void vk_upload_flush_over(VkDeviceSize limit) {
     plat_rmutex_lock(&cmd_lock);
     int over = open_active && !depth &&
                (open_b.stg_bytes >= limit || open_b.texels >= UPLOAD_TEXELS || open_b.calls >= UPLOAD_CALLS);
+    VkCtx *c0 = vk_ctx();
+    if (over && c0 && seal_on() && stg_sealed + open_b.stg_bytes <= 2 * (max ? max : (64ull << 20))) {
+        seal_open(c0), n_sealed++, over = 0;
+        if (!(n_sealed & (n_sealed - 1)))
+            rt_log("vk: %llu upload batches sealed so far (MKW_UPLOAD_SEAL)", (unsigned long long)n_sealed);
+    }
     plat_rmutex_unlock(&cmd_lock);
     if (over) vk_upload_flush(0);
     if (!max) return;
@@ -391,33 +454,10 @@ uint64_t vk_upload_flush(int wait) {
     plat_rmutex_lock(&cmd_lock);
     VkCtx *c = vk_ctx();
     uint64_t seq = next_seq;
-    if (c && open_active) {
-        for (int i = 0; i < open_b.nstg; i++) vmaFlushAllocation(c->vma, open_b.stg[i].alloc, 0, VK_WHOLE_SIZE);
-        vk_uptime_end(open_b.cb, open_b.ut);
-        vk_crumb_end(open_b.cb, VK_CRUMB_UPLOAD, open_b.crumb);
-        vkEndCommandBuffer(open_b.cb);
-        VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &open_b.cb};
-        vk_queue_lock();
-        VkSparseOrder so = vk_sparse_order(0, 0);   // ordered with the sparse binds like every graphics-queue submission
-        VkPipelineStageFlags ws = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-        VkTimelineSemaphoreSubmitInfo tl = {.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
-                                            .waitSemaphoreValueCount = so.wait ? 1u : 0u, .pWaitSemaphoreValues = &so.wait,
-                                            .signalSemaphoreValueCount = 1, .pSignalSemaphoreValues = &so.signal};
-        if (so.ssem) si.pNext = &tl, si.signalSemaphoreCount = 1, si.pSignalSemaphores = &so.ssem;
-        if (so.ssem && so.wait) si.waitSemaphoreCount = 1, si.pWaitSemaphores = &so.wsem, si.pWaitDstStageMask = &ws;
-        vk_queue_order_done();   // MKW_QUEUE_SPLIT: its order value is taken; the submit goes out under the sending lock
-        if (so.ssem) vk_queue_check_order(0, so.signal, "upload batch");
-        uint64_t cn0 = vk_census_on ? kern_now_ns() : 0;
-        VkResult r = vkQueueSubmit(c->gfx_queue, 1, &si, open_b.fence);
-        if (cn0) VK_CENSUS(VK_CN_QSUBMIT), VK_CENSUS_ADD(VK_CN_QSUBMIT_NS, kern_now_ns() - cn0);
-        vk_queue_unlock();
-        if (r == VK_ERROR_DEVICE_LOST) vk_exec_recent_log();
-        if (r != VK_SUCCESS) rt_fatal("vk: upload submit failed (%d)", (int)r);
-        if (ninflight == cap_inflight) vk_mem_grow((void **)&inflight, &cap_inflight, sizeof *inflight);
-        inflight[ninflight++] = open_b;
-        stg_flight += open_b.stg_bytes;
-        if (stg_flight > stg_peak) stg_peak = stg_flight;
-        open_active = 0;
+    if (c && open_active) seal_open(c);
+    if (c && nsealed) {   // in sequence order: the sealed ones are older than the one just closed
+        for (int i = 0; i < nsealed; i++) send_batch(c, &sealed[i]);
+        nsealed = 0, stg_sealed = 0;
     }
     if (c && wait) {
         while (ninflight && done_seq < seq) {

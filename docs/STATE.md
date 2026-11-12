@@ -1,6 +1,6 @@
 # State
 
-Last updated: 2026-11-12 (D-075 to D-116). Read this and DECISIONS.md first.
+Last updated: 2026-11-12 (D-075 to D-117). Read this and DECISIONS.md first.
 
 ## Where it stands (2026-11-12, 14:30)
 
@@ -66,14 +66,15 @@ A of docs/PS5_PKG.md tonight (split PPSA99204, env.txt pointing at the folder ti
 the sandbox's /data, saves in /data/mkw/PPSA99204); (2) test B, the full package from an external drive; (3) then
 decide the release title id and move the saves.
 
-## Slow frames (D-116, 2026-11-12)
+## Slow frames (D-116, D-117, 2026-11-12)
 
-The remaining slow frames are one chunk that meets the textures the game streams in (creation, alpha decision, first
-upload) while the other chunk threads wait. `MKW_ASTC_ALPHA_CACHE` (default 1) cut the alpha decoding 80% and the slow
-recordings 31% (ac1); laps 2-3 at 59.8 fps, 1% low 44-49. `MKW_SLOW_REC_MS=20` logs any slow recording's anatomy.
-The cache persists in astc-alpha.bin (ac3: lap misses ~121 instead of ~550). Next three steps: (1) spread texture
-creation and first uploads over the idle chunk threads (lap 1's ~45 slow frames a minute); (2) seed the alpha cache
-from the texture scan for a fresh install; (3) eyes-on ground fighting (`MKW_SPARSE_SKIP=0`, `MKW_ANISO=game`).
+The race now runs at 59.8-59.9 fps with a 1% low of 51-58 fps and 3-12 frames a minute over 25 ms (q0/q2; at the
+start of the day 1% low 34-44 and 22-77). What did it: the ASTC BC1/BC7 decision cached by content (D-116), kept in
+astc-alpha.bin and seeded for a fresh install from the texture bake's index (astc-alpha.seed.bin, D-117), and streamed
+textures' uploads staged outside the texture lock (D-115, D-117). `MKW_SLOW_REC_MS=20` logs any slow recording's
+anatomy. Next three steps: (1) the menus and the race start (the first minute still has 50-65 frames over 25 ms: loading);
+(2) entry creation outside tex_lock (would make MKW_TEX_PREPASS pay); (3) eyes-on ground fighting (`MKW_SPARSE_SKIP=0`,
+`MKW_ANISO=game`).
 
 ## Texture lock (D-115, 2026-11-12)
 

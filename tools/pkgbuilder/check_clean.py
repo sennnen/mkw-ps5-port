@@ -102,7 +102,7 @@ def classify(path: str, size: int, data: bytes) -> tuple[list[str], list[str], l
     ext = os.path.splitext(base)[1]
     if ext in HARD_EXT:
         hard.append(f"{ext} file")
-    if base in HARD_NAME or base.startswith(("pipeline-cache.seed.", "pipeline-cache.bin")):
+    if base in HARD_NAME or base.startswith(("pipeline-cache.seed.", "pipeline-cache.bin", "astc-alpha")):  # astc-alpha: D-117
         hard.append("forbidden name")
     if HARD_DIR.search(path):
         hard.append("forbidden folder")

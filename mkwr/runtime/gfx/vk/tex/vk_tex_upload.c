@@ -865,7 +865,28 @@ static int refresh(Tex *e, int ch) {
     tex_hash_may_unlock = 0;
     int n = ch < 0 && e->t.mem ? hash_every() : 0;
     if (!n) {
-        if (ch || !e->uploaded) upload(e);
+        if (ch || !e->uploaded) {
+            // D-117: no hash, but the upload's copy into staging still without the lock (as MKW_TEX_UP_UNLOCK after a
+            // hash): the first upload of a texture the game streamed in, made by whichever thread meets it
+            UpPre pre = {0};
+            int k = may_unlock ? hash_unlock_kib() : 0;
+            if (k && e->t.L.size >= (uint64_t)k << 10 && tex_lock.depth == 1 && tex_lock.owner == plat_thread_id()) {
+                pre_plan(e, &pre);
+                if (pre.want) {
+                    uint64_t mod = tex_unlock_mod;
+                    unlock();
+                    pre_fill(&pre);
+                    lock();
+                    if (tex_unlock_mod != mod) {   // e may be gone: the caller looks the slot up again
+                        pre_drop(&pre);
+                        hu_redo++;
+                        return 1;
+                    }
+                }
+            }
+            upload_with(e, &pre);
+            pre_drop(&pre);
+        }
         return 0;
     }
     int known = e->uploaded && e->hashed;

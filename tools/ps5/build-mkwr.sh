@@ -106,3 +106,10 @@ cp "$pad"/*.astc "$OUT/$title_id/game/padart/"
 # The pipeline cache seed (D-102: tools/ps5/harvest-pipelines.sh made it from a console), into game/ when it was made by
 # the RADV linked here; a stale one is removed from the title folder.
 "$MKW_ROOT/tools/ps5/pipeline-seed.sh" stage "$OUT/$title_id/game" || true
+# The ASTC alpha cache's seed (D-117) from the texture bake's index, when a pack exists (MKW_TEXBAKE_PAK, else the bake's
+# default place or the external drive's copy): every texture's BC1/BC7 answer, so no alpha is decoded on a fresh install.
+for pak in "${MKW_TEXBAKE_PAK:-}" "$MKW_WORK_DIR/texbake/texbake.pak" /Volumes/SSD/MKW/texbake/texbake.pak; do
+    [ -n "$pak" ] && [ -f "$pak" ] && [ -f "$pak.done" -o -n "${MKW_TEXBAKE_PAK:-}" ] || continue
+    python3 "$MKW_ROOT/tools/ps5/alpha-seed.py" "$pak" "$OUT/$title_id/game/astc-alpha.seed.bin" || true
+    break
+done

@@ -104,6 +104,10 @@ static struct {
     int n;
     uint64_t fence;
     uint64_t next;        // the job's generation in the high half, the next chunk to take in the low one
+    // MKW_TEX_PREPASS (D-117): the job's new texture slots, prepared by every recording thread before it takes chunks
+    int newids[4096], nnew, prepass;
+    uint64_t new_next;    // as next: generation, next slot
+    uint64_t pp_subs, pp_slots, pp_walk_ns, pp_ns, pp_max_ns;
     int ready[MAX_CHUNKS]; // chunk recorded (its thread is done with it)
     int sent;             // chunks sent to the queue, in order
     VkExec *ex;           // the replay thread's state: its command buffer takes the first send's part before the chunks
@@ -394,9 +398,10 @@ const char *vk_exec_par_slow(void) { return slow_len ? slow_buf : " | no paralle
 static void slow_add(uint64_t t0, uint64_t tp, uint64_t t1, uint64_t t2) {
     int k = slow_len, cap = (int)sizeof slow_buf;
     if (k >= cap - 64) return;
-    k += snprintf(slow_buf + k, (size_t)(cap - k), " | par %d draws: walk %.1f, precheck %.1f, chunks %.1f ms, ended %.1f ms "
-                  "into the recording; chunk (thread, draws: start+wall cpu lock cond, tex resolve check alpha ms, longest lock wait lock@caller)",
-                  P.plan_draws, (tp - t0) / 1e6, (t1 - tp) / 1e6, (t2 - t1) / 1e6, (t2 - slow_t0) / 1e6);
+    k += snprintf(slow_buf + k, (size_t)(cap - k), " | par %d draws, %d new texture slots: walk %.1f, pre-checks %.1f, chunks "
+                  "%.1f ms, ended %.1f ms into the recording; chunk (thread, draws: start+wall cpu lock cond, tex resolve check "
+                  "alpha ms, longest lock wait lock@caller)", P.plan_draws, P.nnew, (tp - t0) / 1e6, (t1 - tp) / 1e6,
+                  (t2 - t1) / 1e6, (t2 - slow_t0) / 1e6);
     for (int i = 0; i < P.nch && k < cap - 96; i++) {
         const Chunk *c = &P.ch[i];
         k += snprintf(slow_buf + k, (size_t)(cap - k), " | %d(t%d,%d: %.1f+%.1f %.1f %.1f %.1f tex %.1f %.1f %.1f", i,
@@ -435,6 +440,23 @@ static void cost_learn(void) {
 
 // A thread late from the previous job takes nothing of the next one: its generation no longer matches.
 static void take_chunks(int t, uint32_t gen) {
+    if (P.nnew) {   // MKW_TEX_PREPASS: the new texture slots first, shared by every thread of the job
+        uint64_t p0 = kern_now_ns();
+        int did = 0;
+        vk_mem_recording(P.fence);   // what a slot's preparation frees waits for this submission too
+        for (;;) {
+            uint64_t v = __atomic_fetch_add(&P.new_next, 1, __ATOMIC_ACQ_REL);
+            int i = (int)(uint32_t)v;
+            if ((uint32_t)(v >> 32) != gen || i >= P.nnew) break;
+            vk_texture_prepare_slot(P.newids[i]), did = 1;
+        }
+        vk_mem_recording(t == 0 ? P.fence : 0);
+        if (did) {
+            uint64_t d = kern_now_ns() - p0;
+            __atomic_fetch_add(&P.pp_ns, d, __ATOMIC_RELAXED);
+            if (d > P.pp_max_ns) P.pp_max_ns = d;
+        }
+    }
     for (;;) {
         uint64_t v = __atomic_fetch_add(&P.next, 1, __ATOMIC_ACQ_REL);
         int k = (int)(uint32_t)v;
@@ -548,6 +570,9 @@ static void setup(void) {
     // sends each one to the queue the moment it is recorded. Recording one itself, it sent the chunks ready meanwhile
     // only once its own was done, and a send is slow on the PS5 (queue lock, the submit thread's wake, the next
     // buffer: system calls of ~22 us with kstuff). Meant for MKW_REPLAY_PAR_THREADS of 4 or more.
+    // Default 0 (q1 vs q2, D-117): the new slots' preparation before the chunks delayed every chunk (the entries are
+    // made under tex_lock, one thread at a time): race 1% low 34-39 against 52-56 without it.
+    P.prepass = rt_knob("TEX_PREPASS", "0");
     e = cfg_get("MKW_REPLAY_PAR_SENDER");
     P.sender = e && atoi(e) > 0 && P.threads > 0;
     if (P.walk_diag) rt_log("vk: light walk of each submission before its replay (MKW_REPLAY_WALK, a measurement)");
@@ -623,12 +648,19 @@ int vk_exec_par(VkExec *ex, const uint64_t *handles, int n, int diag) {
     if (!plan(ex, handles, n, P.chunk_draws)) return 0;
     if (P.nch < 2) return P.n_serial[WHY_FEW]++, 0;
     uint64_t tp = kern_now_ns();   // MKW_SLOW_REC_MS: the walk ends, the pre-check starts
-    vk_texture_precheck(handles, n);   // MKW_TEX_PRECHECK (D-109): the chunks' first bindings find their slots checked
+    vk_texture_precheck(handles, n);
+    P.nnew = 0;
+    if (P.prepass && P.threads) {   // MKW_TEX_PREPASS (D-117)
+        uint64_t w0 = kern_now_ns();
+        P.nnew = vk_texture_new_slots(handles, n, P.newids, (int)(sizeof P.newids / sizeof P.newids[0]));
+        P.pp_walk_ns += kern_now_ns() - w0, P.pp_slots += (uint64_t)P.nnew, P.pp_subs++;
+    }   // MKW_TEX_PRECHECK (D-109): the chunks' first bindings find their slots checked
     uint64_t t1 = kern_now_ns();
     P.handles = handles, P.n = n, P.fence = ex->fence, P.ex = ex, P.sent = 0, P.t_job = t1;
     for (int k = 0; k < P.nch; k++) __atomic_store_n(&P.ready[k], 0, __ATOMIC_RELEASE);
     plat_mutex_lock(&P.lock);
     uint32_t gen = ++P.gen;
+    __atomic_store_n(&P.new_next, (uint64_t)gen << 32, __ATOMIC_RELEASE);
     __atomic_store_n(&P.next, (uint64_t)gen << 32, __ATOMIC_RELEASE);
     plat_cond_broadcast(&P.work);
     plat_mutex_unlock(&P.lock);
@@ -686,6 +718,12 @@ void vk_exec_par_log(void) {
                (double)P.rec_ns / 1e6 / (double)nf, (double)P.max_rec_ns / 1e6,
                P.n_par ? (double)P.first_ns / 1e6 / (double)P.n_par : 0, (unsigned long long)P.drops_early, (unsigned long long)P.n_again,
                (unsigned long long)P.n_cond, P.n_par ? (double)P.n_inpass / (double)P.n_par : 0);
+    if (P.prepass && P.pp_subs && nf)
+        rt_log("vk: texture prepass: %.2f new slots a submission (%llu submissions), walk %.3f ms, preparing %.3f ms of "
+               "threads a submission (longest share %.1f ms) (MKW_TEX_PREPASS)", (double)P.pp_slots / (double)P.pp_subs,
+               (unsigned long long)P.pp_subs, (double)P.pp_walk_ns / 1e6 / (double)P.pp_subs,
+               (double)P.pp_ns / 1e6 / (double)P.pp_subs, (double)P.pp_max_ns / 1e6);
+    P.pp_subs = P.pp_slots = P.pp_walk_ns = P.pp_ns = P.pp_max_ns = 0;
     P.walk_ns = P.rec_ns = P.max_rec_ns = P.first_ns = P.n_par = P.n_chunks = P.n_draws = P.drops_early = P.w_subs = P.n_cond = P.n_again = 0;
     P.n_inpass = 0;
     memset(P.n_serial, 0, sizeof P.n_serial);

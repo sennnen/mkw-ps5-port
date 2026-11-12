@@ -338,6 +338,10 @@ void vk_tex_alpha_save(void);
 const char *vk_pipeline_cache_file(void);
 extern _Thread_local uint64_t vk_tex_work_ns[3];   // [2]: the ASTC alpha decision at image creation (part of [0])
 void vk_exec_par_slow_reset(void);
+// D-117 (MKW_TEX_PREPASS, vk_tex_slots.c): the slots of a submission whose entry is still to be made or never uploaded,
+// and one of them prepared as its first binding would (any thread)
+int vk_texture_new_slots(const uint64_t *handles, int n, int *ids, int cap);
+void vk_texture_prepare_slot(int id);
 const char *vk_exec_par_slow(void);
 // Deferred destruction: freed once the upload batches recorded so far and the timeline value last noted have completed.
 void vk_defer_image(VkImage img, VmaAllocation alloc);   // alloc NULL: vkDestroyImage only

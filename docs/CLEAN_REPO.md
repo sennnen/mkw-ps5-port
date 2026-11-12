@@ -50,7 +50,7 @@ builder (`./build-ps5-pkg.sh`, `docs/BUILD.md`) writes everything it makes under
 | SPIR-V of the game's 11,561 shader programs | the RomFS's shader archives | `$MKW_WORK_DIR/mkwr/shaders`, `$MKW_WORK_DIR/mkwr/spirv` |
 | home-screen art (icon, background) | the RomFS's title logo and menu pictures (`tools/ps5/make-art.sh`) | `$MKW_WORK_DIR/mkwr/art` |
 | the home-screen name | `MKW_TITLE_NAME`, else the dump's control data (`tools/pkgbuilder/title_name.py`), else the neutral default in `titles/mkw/param.json` | the title's `sce_sys/param.json` |
-| baked textures, pipeline cache seed | the RomFS; a console's cache | `$MKW_WORK_DIR/texbake`, `$MKW_WORK_DIR/mkwr/pipelines` |
+| baked textures, pipeline cache seed, ASTC alpha seed/cache (`astc-alpha*`) | the RomFS; a console's cache | `$MKW_WORK_DIR/texbake`, `$MKW_WORK_DIR/mkwr/pipelines`, the title's game/ |
 | the RomFS image, the package | the dump; all of the above | `$MKW_WORK_DIR/pkgbuilder/out` |
 | NVIDIA's SM86 instruction spec | CUDA 12.8 `nvdisasm`, fetched from NVIDIA (sha256-pinned), run in a container | `$MKW_WORK_DIR/mkwr/nvidia` |
 

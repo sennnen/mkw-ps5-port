@@ -157,6 +157,62 @@ static void pc_walk(const op_hdr *h, int depth, int *ids, int *n, int cap) {
         h = nvn_op_next(h);
     }
 }
+// D-117 (MKW_TEX_PREPASS): the slots a submission binds whose entry is still to be made or never uploaded: what the
+// one chunk that meets them first spent 10-100 ms on while the other chunk threads waited (sl3, ac1-ac3). Walked under
+// one lock on the replay thread; vk_exec_par.c hands them to every recording thread before the chunks.
+int vk_texture_new_slots(const uint64_t *handles, int n, int *ids, int cap) {
+    if (n <= 0 || !ntslots) return 0;
+    static int *all;
+    enum { ALL = 16384 };
+    lock();
+    if (!pc_seen) pc_seen = calloc(1 << 20, sizeof *pc_seen);
+    if (!all) all = malloc(sizeof *all * ALL);
+    int k = 0, m = 0;
+    if (pc_seen && all)
+        for (int i = 0; i < n; i++)
+            if (handles[i]) pc_walk(nvn_op_first(handles[i]), 0, all, &k, ALL);
+    for (int i = 0; i < k && m < cap; i++) {
+        int id = all[i];
+        if (id >= ntslots || !tslots[id].used) continue;
+        const TexSlot *s = &tslots[id];
+        uint32_t g = agen[sinfo[id] & 0xffff];
+        const Tex *e = s->ce && s->cgen == g ? s->ce : NULL;
+        if (!e) {   // not resolved since its registration (the game registers slots all the time): what slot_resolve finds
+            TexKey key;
+            make_key(&s->t, &key);
+            e = nvn_hm_get(&by_key, &key);
+            if (!e) {   // no image of this descriptor: made, unless a live one at the address is followed
+                const Tex *p = nvn_hm_get(&by_addr, &key.addr);
+                while (p && p->released) p = p->next_at;
+                if (!p && s->t.mem) ids[m++] = id;
+                continue;
+            }
+            if (e->released) {   // taken back: its storage may hold another texture's data now (D-094)
+                if (e->pub.mirrored && !e->pub.gpu_owned) ids[m++] = id;
+                continue;
+            }
+        }
+        if (!e->uploaded && e->pub.mirrored && !e->pub.gpu_owned) ids[m++] = id;
+    }
+    unlock();
+    return m;
+}
+
+// One of them, as its first binding would: the entry made and its storage checked (uploaded), once per submission.
+void vk_texture_prepare_slot(int id) {
+    tex_t t;
+    int warm = 0;
+    lock();
+    if (id >= 0 && id < ntslots && tslots[id].used &&
+        (!tslots[id].ce || tslots[id].cgen != agen[sinfo[id] & 0xffff]))
+        t = tslots[id].t, warm = 1;
+    unlock();
+    if (warm) vk_tex_alpha_warm(&t);   // the BC1 decision's reads, without the lock
+    lock();
+    if (id >= 0 && id < ntslots && tslots[id].used) vk_texture_by_id_locked(id, NULL, NULL);
+    unlock();
+}
+
 void vk_texture_precheck(const uint64_t *handles, int n) {
     if (vk_texture_precheck_mode() <= 0 || n <= 0) return;
     uint64_t t0 = kern_now_ns();
