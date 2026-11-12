@@ -2344,3 +2344,22 @@ for every imported pool, though by NVN's rule nothing queued or in flight names 
   queued" lines (a queued replay that still named the pool binds nothing and is logged: the existing guard).
 - Risk: a draw missing for a frame if the game ever freed a pool its queued work uses; `MKW_POOL_FINI_WAIT=1` restores
   the wait. Built, not run. Verification run pf1 (defaults).
+
+## D-089 (2026-11-12) Output modes for the 120 Hz / VRR TV (docs/OUTPUT_MODES.md)
+
+- Today's 59.94 Hz path is FIFO at flip rate 0 (RADV offers FIFO only; `MKW_VK_PRESENT=mailbox` falls back), and our
+  pacing never holds a late frame past the first vblank after its blit: the 4% two-vsync frames are work over 16.7 ms.
+- param.json: our RADV (PS5_Mesa 0f86253f674) tests attribute3 **0x40**; D-061's 0x80040 carries 0x80000, which
+  PS5_Mesa found turns the system's VRR off. Build option `MKW_PARAM_120HZ=1|vrr|<n>` (0x40, 0x40040, a value) in
+  build-mkwr.sh; titles/mkw/param.json stays 0. The meaning of the bits and whether VideoOut grants mode 15 to 0x40
+  without 0x80000 are UNVERIFIED.
+- RADV configures 119.88 Hz when it lists the modes, so a listed 119.88 Hz mode means the output is at 120 whichever
+  mode is taken; `gfx: output ...` and `gfx: output mode ...` lines say which case ran.
+- 120 Hz FIFO: `sceVideoOutSetFlipRate(1)` by default (`MKW_PS5_FLIP_RATE`), so a frame carrying a 16.7 ms step never
+  shows for one 8.3 ms vblank; the step keeps the debt rule; a 40 fps cadence (rate 2) is rejected for fixed-step
+  content (a permanent 1/2-step alternation).
+- VRR (`MKW_PS5_REFRESH=vrr`): content pacing (`MKW_PRESENT_PACE=content`): the present holds each frame for the steps
+  it advanced and the step rounds the debt at half a vsync (`MKW_FRAME_STEP_AT`), so shown intervals follow content
+  time; flip rate 0. Default paths unchanged (the 60 Hz grid, threshold 1 vsync).
+- Every 60 s a `present:` line of host present intervals (1 ms bins and ~16.7/~25/~33.3 shares; `MKW_PRESENT_LOG=0`).
+

@@ -191,7 +191,9 @@ against the binary or hardware.
   GetMountInfo {blocks, free blocks}). AnyPS5's own bodies for Mount3, Prepare and Commit are
   stubs, so their behaviour on a console is UNVERIFIED; the whole layout is the PS4 one,
   UNVERIFIED on the PS5's library.
-- 120 Hz output (mkwr gfx_window_ps5.c `MKW_PS5_REFRESH`): PS5_Vulkan `docs/HARDWARE_FINDINGS.md`
+- 120 Hz output (mkwr gfx_window_ps5.c `MKW_PS5_REFRESH`; docs/OUTPUT_MODES.md, D-089: our RADV's WSI tests
+  attribute3 bit 0x40 alone; PS5_Mesa `12d03913d06` notes 0x80000 turns the system's VRR off and retail VRR titles carry
+  0x40 | 0x40000): PS5_Vulkan `docs/HARDWARE_FINDINGS.md`
   (R92: VideoOut output modes 1 = 59.94 Hz and 15 = 119.88 Hz; 15 refused with 0x80290016 unless
   param.json `attribute3` holds 0x80040) and `docs/M5_PHASE_C.md` (R93: an accepted 120 Hz mode is
   checked by timing vblanks), `driver/ps5vk_wsi.c` (the 120 Hz mode listed first when declared) and

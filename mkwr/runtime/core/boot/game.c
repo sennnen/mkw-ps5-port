@@ -102,7 +102,34 @@ static struct {
 } fs = {.seen = ~0u};
 static _Atomic int fs_hold;   // 1: the present holds each frame one vsync whatever interval the game set
 
-int frame_step_hold(int interval) { return atomic_load_explicit(&fs_hold, memory_order_relaxed) ? 1 : interval; }
+// Content pacing (D-089, docs/OUTPUT_MODES.md; MKW_PS5_REFRESH=vrr turns it on, MKW_PRESENT_PACE=content anywhere): the
+// present holds each frame for the steps the game advanced (1 or 2 vsyncs of 1/60 s) instead of one, so on a display
+// that shows a flip when it comes (VRR) the time between two shown frames is the game time between them; and the step
+// rounds the debt (2 from half a vsync, MKW_FRAME_STEP_AT) so the content clock stays within half a step of real
+// time and an early frame waits for its slot rather than a late one going out up to a whole step off.
+static _Atomic int fs_content = -1;   // -1 not set by the window back end: MKW_PRESENT_PACE decides
+int frame_step_pace_content(int on) {   // MKW_PRESENT_PACE=grid|content, when set, wins
+    const char *e = cfg_get("MKW_PRESENT_PACE");
+    if (e && *e) on = !strcmp(e, "content");
+    atomic_store_explicit(&fs_content, on, memory_order_relaxed);
+    if (on) rt_log("game: present paced by the content clock (each frame held for the steps it advanced)");
+    return on;
+}
+static int pace_content(void) {
+    int v = atomic_load_explicit(&fs_content, memory_order_relaxed);
+    if (v < 0) {
+        const char *e = cfg_get("MKW_PRESENT_PACE");
+        v = e && !strcmp(e, "content");
+        int was = -1;
+        if (atomic_compare_exchange_strong(&fs_content, &was, v) && v)
+            rt_log("game: present paced by the content clock (MKW_PRESENT_PACE=content)");
+    }
+    return v;
+}
+int frame_step_hold(int interval) {
+    if (!atomic_load_explicit(&fs_hold, memory_order_relaxed)) return interval;
+    return pace_content() ? interval : 1;
+}
 int frame_step_on(void) { return atomic_load_explicit(&fs_hold, memory_order_relaxed); }
 
 static int frame_step_mode(void) {
@@ -148,7 +175,14 @@ static int frame_step_prime(uint8_t *f, int mode) {
         fs.debt = 0;
         return 0;
     }
-    int step = 1 + (fs.debt >= 1.0);
+    static double at = 0;   // the debt from which the step is 2: 1 vsync, half a vsync under content pacing
+    if (at == 0) {
+        const char *e = cfg_get("MKW_FRAME_STEP_AT");
+        at = e && *e ? atof(e) : pace_content() ? 0.5 : 1.0;
+        if (at < 0.1 || at > 1.0) at = 1.0;
+        if (at != 1.0) rt_log("game: frame step: 2 steps from a debt of %.2f vsyncs (MKW_FRAME_STEP_AT)", at);
+    }
+    int step = 1 + (fs.debt >= at);
     // acc + (measured - cur vsyncs) = (step - 1) vsyncs and a half: the game's division gives step - 1, far from
     // both of its rounding edges (its float vsync is within a tick or two of vt) and inside its clamp of 4 vsyncs
     acc = (int64_t)(step - 1) * vt + vt / 2 - (measured - (int64_t)cur * vt);

@@ -46,6 +46,36 @@ static void wait_until(uint64_t at) {
     while (kern_now_ns() < at) plat_yield();
 }
 
+// Ours (D-089): every 60 s one line of the host present intervals (the times vkQueuePresentKHR went out; the display
+// shows each at its next vblank after the blit, or at once under VRR): 1 ms bins and the share near each multiple of
+// the 60 Hz step, to tell the output modes of docs/OUTPUT_MODES.md apart. MKW_PRESENT_LOG=0 turns it off.
+const char *gfx_window_output_note(void) WEAK;   // gfx_window_ps5.c
+static void present_minute(uint64_t t1, uint64_t last) {
+    static int on = -1;
+    static uint64_t t0, n;
+    static uint32_t bin[41];   // [0] < 10 ms, [1..30] 10..39 ms, [31] >= 40 ms; [32..35] by 60 Hz steps (below)
+    if (on < 0) on = rt_knob("PRESENT_LOG", "1");
+    if (!on || !last) return;
+    if (!t0) t0 = t1;
+    double ms = (t1 - last) / 1e6;
+    bin[ms < 10 ? 0 : ms >= 40 ? 31 : 1 + (int)ms - 10]++;
+    // < 12.5 ms: under a step (one 120 Hz vblank); < 20.8: one step; < 29.2: a step and a half (25 ms, 120 Hz only);
+    // < 37.5: two steps; above: more
+    bin[32 + (ms < 12.5 ? 0 : ms < 20.83 ? 1 : ms < 29.17 ? 2 : ms < 37.5 ? 3 : 4)]++;
+    n++;
+    if (t1 - t0 < 60000000000ull) return;
+    char hb[320];
+    int o = snprintf(hb, sizeof hb, "present: %llu host presents in %.1f s (%s); by ms (<10, 10..39, >=40): %u |",
+                     (unsigned long long)n, (t1 - t0) / 1e9, gfx_window_output_note ? gfx_window_output_note() : "?", bin[0]);
+    for (int i = 1; i <= 30 && o < (int)sizeof hb - 8; i++) o += snprintf(hb + o, sizeof hb - (size_t)o, " %u", bin[i]);
+    snprintf(hb + o, sizeof hb - (size_t)o, " | %u", bin[31]);
+    rt_log("%s", hb);
+    rt_log("present:   intervals: under 12.5 ms %.1f%%, ~16.7 %.1f%%, ~25 %.1f%%, ~33.3 %.1f%%, longer %.1f%%",
+           100.0 * bin[32] / n, 100.0 * bin[33] / n, 100.0 * bin[34] / n, 100.0 * bin[35] / n, 100.0 * bin[36] / n);
+    memset(bin, 0, sizeof bin);
+    n = 0, t0 = t1;
+}
+
 static void present_main(void *arg) {
     (void)arg;
     uint64_t last = 0, last_queued = 0;
@@ -78,6 +108,7 @@ static void present_main(void *arg) {
                    (unsigned long long)j.frame, last ? (t1 - last) / 1e6 : 0.0,
                    last_queued ? (j.queued - last_queued) / 1e6 : 0.0, (t1 - t0) / 1e6,
                    j.at && t1 > j.at ? (t1 - j.at) / 1e6 : 0.0);
+        present_minute(t1, last);
         last = t1;
         last_queued = j.queued;
         vk_pipeline_autosave();   // starts the autosave thread once

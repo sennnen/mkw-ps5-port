@@ -307,6 +307,7 @@ void frame_step_present(uint64_t display_ns, int interval); // nvnQueuePresentTe
 void frame_rate_host(uint64_t patch_page);                 // game.c MKW_FPS: register its host function (patches.c)
 int frame_step_hold(int interval);                         // game.c MKW_FRAME_STEP: the vsyncs a present holds a frame for
 int frame_step_on(void);                                   // 1 while the host's frame step sets the game's interval
+int frame_step_pace_content(int on);                       // game.c: present at the game's content clock (VRR, D-089)
 void rt_patches_live(void);                                // patches.c: live settings into their patch sets, once a frame
 void frame_rate_init(uint64_t patch_page);                 // and point the frame object's vtable slot at it
 // ---- boot (boot.c, main.c)

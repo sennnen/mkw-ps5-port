@@ -5,6 +5,10 @@
 # container as build-mkw.sh does. The title keeps PPSA99203's id, so its folder on the console (the game's exefs/
 # and romfs.img in game/) stays. Output (game-derived, outside the repository): $MKW_WORK_DIR/mkwr/ps5-title/PPSA99203.
 #   tools/ps5/build-mkwr.sh [--link-only] [--jobs N]
+# MKW_PARAM_120HZ (docs/OUTPUT_MODES.md, D-089): unset or 0 copies titles/mkw/param.json as it is (attribute3 0, the
+# 59.94 Hz output); 1 sets attribute3 bit 0x40 in the title's copy (RADV then asks VideoOut for its 119.88 Hz mode);
+# vrr sets 0x40040 (0x40 and 0x40000, the bits PS5_Mesa notes retail VRR titles carry: UNVERIFIED); a number sets that
+# value. Never 0x80000 (PS5_Mesa 12d03913d06: a 120 Hz mode that requires VRR, which turned the system's VRR off).
 set -euo pipefail
 . "$(dirname "$0")/env.sh"
 export PS5_PAYLOAD_SDK MKW_WORK_DIR
@@ -33,7 +37,7 @@ colima status >/dev/null 2>&1 || colima start --memory 4
 art=()   # home-screen art from tools/ps5/make-art.sh (game-derived, in $MKW_WORK_DIR), when it has been made
 [ -d "$MKW_WORK_DIR/mkwr/art" ] && art=(-v "$MKW_WORK_DIR/mkwr/art:/art:ro")
 docker run --rm -v "$MKW_VOLUME:/work" -v "$MKW_ROOT:/mkw:ro" -v "$OBJ:$OBJ:ro" -v "$DEPS:/deps:ro" -v "$OUT:/out" ${art[@]+"${art[@]}"} \
-    -e OBJ="$OBJ" -w /work/PS5_Vulkan "$MKW_IMAGE" bash -euo pipefail -c '
+    -e OBJ="$OBJ" -e MKW_PARAM_120HZ="${MKW_PARAM_120HZ:-0}" -w /work/PS5_Vulkan "$MKW_IMAGE" bash -euo pipefail -c '
 root=$PWD
 sdk_root=$root/.deps/native/ps5-payload-sdk
 native=$root/tooling/native
@@ -69,6 +73,11 @@ app=/out/$title_id
 rm -rf "$app"; mkdir -p "$app/sce_sys" "$app/sce_module"
 "$tool" self --sign --in "$work/eboot.elf" --out "$app/eboot.bin" --magic 0x1D3D154F
 cp "$param" "$app/sce_sys/param.json"
+case "$MKW_PARAM_120HZ" in 0|"") a3= ;; 1) a3=0x40 ;; vrr) a3=0x40040 ;; *) a3=$MKW_PARAM_120HZ ;; esac
+if [ -n "$a3" ]; then
+    python3 -c "import json,sys; p=sys.argv[1]; d=json.load(open(p)); d[\"attribute3\"]=int(sys.argv[2],0); json.dump(d,open(p,\"w\"),indent=2)" "$app/sce_sys/param.json" "$a3"
+    echo "param.json attribute3 = $a3 (MKW_PARAM_120HZ=$MKW_PARAM_120HZ)"
+fi
 cp "$root/sce_sys/icon0.png" "$app/sce_sys/" 2>/dev/null || true
 for f in icon0.png pic0.png pic1.png save_data.png; do [ ! -f "/art/$f" ] || cp "/art/$f" "$app/sce_sys/"; done
 cp "$root/runtime/libc.prx" "$app/sce_module/libc.prx"
