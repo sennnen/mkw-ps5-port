@@ -1,32 +1,31 @@
 # State
 
-Last updated: 2026-11-12 06:15 (the night's console results; D-075 to D-084). Read this and DECISIONS.md first.
+Last updated: 2026-11-12 10:15 (D-075 to D-088). Read this and DECISIONS.md first.
 
-## Where it stands (2026-11-12 morning)
+## Where it stands (2026-11-12, 10:15)
 
-Seen working on the console tonight:
-- **A full Grand Prix** with `MKW_PS5_CRAM=1` (idle guest memory packed in RAM, D-077): cups 0, 5 and 6 ran their
-  four races with no crash at 0.95-0.97x (cr3, gq5, gq6); without it race 4 dies. Still off by default: cups 7 and 4
-  are running; turn it on in ps5_sys.c's defaults when they pass.
-- **Local multiplayer**: two-player split screen with a fake second pad (mp1, D-076). A second DualSense joining by
-  its PS button and the DUALSHOCK 4 over USB (`MKW_PS5_DS4=1`) are UNVERIFIED: they need the user's hands.
-- **60 fps mode** (`MKW_FPS=60 MKW_REPLAY_PAR=1 MKW_FRAME_STEP=1`): full game speed (0.99x) at 40-52 fps (q0b).
-  The output is 59.94 Hz, so a frame is 16.7 or 33.3 ms: ~77% of race frames make one vsync. The GPU does 3-4 ms of
-  work a frame and the output size does not matter (2160 = 1080 = 720): the limit is the replay (D-084).
-- **RADV at PS5_Mesa 0f86253f674** (D-080), the purple menu backdrops gone (D-069), **video capture** to the Mac
-  (`tools/ps5/record-video.sh`, D-079), the home screen's icon/background/name (appmeta, D-080), the lock-order
-  fix for a boot deadlock (08b888b).
-- Test runs and the play settings keep vibration off (`MKW_RUMBLE_STRENGTH=0`; never `MKW_RUMBLE=0`: it stalls the boot).
+Seen working on the console today:
+- **60 fps mode** (`MKW_FPS=60 MKW_REPLAY_PAR=1 MKW_FRAME_STEP=1`): 57-58 fps at 0.999x (sys1, pfin1), from 40-52 in
+  the night: the system-call diet (D-086: adaptive spin before a condition-variable sleep, guest yields without
+  sched_yield), the replay chunking (D-084), upstream PR #141's command-pool race fix. ~96% of race frames make one
+  vsync on the 59.94 Hz output; the rest take two. The generated code at -O2 gave nothing (o2a, o2b).
+- **Memory**: `MKW_PS5_CRAM=1` is the PS5 default (D-077; 356a27c fixed the entry). Soak runs on it: Grand Prix cup 0
+  with all four races and into the next cup (cr5, 0.968x), Knockout Tour 25 min (ko1, 0.977x), Free Roam 27 min
+  (fr1, 0.999x), no fatal error. Memory pressure still causes the big stalls (PERF_60.md (h)): being worked on.
+- **Local multiplayer** with a fake second pad (mp1); the controller guide's DualSense in the game's grey, approved
+  by the user, on the pause screen (pad2); video capture; RADV at PS5_Mesa 0f86253f674; the home-screen metadata.
+- Flicker: the defaults show no whole-frame flashes in 60 fps captures (fl0, fl2); `MKW_SUBMIT_CATCHUP=queued` is
+  what the user saw flashing at 07:00 and stays off.
 
-Not seen on the console yet: the real `.pkg` installed (it builds and verifies: `./build-ps5-pkg.sh`, D-081); the
-DualSense controller-guide art (v4, off until the user approves: `MKW_PS5_PAD_ART`); PS5 keyboard and save data
-(`MKW_PS5_IME`, `MKW_PS5_SAVEDATA`); the text fixes of D-078 by eye; the title screen's attract scene.
+Not seen on the console yet: the real `.pkg` installed (`./build-ps5-pkg.sh`, D-081); a second DualSense joining and
+the DUALSHOCK 4 over USB (`MKW_PS5_DS4=1`); PS5 keyboard and save data (`MKW_PS5_IME`, `MKW_PS5_SAVEDATA`); D-078's
+and D-085's rendering fixes by eye (text, depth bias); the title screen's attract scene.
 
-Open: 60 fps proper (replay work continues); the game's dynamic resolution now gets real GPU times (D-082) but
-whether it changes the 3D size is UNVERIFIED; native mesh shaders on the new RADV (not tried unattended: an earlier
-try killed the console's shell); 120 Hz/VRR output (the display offered only 59.94 Hz modes with the TV off);
-pausing kstuff (the user's decision); the console's control service drops now and then (run gq6 lost its log
-stream; the harness restarts it).
+Open: the last 4% of late frames (memory stalls; the submit catch-up, ~7 ms of a 23 ms traced frame: PERF_60.md);
+120 Hz / VRR output (the user's other TV, tonight; docs/OUTPUT_MODES.md is being written); pausing kstuff (the
+user's decision: system calls cost 22-29 us each); native mesh shaders on the new RADV (not tried unattended);
+the console's control service drops now and then (the harness restarts it).
+Test scripts: `race-gp.txt` holds A between presses (a missed Auto-Accelerate toggle parked the kart in gq4, cr4).
 
 ## Replay at 60 fps (D-084, 2026-11-12)
 
