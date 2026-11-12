@@ -1788,6 +1788,7 @@ static void fault_handler_in(int sig, siginfo_t *si, void *uc) {
                  (unsigned long long)r[5]);
         ps5_log(line);
     }
+    ps5_log_flush();   // the process ends on return: the queued log first (D-099)
     signal(sig, SIG_DFL);
 }
 

@@ -110,18 +110,25 @@ void perf_count(int kind) {
 #define FT_BINS 1024              // 0.25 ms bins up to 256 ms; slower frames land in the last bin
 #define FT_WORST 5
 #define FT_PERIOD_NS 60000000000ull
-typedef struct { uint64_t frame, ns, wait[PERF_N], replay; } FtWorst;
+typedef struct { uint64_t frame, ns, wait[PERF_N], replay, log; } FtWorst;
 enum { FT_C_PIPE, FT_C_ASTC, FT_C_TEX, FT_C_REPLAY, FT_C_FENCE, FT_C_OTHER, FT_C_N };
 static struct {
     uint64_t t0, frames, sum, over25, over50, over100;
     uint32_t cause[FT_C_N];    // frames over 50 ms by where most of the frame went (ours, PS5 port)
     uint64_t cause_ns[FT_C_N]; // and the time of those frames
     uint64_t part_sum[PERF_N], rep_sum;   // every frame's waits and replay time, for the mean line
+    uint64_t log_sum;                     // every frame's log time (plat_log_spent_ns), for the mean line
     uint32_t hist[FT_BINS];
     FtWorst worst[FT_WORST];   // slowest first
     int nworst;
 } ft;
 static uint64_t summary_t0;   // start of the current period (0: not started)
+
+// What writing log lines cost the threads that wrote them, in all, so far (ns; D-099): on the PS5 every line went to
+// the console log on its caller's thread at ~45 us a byte; with the log writer it is the copy into its ring. 0 where
+// the platform does not say.
+__attribute__((weak)) uint64_t plat_log_spent_ns(void) { return 0; }
+static uint64_t log_prev;
 
 static void ft_report(uint64_t now, const char *tag) {
     if (ft.frames && ft.sum) {
@@ -165,16 +172,16 @@ static void ft_report(uint64_t now, const char *tag) {
         // render/replay threads, ms per frame; they overlap with each other and with the game's threads).
         double nf = (double)ft.frames;
         rt_log("frametime:   mean per frame %.2f ms: replay %.2f (pipeline build %.2f, texture upload %.2f, astc %.2f), "
-               "fence wait %.2f, drain %.2f, pacing %.2f",
+               "fence wait %.2f, drain %.2f, pacing %.2f; log lines %.2f (any thread)",
                ft.sum / 1e6 / nf, ft.rep_sum / 1e6 / nf, ft.part_sum[PERF_PIPE] / 1e6 / nf,
                ft.part_sum[PERF_TEX] / 1e6 / nf, ft.part_sum[PERF_ASTC] / 1e6 / nf, ft.part_sum[PERF_FENCE] / 1e6 / nf,
-               ft.part_sum[PERF_DRAIN] / 1e6 / nf, ft.part_sum[PERF_PACE] / 1e6 / nf);
+               ft.part_sum[PERF_DRAIN] / 1e6 / nf, ft.part_sum[PERF_PACE] / 1e6 / nf, ft.log_sum / 1e6 / nf);
         for (int i = 0; i < ft.nworst; i++) {
             const FtWorst *w = &ft.worst[i];
-            rt_log("frametime:   worst frame %llu: %.1f ms; pipeline build %.1f, texture upload %.1f (astc %.1f), replay %.1f, fence/present wait %.1f, pacing %.1f",
+            rt_log("frametime:   worst frame %llu: %.1f ms; pipeline build %.1f, texture upload %.1f (astc %.1f), replay %.1f, fence/present wait %.1f, pacing %.1f, log lines %.1f",
                    (unsigned long long)w->frame, w->ns / 1e6, w->wait[PERF_PIPE] / 1e6,
                    w->wait[PERF_TEX] / 1e6, w->wait[PERF_ASTC] / 1e6, w->replay / 1e6,
-                   (w->wait[PERF_FENCE] + w->wait[PERF_DRAIN]) / 1e6, w->wait[PERF_PACE] / 1e6);
+                   (w->wait[PERF_FENCE] + w->wait[PERF_DRAIN]) / 1e6, w->wait[PERF_PACE] / 1e6, w->log / 1e6);
         }
     }
     memset(&ft, 0, sizeof ft);
@@ -194,6 +201,8 @@ void perf_summary_flush(void) {   // at exit (prof_write)
 // Returns the replay time since the previous present.
 static uint64_t ft_frame(uint64_t frame, uint64_t now, uint64_t d) {
     int64_t rep = plat_xchg64(&frame_replay_ns, 0);
+    uint64_t lt = plat_log_spent_ns(), lg = lt - log_prev;   // this frame's log time, every thread's
+    log_prev = lt;
     if (!summary_t0) {   // the first present starts the period; there is no interval yet
         summary_t0 = now;
         ft.t0 = now;
@@ -203,6 +212,7 @@ static uint64_t ft_frame(uint64_t frame, uint64_t now, uint64_t d) {
     ft.sum += d;
     for (int k = 0; k < PERF_N; k++) ft.part_sum[k] += frame_ns[k];
     ft.rep_sum += rep > 0 ? (uint64_t)rep : 0;
+    ft.log_sum += lg;
     uint64_t b = d / 250000ull;
     ft.hist[b < FT_BINS ? b : FT_BINS - 1]++;
     if (d > 25000000ull) ft.over25++;
@@ -228,6 +238,7 @@ static uint64_t ft_frame(uint64_t frame, uint64_t now, uint64_t d) {
         ft.worst[i].ns = d;
         memcpy(ft.worst[i].wait, frame_ns, sizeof frame_ns);
         ft.worst[i].replay = (uint64_t)rep;
+        ft.worst[i].log = lg;
     }
     if (now - summary_t0 >= FT_PERIOD_NS) {
         ft_report(now, "60 s");

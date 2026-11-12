@@ -20,13 +20,232 @@
 int sceKernelDebugOutText(int channel, const char *text);
 void arc4random_buf(void *buf, size_t n);
 
+// ---- The console log and the log file, written by a thread of their own (MKW_PS5_LOG_ASYNC, PS5 default 1; D-099)
+// sceKernelDebugOutText returns only once the line is out, and that is slow here: a burst of N lines held the thread
+// that logged it ~45 us a byte (~6-8 ms a line: perf-s1's 28 lines every 1800 frames took ~175 ms, tl1's 12 census
+// lines every 5 s ~92 ms), and the console log never took more than ~12 KB/s (a serial console's pace; the mechanism
+// is UNVERIFIED). Every 5 s line was a stall of that size on whatever thread printed it: the replay thread, the
+// present path, the game's main thread. So the caller only copies its line into a ring (a spin lock held for a
+// memcpy) and the "ps5 log" thread, below normal priority, writes the ring out: to the console log line by line, to
+// the log file (main.c's mkw.log) in one write a batch. A full ring makes the caller wait for room (no line is lost);
+// a line logged from inside the queue on the same thread (a signal handler) goes out at once. plat_exit, rt_fatal and
+// a fatal signal flush the ring first (ps5_log_flush). "platform: log writer" every minute: what the writes cost.
+// MKW_PS5_LOG_ASYNC=0: every line on its caller's thread, as before (the minute line then counts those).
+#include <sched.h>
+
+#define LQ_SIZE (1u << 20)
+enum { LQ_KLOG = 1, LQ_FILE = 2, LQ_PAD = 3 };
+static char lq[LQ_SIZE];
+static uint64_t lq_head, lq_tail;   // byte positions (mod LQ_SIZE in the ring), under lq_lock
+static volatile int lq_lock, lq_on, lq_busy;
+static _Thread_local int lq_in;     // this thread is inside lq_put: a line from its signal handler goes straight out
+static PlatAppend *lq_file;
+static struct {   // the minute line's sums (atomics: in the synchronous mode every thread adds)
+    uint64_t klog_n, klog_bytes, klog_ns, klog_max, file_n, file_bytes, file_ns, file_max;
+    uint64_t peak, full_n, full_ns, direct, put_ns;
+} ls;
+static uint64_t ls_t0;
+
+static void lq_acquire(void) {
+    for (unsigned n = 0; __atomic_exchange_n(&lq_lock, 1, __ATOMIC_ACQUIRE); n++)
+        if (n < 256) plat_pause();
+        else sched_yield();
+}
+static void lq_release(void) { __atomic_store_n(&lq_lock, 0, __ATOMIC_RELEASE); }
+
+static void ls_max(uint64_t *m, uint64_t v) {
+    uint64_t c = __atomic_load_n(m, __ATOMIC_RELAXED);
+    while (v > c && !__atomic_compare_exchange_n(m, &c, v, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+}
+
+static void klog_out(const char *z, size_t n) {   // z: NUL-terminated, n its length
+    uint64_t t0 = plat_now_ns();
+    sceKernelDebugOutText(0, z);
+    uint64_t d = plat_now_ns() - t0;
+    __atomic_add_fetch(&ls.klog_n, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&ls.klog_bytes, n, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&ls.klog_ns, d, __ATOMIC_RELAXED);
+    ls_max(&ls.klog_max, d);
+}
+
+static void file_out(PlatAppend *f, const char *p, size_t n) {
+    uint64_t t0 = plat_now_ns();
+    plat_append_write(f, p, n);
+    uint64_t d = plat_now_ns() - t0;
+    __atomic_add_fetch(&ls.file_n, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&ls.file_bytes, n, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&ls.file_ns, d, __ATOMIC_RELAXED);
+    ls_max(&ls.file_max, d);
+}
+
+// 1 when the line is queued; 0: the caller writes it itself (the writer is not taking lines, or this is a re-entry).
+static int lq_put(int sink, const char *p, size_t n) {
+    if (!__atomic_load_n(&lq_on, __ATOMIC_ACQUIRE) || lq_in || !n || n > (16u << 10)) return 0;
+    lq_in = 1;
+    uint64_t t0 = plat_now_ns(), waited = 0;
+    uint32_t need = 4 + (uint32_t)((n + 3) & ~(size_t)3);
+    for (;;) {
+        lq_acquire();
+        uint64_t h = lq_head;
+        uint32_t at = (uint32_t)(h % LQ_SIZE), to_end = LQ_SIZE - at, pad = to_end < need ? to_end : 0;
+        if (h - lq_tail + pad + need <= LQ_SIZE) {
+            if (pad) {   // the entry stays in one piece: the end of the ring is skipped
+                *(uint32_t *)(void *)(lq + at) = (uint32_t)LQ_PAD << 24 | (pad - 4);
+                h += pad, at = 0;
+            }
+            *(uint32_t *)(void *)(lq + at) = (uint32_t)sink << 24 | (uint32_t)n;
+            memcpy(lq + at + 4, p, n);
+            h += need;
+            __atomic_store_n(&lq_head, h, __ATOMIC_RELEASE);
+            if (h - lq_tail > ls.peak) ls.peak = h - lq_tail;
+            lq_release();
+            break;
+        }
+        lq_release();
+        if (!__atomic_load_n(&lq_on, __ATOMIC_ACQUIRE)) {   // flushed meanwhile: written by the caller
+            lq_in = 0;
+            return 0;
+        }
+        if (!waited++) __atomic_add_fetch(&ls.full_n, 1, __ATOMIC_RELAXED);
+        struct timespec d = {0, 1000000};
+        nanosleep(&d, NULL);
+    }
+    uint64_t d = plat_now_ns() - t0;
+    if (waited) __atomic_add_fetch(&ls.full_ns, d, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&ls.put_ns, d, __ATOMIC_RELAXED);
+    lq_in = 0;
+    return 1;
+}
+
+// Takes the queued entries (up to cap bytes) into buf and writes them out; returns the bytes taken, 0 when empty.
+static size_t lq_drain(char *buf, size_t cap, char *fbuf, size_t fcap) {
+    lq_in = 1;   // a signal handler's line on this thread while it holds the lock: written at once
+    lq_acquire();
+    uint64_t t = lq_tail, h = lq_head;
+    size_t got = 0;
+    while (t != h) {
+        uint32_t at = (uint32_t)(t % LQ_SIZE), hd = *(const uint32_t *)(const void *)(lq + at), len = hd & 0xffffff;
+        uint32_t sz = 4 + ((len + 3) & ~3u);
+        if (hd >> 24 != LQ_PAD) {
+            if (got + sz > cap) break;
+            memcpy(buf + got, lq + at, sz);
+            got += sz;
+        }
+        t += sz;
+    }
+    if (got) __atomic_store_n(&lq_busy, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&lq_tail, t, __ATOMIC_RELEASE);
+    lq_release();
+    lq_in = 0;
+    size_t fn = 0;
+    for (size_t o = 0; o < got;) {
+        uint32_t hd = *(const uint32_t *)(const void *)(buf + o), len = hd & 0xffffff, sz = 4 + ((len + 3) & ~3u);
+        const char *p = buf + o + 4;
+        if (hd >> 24 == LQ_KLOG) {
+            char z[1200];
+            size_t k = len < sizeof z - 1 ? len : sizeof z - 1;
+            memcpy(z, p, k), z[k] = 0;
+            klog_out(z, k);
+        } else if (hd >> 24 == LQ_FILE && lq_file) {   // the file's lines go out together, in one write
+            if (fn + len > fcap) file_out(lq_file, fbuf, fn), fn = 0;
+            if (len > fcap) file_out(lq_file, p, len);
+            else memcpy(fbuf + fn, p, len), fn += len;
+        }
+        o += sz;
+    }
+    if (fn) file_out(lq_file, fbuf, fn);
+    if (got) __atomic_store_n(&lq_busy, 0, __ATOMIC_RELEASE);
+    return got;
+}
+
+uint64_t plat_log_spent_ns(void);   // perf.c (weak there): what logging cost the threads that logged, so far
+uint64_t plat_log_spent_ns(void) {
+    if (__atomic_load_n(&lq_on, __ATOMIC_RELAXED)) return __atomic_load_n(&ls.put_ns, __ATOMIC_RELAXED);
+    return __atomic_load_n(&ls.klog_ns, __ATOMIC_RELAXED) + __atomic_load_n(&ls.file_ns, __ATOMIC_RELAXED) +
+           __atomic_load_n(&ls.put_ns, __ATOMIC_RELAXED);
+}
+
+static void ls_report(void) {   // once a minute, by the writer (or, synchronous, by whichever thread logs then)
+    uint64_t now = plat_now_ns(), t = __atomic_load_n(&ls_t0, __ATOMIC_RELAXED);
+    if (!t) {
+        __atomic_compare_exchange_n(&ls_t0, &t, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+        return;
+    }
+    if (now - t < 60000000000ull || !__atomic_compare_exchange_n(&ls_t0, &t, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        return;
+    uint64_t kn = __atomic_exchange_n(&ls.klog_n, 0, __ATOMIC_RELAXED), kb = __atomic_exchange_n(&ls.klog_bytes, 0, __ATOMIC_RELAXED);
+    uint64_t kt = __atomic_exchange_n(&ls.klog_ns, 0, __ATOMIC_RELAXED), km = __atomic_exchange_n(&ls.klog_max, 0, __ATOMIC_RELAXED);
+    uint64_t fn = __atomic_exchange_n(&ls.file_n, 0, __ATOMIC_RELAXED), fb = __atomic_exchange_n(&ls.file_bytes, 0, __ATOMIC_RELAXED);
+    uint64_t ft = __atomic_exchange_n(&ls.file_ns, 0, __ATOMIC_RELAXED), fm = __atomic_exchange_n(&ls.file_max, 0, __ATOMIC_RELAXED);
+    uint64_t wn = __atomic_exchange_n(&ls.full_n, 0, __ATOMIC_RELAXED), wt = __atomic_exchange_n(&ls.full_ns, 0, __ATOMIC_RELAXED);
+    uint64_t dn = __atomic_exchange_n(&ls.direct, 0, __ATOMIC_RELAXED), pk = __atomic_exchange_n(&ls.peak, 0, __ATOMIC_RELAXED);
+    char line[480];
+    snprintf(line, sizeof line,
+             "platform: log writer in %.0f s (MKW_PS5_LOG_ASYNC %d): console log %llu lines, %.1f KiB in %.0f ms (%.1f us a "
+             "byte, longest %.1f ms); log file %llu writes, %.1f KiB in %.1f ms (longest %.2f ms); ring peak %.1f KiB, %llu "
+             "waits for room (%.1f ms), %llu lines written by their own thread",
+             (now - t) / 1e9, __atomic_load_n(&lq_on, __ATOMIC_RELAXED), (unsigned long long)kn, kb / 1024.0, kt / 1e6,
+             kb ? kt / 1e3 / (double)kb : 0.0, km / 1e6, (unsigned long long)fn, fb / 1024.0, ft / 1e6, fm / 1e6,
+             pk / 1024.0, (unsigned long long)wn, wt / 1e6, (unsigned long long)dn);
+    ps5_log(line);
+}
+
+static void lq_main(void *arg) {
+    (void)arg;
+    plat_thread_priority(PLAT_PRIO_BELOW_NORMAL);
+    static char buf[128u << 10], fbuf[64u << 10];
+    for (;;) {
+        if (!lq_drain(buf, sizeof buf, fbuf, sizeof fbuf)) {
+            struct timespec d = {0, 5000000};   // a poll every 5 ms: the callers never pay a wake
+            nanosleep(&d, NULL);
+        }
+        ls_report();
+    }
+}
+
+static void ps5_log_start(void) {
+    const char *e = getenv("MKW_PS5_LOG_ASYNC");
+    if (e && !strcmp(e, "0")) return;
+    __atomic_store_n(&lq_on, 1, __ATOMIC_RELEASE);   // lines queue from here; the thread writes them once it runs
+    if (!plat_thread_spawn(lq_main, NULL, "ps5 log", 256u << 10)) {
+        __atomic_store_n(&lq_on, 0, __ATOMIC_RELEASE);
+        ps5_log("platform: the log writer thread did not start: lines are written by their own threads");
+    }
+}
+
+// Everything queued written out, then every later line on its caller's thread (the process is ending). Waits for the
+// writer up to 2 s, then writes what is left itself.
+void ps5_log_flush(void) {
+    if (!__atomic_load_n(&lq_on, __ATOMIC_ACQUIRE)) return;
+    if (lq_in) {   // a fatal signal inside lq_put on this thread: the ring's lock may be ours
+        __atomic_store_n(&lq_on, 0, __ATOMIC_RELEASE);
+        return;
+    }
+    uint64_t t0 = plat_now_ns();
+    while ((__atomic_load_n(&lq_head, __ATOMIC_ACQUIRE) != __atomic_load_n(&lq_tail, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&lq_busy, __ATOMIC_ACQUIRE)) && plat_now_ns() - t0 < 2000000000ull) {
+        struct timespec d = {0, 1000000};
+        nanosleep(&d, NULL);
+    }
+    __atomic_store_n(&lq_on, 0, __ATOMIC_RELEASE);
+    static volatile int flushing;
+    static char buf[64u << 10], fbuf[16u << 10];
+    if (!__atomic_exchange_n(&flushing, 1, __ATOMIC_ACQUIRE))
+        while (lq_drain(buf, sizeof buf, fbuf, sizeof fbuf)) {}
+}
+
 // One line to the kernel log (tools/ps5/klog.sh shows it on the Mac), tagged [mkw]; long lines are cut.
 void ps5_log(const char *line) {
     char buf[1100];
     size_t n = strlen(line);
     while (n && line[n - 1] == '\n') n--;
-    snprintf(buf, sizeof buf, "[mkw] %.*s\n", (int)(n < 1080 ? n : 1080), line);
-    sceKernelDebugOutText(0, buf);
+    int k = snprintf(buf, sizeof buf, "[mkw] %.*s\n", (int)(n < 1080 ? n : 1080), line);
+    if (k <= 0) return;
+    if (k >= (int)sizeof buf) k = sizeof buf - 1;
+    if (lq_put(LQ_KLOG, buf, (size_t)k)) return;
+    __atomic_add_fetch(&ls.direct, 1, __ATOMIC_RELAXED);
+    klog_out(buf, (size_t)k);
+    if (!lq_in) ls_report();
 }
 
 // The log's own lines ("[host] ..."), each tagged [mkw] like ours, so tools/ps5/run-title.py --tag mkw follows them all.
@@ -42,10 +261,22 @@ void ps5_log_raw(const char *p, size_t n) {
         if (p[i] != '\n') continue;   // an overlong line: the rest is dropped up to its end
         line[have] = 0;
         char out[1120];
-        snprintf(out, sizeof out, "[mkw] %s\n", line);
-        sceKernelDebugOutText(0, out);
+        int k = snprintf(out, sizeof out, "[mkw] %s\n", line);
         have = 0;
+        if (k <= 0) continue;
+        if (k >= (int)sizeof out) k = sizeof out - 1;
+        if (lq_put(LQ_KLOG, out, (size_t)k)) continue;
+        __atomic_add_fetch(&ls.direct, 1, __ATOMIC_RELAXED);
+        klog_out(out, (size_t)k);
+        if (!lq_in) ls_report();
     }
+}
+
+// main.c's log file (mkw.log): the same queue, so a line costs its caller a copy.
+void ps5_log_file(PlatAppend *f, const char *p, size_t n) {
+    if (!lq_file) lq_file = f;
+    if (f == lq_file && lq_put(LQ_FILE, p, n)) return;
+    file_out(f, p, n);
 }
 
 // Before main: the fault handler (lazy direct memory works from the first allocation), and the save folder in the
@@ -147,6 +378,7 @@ __attribute__((constructor)) static void ps5_start(void) {
     }
     for (size_t i = 0; i < sizeof ps5_defaults / sizeof *ps5_defaults; i++) setenv(ps5_defaults[i][0], ps5_defaults[i][1], 0);
     ps5_thread_register("main");
+    ps5_log_start();   // the log writer (D-099)
     ps5_sync_init();   // the batched wake's self-test (D-086)
     ps5_syscall_cost_log("start");
     ps5_stacks_start();
@@ -227,6 +459,7 @@ int plat_stderr_path(char *out, size_t cap) { (void)out, (void)cap; return 0; }
 // A title that calls exit() is killed with SIGSYS, which the console records as a crash (report, notification). So
 // the title stops here and logs "done"; tools/ps5/run-title.py then ends it through the control service.
 _Noreturn void plat_exit(int code) {
+    ps5_log_flush();   // what the writer still holds goes out before "done"
     fflush(stdout);
     fflush(stderr);
     char line[64];

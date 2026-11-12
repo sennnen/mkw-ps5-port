@@ -57,7 +57,9 @@ static uint64_t g_log_bytes;
 
 void rt_log_raw(const char *p, size_t n) {
 #ifdef __PROSPERO__   // PS5 (D-054): a title's stderr goes nowhere; the console log (klog) instead
-    { extern void ps5_log_raw(const char *p, size_t n); ps5_log_raw(p, n); }
+    extern void ps5_log_raw(const char *p, size_t n);
+    extern void ps5_log_file(PlatAppend *f, const char *p, size_t n);   // queued for the log writer (D-099)
+    ps5_log_raw(p, n);
 #else
     fwrite(p, 1, n, stderr);
 #endif
@@ -68,7 +70,11 @@ void rt_log_raw(const char *p, size_t n) {
     } else if (state == LOG_FILE) {
         uint64_t at = __atomic_fetch_add(&g_log_bytes, n, __ATOMIC_RELAXED);
         if (at + n <= LOG_CAP) {
+#ifdef __PROSPERO__
+            ps5_log_file(g_log_file, p, n);
+#else
             plat_append_write(g_log_file, p, n);
+#endif
         } else if (at <= LOG_CAP) {   // the first write past the cap says so, once
             static const char cut[] = "[host] log: the file reached 64 MiB, the rest of this run goes to stderr only\n";
             plat_append_write(g_log_file, cut, sizeof cut - 1);
@@ -99,6 +105,14 @@ void rt_log(const char *fmt, ...) {
     n = k < 0 ? n : n + k < (int)sizeof buf - 1 ? n + k : (int)sizeof buf - 2;
     buf[n++] = '\n';
     rt_log_raw(buf, n);
+}
+
+// Before the process ends without plat_exit (rt_fatal): what a log writer thread still holds is written out.
+void rt_log_flush(void) {
+#ifdef __PROSPERO__
+    extern void ps5_log_flush(void);
+    ps5_log_flush();
+#endif
 }
 
 const char *rt_log_path(void) {

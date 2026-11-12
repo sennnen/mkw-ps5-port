@@ -13,6 +13,7 @@ void ps5_stack_free_later(void *p, size_t size);   // a thread's own stack, reus
 void ps5_mem_init(void);                      // ps5_mem.c: the fault handler, before anything lazy is touched
 int64_t ps5_mem_backed(void);                 // direct memory backed so far, bytes
 void ps5_log_raw(const char *p, size_t n);   // ps5_sys.c: log text as it is
+void ps5_log_flush(void);                     // ps5_sys.c: the log writer's queue written out; later lines unqueued
 void ps5_thread_register(const char *name);   // ps5.c: the stack report knows the calling thread
 void ps5_stacks_start(void);                  // ps5.c: MKW_PS5_STACKS=<seconds>: every thread logs where it is
 void ps5_prof_start(void);                    // ps5.c: MKW_PS5_PROF=<hz>: the sampling profiler (D-055)

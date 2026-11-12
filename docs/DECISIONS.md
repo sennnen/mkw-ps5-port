@@ -2593,3 +2593,28 @@ and a capped heap got as low as 6 MiB of room.
   the results (~238 s).
 - `MKW_GPU_TIMESTAMPS` off (D-091) also removed the memory pressure of a race: 2.3 GiB free, no reclaim passes, no
   reliefs (dr1).
+
+## D-099 (2026-11-12) The late frames are our own log lines: the PS5 log written by a thread of its own (MKW_PS5_LOG_ASYNC)
+
+- **Finding** (docs/PERF_60.md (l), from tl1, dv5, perf-s1 and klog.txt): a log line costs the thread that writes it
+  ~40-46 us a byte (~6-8 ms a line) on the PS5, because `sceKernelDebugOutText` returns only when the line is out
+  (the console log never carried more than ~12 KB/s; that it is a serial console behind it is UNVERIFIED). Evidence:
+  tl1's 107-118 ms frames with 7-10 ms of replay fall on the 5 s tick (5467, 6195, 6448, 6674 on the tick's frame,
+  the rest within calibration error) where `MKW_REPLAY_CENSUS` writes 12 lines (~2.25 KB) on the replay thread: +92 ms;
+  perf-s1's frames 9001/10801/12601/14401 (~195 ms) follow the 27-28 lines (~3.8 KB) `MKW_TRACE=perf` writes every
+  1800th frame: +176 ms. dv5's race logs ~63 KB a minute, ~2.8 s of stalls a minute at that price, almost all on
+  threads the frame waits for (replay thread, present path, game main thread, guest kernel, render workers), from ~10
+  sources on 5 s clocks of their own plus the ASTC progress line: ~120-200 stalls of 4-40 ms a minute against 110-150
+  frames a minute over 25 ms. D-075's "logging is not a problem" counted bytes, not the cost to the thread.
+- **Not the cause**: the texture hash's deadlines (texture upload 0-13.6 ms in the worst frames, 0.03-0.08 ms a frame),
+  the pipeline-cache piece writer, the reclaimer (no passes), the stats thread.
+- **Change** (ps5_sys.c; main.c, dispatch.c, ps5_mem.c, perf.c): `MKW_PS5_LOG_ASYNC` (PS5 default 1; 0 = every line
+  on its caller's thread as before). Lines are copied into a 1 MiB ring under a spin lock; the "ps5 log" thread (below
+  normal, polling every 5 ms so callers never pay a wake) writes the console log line by line and mkw.log in one write
+  per batch. A full ring makes the caller wait (no line lost, counted); a line from a signal handler on a thread inside
+  the ring goes out at once; `plat_exit`, `rt_fatal` (`rt_log_flush`) and a fatal signal flush the ring first, so the
+  crash report and `done` still reach the harness after everything queued.
+- **New figures**: `platform: log writer in 60 s` (console log lines, KiB, ms, us a byte, longest call; file writes;
+  ring peak; waits for room; lines written by their own thread) and `log lines` (ms, all threads' time writing log
+  lines since the previous present) on the `frametime: worst frame` and `mean per frame` lines.
+- UNVERIFIED on the console until lg1 (defaults) and lg0 (`MKW_PS5_LOG_ASYNC=0`, same build) are read.

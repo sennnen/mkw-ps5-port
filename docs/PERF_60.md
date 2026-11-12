@@ -453,6 +453,63 @@ dv2-dv4 (D-097): with the pipeline cache warm, grid (dv2), fifo (dv3) and the lo
 59-59.9 went with the empty cache. dv4's lock ran on a garbage phase (an uninitialised residual in the vblank thread,
 which also stopped the `display:` lines); fixed, dv5 for the display truth.
 
+## (l) The late frames are our own log lines (D-099)
+
+Data: tl1 (`MKW_REPLAY_CENSUS=1 MKW_TRACE_TL=300`, build d4d6d4b), dv5 (the same build, plain), perf-s1 (`MKW_TRACE=perf`),
+logs/klog.txt; all a 24-racer VS race at `MKW_FPS=60 MKW_REPLAY_PAR=1 MKW_FRAME_STEP=1`.
+
+**(1) Structured, and ours.** tl1 has 14-23 frames a minute over 50 ms that the frame split puts in "none of these"
+(dv5: 1-12), of 107-118 ms with only 7-10 ms of replay. Their frame numbers against the 5 s `game: speed` lines (frame
+index of each line rebuilt from the lines' frame counts, pinned by the `timeline at frame N` and `seq:` lines):
+5467, 6195, 6448, 6674 fall on the line's frame (calibration error ±2), 5018, 5234, 7692, 8470, 9268, 10122, 10967,
+11532, 12114 within the calibration error (±8-40). A 5 s cadence, and the one thing tl1 adds on a 5 s clock is the
+census: 12 lines, ~2 250 bytes, written by the replay thread at a present (`vk_census_frame`). Frame + ~92 ms. The same
+in perf-s1: frames 9001, 10801, 12601 and 14401 (193.6-196.6 ms, "fence/present wait" ~150) follow the 27-28 lines
+(~3 800 bytes) that `MKW_TRACE=perf` logs at every 1800th frame on the present path: + ~176 ms. Two independent
+bursts give the same price: **~40-46 us a byte, ~6-8 ms a line**, on the thread that logs. Every line goes out through
+`sceKernelDebugOutText` on its caller's thread (and a `write` to mkw.log), and the console log never carried more than
+~12 KB/s in klog.txt (our lines between the system's timed lines): the pace of a serial console. Why the call is that
+slow (a synchronous UART console behind the kernel log) is UNVERIFIED; the new minute line measures the call.
+D-075's "logging is not a problem" counted bytes, not what a line costs the thread.
+
+**How much of the tail.** dv5's race logs ~63 KB a minute: **~2.8 s of every minute** at that price (4.7% of the wall
+time, about the distance from 57.5 to 59.94 fps), and nearly all of it on threads the frame waits for: the replay thread
+(`vk: ASTC:` progress every 1024 regions, ~1.5 a second at ~4 ms; the texture hash's two lines, ~640 bytes, ~29 ms;
+`vk: GPU memory`; pipeline waits; `a draw waited`), the present path (`game: speed`, `frame step`, the three
+`platform:` system-call lines, ~40 ms together), the game's main thread (`dynres:`, ~13 ms), the guest's kernel
+(`kernel: wakes`, `guest yields`, ~18 ms), the render workers (`nvn: queue order`, `nvn: submits`), and once a minute
+the `frametime`, `present:` and `display:` blocks (~70 ms on the present path). Each source keeps its own 5 s clock,
+so their stalls fall on different frames: ~120 stalls of 4-40 ms a minute plus ~90 ASTC lines, against 110-150 frames a
+minute over 25 ms. Spread over sources with different phases, the late frames looked random in a list of the worst
+five (dv5's worst frames show no common spacing, 4 of 20 near a `game: speed` line), while each source is periodic.
+With `MKW_FRAME_STEP` a frame held 4-40 ms makes the game step 2 and the display hold a frame for two vblanks: the
+1.5-4.7% of two-vblank frames on dv5's `display:` lines.
+
+**What the late frames are not** (from the same logs): the texture hash's deadlines (texture upload 0-13.6 ms in the
+worst frames, 0.03-0.08 ms a frame on average: no frame gets everything due at once); the pipeline cache's piece
+writer (4 lines a race, pipeline build 0.0 in the late frames); the reclaimer (no pass in the race, `mem stalls` 0 ms of
+passes, 2.3 GiB free); the stats thread (once a minute). The game's own cadence (AI, physics, 24 karts' animation on
+2nd/4th/8th frames) cannot be tested from these logs: there is no per-frame series, only the worst five a minute and
+300-frame averages; what is left after this change is where to look for it.
+
+**(2) Which part grows in a late frame.** tl1's timeline lines, race windows, frames over 16.7 ms against within:
+the game to its last submit 14.1 against 12.2 ms, the replay 5.4-24.1 against 4.4-20.8 ms from the frame's first
+submit (CPU 7.8 against 6.9), released 27.8 against 24.3. The difference is spread over guest and replay because a
+log stall lands on whichever thread logged; 300-frame averages cannot name it. The counter that can: the time spent
+writing log lines in the frame. Added: `log lines` on every `frametime: worst frame` line and in the `mean per frame`
+line (all threads' time in log writes since the previous present; `plat_log_spent_ns`).
+
+**(3) The change, `MKW_PS5_LOG_ASYNC`** (PS5 default 1; 0 = as before; ps5_sys.c): a line costs its caller a copy into a
+1 MiB ring under a spin lock; a "ps5 log" thread, below normal priority, polling every 5 ms (the callers never pay a
+wake), writes the console log line by line and mkw.log in one write a batch. No line is dropped: a full ring makes the
+caller wait (counted). A line from a signal handler on a thread inside the ring goes out at once; `plat_exit`,
+`rt_fatal` and a fatal signal flush the ring first, so the crash report and `done` still reach the harness in order.
+`platform: log writer in 60 s` gives the console log's lines, KiB, ms, us a byte and longest call, the file's writes,
+the ring's peak and the waits for room. Expected: the frames over 25 ms a minute fall by most of the ~120-200 log
+stalls, two-vblank frames toward the floor of the frames made, fps toward 59.9; the minute line should show ~45 us a
+byte on the writer thread and `log lines` ~0 in the frame lines. If the minute line shows a fast console log instead
+(a few us a byte), the stalls were the file's `write`, which the same thread now takes too.
+
 ## Ranked plan (expected ms a frame on the path, risk)
 
 1. **System-call cost** (section c; D-086 took ~6 fps of it in our code, section f; what is left: ~250 futex waits and
