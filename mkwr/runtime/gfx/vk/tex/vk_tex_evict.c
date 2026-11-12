@@ -56,17 +56,30 @@ VkResult evict_idle(VkCtx *c, const VkImageCreateInfo *ci, const VmaAllocationCr
 // rule), worth at least bytes, when the texture lock is free or this thread's (a thread holding it may wait for the
 // upload lock the caller holds). 1 if any went. tt4 (09/11/2026) died on a staging buffer with 1 249 released entries
 // holding 946 MiB: the idle ones alone were looked at.
+// D-094: released entries worth `want` bytes given back, those that can be made again exactly (their content is in
+// their storage) first, oldest first, then those whose image alone holds what the GPU rendered (tex_unique_gpu).
+// Texture lock held. The bytes given back; *n counts the entries.
+uint64_t rel_give_back(uint64_t want, int *n) {
+    VkCtx *c = vk_ctx();
+    uint64_t freed = 0;
+    for (int pass = 0; pass < 2 && freed < want; pass++)
+        for (Tex *e = rel_head, *nx; e && freed < want; e = nx) {
+            nx = e->rel_next;
+            if (!pass && tex_unique_gpu(e)) continue;
+            VmaAllocationInfo vi = {0};
+            if (e->alloc) vmaGetAllocationInfo(c->vma, e->alloc, &vi);
+            freed += vi.size;
+            if (n) (*n)++;
+            destroy_idle(e);
+        }
+    return freed;
+}
+
 int vk_texture_trim(uint64_t bytes) {
     VkCtx *c = vk_ctx();
     if (!c || !plat_rmutex_trylock(&tex_lock)) return 0;
-    uint64_t freed = 0;
     int dropped = 0;
-    while (rel_head && freed < bytes) {
-        VmaAllocationInfo vi = {0};
-        if (rel_head->alloc) vmaGetAllocationInfo(c->vma, rel_head->alloc, &vi);
-        freed += vi.size, dropped++;
-        destroy_idle(rel_head);
-    }
+    uint64_t freed = rel_give_back(bytes, &dropped);
     for (uint32_t i = 0; i < by_key.cap && freed < bytes; i++) {
         Tex *e = by_key.vals ? by_key.vals[i] : NULL;
         if (!e || !e->alloc || !e->pub.mirrored || e->pub.gpu_owned || e->gpu_dirty || e->released ||
@@ -142,6 +155,54 @@ static int gpu_budget_level(VkCtx *c, uint64_t *deficit) {
     return level;
 }
 
+// MKW_GPU_TRIM_KEEP_GPU (ours, D-094; default 4800 submissions, ~20 s at 30 fps; 0 = trimmed like the others).
+static uint32_t trim_keep_gpu(void) {
+    static int64_t keep = -1;
+    if (keep < 0) {
+        const char *e = cfg_get("MKW_GPU_TRIM_KEEP_GPU");
+        keep = e && *e ? atoll(e) : 4800;
+        if (keep < 0) keep = 0;
+        if (keep) rt_log("vk: released textures holding GPU-rendered content are trimmed only after %lld idle submissions "
+                         "(MKW_GPU_TRIM_KEEP_GPU)", (long long)keep);
+    }
+    return (uint32_t)keep;
+}
+
+int tex_unique_gpu(const Tex *e) {
+    return e->alloc && e->pub.gpu_owned && (!e->pub.mirrored || e->gpu_dirty);
+}
+
+// The keys of entries destroyed with content only their image held (D-094), and when: a texture made again at one of
+// them started empty (GPU-only storage: cleared to zero) or from storage the GPU never wrote back. Logged as
+// "lost GPU content" with the age, the first 32 and then every power of two; texture lock held.
+#define LOST_N 1024
+static struct { TexKey k; uint32_t epoch; uint8_t used, mirrored; } lost[LOST_N];
+static uint64_t n_lost_drops, n_lost_back;
+
+static uint32_t lost_slot(const TexKey *k) {
+    uint64_t h = k->addr * 0x9E3779B97F4A7C15ull ^ (uint64_t)k->d.width << 20 ^ (uint64_t)k->d.height << 4 ^ (uint64_t)k->d.format;
+    return (uint32_t)(h >> 40) % LOST_N;
+}
+
+void lost_note_drop(const Tex *e) {
+    uint32_t i = lost_slot(&e->key);
+    lost[i].k = e->key, lost[i].epoch = submit_epoch, lost[i].used = 1, lost[i].mirrored = e->pub.mirrored;
+    n_lost_drops++;
+}
+
+void lost_note_create(const TexKey *k) {
+    uint32_t i = lost_slot(k);
+    if (!lost[i].used || memcmp(&lost[i].k, k, sizeof *k)) return;
+    lost[i].used = 0;
+    uint64_t n = ++n_lost_back;
+    if (n <= 32 || !(n & (n - 1)))
+        rt_log("vk: lost GPU content: texture %#llx (%ux%ux%u fmt %#x%s) made again %u submissions after its image was "
+               "given back (%llu such, of %llu such images given back; MKW_GPU_TRIM_KEEP_GPU)", (unsigned long long)k->addr,
+               k->d.width, k->d.height, k->d.depth, k->d.format, lost[i].mirrored ? ", mirrored: from stale storage"
+               : ", GPU-only: starts cleared", submit_epoch - lost[i].epoch, (unsigned long long)n,
+               (unsigned long long)n_lost_drops);
+}
+
 void vk_texture_pressure(void) {
     VkCtx *c = vk_ctx();
     if (!c) return;
@@ -157,7 +218,8 @@ void vk_texture_pressure(void) {
             trim = goal;   // the GPU's budget: what is missing to the margin a present
         }
     }
-    static uint64_t n_calls, n_dropped, bytes_dropped, n_trims, line_ns, last_dropped, last_bytes, last_trims;
+    static uint64_t n_calls, n_dropped, bytes_dropped, n_trims, line_ns, last_dropped, last_bytes, last_trims, n_kept,
+        last_kept;
     if (level > 1) {
         n_trims += vk_texture_trim(trim) != 0;
         vk_mem_collect();
@@ -166,12 +228,21 @@ void vk_texture_pressure(void) {
         uint32_t idle = trim_idle > 0 ? (uint32_t)trim_idle : EVICT_IDLE;
         // Not the ones used within the last `idle` submissions: the game finalizes and initializes transient
         // textures every frame, and those are taken back within frames (sweep_released).
-        for (int n = 0; rel_head && freed < goal && n < TRIM_MAX_N; n++) {
-            if ((uint32_t)(submit_epoch - rel_head->seen) <= idle) break;
+        // D-094: an entry whose own image alone holds GPU-rendered content (tex_unique_gpu) stays until it has been
+        // idle for MKW_GPU_TRIM_KEEP_GPU submissions: the game initializes such textures again at the same memory and
+        // samples what it rendered there before (a view's buffers when the attract scene's camera cuts back to it);
+        // made again it would start empty or from stale storage. The image path still gives them back when it fails.
+        uint32_t keep = trim_keep_gpu();
+        int n = 0;
+        for (Tex *e = rel_head, *nx; e && freed < goal && n < TRIM_MAX_N; e = nx, n++) {
+            nx = e->rel_next;
+            uint32_t age = (uint32_t)(submit_epoch - e->seen);
+            if (age <= idle) break;
+            if (age <= keep && tex_unique_gpu(e)) { n_kept++; continue; }
             VmaAllocationInfo vi = {0};
-            if (rel_head->alloc) vmaGetAllocationInfo(c->vma, rel_head->alloc, &vi);
+            if (e->alloc) vmaGetAllocationInfo(c->vma, e->alloc, &vi);
             freed += vi.size, n_dropped++;
-            destroy_idle(rel_head);
+            destroy_idle(e);
         }
         bytes_dropped += freed;
         unlock();
@@ -194,14 +265,15 @@ void vk_texture_pressure(void) {
         vk_mem_relief_stats(&rn, &rns, &rmax);
         if (rn != last_n || n_failed != last_failed || n_dropped != last_dropped || n_trims != last_trims)
             rt_log("vk: GPU memory in %.1f s: %llu reliefs on the replay's threads, %.1f ms (longest %.1f); %llu presents after "
-                   "a refused physical chunk; presents gave back %llu released textures (%.0f MiB) and trimmed %llu times; "
-                   "least room in a capped heap %.0f MiB (MKW_GPU_MEM_LIMIT, MKW_GPU_TRIM_MIB)", (now - line_ns) / 1e9,
+                   "a refused physical chunk; presents gave back %llu released textures (%.0f MiB) and trimmed %llu times, "
+                   "%llu times kept one holding GPU content (MKW_GPU_TRIM_KEEP_GPU); least room in a capped heap %.0f MiB "
+                   "(MKW_GPU_MEM_LIMIT, MKW_GPU_TRIM_MIB)", (now - line_ns) / 1e9,
                    (unsigned long long)(rn - last_n), (rns - last_ns) / 1e6, rmax / 1e6,
                    (unsigned long long)(n_failed - last_failed), (unsigned long long)(n_dropped - last_dropped),
                    (bytes_dropped - last_bytes) / 1048576.0, (unsigned long long)(n_trims - last_trims),
-                   room_min == UINT64_MAX ? -1.0 : room_min / 1048576.0);
+                   (unsigned long long)(n_kept - last_kept), room_min == UINT64_MAX ? -1.0 : room_min / 1048576.0);
         last_n = rn, last_ns = rns, last_failed = n_failed, last_dropped = n_dropped, last_bytes = bytes_dropped;
-        last_trims = n_trims, line_ns = now, room_min = UINT64_MAX;
+        last_trims = n_trims, last_kept = n_kept, line_ns = now, room_min = UINT64_MAX;
     }
 }
 
@@ -273,7 +345,10 @@ void destroy_tex(Tex *e) {
         for (Tex *p = head; p; p = p->next_at)
             if (p->next_at == e) { p->next_at = e->next_at; break; }
     }
-    if (e->released) nreleased--, rel_unlink(e);
+    if (e->released) {
+        nreleased--, rel_unlink(e);
+        if (tex_unique_gpu(e)) lost_note_drop(e);
+    }
     vk_mem_defer_use(e->use);   // MKW_GPU_GUARD: the image and its views
     vk_exec_image_gone(e->pub.image);
     // A sparse image also waits for its binds: they are queue operations the parts sent do not cover (vk_sparse.c).

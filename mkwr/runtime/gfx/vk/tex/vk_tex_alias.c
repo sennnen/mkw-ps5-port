@@ -128,15 +128,37 @@ Tex *entry_of(const tex_t *t) {
         perf_count(PERF_CNT_TEX_NEW);
         // released entries of another descriptor at this address are replaced by the new one; a live one holding
         // GPU-written content is the alias source, preferring the one that differs only in swizzle (same_but_swizzle)
+        // D-094: with no live entry there, a released one whose own image alone holds what the GPU rendered (the
+        // newest such) is the source instead and goes after the copy: the console's memory keeps those bytes, and the
+        // game initializes a texture of another descriptor over them (a view of the same render target).
+        lost_note_create(&k);
         int alias = 0;
-        Tex *src = NULL;
+        Tex *src = NULL, *rsrc = NULL;
         for (Tex *p = nvn_hm_get(&by_addr, &k.addr), *nx; p; p = nx) {
             nx = p->next_at;
-            if (p->released) { destroy_idle(p); continue; }
+            if (p->released) {
+                if (tex_alias && tex_unique_gpu(p) && alias_compatible(e, p) && alias_has_gpu_content(p) &&
+                    (!rsrc || p->seen > rsrc->seen)) {
+                    if (rsrc) destroy_idle(rsrc);
+                    rsrc = p;
+                } else {
+                    destroy_idle(p);
+                }
+                continue;
+            }
             alias = 1;
             if (tex_alias && (!src || (same_but_swizzle(&p->key, &k) && !same_but_swizzle(&src->key, &k))) &&
                 alias_compatible(e, p) && alias_has_gpu_content(p))
                 src = p;
+        }
+        if (!alias && rsrc) {
+            static uint64_t n_rel;
+            src = rsrc, alias = 1;
+            uint64_t nr = ++n_rel;
+            if (!(nr & (nr - 1)))
+                rt_log("vk: %llu new textures took the content of a released one at their address (last %#llx %ux%u fmt "
+                       "%#x from fmt %#x; D-094)", (unsigned long long)nr, (unsigned long long)k.addr, k.d.width,
+                       k.d.height, k.d.format, rsrc->key.d.format);
         }
         if (alias) perf_count(PERF_CNT_TEX_ALIAS);
         if (tex_alias) {
@@ -156,12 +178,21 @@ Tex *entry_of(const tex_t *t) {
                 }
             }
         }
+        if (rsrc) {   // after the copy recorded in this submission: freed once it is done
+            rsrc->seen = submit_epoch;
+            destroy_idle(rsrc);
+        }
         e->next_at = nvn_hm_get(&by_addr, &k.addr);
         nvn_hm_put(&by_addr, &k.addr, e);
         nvn_hm_put(&by_key, &k, e);
         tex_gen_bump(k.addr);
     }
-    if (e->released) e->released = 0, nreleased--, rel_unlink(e), tex_gen_bump(k.addr);
+    if (e->released) {
+        e->released = 0, nreleased--, rel_unlink(e), tex_gen_bump(k.addr);
+        // D-094: while released its storage may have been given to another texture's data (streaming): the next
+        // check hashes it whatever the interval and its backoff say (MKW_TEX_HASH)
+        if (!e->pub.gpu_owned) e->hash_now = 1;
+    }
     e->t = *t;
     return e;
 }

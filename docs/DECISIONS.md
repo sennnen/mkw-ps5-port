@@ -2484,3 +2484,37 @@ Runs title1 (title-screen attract scene, CATCHUP=prev) and fl1 (race, MKW_SUBMIT
   the detector, fps and a video), lr0 (defaults with the detector) decide step 2.
 - Host test note: one asan run of tests/ps5_mem reported a failed kernel write (EFAULT retries ran out under asan's
   slowness); the runs before and after passed; the watch check is before the worker threads start.
+
+## D-094 (2026-11-12) GPU-rendered content kept through the trims; released content as an alias source; a hash on take-back
+
+Run title2 (the attract scene, 30 fps, video): single wrong frames at camera cuts. Frame 2100 shows a terrain
+polygon stretched across the road; 2105 a white sky and a grey scene; 2135 a dark sky with a large grid-textured
+polygon over it. In the same scene the presents' trims gave back 2 225 released textures (1 076 MiB) by present 256,
+and a capped heap got as low as 6 MiB of room.
+- What "released" means: the game finalized the NVN texture object. Its entry and image are kept for a re-use; when
+  the game initializes the same descriptor at the same memory again (entry_of) the entry is taken back with its image.
+  On the console the content lives in the memory and survives any number of finalize/initialize rounds. Here it lives
+  in the VkImage when the image has memory of its own and the GPU rendered it (render targets RADV cannot bind into
+  their pool: the log's "cannot alias its pool memory" 2560x1440 R11G11B10F/RGBA8, 960x540, 640x360; or a mirrored
+  texture rendered since its last write-back). Destroyed and made again, such a texture starts cleared to zero
+  (GPU-only storage) or from storage the GPU never wrote (mirrored). If the game samples it before rendering it again,
+  that shows for one frame. A view's own buffers coming back after a camera cut are such a case. The D-090 trims
+  (released entries idle for 16 submissions given back at each present) made it frequent.
+- Fix (vk_tex_evict.c, vk_tex_image.c, vk_tex_alias.c): `tex_unique_gpu` (own memory, GPU-written, not mirrored or
+  not written back).
+  - The present trims keep such entries until they have been idle for `MKW_GPU_TRIM_KEEP_GPU` submissions
+    (default 4800, ~20 s at 30 fps; 0 = as before).
+  - Every other give-back path (level-2 trims, an image allocation that fails) takes the entries that can be made
+    again exactly first (`rel_give_back`).
+  - A new texture at an address with no live entry takes a released entry's GPU content as its alias source
+    (formats alias_compatible allows, so not R11G11B10F<->RGBA8) before that entry goes. Before, released entries
+    there were destroyed first and the new image started empty.
+  - Log lines: "lost GPU content: texture ... made again N submissions after its image was given back" counts the
+    remaining losses; the 5 s GPU-memory line adds how often a trim kept such an entry.
+- Also: a released mirrored entry taken back hashes its storage at its next check (`hash_now`), whatever MKW_TEX_HASH's
+  interval and backoff say. While released, its memory may have received another texture's data (the world streams in
+  at camera cuts), and the old image would have been shown for up to 8 checks / 250 ms.
+- Not the cause, from title2: the linear RGBA16F 4-8 x 98-153 textures (bone palettes, D-078 "exact") had 0-27 changes per
+  5 s; pipeline waits all satisfied.
+- UNVERIFIED on the console. Memory: the kept entries stay counted against MKW_GPU_MEM_LIMIT until the image path
+  needs them (then they go last), so more vk_mem_relieve waits are possible (the 5 s line's "reliefs").

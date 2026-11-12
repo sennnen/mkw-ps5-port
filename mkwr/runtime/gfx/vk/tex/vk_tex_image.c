@@ -544,13 +544,8 @@ Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
         // released entries held 596 MiB while new textures failed). Their images go to the deferred list; what the
         // GPU finished with is freed by vk_mem_collect.
         for (int round = 0; r == VK_ERROR_OUT_OF_DEVICE_MEMORY && rel_head && round < 8; round++) {
-            VkDeviceSize need = image_bytes(c, &ci), freed = 0;
-            while (rel_head && freed < 2 * need + (16ull << 20)) {
-                VmaAllocationInfo vi = {0};
-                if (rel_head->alloc) vmaGetAllocationInfo(c->vma, rel_head->alloc, &vi);
-                freed += vi.size;
-                destroy_idle(rel_head);
-            }
+            VkDeviceSize need = image_bytes(c, &ci);
+            rel_give_back(2 * need + (16ull << 20), NULL);   // D-094: those rebuilt exactly first
             vk_mem_collect();
             r = vma_image(c, &ci, &ai, &img, &e->alloc);
         }

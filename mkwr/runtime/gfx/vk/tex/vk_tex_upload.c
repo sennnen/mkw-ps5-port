@@ -632,7 +632,7 @@ static int refresh(Tex *e, int ch) {
     int fits = xk && e->t.L.size <= (uint64_t)xk << 10;
     if (fits && !(e->hash_exact & 2) && nvn_tex_is_linear(&e->t.d)) exact_take(e, 2);
     if (e->hash_exact && fits) H.exact++, H.exact_bytes += e->t.L.size;
-    if (known && n > 1 && !e->wt_n && !(e->hash_exact && fits)) {
+    if (known && n > 1 && !e->wt_n && !e->hash_now && !(e->hash_exact && fits)) {
         uint32_t c = ++e->hash_n, eff = (uint32_t)n << (e->hash_same < 6 ? e->hash_same : 6);
         if (eff > (uint32_t)hash_max) eff = (uint32_t)hash_max;
         int due = c >= eff;
@@ -656,7 +656,7 @@ static int refresh(Tex *e, int ch) {
         int c = ps5_mem_cold_check(e->t.mem, e->t.L.size, e->cold_id);
         if (c && he == e->hash_edge) {   // no write reached its units since the last hash, and its ends are the same
             H.bytes += en, H.ns += plat_now_ns() - t0;
-            e->hash_n = 0, e->hash_t = t0;
+            e->hash_n = 0, e->hash_t = t0, e->hash_now = 0;
             if (e->hash_same < 255) e->hash_same++;
             H.same++, H.cold++, H.paged += c > 1;
             hash_log();
@@ -669,7 +669,7 @@ static int refresh(Tex *e, int ch) {
     if (gone) return 1;
     known = e->uploaded && e->hashed;      // (another thread may have checked it while the lock was dropped)
     H.bytes += e->t.L.size + en, H.ns += plat_now_ns() - t0;
-    e->hash_n = 0, e->hash_t = t0;
+    e->hash_n = 0, e->hash_t = t0, e->hash_now = 0;
     if (e->hash_exact && fits) vk_late_cmp_tex_check((uint64_t)(uintptr_t)e->t.mem, h);   // MKW_LATE_READ_CMP
     if (known && h == e->hash) {
         H.same++;

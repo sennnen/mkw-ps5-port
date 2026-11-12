@@ -38,6 +38,7 @@ typedef struct Tex {
     uint8_t hash_exact;           // MKW_TEX_HASH_EXACT_KIB: hashed at every check (1 its storage changed after its first
                                   // upload, 2 linear storage, 3 that and changed); 0 the interval and backoff apply
     uint16_t hash_changes;        // hashes that found the storage changed since the first upload (saturates)
+    uint8_t hash_now;             // D-094: taken back after a release: the next check hashes whatever the interval says
     uint64_t hash_edge;          // MKW_PS5_SWAP (D-064): hash of the storage's ends outside its whole 64 KiB units
     uint32_t cold_id;             // the platform's stamp of those units, write-protected since that hash (0: none)
     struct Tex *next_at;          // other entries at the same storage address
@@ -128,6 +129,12 @@ int owned_lower(uint64_t a);
 void rel_append(Tex *e);
 void rel_unlink(Tex *e);
 void sweep_released(void);
+// D-094: a released entry whose own image holds GPU-written content its storage does not (a render target with memory
+// of its own, or a mirrored one rendered since its last write-back): destroying it loses that content.
+int tex_unique_gpu(const Tex *e);
+uint64_t rel_give_back(uint64_t want, int *n);   // released entries, those rebuilt exactly first
+void lost_note_drop(const Tex *e);          // destroy_tex of such an entry: its key remembered
+void lost_note_create(const TexKey *k);     // entry_of made an entry: counted when its key was dropped that way
 
 // vk_mem_upload.c: MKW_STAGING_MAX_MIB in bytes (0: no limit): the most staging one piece of an upload asks for (D-064)
 VkDeviceSize vk_staging_max(void);
