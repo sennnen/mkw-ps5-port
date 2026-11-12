@@ -185,7 +185,7 @@ extern AsyncBuilds A;
 typedef struct { char magic[8]; uint32_t version, rec_size; } KeysHeader;
 typedef struct {
     uint8_t vs[32], fs[32];            // gfx_shader_input_id of each stage; fs all zero with has_fs 0
-    uint32_t has_fs, pad;              // pad: 1 a compute pipeline (vs names the compute program; ours, D-107)
+    uint32_t has_fs, pad;              // pad 1: a compute record (builds 0ea18f5-85f38be wrote them); ignored (D-110)
     VkPipeState s;                     // vs, fs zero
 } KeyRec;
 

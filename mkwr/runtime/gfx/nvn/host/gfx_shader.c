@@ -203,6 +203,16 @@ static GfxShader *prepared_load(const uint8_t key[32], const uint8_t *control) {
         }
     }
     reflect(s);
+    // A compute program loaded without its NVN control section (gfx_shader_load_input: by a pipeline key record) would
+    // lack cs_table, and the cache would hand that copy to the game's own dispatches: their constant buffers bound
+    // wrong, every 3D draw of the race black (title5, D-110). Refused: only the game's own load (prepared_get) makes it.
+    if (!control && s->stage == GFX_STAGE_CS) {
+        static volatile int32_t n_refused;
+        if (plat_inc32(&n_refused) <= 4)
+            rt_log("gfx_shader: compute program %s asked for without its control section: refused", hex);
+        shader_free(s);
+        return NULL;
+    }
     return mem_insert(s);
 }
 

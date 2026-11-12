@@ -17,14 +17,16 @@
 # Cached: the seed's .txt holds the bake key (RADV revision, shader set, keys, the pipeline code); --force bakes again.
 set -euo pipefail
 . "$(dirname "$0")/env.sh"
-keys="$MKW_WORK_DIR/mkwr/pipeline-keys" force=0 harvest=1 test=0 status=0
+keys="$MKW_WORK_DIR/mkwr/pipeline-keys" force=0 harvest=1 test=0 status=0 out_opt="" envs=""
 while [ $# -gt 0 ]; do
     case "$1" in
     --keys) keys="$2"; shift ;;
     --force) force=1 ;;
     --no-harvest) harvest=0 ;;
     --test) test="$2"; shift ;;
-    --status) status=1 ;;   # the builder: "ok <why>", "run <why>" or "none <why>", nothing made
+    --status) status=1 ;;
+    --out) out_opt="$2"; shift ;;   # another seed folder (a check; not shipped unless it is the default)
+    --env) envs="$2"; shift ;;      # KEY=VALUE[,KEY=VALUE...] for pipebake (MKW_PIPE_WARM_MAX, MKW_PIPE_BAKE_UNIONS)   # the builder: "ok <why>", "run <why>" or "none <why>", nothing made
     -h|--help) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
     esac
@@ -35,6 +37,7 @@ T="$MKW_ROOT/tools/ps5"
 out="$MKW_WORK_DIR/mkwr/pipelines" spirv="$MKW_WORK_DIR/mkwr/spirv"
 work="$MKW_WORK_DIR/mkwr/pipelines.bake"
 rm -rf "$work"; mkdir -p "$work/out"
+[ -z "$out_opt" ] || { out="$out_opt"; force=1; }
 if [ "$test" != 0 ]; then
     out="$MKW_WORK_DIR/mkwr/pipelines.test" keys="$work/testkeys" harvest=0 force=1
     mkdir -p "$keys"
@@ -67,7 +70,8 @@ fi
 plat=(); [ -n "${MKW_BAKE_PLATFORM:-}" ] && plat=(--platform "$MKW_BAKE_PLATFORM")
 t0=$(date +%s)
 echo "bake-pipelines: building pipebake and baking in the container"
-docker run --rm ${plat[@]+"${plat[@]}"} -e TEST_N="$test" -v "$MKW_VOLUME:/work" -v "$MKW_ROOT:/mkw:ro" -v "$spirv:/spirv:ro" -v "$keys:/keys" -v "$MKW_WORK_DIR/mkwr/vma:/vma:ro" -v "$work/out:/out" "$MKW_IMAGE" bash -euo pipefail -c '
+eargs=(); IFS=, read -ra kv <<< "$envs"; for e in ${kv[@]+"${kv[@]}"}; do eargs+=(-e "$e"); done
+docker run --rm ${plat[@]+"${plat[@]}"} ${eargs[@]+"${eargs[@]}"} -e TEST_N="$test" -v "$MKW_VOLUME:/work" -v "$MKW_ROOT:/mkw:ro" -v "$spirv:/spirv:ro" -v "$keys:/keys" -v "$MKW_WORK_DIR/mkwr/vma:/vma:ro" -v "$work/out:/out" "$MKW_IMAGE" bash -euo pipefail -c '
 arch=$(uname -m)
 radv=/work/mkw-build/radv-host-$arch
 b=/work/mkw-build/pipebake-$arch

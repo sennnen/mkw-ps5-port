@@ -3000,27 +3000,31 @@ with no console in the loop. Done; baked and checked here on made-up pipelines, 
   ~1 800 submissions (it cost 0.08-0.23 ms a submit for almost no copies). Old behaviour: `MKW_TEX_AT_SUBMIT=0
   MKW_TEX_HASH_UNLOCK=256`. Not done: per-entry locks, `vk_texture_register` off the draw path's lock, g_ql.
 
-## D-110 (2026-11-12) Vertex output unions capped: never over 24 locations, never at RADV's locations 30/31
+## D-110 (2026-11-12) Black 3D after a play session: compute programs loaded by pipeline-key records without their control section
 
-Run title5 (build 6d5dfdf): every 3D draw black in the race, HUD and menus fine, after a home-screen session had grown
-`pipeline-vsouts.bin` (D-102: the unions kept across runs) from 97 696 to 130 696 bytes; the same build had rendered
-before it. Read from the code (the console test bk1/bk2 decides it):
+Run title5 (build 6d5dfdf): every 3D draw of the race black, HUD, minimap and menus fine, after a home-screen session
+had saved its pipeline files; bk1 (the same build, a fresh cache folder that took the harvested seed) drew correctly.
 
-- **What cannot happen:** a pipeline built with other unions reused. RADV's cache key hashes each stage's module code
-  (`vk_pipeline_hash_shader_stage_blake3`: `module->hash`), and the union is in that code (`spirv_add_outputs`); the
-  in-memory pre-rasterization libraries are keyed by `PrKey`, which holds the union's `missing`/`fin`; optimised
-  pipelines are built from both modules at once. Within a pair, `vs_union_missing` already gives the pair's own type and
-  size where another fragment shader's differ.
-- **What can:** a vertex module with more outputs than the PS5 can export. The unions now carry every fragment shader
-  ever met with a vertex program, across all play: one shared by the world's materials can approach 32 locations.
-  RADV's `SPI_VS_OUT_CONFIG.VS_EXPORT_COUNT` is 5 bits (count - 1): 33 parameters wrap to 1, and every fragment shader
-  of that vertex shader reads the wrong parameters. RADV adds its own beside ours: on the PS5 the emulated strict
-  vertex order puts two tags at locations 30 and 31 (`radv_nir_lower_fs_vertex_order.c`: "a program using them as well
-  loses them"). The harvested unions of 97 696 bytes are 21 locations at the widest, none at 30/31
-  (`tools/ps5/pipeline-seed.sh vsouts FILE`); the console's 130 696-byte file is not here to read: UNVERIFIED cause.
-- **Fix** (`vs_union_missing`): the union never adds locations 30 and 31 (only a fragment shader reading them itself
-  has them), and a union wider than `MKW_VS_OUTS_MAX` (24) locations with the shader's own outputs gives the pair its
-  fragment shader's inputs instead (as before D-102: correct, just less shared). A self-check logs once if any unpacked
-  fragment input of a pair is left unwritten. At start: `vertex output unions of earlier runs: N vertex programs (...),
-  the widest W locations, K over 24`; when the cap acts: `a vertex output union of N locations ... is over
-  MKW_VS_OUTS_MAX`. The offline bake (D-107) runs the same code, so its seed keeps matching.
+- **Cause.** D-107 recorded compute pipelines in pipeline-keys.bin (`KeyRec.pad` 1). The home-screen session added 156
+  of them and its use history put them between the race's graphics records. In title5 the warm-up's look-ahead
+  (`warm_hot`) brought 31 of them forward ("31 brought forward by a use") and `warm_shaders` loaded each program by
+  its id (`gfx_shader_load_input`) before looking at the record's kind. `prepared_load` without the NVN control
+  section leaves a compute program's `cs_table` (its constant buffer table) unset, and the shader cache then handed
+  that copy to the game's own `prepared_get` for the race's compute passes: their constant buffers bound wrong,
+  the 3D world black. bk1's seed keys were harvested before D-107 and hold no compute record.
+- **Not the cause, checked on the Mac with the exact files** (`$MKW_WORK_DIR/bad-pipeline-cache`): the driver cache.
+  Keys found twice (main file and pieces) differ only in struct padding (bytes 60-63 and 644 of RADV's serialised
+  shader: `radv_shader_binary` between `config` and `info`); and pipebake (D-107) baking title5's warm set (1 954
+  records by the same use history, the loaded unions only: `--env MKW_PIPE_WARM_MAX=1954,MKW_PIPE_BAKE_UNIONS=0`)
+  made 7 696 cache objects of which 7 350 have keys in the console's cache, 7 323 identical byte for byte apart from
+  padding (the rest: pipeline objects naming shaders built from slightly other unions). That also confirms D-107: the
+  host model makes the console's keys and code. Nor the unions: the console's 130 696-byte file is 21 locations at the
+  widest, and the 740 vertex programs it shares with the harvested file have the same unions.
+- **Fix.** `prepared_load` refuses a compute program asked for without its control section (logged); the warm-up
+  skips compute records before loading anything and never brings one forward, and drops a record whose shaders are not
+  a vertex and a fragment program (logged); compute pipelines are no longer recorded (old records stay in the files,
+  ignored). The offline bake no longer bakes compute pipelines (it built them from the same control-less programs).
+- **Kept from the first reading** (harmless, never seen to act: widest union 21): a union never adds RADV's locations
+  30/31 (the PS5's vertex-order tags), a union over `MKW_VS_OUTS_MAX` (24) locations gives the pair its own inputs, a
+  pair self-check logs an unwritten fragment input, and the widest union is logged at start
+  (`tools/ps5/pipeline-seed.sh vsouts FILE` reads a unions file).
