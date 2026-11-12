@@ -2518,3 +2518,9 @@ and a capped heap got as low as 6 MiB of room.
   5 s; pipeline waits all satisfied.
 - UNVERIFIED on the console. Memory: the kept entries stay counted against MKW_GPU_MEM_LIMIT until the image path
   needs them (then they go last), so more vk_mem_relieve waits are possible (the 5 s line's "reliefs").
+- **Runs lr0-lr2** (PERF_60.md (j), results): catch-up off with `MKW_EARLY_READ=3` and `MKW_REG_QUEUED=1`: 0 early
+  reads and 0 waits (only event words were ever watched), 0 input chunks changed between the submit and the fence
+  (vertex ~13 MiB, storage ~23.5 MiB a submission; the same under `prev`), the CPU-rewritten texture changes identical
+  to `prev`'s (an 8 MiB R8 linear texture 4 times a race: existing). Frame rate +1-2 fps only: the replay slows when it
+  overlaps the game (7 -> 9 ms a frame) and ~7.5 cores stay busy in both modes. Defaults stay `prev`; the relaxed
+  combination is the candidate once the lr2 video shows no flashes, and after the CPU is freed (kstuff, system calls).

@@ -366,6 +366,29 @@ split by kind and reader) or keep `queued` for the submits whose destinations th
 - What stays out: write traps on inputs (above); hashing all inputs at every submit (tens of MiB a frame on the game's
   thread).
 
+**Results (lr0-lr2, build c080c3c, VS race, 2026-11-12).**
+- *Read-backs*: with the catch-up off and `MKW_EARLY_READ=3` (lr1, lr2) the only destinations ever watched were event
+  words (152-172 pages); the game read none of them early: `early reads: none`, **0 waits** in either run. The only
+  touches were the completion thread's own event writes (~1 a frame, a fault each). No `no-access protection ... not
+  taken` line: the CPU-none, GPU-read-write protection works on pinned memory.
+- *Inputs*: a submission references ~13 MiB of vertex, 0.4-1.2 MiB of index and ~23.5 MiB of storage ranges (distinct,
+  merged; indirect and copy sources ~0). ~2 MiB a submission were hashed at the submit and at the fence, the whole set
+  every ~10 submissions: **0 chunks changed** in lr1 (relaxed) and in lr0 (`prev`), over a whole race each. So the
+  game guards its vertex, index and storage rewrites with its syncs; no per-submit copy is needed for them.
+- *Textures* (CPU-rewritten set): the same changes between the submit and the recording under `prev` (lr0) as relaxed
+  (lr1): a pair of 16x16 linear textures alternating at boot (8 times) and a 1024x8192 R8 linear texture (8 MiB,
+  0x3ccc4f000) 4 times a race. An existing late read, not one the relaxation adds; a copy at the submit would fix it
+  for both (its change check costs ~0.65 ms a submission if hashed: the detector's own cost was mostly this texture).
+- *Frame rate*: same build and detector overhead, `prev` (lr0) 42.8/42.8/46.7 fps in the race windows, relaxed (lr1)
+  44.6/42.8/48.1; without the detector, relaxed with video recording (lr2) 51.9/54.9 against dr1 (`prev`, no video)
+  51.7/52.5. **~1-2 fps, not 5-8 ms.** The game's frame did not shorten: the replay got slower when it overlaps the
+  game (7 -> 9 ms a frame on the replay thread), the frame bound never waited, and both modes keep ~7.3-7.8 cores busy
+  (`CPU ... cores user, ... kernel`). The 7 ms the crit trace put in `nvnQueueSubmitCommands` were time the replay's
+  threads used the cores the game now competes for: the catch-up was ordering CPU work more than idling it.
+- **So:** relaxing the catch-up is safe as far as both detectors see (pending the video's flash count of lr2) and worth
+  ~1-2 fps now. It becomes worth more when CPU time is freed (kstuff paused, fewer system calls; the replay's own
+  cost). Not made the default in this step.
+
 ## Ranked plan (expected ms a frame on the path, risk)
 
 1. **System-call cost** (section c; D-086 took ~6 fps of it in our code, section f; what is left: ~250 futex waits and
@@ -375,9 +398,8 @@ split by kind and reader) or keep `queued` for the submits whose destinations th
    user's call. In our code, without kstuff changes: cut the 18 000 yields a second (kernel spin hand-off yields, the
    present thread's yield loop) and the futex calls of the replay's own hand-offs (chunk workers' condition variables,
    the recorder, the submit and completion threads); 1-3 ms, low-medium risk.
-2. **Read traps on the PS5** (sections b, j): built without plat_mem_poke (watches only, 16 KiB blocks), with the
-   late-read detector; the catch-up off once lr0-lr2 show no input changes and an affordable early-read cost (else
-   snapshots of the changing buffers, section j): the guest's frame overlaps the replay; 5-8 ms less the traps' cost.
+2. **Catch-up off** (sections b, j): built and measured (lr0-lr2): no early reads, no input changes, ~1-2 fps; the
+   CPU is the limit once the frame overlaps the replay. A default after the video check, worth more after item 1.
 3. **Queue-ordered state** (`MKW_REG_QUEUED=1`, `MKW_USNAP_AT_SUBMIT=1`): prerequisites for any catch-up relaxation and
    removes RegisterTexture's tex_lock waits from the guest threads; ~0.5-1 ms; low risk, needs a visual check.
 4. **Balance the big submit by time, not draws** (`MKW_REPLAY_PAR_COST=1`, implemented, off): the longest chunk is
