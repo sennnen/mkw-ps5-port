@@ -20,6 +20,7 @@
 void vk_texture_register(int id, const tex_t *t, const view_t *v) {
     if (id < 0 || id >= (1 << 20)) rt_fatal("vk: texture slot %d out of range", id);
     lock();
+    tex_unlock_mod++;   // tslots may move, the slot changes (MKW_TEX_HASH_UNLOCK)
     if (id >= ntslots) {
         int n = ntslots ? ntslots : 1024;
         while (n <= id) n *= 2;
@@ -199,6 +200,8 @@ static void late_note(int id, const TexSlot *s) {
 }
 
 const VkTexImage *vk_texture_by_id_locked(int id, view_t *view, int *has_view) {
+    int again = 0;
+restart:
     if (id < 0 || id >= ntslots || !tslots[id].used) { unresolved_note(id, NULL); return NULL; }
     TexSlot *s = &tslots[id];
     if (vk_tex_reg_limit && (int32_t)((uint32_t)(sinfo[id] >> 16) - vk_tex_reg_limit) > 0) late_note(id, s);
@@ -217,7 +220,10 @@ const VkTexImage *vk_texture_by_id_locked(int id, view_t *view, int *has_view) {
     // mirrored, GPU-owned or no CPU layout), so a slot that checked its entry in this submit has nothing left to do.
     if (e && s->cepoch != submit_epoch) {
         if (!e->uploaded || e->checked != submit_epoch) {
-            make_fresh_snap(e);
+            tex_hash_may_unlock = !again;
+            int redo = make_fresh_snap(e);
+            tex_hash_may_unlock = 0;
+            if (redo) { again = 1; goto restart; }   // e or the slot may have changed while the lock was dropped
             e->checked = submit_epoch;
         }
         s->cepoch = submit_epoch;

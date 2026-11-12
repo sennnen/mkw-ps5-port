@@ -552,6 +552,7 @@ static int edge_hash(const uint8_t *mem, uint64_t size, uint64_t *h, uint64_t *n
     return 1;
 }
 
+static uint64_t hu_n, hu_redo;   // tex_lock: hashes made without the lock, and those whose lookup was made again
 static void hash_log(void) {
     uint64_t now = plat_now_ns();
     if (now - H.log_ns < 5000000000ull) return;
@@ -564,6 +565,10 @@ static void hash_log(void) {
                (unsigned long long)H.lazy, (unsigned long long)H.uploads, H.bytes / 1048576.0, H.ns / 1e6,
                (unsigned long long)H.cold, (unsigned long long)H.paged, (unsigned long long)H.backed,
                (unsigned long long)H.exact, H.exact_bytes / 1048576.0, (unsigned long long)H.exact_up);
+    if (H.log_ns && hu_n)
+        rt_log("vk: texture hash: %llu hashes made without the texture lock, %llu lookups made again after one "
+               "(MKW_TEX_HASH_UNLOCK)", (unsigned long long)hu_n, (unsigned long long)hu_redo);
+    hu_n = hu_redo = 0;
     uint64_t t = now;
     memset(&H, 0, sizeof H);
     H.log_ns = t;
@@ -573,11 +578,51 @@ static void hash_log(void) {
 
 // Uploads e when it has never been or when ch (the write watch: 1 written, 0 clean, -1 not tracked) says so; with
 // MKW_TEX_HASH an untracked answer goes through the storage hash first.
-static void refresh(Tex *e, int ch) {
+// MKW_TEX_HASH_UNLOCK=<KiB> (ours, D-083; default 256 on the PS5, 0 = off elsewhere): a draw binding's storage check
+// (make_fresh_snap) of at least that many KiB drops tex_lock while it hashes. The hash only reads guest memory; under
+// the lock it held every chunk thread of MKW_REPLAY_PAR that needed the lock (run m1: ~140 ms of tex_lock waits a
+// second, about the 136 ms a second the hash took, m0). After the hash the lock is taken again; if an entry was destroyed
+// or a slot registered meanwhile (tex_unlock_mod), e may be gone: the caller looks the slot up again and that check
+// hashes under the lock. Two threads may hash one entry at once: the second compares with the hash the first stored.
+static int unlock_kib = -1;
+static int hash_unlock_kib(void) {
+    if (unlock_kib < 0) {
+        const char *s = cfg_get("MKW_TEX_HASH_UNLOCK");
+#ifdef __PROSPERO__
+        int v = s && *s ? atoi(s) : 256;
+#else
+        int v = s && *s ? atoi(s) : 0;
+#endif
+        unlock_kib = v < 0 ? 0 : v;
+        if (unlock_kib) rt_log("vk: texture storage of %d KiB or more is hashed without the texture lock (MKW_TEX_HASH_UNLOCK)", unlock_kib);
+    }
+    return unlock_kib;
+}
+
+// The storage hash, with tex_lock dropped when allowed: *gone set when e may no longer exist (nothing of it is read then).
+static uint64_t storage_hash(Tex *e, int may_unlock, int *gone) {
+    const void *mem = e->t.mem;
+    uint64_t size = e->t.L.size;
+    int k = may_unlock ? hash_unlock_kib() : 0;
+    if (!k || size < (uint64_t)k << 10 || tex_lock.depth != 1 || tex_lock.owner != plat_thread_id())
+        return vk_texpre_hash(mem, size);
+    uint64_t mod = tex_unlock_mod;
+    unlock();
+    uint64_t h = vk_texpre_hash(mem, size);
+    lock();
+    hu_n++;
+    if (tex_unlock_mod != mod) *gone = 1, hu_redo++;
+    return h;
+}
+
+// 1: the hash ran without the lock and e may be gone (storage_hash): the caller looks it up again.
+static int refresh(Tex *e, int ch) {
+    int may_unlock = tex_hash_may_unlock;   // for this check only: not for what an upload below may check
+    tex_hash_may_unlock = 0;
     int n = ch < 0 && e->t.mem ? hash_every() : 0;
     if (!n) {
         if (ch || !e->uploaded) upload(e);
-        return;
+        return 0;
     }
     int known = e->uploaded && e->hashed;
     H.checks++;
@@ -598,7 +643,7 @@ static void refresh(Tex *e, int ch) {
         if (!due) {
             H.lazy++;
             hash_log();
-            return;
+            return 0;
         }
     }
     // D-064: storage with whole 64 KiB units inside, when the platform pages cold memory out (MKW_PS5_SWAP)
@@ -614,11 +659,14 @@ static void refresh(Tex *e, int ch) {
             if (e->hash_same < 255) e->hash_same++;
             H.same++, H.cold++, H.paged += c > 1;
             hash_log();
-            return;
+            return 0;
         }
     }
     if (cold) ps5_mem_cold_begin(e->t.mem, e->t.L.size);   // before the hash: a write from here on opens them again
-    uint64_t h = vk_texpre_hash(e->t.mem, e->t.L.size);   // before the upload reads the storage
+    int gone = 0;
+    uint64_t h = storage_hash(e, may_unlock, &gone);   // before the upload reads the storage
+    if (gone) return 1;
+    known = e->uploaded && e->hashed;      // (another thread may have checked it while the lock was dropped)
     H.bytes += e->t.L.size + en, H.ns += plat_now_ns() - t0;
     e->hash_n = 0, e->hash_t = t0;
     if (known && h == e->hash) {
@@ -638,6 +686,7 @@ static void refresh(Tex *e, int ch) {
     // The ends were hashed before the whole: a write to them since shows at the next check as a different end hash.
     if (cold) e->hash_edge = he, e->cold_id = ps5_mem_cold_commit(e->t.mem, e->t.L.size);
     hash_log();
+    return 0;
 }
 
 // A mirrored texture is uploaded on first use and again when its storage pages carry a newer write generation.
@@ -658,13 +707,12 @@ void make_fresh(Tex *e) {
 // make_fresh for draw bindings: the page check answers from this submission's write-watch snapshot (vk_memory.c
 // vk_mem_changed_snap) instead of a system call per texture. A write the snapshot of the texture's region missed (made
 // after it, during this replay) keeps its write-watch bit and is caught by the next submission's snapshot.
-void make_fresh_snap(Tex *e) {
-    if (!e->pub.mirrored || e->pub.gpu_owned) return;
+int make_fresh_snap(Tex *e) {
+    if (!e->pub.mirrored || e->pub.gpu_owned) return 0;
     uint32_t now;
     n_checks++;
     int ch = vk_mem_changed_snap(e->pub.addr, e->t.L.size, e->uploaded ? e->wgen : 0, submit_epoch, &now);
     e->wgen = now;
-    if (!e->uploaded) { refresh(e, ch); return; }
-    e->last_ch = ch;
-    refresh(e, ch);
+    if (e->uploaded) e->last_ch = ch;
+    return refresh(e, ch);
 }

@@ -244,8 +244,44 @@ static void alias_push(Tex *e) {   // texture lock held
     }
 }
 
+// MKW_TEX_WRITTEN_MEMO (ours, D-083; default 1 on the PS5, 0 elsewhere): a render target ends ~137 passes a race frame
+// and each end marks its targets GPU-written under tex_lock, which the chunk threads of MKW_REPLAY_PAR share (run m1:
+// ~45 ms a second of waits from here). A repeat of the same texture in the same submission is a no-op for an entry that
+// is not mirrored (make_fresh returns at once once gpu_owned, wr_fence holds the fence already, alias_push runs only
+// with MKW_TEX_ALIAS_SYNC): a small memo per thread skips it, valid while the address's generation (agen: an entry
+// created, destroyed, released or taken back there) is unchanged.
+#define WM_N 8
+typedef struct { TexKey k; uint64_t fence; uint32_t gen; } WrMemo;
+static _Thread_local WrMemo wm[WM_N];
+static _Thread_local unsigned wm_next;
+static int written_memo_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = cfg_get("MKW_TEX_WRITTEN_MEMO");
+#ifdef __PROSPERO__
+        on = !e || !*e || atoi(e) > 0;
+#else
+        on = e && atoi(e) > 0;
+#endif
+    }
+    return on;
+}
+
 void vk_texture_gpu_written(const tex_t *t) {
     if (!t || !t->mem) return;
+    int memo = written_memo_on() && !alias_sync_on() && !tracing((uintptr_t)t->mem);
+    uint64_t fence = memo ? vk_exec_recording_fence() : 0;
+    uint32_t gi = agen_idx((uint64_t)(uintptr_t)t->mem);
+    TexKey mk;
+    if (memo && fence) {
+        make_key(t, &mk);
+        uint32_t g = __atomic_load_n(&agen[gi], __ATOMIC_ACQUIRE);
+        for (int i = 0; i < WM_N; i++)
+            if (wm[i].fence == fence && wm[i].gen == g && !memcmp(&wm[i].k, &mk, sizeof mk)) {
+                vk_exec_frame_written(t);
+                return;
+            }
+    }
     if (tracing((uintptr_t)t->mem)) {   // with the replay function that wrote it (copies, clears, render targets)
         // the caller as an offset in the executable (addr2line -f -e build/mkw)
         uintptr_t off = (uintptr_t)__builtin_return_address(0) - plat_exe_base();
@@ -269,6 +305,8 @@ void vk_texture_gpu_written(const tex_t *t) {
             own_add(e);
         }
         alias_push(e);
+        if (memo && fence && !e->pub.mirrored)
+            wm[wm_next++ % WM_N] = (WrMemo){mk, fence, __atomic_load_n(&agen[gi], __ATOMIC_ACQUIRE)};
     }
     unlock();
 }

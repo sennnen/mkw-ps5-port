@@ -135,7 +135,14 @@ VkDeviceSize vk_staging_max(void);
 
 // vk_tex_upload.c: uploads and the freshness checks
 void make_fresh(Tex *e);
-void make_fresh_snap(Tex *e);
+// make_fresh_snap's answer: 0 done; 1 it hashed with tex_lock dropped (MKW_TEX_HASH_UNLOCK, D-083) and an entry was
+// destroyed or a slot registered meanwhile: e may be gone, the caller looks the slot up again (the hash then stays
+// under the lock).
+int make_fresh_snap(Tex *e);
+// MKW_TEX_HASH_UNLOCK: bumped under tex_lock by destroy_tex and vk_texture_register; tex_hash_may_unlock: the calling
+// thread may drop tex_lock around a storage hash (set by vk_texture_by_id_locked around its check).
+extern uint64_t tex_unlock_mod;
+extern _Thread_local int tex_hash_may_unlock;
 void expand_rgb(int format, const uint8_t *src, uint8_t *dst, size_t n);
 void shrink_rgb(int format, const uint8_t *src, uint8_t *dst, size_t n);
 int storage_rewritten(const Tex *e, uint32_t since, uint32_t *now);
