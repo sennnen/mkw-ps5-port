@@ -2673,3 +2673,65 @@ and a capped heap got as low as 6 MiB of room.
   `MKW_REUSE_CHECK=1` (every hit also recorded normally and its strict Vulkan state hash compared) and a video before any
   default. Design in PERF_60.md (n).
 - Runs asked: rc1 `MKW_REUSE_CENSUS=1`, rc2 `MKW_REUSE_CENSUS=1 MKW_DYN_DIFF=1`. UNVERIFIED on the console: all of it.
+
+## D-102 (2026-11-12) Pipelines shipped with the title: a console's cache as a seed, the warm-up in the background
+
+The user's idea: precompile every rendering pipeline with the build so it ships in the .pkg. The SPIR-V already is
+(11 561 programs); the GPU pipelines are compiled by RADV at first use and kept in `pipeline-cache.bin`, which is
+dropped at every driver change ("written by another device or driver; starting empty"), after which a session hitches
+while ~2 000 pipelines compile. Done (built, NOT run on the console):
+
+- **The seed** (`vk_pipeline.c cache_load`, `vk_pipe_delta.c pipe_records_load`): when the own cache is missing,
+  empty or another driver's, the title takes `pipeline-cache.seed.bin` from `MKW_PIPE_SEED` (a folder; `0` off), else
+  `/app0/game` on the PS5 (a packaged title too), else the cache's folder. Its records (the delta format) must all
+  carry this driver's header (vendor, device, cache UUID) or none is used. Not written whole at that start (a whole
+  save copies the cache under the driver's lock, D-070): the seed is taken again at each start until the own pieces are
+  compacted into an own main file. The keys (`.keys`), use history (`.use`) and unions (`.vsouts`) are taken when the
+  console has none of its own. New line at every start: `vk_pipeline: driver pipeline cache UUID ...`.
+- **The UUID is deterministic already**: PS5_Vulkan's `build-radv.sh` passes `-Dradv-build-id=<mesa revision>`, and
+  `radv_device_get_cache_uuid` hashes those 20 bytes with BLAKE3 (no LLVM): cc0d2bd7994 gives
+  `0f98d10307665cda6711b0f22de4bcb9` (computed by `tools/ps5/pipeline-seed-tool.c`; UNVERIFIED until the console logs
+  it). vendor 0x1002, device 0 (the PS5 winsys). So a seed is valid for every console with the same RADV build, and the
+  builder can tell a stale one from the revision it links (`pipeline-seed.sh check`: the archive's PROVENANCE.txt in the
+  build volume). No PS5_Mesa patch needed for this.
+- **Vertex output unions kept across runs** (`vk_pipe_layout.c`, `pipeline-vsouts.bin`): with stage-independent
+  layouts a vertex shader declares the union of the inputs of every fragment shader met with it; that union was built
+  from what a run had met so far, so the module, and the cache key, changed with the order of play (with the boot
+  prebuild off, as on the PS5). A vertex program met first in a run now starts from its saved union. Without this a
+  seed from one console's history would miss on another's.
+- **Use history** (`pipeline-keys.use`, 16 runs): the records each run used, in first-use order (record indices: the key
+  file is append-only; a warmed pipeline counts at its first lookup).
+- **`MKW_PIPE_WARM`** (PS5 default 1; `all`; `bake`; `0`): the boot prebuild stalled the PS5's boot (23 549 records),
+  so it is off there. The warm builds records while the game runs: most used (recent runs weigh more), then first-use
+  order, `MKW_PIPE_WARM_MAX` 4000; a draw's first use of a record brings the 48 that followed it in its earlier run to
+  the front (a course's pipelines come together; the per-course order the user asked about: the records carry no course,
+  seqwatch is off in play and its nodes do not name courses, so co-occurrence stands in). Jobs go to the pool's low
+  queue as prebuild jobs: below normal priority, at most `MKW_PIPE_LOW_MAX` (PS5 1) worker, two queued at most, a draw
+  that needs one takes it over (promote), `MKW_PIPE_WARM_MS` (4) ms of build time per 16.7 ms. Why it cannot stall a
+  frame (by construction, UNVERIFIED): no warm work runs on the replay, render or present threads; the feeder holds
+  P.lock only for queue bookkeeping and the layout lookup (as a draw's own miss does); shader files are read without the
+  lock; the two workers that draws' libraries need are never taken; the boot does not wait for any of it (the plan is a
+  sort of the history). What can still cost: CPU and memory bandwidth of one low-priority worker, and the GPU memory of
+  up to 4000 extra pipelines (a session builds ~2 600 anyway).
+- **`MKW_PIPE_WARM=bake`** (the tour's last run): every record, its stage libraries too, built on the warm thread and
+  the pipelines dropped: the cache gets each with the final unions.
+- **Tools**: `tools/ps5/harvest-pipelines.sh` (FTP pull, `--from`, `--packaged`; refuses another RADV's cache),
+  `tools/ps5/pipeline-seed.sh rev|uuid|check|stage`, `tools/ps5/harvest-tour.sh` (every cup of `race-gp.txt` with the
+  `#CUP` presses, KO, Free Roam, VS, 2 players, pause, then the bake and the harvest: ~7 h). `build-mkwr.sh` stages a
+  current seed into the title folder's `game/`, `make-pkg.sh` into the image (`--pipelines DIR`, `--no-pipelines`),
+  the builder has a `pipelines` stage (informational) and the package key follows the seed. `check-clean.sh` and
+  `.gitignore` keep cache files out of git.
+- **Offline compile (step 3): not done; feasible with work, plan.** What the console checks: the header (vendor 0x1002,
+  device 0, the UUID above: reproducible on Linux with the same `-Dradv-build-id`), then per entry RADV's key, which
+  hashes `device->cache_hash` = BLAKE3(pointer size, ac_compiler_info, compiler_info.hw, compiler_info.key) with the
+  pipeline's SPIR-V, layout and state. So the host must describe exactly the PS5's GPU (`radv_ps5_describe_gpu`:
+  NAVI21's identity with GFX1013's traits, no flat scratch, emulated strict vertex order, no legacy GS) and create
+  the device with the same features and extensions as `vk_device.c` does on the console. `RADV_FORCE_FAMILY` / the null
+  winsys are gone from this Mesa (`AMD_FORCE_FAMILY` "has been removed. Please use AMDGPU drm-shim"), and drm-shim's
+  navi21 is a different radeon_info, so a different `cache_hash`: zero hits. Needed: (1) a PS5_Mesa patch giving the
+  PS5 winsys an offline mode for a Linux host build (the description is pure data but for
+  `radv_ps5_memory_pool_bytes`; buffers from malloc for shader uploads, no submission), built with the same build id;
+  (2) a Linux CLI from our pipeline code (`vk_pipe_*`, `gfx_shader` loader, SPIR-V patches) that runs the bake over
+  the keys, the unions and `spirv/` and writes the seed; (3) a check on the console: a run with a fresh cache path and
+  the offline seed must show "compiled" near 0 in its `cache piece` lines. Risks: host-dependent compiler output (none
+  known: both x86-64), features the console enables that the host build would not report.

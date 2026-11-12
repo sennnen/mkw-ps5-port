@@ -98,12 +98,43 @@ static void cache_tmp_cleanup(void) {
     if (n) rt_log("vk_pipeline: deleted %d unfinished cache writes of ended runs", n);
 }
 
-// Cache data whose header names another device or driver is dropped before Vulkan sees it.
+// The shipped seed (ours, PS5 port, D-102): pipeline-cache.seed.bin (the cache as records, vk_pipe_delta.c), .keys
+// (pipeline keys), .use (their use history) and .vsouts (vertex output unions), made from a console's own files by
+// tools/ps5/harvest-pipelines.sh and shipped in the title's game/ folder. Every PS5 has the same GPU, so a seed made
+// on one console with the same RADV build answers every pipeline from the cache on another.
+int pipe_seed_path(const char *ext, char *out, size_t cap) {
+    const char *e = cfg_get("MKW_PIPE_SEED");
+    if (e && !strcmp(e, "0")) return 0;
+    char dirs[3][PLAT_PATH_MAX * 2];
+    int n = 0;
+    if (e && *e) snprintf(dirs[n++], sizeof dirs[0], "%s", e);
+#ifdef __PROSPERO__
+    else snprintf(dirs[n++], sizeof dirs[0], "/app0/game");   // the title's own read-only folder (a packaged title too)
+#endif
+    if (!(e && *e) && P.cache_path[0]) {
+        snprintf(dirs[n], sizeof dirs[0], "%s", P.cache_path);
+        char *cut = plat_last_sep(dirs[n]);
+        if (cut) *cut = 0, n++;
+    }
+    for (int i = 0; i < n; i++) {
+        snprintf(out, cap, "%s/pipeline-cache.seed.%s", dirs[i], ext);
+        if (plat_file_exists(out)) return 1;
+    }
+    return 0;
+}
+
+// Cache data whose header names another device or driver is dropped before Vulkan sees it. When the cache's own file
+// is missing or dropped, the shipped seed is taken if it was made by this driver (pipe_records_load checks it).
 static void cache_load(VkCtx *c) {
     cache_path_init();
     cache_tmp_cleanup();
+    char uuid[33];
+    for (int i = 0; i < 16; i++) snprintf(uuid + 2 * i, 3, "%02x", c->props.pipelineCacheUUID[i]);
+    rt_log("vk_pipeline: driver pipeline cache UUID %s, vendor %#x device %#x (a seed must carry these)", uuid,
+           c->props.vendorID, c->props.deviceID);
     void *data = NULL;
     size_t size = 0;
+    const char *own = "missing";
     FILE *f = P.cache_path[0] ? fopen(P.cache_path, "rb") : NULL;
     if (f) {
         fseek(f, 0, SEEK_END);
@@ -114,21 +145,44 @@ static void cache_load(VkCtx *c) {
             size = (size_t)len;
         fclose(f);
         VkPipelineCacheHeaderVersionOne h;
-        if (size) memcpy(&h, data, sizeof h);
+        if (size) memcpy(&h, data, sizeof h), own = "loaded";
+        else own = "empty";
         if (size && (h.headerVersion != VK_PIPELINE_CACHE_HEADER_VERSION_ONE || h.vendorID != c->props.vendorID ||
                      h.deviceID != c->props.deviceID || memcmp(h.pipelineCacheUUID, c->props.pipelineCacheUUID, VK_UUID_SIZE))) {
             rt_log("vk_pipeline: %s was written by another device or driver; starting empty", P.cache_path);
-            size = 0;
+            size = 0, own = "another driver's";
         }
     }
-    VkPipelineCacheCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, .initialDataSize = size,
-                                    .pInitialData = size ? data : NULL};
-    if (vkCreatePipelineCache(c->device, &ci, NULL, &P.cache) != VK_SUCCESS) {
-        ci.initialDataSize = 0, ci.pInitialData = NULL;
-        if (vkCreatePipelineCache(c->device, &ci, NULL, &P.cache) != VK_SUCCESS) P.cache = VK_NULL_HANDLE;
+    uint64_t seeded = 0;
+    char seed[PLAT_PATH_MAX * 2 + 64];
+    if (!size && pipe_seed_path("bin", seed, sizeof seed)) {
+        char why[256];
+        uint32_t n = 0;
+        uint64_t t0 = plat_now_ns();
+        seeded = pipe_records_load(seed, &P.cache, &c->props, &n, why, sizeof why);
+        if (seeded)
+            rt_log("vk_pipeline: cache %s; the seed %s taken: %u records, %.1f MiB merged in %.0f ms", own, seed, n,
+                   seeded / 1048576.0, (plat_now_ns() - t0) / 1e6);
+        else
+            rt_log("vk_pipeline: cache %s; the seed %s %s: not used", own, seed, why);
+    } else if (!size) {
+        rt_log("vk_pipeline: cache %s and no seed (pipeline-cache.seed.bin): every new pipeline is compiled", own);
+    } else {
+        rt_log("vk_pipeline: cache %s (%.1f MiB): the seed, if any, is not needed", P.cache_path, size / 1048576.0);
+    }
+    if (!seeded) {
+        VkPipelineCacheCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, .initialDataSize = size,
+                                        .pInitialData = size ? data : NULL};
+        if (vkCreatePipelineCache(c->device, &ci, NULL, &P.cache) != VK_SUCCESS) {
+            ci.initialDataSize = 0, ci.pInitialData = NULL;
+            if (vkCreatePipelineCache(c->device, &ci, NULL, &P.cache) != VK_SUCCESS) P.cache = VK_NULL_HANDLE;
+        }
     }
     free(data);
-    pipe_delta_init(size);   // MKW_PIPE_DELTA (vk_pipe_delta.c): the pieces saved since the main file was written
+    // MKW_PIPE_DELTA (vk_pipe_delta.c): the pieces saved since the main file was written. After a seed they hold only
+    // what the seed did not have; the seed is taken again at each start until the pieces are compacted into a main file
+    // of this console's own (a whole save of the seed at the first start would copy it under the driver's cache lock).
+    pipe_delta_init(seeded ? seeded : size);
 }
 
 int ensure_init(void) {
@@ -1373,7 +1427,7 @@ static void save_whole(const char *why) {
 static PlatMutex save_lock = PLAT_MUTEX_INIT;   // one cache save at a time; shutdown takes it to destroy the cache
 
 void vk_pipeline_save(void) {
-    if (P.ready) keys_flush();
+    if (P.ready) keys_flush(), keys_use_flush();
     gpl_stats_log();
     if (!P.ready || !P.cache || !P.cache_path[0]) return;
     plat_mutex_lock(&save_lock);
@@ -1390,7 +1444,7 @@ void vk_pipeline_save(void) {
 // runs: at most every 20 s (MKW_PIPE_SAVE_S), and only after new pipelines were built. New pipeline keys are appended
 // every 2 s.
 static void autosave_once(void) {
-    static uint64_t last_n, last_ms, last_keys, period_ms;
+    static uint64_t last_n, last_ms, last_keys, last_use, period_ms;
     if (!P.ready) return;
     if (!period_ms) {
         const char *e = cfg_get("MKW_PIPE_SAVE_S");
@@ -1398,6 +1452,7 @@ static void autosave_once(void) {
     }
     uint64_t now = plat_now_ms();
     if (*(volatile uint32_t *)&K.pend_n && now - last_keys >= 2000) last_keys = now, keys_flush();
+    if (now - last_use >= 10000) last_use = now, keys_use_flush();   // the use history and unions (D-102), when changed
     if (pipe_delta_compact_due()) {   // once, at the start (the game is loading): the pieces into the main file
         plat_mutex_lock(&save_lock);
         if (P.cache) save_whole("its pieces passed MKW_PIPE_DELTA_COMPACT_MIB");

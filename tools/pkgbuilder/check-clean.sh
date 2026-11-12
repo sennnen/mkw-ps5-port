@@ -20,7 +20,7 @@ bad_ext = {".nsp", ".xci", ".nca", ".ncz", ".nsz", ".xcz", ".nso", ".nro", ".npd
            ".astc", ".bntx", ".bfres", ".blarc", ".sarc", ".szs", ".zs", ".byml", ".bgyml", ".bars", ".bwav", ".bfstm",
            ".bfsha", ".log", ".sqlite"}
 bad_name = {"prod.keys", "title.keys", "dev.keys", "eboot.bin", "romfs.img", "main.npdm", "pipeline-cache.bin",
-            "pipeline-keys.bin", "local.env", "bindb.sqlite", "seq_nodes.tsv"}
+            "pipeline-keys.bin", "pipeline-keys.use", "pipeline-vsouts.bin", "local.env", "bindb.sqlite", "seq_nodes.tsv"}
 bad_dir = re.compile(r"(^|/)(romfs|exefs|spirv|generated|lifted|obj-ps5|ps5-title|ps5-deps|nvidia|captures)(/|$)|^game/", re.I)
 allow = {"config/local.env.example"}
 key_line = re.compile(rb"^\s*(header_key|master_key_[0-9a-f]{2}|titlekek_[0-9a-f]{2}|key_area_key_\w+|package2_key_[0-9a-f]{2}|[0-9a-f]{32})\s*=\s*[0-9a-fA-F]{32,64}\s*$", re.M | re.I)
@@ -37,6 +37,8 @@ for f in files:
         why.append(f"{size >> 20} MiB")
     if ext in bad_ext:
         why.append(f"{ext} file")
+    if base.startswith("pipeline-cache.seed.") or base.startswith("pipeline-cache.bin"):   # D-102: compiled game shaders
+        why.append("pipeline cache")
     if base in bad_name:
         why.append("name")
     if bad_dir.search(f):

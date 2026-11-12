@@ -117,6 +117,71 @@ void pipe_delta_init(uint64_t main_file_bytes) {
            D.compact ? "; the main file is written whole at this start" : "", main_file_bytes / 1048576.0);
 }
 
+void pipe_delta_counts(int64_t *hits, int64_t *misses) {
+    *hits = __atomic_load_n(&D.hits, __ATOMIC_RELAXED), *misses = __atomic_load_n(&D.misses, __ATOMIC_RELAXED);
+}
+
+// The shipped seed (pipeline-cache.seed.bin, tools/ps5/harvest-pipelines.sh): the console's main cache and its pieces
+// as records of this file's format. Every record's header must name this device and driver (vendor, device, cache
+// UUID: the UUID is RADV's build id, the Mesa revision for our builds, D-102); one that does not and the seed is not
+// used at all. Records after a torn one are dropped. Caller holds P.lock (cache_load).
+uint64_t pipe_records_load(const char *path, VkPipelineCache *out, const VkPhysicalDeviceProperties *props, uint32_t *n,
+                           char *why, size_t cap) {
+    *out = VK_NULL_HANDLE, *n = 0, why[0] = 0;
+    uint64_t size = 0, at = 0, merged = 0;
+    uint8_t *file = plat_file_read(path, &size);
+    if (!file) {
+        snprintf(why, cap, "cannot be read");
+        return 0;
+    }
+    for (uint64_t a = 0; a + sizeof(RecHdr) <= size;) {   // check every header first: all or nothing
+        RecHdr h;
+        memcpy(&h, file + a, sizeof h);
+        if (h.magic != REC_MAGIC || h.size > size - a - sizeof h || fnv64(file + a + sizeof h, h.size) != h.hash) break;
+        VkPipelineCacheHeaderVersionOne c;
+        if (h.size < sizeof c) break;
+        memcpy(&c, file + a + sizeof h, sizeof c);
+        if (c.headerVersion != VK_PIPELINE_CACHE_HEADER_VERSION_ONE || c.vendorID != props->vendorID ||
+            c.deviceID != props->deviceID || memcmp(c.pipelineCacheUUID, props->pipelineCacheUUID, VK_UUID_SIZE)) {
+            char u[2][33];
+            for (int i = 0; i < 16; i++)
+                snprintf(u[0] + 2 * i, 3, "%02x", c.pipelineCacheUUID[i]), snprintf(u[1] + 2 * i, 3, "%02x", props->pipelineCacheUUID[i]);
+            snprintf(why, cap, "was made by another driver or device (record %u: cache UUID %s, vendor %#x device %#x; this "
+                     "driver %s, %#x %#x)", *n, u[0], c.vendorID, c.deviceID, u[1], props->vendorID, props->deviceID);
+            free(file);
+            return 0;
+        }
+        a += sizeof h + h.size;
+        ++*n;
+    }
+    if (!*n) {
+        snprintf(why, cap, "holds no whole record");
+        free(file);
+        return 0;
+    }
+    for (uint32_t i = 0; i < *n; i++) {
+        RecHdr h;
+        memcpy(&h, file + at, sizeof h);
+        VkPipelineCacheCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, .initialDataSize = h.size,
+                                        .pInitialData = file + at + sizeof h};
+        if (!*out) {
+            if (vkCreatePipelineCache(P.device, &ci, NULL, out) != VK_SUCCESS) *out = VK_NULL_HANDLE;
+            else merged += h.size;
+        } else {
+            VkPipelineCache part = VK_NULL_HANDLE;
+            if (vkCreatePipelineCache(P.device, &ci, NULL, &part) == VK_SUCCESS) {
+                vkMergePipelineCaches(P.device, *out, 1, &part);
+                vkDestroyPipelineCache(P.device, part, NULL);
+                merged += h.size;
+            }
+        }
+        at += sizeof h + h.size;
+    }
+    free(file);
+    if (!*out) snprintf(why, cap, "was refused by the driver");
+    return *out ? merged : 0;
+}
+
 static Delta *delta_enter(void) {
     for (;;) {
         Delta *d = __atomic_load_n(&D.cur, __ATOMIC_ACQUIRE);

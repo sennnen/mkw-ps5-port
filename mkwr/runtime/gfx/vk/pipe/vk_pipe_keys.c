@@ -25,35 +25,43 @@
 // record changes meaning without changing size.
 #define KEYS_VERSION 5                 // 3: shaders named by input id (gfx_shader.c); 4: prepared shaders by program key; 5: VkPipeState.mesh
 KeyFile K = {.io = PLAT_MUTEX_INIT};
+static uint64_t keys_first;   // the hash of record 0 (keys_open, or keys_note for a new file): the use file names it
 
 static uint64_t rec_hash(const KeyRec *r) {
     uint64_t h = pipe_fnv(FNV0, r, sizeof *r);
     return h ? h : 1;
 }
 
-// 1 if h was new. Caller holds P.lock.
-static int seen_add(uint64_t h) {
+// The index of record h, entered as idx when it is new (*fresh 1). Caller holds P.lock.
+static uint32_t seen_put(uint64_t h, uint32_t idx, int *fresh) {
+    *fresh = 0;
     if ((K.seen_n + 1) * 2 > K.seen_cap) {
         uint32_t cap = K.seen_cap ? K.seen_cap * 2 : 4096;
         uint64_t *t = calloc(cap, sizeof *t);
-        if (!t) return 1;
+        uint32_t *x = calloc(cap, sizeof *x);
+        if (!t || !x) {
+            free(t), free(x);
+            *fresh = 1;   // no memory: taken as new, as before
+            return idx;
+        }
         for (uint32_t i = 0; i < K.seen_cap; i++) {
             if (!K.seen[i]) continue;
             uint32_t j = (uint32_t)K.seen[i] & (cap - 1);
             while (t[j]) j = (j + 1) & (cap - 1);
-            t[j] = K.seen[i];
+            t[j] = K.seen[i], x[j] = K.seen_idx[i];
         }
-        free(K.seen);
-        K.seen = t, K.seen_cap = cap;
+        free(K.seen), free(K.seen_idx);
+        K.seen = t, K.seen_idx = x, K.seen_cap = cap;
     }
     uint32_t j = (uint32_t)h & (K.seen_cap - 1);
     while (K.seen[j]) {
-        if (K.seen[j] == h) return 0;
+        if (K.seen[j] == h) return K.seen_idx[j];
         j = (j + 1) & (K.seen_cap - 1);
     }
-    K.seen[j] = h;
+    K.seen[j] = h, K.seen_idx[j] = idx;
     K.seen_n++;
-    return 1;
+    *fresh = 1;
+    return idx;
 }
 
 static void rec_fill(KeyRec *r, const VkPipeState *s) {
@@ -65,13 +73,44 @@ static void rec_fill(KeyRec *r, const VkPipeState *s) {
     r->s.prim_restart = 0;   // dynamic state: the same pipeline either way
 }
 
-// A pipeline was built for a draw: queue its record for the file. Caller holds P.lock.
+static void warm_hot(uint32_t idx);
+
+// Record idx was used by a draw in this run: noted once, in first-use order (the use history MKW_PIPE_WARM orders by).
+// Caller holds P.lock.
+static void use_note(uint32_t idx) {
+    if (idx / 8 >= K.use_bit_cap) {
+        uint32_t cap = K.use_bit_cap ? K.use_bit_cap : 4096;
+        while (idx / 8 >= cap) cap *= 2;
+        uint8_t *b = realloc(K.use_bit, cap);
+        if (!b) return;
+        memset(b + K.use_bit_cap, 0, cap - K.use_bit_cap);
+        K.use_bit = b, K.use_bit_cap = cap;
+    }
+    if (K.use_bit[idx / 8] >> (idx % 8) & 1) return;
+    if (K.use_n == K.use_cap) {
+        uint32_t cap = K.use_cap ? K.use_cap * 2 : 1024;
+        uint32_t *t = realloc(K.use, cap * sizeof *t);
+        if (!t) return;
+        K.use = t, K.use_cap = cap;
+    }
+    K.use_bit[idx / 8] |= (uint8_t)(1u << (idx % 8));
+    K.use[K.use_n++] = idx;
+    K.use_dirty = 1;
+    warm_hot(idx);   // what came after it in an earlier run is likely next
+}
+
+// A pipeline was built for a draw: queue its record for the file (when new) and note its use. Caller holds P.lock.
 static void keys_note(const VkPipeState *s) {
     // Variants (vk_spec.c) have no prepared file: a record of one could not be loaded at the next boot.
     if (!A.on || !K.path[0] || mesh_pipe(s) || gfx_shader_variant_of(s->vs) || (s->fs && gfx_shader_variant_of(s->fs))) return;
     KeyRec r;
     rec_fill(&r, s);
-    if (!seen_add(rec_hash(&r))) return;
+    int fresh;
+    uint32_t idx = seen_put(rec_hash(&r), K.total, &fresh);
+    use_note(idx);
+    if (!fresh) return;
+    if (!K.total) keys_first = rec_hash(&r);
+    K.total++;
     if (K.pend_n == K.pend_cap) {
         uint32_t cap = K.pend_cap ? K.pend_cap * 2 : 64;
         KeyRec *t = realloc(K.pend, cap * sizeof *t);
@@ -107,36 +146,133 @@ void keys_flush(void) {
     plat_mutex_unlock(&K.io);
 }
 
-// Reads the key file into K.file and its record hashes into the set. Caller holds P.lock (ensure_init).
-void keys_open(void) {
-    if (!A.on || !P.cache_path[0]) return;
-    snprintf(K.path, sizeof K.path, "%s", P.cache_path);
-    char *slash = strrchr(K.path, '\\'), *fslash = strrchr(K.path, '/');
-    if (fslash > slash) slash = fslash;
-    snprintf(slash ? slash + 1 : K.path, sizeof K.path - (size_t)(slash ? slash + 1 - K.path : 0), "pipeline-keys.bin");
-    FILE *f = fopen(K.path, "rb");
-    if (!f) return;
+// A key file into K.file: 1 read whole, 2 read with a torn tail, 0 missing or empty, -1 another format.
+static int keys_read(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
     KeysHeader h;
     fseek(f, 0, SEEK_END);
     long len = ftell(f);
     fseek(f, 0, SEEK_SET);
+    int r = -1;
     if (len >= (long)sizeof h && fread(&h, sizeof h, 1, f) == 1 && !memcmp(h.magic, "MKW_PKEY", 8) &&
         h.version == KEYS_VERSION && h.rec_size == sizeof(KeyRec)) {
-        K.header_ok = 1;
         size_t n = ((size_t)len - sizeof h) / sizeof(KeyRec);
         if (n && (K.file = malloc(n * sizeof(KeyRec))) && fread(K.file, sizeof(KeyRec), n, f) == n) K.file_n = n;
         else free(K.file), K.file = NULL;
-        for (size_t i = 0; i < K.file_n; i++) seen_add(rec_hash((const KeyRec *)K.file + i));
-        if (len != (long)(sizeof h + n * sizeof(KeyRec)))   // a torn append: rewrite the file from what was read
-            K.header_ok = 0;
-    } else {
-        rt_log("vk_pipeline: %s has another format or version; it is rewritten", K.path);
+        r = !K.file_n ? 0 : len != (long)(sizeof h + n * sizeof(KeyRec)) ? 2 : 1;
+    } else if (len == 0) {
+        r = 0;
     }
     fclose(f);
-    if (!K.header_ok && K.file_n) {   // keep the whole records of a torn file
+    return r;
+}
+
+// ---- use history (pipeline-keys.use, ours, PS5 port, D-102)
+// The records each run used, in the order of their first use: {magic "MKW_PUSE", version, KEYS_VERSION, record size,
+// runs, the hash of record 0 (which key file the indices belong to)}, then per run, newest first, {n, n indices}.
+// MKW_PIPE_WARM builds the most often and most recently used first; a use in a run also brings forward what followed
+// it in an earlier run (warm_hot). USE_RUNS runs are kept.
+#define USE_RUNS 16
+typedef struct { char magic[8]; uint32_t version, keys_version, rec_size, runs; uint64_t first; } UseHeader;
+static char use_path[PLAT_PATH_MAX * 2], vout_path[PLAT_PATH_MAX * 2];
+
+static uint64_t first_hash(void) { return keys_first; }
+
+static void use_read(const char *path) {
+    uint64_t size = 0;
+    uint8_t *f = plat_file_read(path, &size);
+    if (!f) return;
+    UseHeader h;
+    if (size < sizeof h || (memcpy(&h, f, sizeof h), memcmp(h.magic, "MKW_PUSE", 8)) || h.version != 1 ||
+        h.keys_version != KEYS_VERSION || h.rec_size != sizeof(KeyRec) || h.first != first_hash()) {
+        rt_log("vk_pipeline: %s belongs to another key file or format; the use history starts again", path);
+        free(f);
+        return;
+    }
+    uint32_t words = (uint32_t)((size - sizeof h) / 4), *w = malloc((words ? words : 1) * 4), at = 0, runs = 0;
+    if (!w) {
+        free(f);
+        return;
+    }
+    memcpy(w, f + sizeof h, (size_t)words * 4);
+    free(f);
+    while (runs < h.runs && runs < USE_RUNS - 1 && at < words && w[at] <= words - at - 1) {
+        for (uint32_t i = 0; i < w[at]; i++)   // an index past the key file: the files do not belong together
+            if (w[at + 1 + i] >= K.file_n) w[at + 1 + i] = UINT32_MAX;
+        at += 1 + w[at], runs++;
+    }
+    K.use_old = w, K.use_old_words = at, K.use_old_runs = runs;
+}
+
+// This run's uses and the earlier runs to the use file; the vertex output unions to theirs. The autosave thread (every
+// 10 s when something changed) or exit.
+void keys_use_flush(void) {
+    vsouts_save();
+    if (!use_path[0]) return;
+    plat_mutex_lock(&P.lock);
+    if (!K.use_dirty || !K.use_n) {
+        plat_mutex_unlock(&P.lock);
+        return;
+    }
+    K.use_dirty = 0;
+    size_t words = 1 + K.use_n + K.use_old_words;
+    uint8_t *buf = malloc(sizeof(UseHeader) + words * 4);
+    UseHeader h = {{'M', 'K', 'W', '_', 'P', 'U', 'S', 'E'}, 1, KEYS_VERSION, sizeof(KeyRec), 1 + K.use_old_runs, 0};
+    if (buf) {
+        h.first = first_hash();
+        uint32_t *w = (uint32_t *)(void *)(buf + sizeof h);
+        w[0] = K.use_n;
+        memcpy(w + 1, K.use, K.use_n * 4);
+        if (K.use_old_words) memcpy(w + 1 + K.use_n, K.use_old, K.use_old_words * 4);
+        memcpy(buf, &h, sizeof h);
+    }
+    plat_mutex_unlock(&P.lock);
+    if (buf && !plat_file_write_atomic(use_path, buf, sizeof h + words * 4)) rt_log("vk_pipeline: cannot write %s", use_path);
+    free(buf);
+}
+
+static void sibling(char *out, size_t cap, const char *path, const char *name) {
+    snprintf(out, cap, "%s", path);
+    char *slash = strrchr(out, '\\'), *fslash = strrchr(out, '/');
+    if (fslash > slash) slash = fslash;
+    snprintf(slash ? slash + 1 : out, cap - (size_t)(slash ? slash + 1 - out : 0), "%s", name);
+}
+
+// Reads the key file into K.file and its record hashes into the set, then the use history and the vertex output
+// unions. When this console has no key file (a first start), the shipped seed's (pipe_seed_path) are taken and
+// written as its own. Caller holds P.lock (ensure_init).
+void keys_open(void) {
+    if (!A.on || !P.cache_path[0]) return;
+    sibling(K.path, sizeof K.path, P.cache_path, "pipeline-keys.bin");
+    sibling(use_path, sizeof use_path, P.cache_path, "pipeline-keys.use");
+    sibling(vout_path, sizeof vout_path, P.cache_path, "pipeline-vsouts.bin");
+    char seed[PLAT_PATH_MAX * 2 + 64];
+    int r = keys_read(K.path), from_seed = 0;
+    if (r == -1) rt_log("vk_pipeline: %s has another format or version; it is rewritten", K.path);
+    if (r == 1) K.header_ok = 1;
+    if (r <= 0 && pipe_seed_path("keys", seed, sizeof seed)) {
+        free(K.file), K.file = NULL, K.file_n = 0;
+        if (keys_read(seed) > 0) from_seed = 1, K.seeded = 1;
+        rt_log("vk_pipeline: no pipeline keys of this console; the seed's %s: %zu records", seed, K.file_n);
+    }
+    for (size_t i = 0; i < K.file_n; i++) {
+        int fresh;
+        seen_put(rec_hash((const KeyRec *)K.file + i), (uint32_t)i, &fresh);
+    }
+    K.total = (uint32_t)K.file_n;
+    keys_first = K.file_n ? rec_hash((const KeyRec *)K.file) : 0;
+    if (!K.header_ok && K.file_n) {   // a torn file or the seed's records: written whole at the first flush
         KeyRec *t = malloc(K.file_n * sizeof *t);
         if (t) memcpy(t, K.file, K.file_n * sizeof *t), K.pend = t, K.pend_n = K.pend_cap = (uint32_t)K.file_n;
     }
+    if (!from_seed && plat_file_exists(use_path)) use_read(use_path);
+    else if (from_seed && pipe_seed_path("use", seed, sizeof seed)) use_read(seed);   // indices of the seed's records
+    char vseed[PLAT_PATH_MAX * 2 + 64];
+    vsouts_open(vout_path, pipe_seed_path("vsouts", vseed, sizeof vseed) ? vseed : NULL);
+    if (K.file_n)
+        rt_log("vk_pipeline: %zu pipeline keys%s, use history of %u earlier runs", K.file_n,
+               from_seed ? " from the seed" : "", K.use_old_runs);
 }
 
 static double now_ms(void) { return (double)plat_now_ns() / 1e6; }
@@ -156,6 +292,8 @@ static int low_limit(void) {
     if (low_max > 0) return low_max;
     return A.threads < 3 || !U.on ? A.threads : A.threads - 1;
 }
+
+static void warm_spent(double ms);
 
 static void pipe_worker(void *arg) {
     int me = (int)(intptr_t)arg;
@@ -217,8 +355,10 @@ static void pipe_worker(void *arg) {
             }
         }
         plat_mutex_unlock(&P.lock);
+        uint64_t tb = plat_now_ns();
         VkPipeline pipe = create_graphics(&j->s, &j->k, j->l, j->fs_off);
         plat_mutex_lock(&P.lock);
+        if (j->rec && !j->demanded) warm_spent((plat_now_ns() - tb) / 1e6);   // MKW_PIPE_WARM's time budget
         // A failed optimised build keeps the fast-linked one. The fast one is not destroyed when the optimised one
         // replaces it: draws recorded (or memoised, PM) with it may still be replayed; both live until shutdown.
         if (pipe || !j->p->fast) __atomic_store_n(&j->p->info.pipeline, pipe, __ATOMIC_RELEASE);
@@ -275,6 +415,7 @@ static int workers_start(void) {
 
 void workers_drain(void) {
     plat_mutex_lock(&P.lock);
+    warm_stop();
     K.loading = 0;
     for (Job *j = A.low, *n; j; j = n) {   // queued prebuild jobs are dropped, not built
         n = j->next;
@@ -325,8 +466,10 @@ static void promote(Pipe *p) {
 
 // Enters a missing pipeline: built here (mode 0), or queued for a draw (1) or for the prebuild (2). Failures are
 // entered too. *queued: 1 when a job owns it. Caller holds P.lock.
-static Pipe *pipe_miss(const VkPipeState *s, const GKey *k, uint64_t h, int mode, int *queued) {
-    *queued = 0;
+// The bindings and layout of a pipeline; NULL, or why it cannot be made (lack holds the text of some). Caller holds
+// P.lock.
+static const char *pipe_prepare(const VkPipeState *s, const GKey *k, Bindings *Bp, Layout **lp, uint32_t *spanp,
+                                char *lack, size_t lack_cap) {
     const char *why = NULL;
     Bindings B = {0};
     Layout *l = NULL;
@@ -347,8 +490,18 @@ static Pipe *pipe_miss(const VkPipeState *s, const GKey *k, uint64_t h, int mode
         span = 1;
     } else if (!add_stage(&B, s->vs, 0) || (s->fs && !add_stage(&B, s->fs, span - 1))) why = "too many bindings";
     else if (!(l = layout_get(&B))) why = "descriptor layout creation failed";
+    if (!why && !k->meshp && !layout_covers(s, l, span - 1, lack, lack_cap)) why = lack, l = NULL;
+    *Bp = B, *lp = l, *spanp = span;
+    return why;
+}
+
+static Pipe *pipe_miss(const VkPipeState *s, const GKey *k, uint64_t h, int mode, int *queued) {
+    *queued = 0;
+    Bindings B;
+    Layout *l;
+    uint32_t span;
     char lack[128];
-    if (!why && !k->meshp && !layout_covers(s, l, span - 1, lack, sizeof lack)) why = lack, l = NULL;
+    const char *why = pipe_prepare(s, k, &B, &l, &span, lack, sizeof lack);
     VkPipeline pipe = VK_NULL_HANDLE;
     Job *j = NULL;
     if (!why && mode && workers_start() && (j = calloc(1, sizeof *j))) {
@@ -528,6 +681,7 @@ VkPipeline pipe_graphics(const VkPipeState *s, const VkPipeInfo **info, int asyn
     int queued;
     if (p) {
         if (!p->building) P.stats.hits++;
+        if (p->rec && !p->used) p->used = 1, use_note((uint32_t)p->rec - 1);   // warmed: its first use (keys_note's)
     } else {
         p = pipe_miss(s, &k, h, async, &queued);
         if (low && p && p->building) job_lower(p->job);   // behind the draws' own misses
@@ -611,6 +765,264 @@ VkPipeline vk_pipeline_graphics_async_low(const VkPipeState *s, const VkPipeInfo
     return pipe_graphics(s, info, A.on, pending, 0, 1);
 }
 
+// ---- warm-up in the background (MKW_PIPE_WARM, ours, PS5 port, D-102)
+// The boot prebuild built every record before the guest started (23 549 records stalled the PS5's boot), so the PS5 ran
+// without it and compiled each pipeline at its first draw. The warm builds the records while the game runs instead:
+//   - order: the use history (pipeline-keys.use): the records used in the most runs, recent runs weighing more, then
+//     in the order a run first used them; without a history, the newest records first. MKW_PIPE_WARM_MAX (4000) of
+//     them; =all takes every record (no limit unless MKW_PIPE_WARM_MAX is set)
+//   - a draw's first use of a record brings forward the LOOKAHEAD records that followed it in the earlier run that
+//     used it (warm_hot): a course's pipelines come together, so the rest of the course is built behind its loading
+//   - each record is a prebuild job on the worker pool's low queue: below normal priority, never on the replay or
+//     render thread, at most MKW_PIPE_LOW_MAX (PS5: 1) worker on it, so two workers stay free for what a draw waits
+//     for; a draw that needs a queued record takes it over (promote). At most WARM_INFLIGHT queued at once
+//   - a time budget: MKW_PIPE_WARM_MS (4) ms of build time per 16.7 ms of wall time, as the worker measures it
+//   - with the shipped seed (pipeline-cache.seed.bin) each build is a cache lookup (a few ms) rather than a compile.
+// =bake (tools/ps5/harvest-tour.sh's last run) builds every record, its stage libraries too, on this thread, and
+// drops the pipelines (not the libraries): only the cache entries are wanted, made with the final vertex output unions.
+#define LOOKAHEAD 48
+#define HOT_CAP 512
+enum { WARM_OFF, WARM_RECENT, WARM_ALL, WARM_BAKE };
+static struct {
+    int mode, stop, busy, inflight_max, running;
+    uint32_t nrec, *order, n_order, at, max;
+    uint32_t hot[HOT_CAP], hot_top, hot_n;   // a stack; when full the oldest entries go
+    uint16_t *run_of;                        // per record: the newest earlier run that used it (0xffff none)
+    uint32_t *pos_of;                        // its place in that run
+    const uint32_t *runs[USE_RUNS];
+    uint32_t run_len[USE_RUNS], n_runs;
+    uint8_t *taken;                          // bit per record: queued, found built, dropped or baked
+    double rate, spent_ms, t0;
+    uint32_t queued, known, dropped, failed, baked, hot_pushed, hot_taken;
+    PlatCond cv;
+} W = {.cv = PLAT_COND_INIT};
+
+static int warm_mode(void) {
+    const char *e = cfg_get("MKW_PIPE_WARM");
+#ifdef __PROSPERO__
+    if (!e || !*e) e = "1";   // D-102: the PS5's default (its boot prebuild is off)
+#endif
+    if (!e || !*e || !strcmp(e, "0")) return WARM_OFF;
+    return !strcmp(e, "bake") ? WARM_BAKE : !strcmp(e, "all") ? WARM_ALL : WARM_RECENT;
+}
+
+static int taken(uint32_t i) { return W.taken[i / 8] >> (i % 8) & 1; }
+
+// Caller holds P.lock.
+static void warm_spent(double ms) { W.spent_ms += ms; }
+
+// Record idx was used now: what followed it in its earlier run goes on top of the hot stack. Caller holds P.lock.
+static void warm_hot(uint32_t idx) {
+    if (!W.running || W.stop || idx >= W.nrec || W.run_of[idx] == 0xffff) return;
+    const uint32_t *L = W.runs[W.run_of[idx]];
+    uint32_t len = W.run_len[W.run_of[idx]], p = W.pos_of[idx], end = p + 1 + LOOKAHEAD < len ? p + 1 + LOOKAHEAD : len;
+    for (uint32_t q = end; q-- > p + 1;) {   // the record right after idx ends on top
+        uint32_t c = L[q];
+        if (c >= W.nrec || taken(c)) continue;
+        W.hot[W.hot_top] = c, W.hot_top = (W.hot_top + 1) % HOT_CAP;
+        if (W.hot_n < HOT_CAP) W.hot_n++;
+        W.hot_pushed++;
+    }
+    plat_cond_signal(&W.cv);
+}
+
+void warm_stop(void) {
+    if (!W.running) return;
+    W.stop = 1;
+    plat_cond_broadcast(&W.cv);
+    while (W.busy) plat_cond_wait_ms(&W.cv, &P.lock, 10);
+}
+
+static const float *order_score;
+static int order_cmp(const void *x, const void *y) {
+    uint32_t a = *(const uint32_t *)x, b = *(const uint32_t *)y;
+    if (order_score[a] != order_score[b]) return order_score[a] > order_score[b] ? -1 : 1;
+    if (W.run_of[a] != W.run_of[b]) return W.run_of[a] < W.run_of[b] ? -1 : 1;
+    if (W.pos_of[a] != W.pos_of[b]) return W.pos_of[a] < W.pos_of[b] ? -1 : 1;
+    return a > b ? -1 : a < b;   // newest record first
+}
+
+// The plan: scores from the use history. Caller holds P.lock.
+static int warm_plan(void) {
+    uint32_t n = W.nrec = (uint32_t)K.file_n;
+    float *score = calloc(n, sizeof *score);
+    W.run_of = malloc(n * sizeof *W.run_of), W.pos_of = calloc(n, sizeof *W.pos_of);
+    W.order = malloc(n * sizeof *W.order), W.taken = calloc(n / 8 + 1, 1);
+    if (!score || !W.run_of || !W.pos_of || !W.order || !W.taken) {
+        free(score);
+        return 0;
+    }
+    memset(W.run_of, 0xff, n * sizeof *W.run_of);
+    float weight = 1.0f;
+    for (uint32_t r = 0, at = 0; r < K.use_old_runs && at < K.use_old_words; r++, weight *= 0.75f) {
+        uint32_t len = K.use_old[at];
+        const uint32_t *L = K.use_old + at + 1;
+        W.runs[W.n_runs] = L, W.run_len[W.n_runs] = len;
+        for (uint32_t p = 0; p < len; p++) {
+            uint32_t i = L[p];
+            if (i >= n) continue;
+            score[i] += weight;
+            if (W.run_of[i] == 0xffff) W.run_of[i] = (uint16_t)W.n_runs, W.pos_of[i] = p;
+        }
+        W.n_runs++;
+        at += 1 + len;
+    }
+    uint32_t m = 0;
+    for (uint32_t i = 0; i < n; i++)
+        if (score[i] > 0 || W.mode != WARM_RECENT || !W.n_runs) W.order[m++] = i;
+    order_score = score;
+    qsort(W.order, m, sizeof *W.order, order_cmp);
+    free(score);
+    W.n_order = W.max && m > W.max ? W.max : m;
+    return 1;
+}
+
+// The shaders of record i, loaded (outside P.lock: a file read each, the first time); 0 when one is missing.
+static int warm_shaders(const KeyRec *r, const GfxShader **vs, const GfxShader **fs) {
+    *vs = gfx_shader_load_input(r->vs);
+    *fs = r->has_fs ? gfx_shader_load_input(r->fs) : NULL;
+    return *vs && (!r->has_fs || *fs);
+}
+
+// MKW_PIPE_WARM=bake: the record's stage libraries (kept in the library table: draws use them) and its optimised
+// pipeline (dropped), for the cache's sake. Caller holds P.lock; released while building.
+static void bake_one(const VkPipeState *s, const GKey *k) {
+    Bindings B;
+    Layout *l;
+    uint32_t span;
+    char lack[128];
+    if (pipe_prepare(s, k, &B, &l, &span, lack, sizeof lack)) {
+        W.failed++;
+        return;
+    }
+    uint64_t t0 = plat_now_ns();
+    if (P.gpl && !k->meshp) {
+        int final = 0;
+        VkPipeline f = gpl_link(s, k, l, 1, &final);
+        if (f) vkDestroyPipeline(P.device, f, NULL);   // the fast link itself is not cached
+    }
+    plat_mutex_unlock(&P.lock);
+    VkPipeline p = create_graphics(s, k, l, span - 1);
+    if (p) vkDestroyPipeline(P.device, p, NULL);
+    plat_mutex_lock(&P.lock);
+    warm_spent((plat_now_ns() - t0) / 1e6);
+    if (p) W.baked++, P.stats.graphics++;   // counted: the autosave saves the cache when this number moves
+    else W.failed++;
+}
+
+static void warm_report(const char *what) {
+    int64_t hits, misses;
+    pipe_delta_counts(&hits, &misses);
+    rt_log("vk_pipeline: warm %s: %u of %u records taken (%u brought forward by a use), %u queued: %u built, %u failed, "
+           "%u asked for by a draw first; %u already built, %u dropped (shader missing); %.0f ms of builds in %.0f s; "
+           "the cache answered %lld creations, %lld compiled (all threads, MKW_PIPE_DELTA)", what, W.at + W.hot_taken,
+           W.n_order, W.hot_taken, W.queued, K.built, K.failed + W.failed, K.promoted, W.known, W.dropped, W.spent_ms, (now_ms() - W.t0) / 1000.0, (long long)hits, (long long)misses);
+    if (W.mode == WARM_BAKE) rt_log("vk_pipeline: warm bake: %u records baked", W.baked);
+}
+
+static void warm_main(void *arg) {
+    (void)arg;
+    plat_thread_priority(PLAT_PRIO_LOWEST);
+    const KeyRec *r = (const KeyRec *)K.file;
+    double last_log = now_ms();
+    plat_mutex_lock(&P.lock);
+    for (;;) {
+        if (W.stop) break;
+        if (W.mode != WARM_BAKE && K.left >= (uint32_t)W.inflight_max) {   // the queue stays short
+            plat_cond_wait_ms(&done_cv, &P.lock, 100);
+            continue;
+        }
+        double now = now_ms(), over = W.spent_ms - (now - W.t0) * W.rate;   // ms of builds beyond the budget
+        if (over > 20.0) {
+            plat_cond_wait_ms(&W.cv, &P.lock, (uint32_t)(over / W.rate > 200 ? 200 : over / W.rate) + 1);
+            continue;
+        }
+        if (now - last_log >= 10000) last_log = now, warm_report("progress");
+        int64_t idx = -1;
+        while (W.hot_n && idx < 0) {
+            W.hot_top = (W.hot_top + HOT_CAP - 1) % HOT_CAP, W.hot_n--;
+            if (!taken(W.hot[W.hot_top])) idx = W.hot[W.hot_top], W.hot_taken++;
+        }
+        while (idx < 0 && W.at < W.n_order)
+            if (!taken(W.order[W.at++])) idx = W.order[W.at - 1];
+        if (idx < 0) break;   // the plan is done (what a use brings forward later is built at its draw)
+        W.taken[idx / 8] |= (uint8_t)(1u << (idx % 8));
+        W.busy = 1;
+        plat_mutex_unlock(&P.lock);
+        const GfxShader *vs, *fs;
+        int ok = warm_shaders(&r[idx], &vs, &fs);
+        plat_mutex_lock(&P.lock);
+        if (!ok || W.stop) {
+            W.dropped += !ok;
+            W.busy = 0;
+            plat_cond_broadcast(&W.cv);
+            continue;
+        }
+        VkPipeState s = r[idx].s;   // as vk_pipeline_prewarm: the integer-input variant the draw used
+        GfxShaderAnswers a = {0}, af = {0};
+        vk_pipeline_answers(&s, GFX_STAGE_VS, &a);
+        vk_pipeline_answers(&s, GFX_STAGE_FS, &af);
+        s.vs = gfx_shader_int_variant(vs, &a), s.fs = fs ? gfx_shader_int_variant(fs, &af) : NULL;
+        GKey k;
+        gkey_fill(&s, &k);
+        uint64_t h = key_hash(&k, sizeof k);
+        Pipe *p = pipe_find(&k, sizeof k, h);
+        if (p) {
+            W.known++;
+        } else if (W.mode == WARM_BAKE) {
+            bake_one(&s, &k);
+        } else {
+            int q = 0;
+            p = pipe_miss(&s, &k, h, 2, &q);
+            if (q && p && p->job) p->rec = p->job->rec = (int32_t)idx + 1, W.queued++;
+            else W.failed++;
+        }
+        W.busy = 0;
+        plat_cond_broadcast(&W.cv);
+    }
+    while (!W.stop && K.left) plat_cond_wait_ms(&done_cv, &P.lock, 100);
+    K.loading = 0;
+    warm_report(W.stop ? "stopped" : "done");
+    W.running = 0;   // warm_hot does nothing from here; the plan's arrays stay (cheap) for a late warm_hot reader
+    free(K.file);   // the records: noted ones keep their index (K.seen)
+    K.file = NULL;
+    plat_mutex_unlock(&P.lock);
+}
+
+// After ensure_init (vk_pipeline_prewarm, the boot thread): the plan, then the warm's own thread.
+void warm_start(void) {
+    plat_mutex_lock(&P.lock);
+    W.mode = warm_mode();
+    if (!K.file || !K.file_n) {
+        rt_log("vk_pipeline: warm: no pipeline keys (%s)", K.path[0] ? K.path : "<none>");
+        plat_mutex_unlock(&P.lock);
+        return;
+    }
+    const char *e = cfg_get("MKW_PIPE_WARM_MAX"), *ms = cfg_get("MKW_PIPE_WARM_MS");
+    W.max = e && *e ? (uint32_t)atoi(e) : W.mode == WARM_RECENT ? 4000 : 0;
+    double budget = ms && *ms ? atof(ms) : W.mode == WARM_BAKE ? 16.7 : 4.0;
+    W.rate = (budget > 0 ? budget : 0.1) / 16.7;
+    W.inflight_max = 2;
+    if (!warm_plan()) {
+        plat_mutex_unlock(&P.lock);
+        return;
+    }
+    W.t0 = now_ms();
+    K.loading = 1;   // no "prebuild done" line from the workers: warm_report says it
+    W.running = 1;
+    rt_log("vk_pipeline: warm (MKW_PIPE_WARM=%s): %u of %zu records planned from %u earlier runs%s, %.1f ms of builds per "
+           "16.7 ms, %d queued at most%s", W.mode == WARM_BAKE ? "bake" : W.mode == WARM_ALL ? "all" : "1", W.n_order,
+           K.file_n, W.n_runs, W.n_runs ? "" : " (no use history: newest records first)", budget, W.inflight_max,
+           K.seeded ? "; records from the seed" : "");
+    plat_mutex_unlock(&P.lock);
+    if (!plat_thread_spawn(warm_main, NULL, "pipe warm", 0)) {
+        plat_mutex_lock(&P.lock);
+        W.running = 0, K.loading = 0;
+        plat_mutex_unlock(&P.lock);
+        rt_log("vk_pipeline: warm: cannot start its thread");
+    }
+}
+
 // ---- boot prewarm from the key file (comment at "pipeline keys")
 
 #define PREWARM_STALL_MS 20000u   // vk_pipeline_prewarm: this long without a pipeline finished and the boot goes on
@@ -655,8 +1067,11 @@ static void warm_builder(void *arg) {
 void vk_pipeline_prewarm(void) {
     const char *gpu = rt_config()->gpu;
     if (!A.on || (gpu && !strcmp(gpu, "null"))) return;
-    if (!cfg_bool("MKW_PIPE_PREBUILD")) {   // prebuild_start logs the off case
+    if (!cfg_bool("MKW_PIPE_PREBUILD")) {   // prebuild_start logs the off case, unless the warm takes the records
+        int warm = warm_mode() != 0;
+        if (warm) K.warm = 1;   // before ensure_init: prebuild_start leaves the records to warm_start
         ensure_init();
+        if (warm) warm_start();
         return;
     }
     double t0 = now_ms();

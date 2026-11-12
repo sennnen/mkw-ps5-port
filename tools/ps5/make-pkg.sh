@@ -6,7 +6,11 @@
 #   tools/ps5/make-pkg.sh [--layout split|full] [--format exfat|ffpkg|pkg] [--title DIR] [--out DIR]
 #                         [--exefs DIR] [--spirv DIR] [--romfs DIR | --romfs-img FILE]
 #                         [--icon0 PNG] [--pic0 PNG] [--data-dir /data/...] [--cluster BYTES] [--dry-run]
+#                         [--pipelines DIR | --no-pipelines]
 #
+# The pipeline cache seed (D-102, tools/ps5/harvest-pipelines.sh; default $MKW_WORK_DIR/mkwr/pipelines) goes in
+# game/pipeline-cache.seed.* when tools/ps5/pipeline-seed.sh check finds it made by the RADV this title links; a stale
+# one is left out (the title then compiles its pipelines at first use, as without a seed).
 # Layouts (what goes in the image's game/ folder; the title's packaged mode, ps5_sys.c layout(), finds the rest in the
 # data folder on the console, /data/mkw/game by default, where it also writes its profile, mkw.ini, logs and caches):
 #   split (default)  eboot.bin, sce_sys, sce_module, game/exefs, game/packaged.txt: ~0.3 GB. romfs.img (23 GB) and
@@ -34,6 +38,7 @@ romfs="$MKW_DUMP_DIR/base/romfs"
 romfs_img=""
 icon0="${MKW_PKG_ICON0:-}" pic0="${MKW_PKG_PIC0:-}"
 data_dir=/data/mkw/game
+pipes="$MKW_WORK_DIR/mkwr/pipelines"
 while [ $# -gt 0 ]; do
     case "$1" in
     --layout) layout="$2"; shift ;;
@@ -48,8 +53,10 @@ while [ $# -gt 0 ]; do
     --pic0) pic0="$2"; shift ;;
     --data-dir) data_dir="$2"; shift ;;
     --cluster) cluster="$2"; shift ;;
+    --pipelines) pipes="$2"; shift ;;
+    --no-pipelines) pipes="" ;;
     --dry-run) dry=1 ;;
-    -h|--help) sed -n '2,29p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
     esac
     shift
@@ -133,6 +140,16 @@ art_check pic0.png "$pic0" 1920 1080
 items=("$title/eboot.bin|eboot.bin" "$title/sce_sys|sce_sys" "$title/sce_module|sce_module" "$exefs|game/exefs")
 [ "$layout" = full ] && items+=("$spirv|game/spirv")
 [ -d "$title/game/padart" ] && items+=("$title/game/padart|game/padart")   # DualSense guide pictures (pad_art.swift)
+if [ -n "$pipes" ]; then   # the pipeline cache seed, only for this RADV
+    if msg=$(MKW_PIPE_SEED_DIR="$pipes" "$MKW_ROOT/tools/ps5/pipeline-seed.sh" check "$pipes"); then
+        for e in bin keys use vsouts txt; do
+            [ -f "$pipes/pipeline-cache.seed.$e" ] && items+=("$pipes/pipeline-cache.seed.$e|game/pipeline-cache.seed.$e")
+        done
+        echo "make-pkg: pipeline cache seed: $msg"
+    else
+        echo "make-pkg: no pipeline cache seed in the image: $msg" >&2
+    fi
+fi
 
 # ---- size: every file rounded up to the cluster, the exFAT tables, directory entries, headroom
 sizes=$(for it in "${items[@]}"; do find -L "${it%%|*}" -type f -print0 | xargs -0 stat -f %z; done)
@@ -197,7 +214,7 @@ verify() {   # root
         || die "image misses eboot.bin, sce_sys/param.json or game/packaged.txt"
     got=$(find "$root" -type f \( -path "$root/eboot.bin" -o -path "$root/sce_sys/param.json" -o -path "$root/sce_module/*" \
         -o -path "$root/game/exefs/*" -o -path "$root/game/spirv/*" -o -path "$root/game/romfs.img" \
-        -o -path "$root/game/padart/*" \) -print0 \
+        -o -path "$root/game/padart/*" -o -path "$root/game/pipeline-cache.seed.*" \) -print0 \
         | xargs -0 stat -f %z | awk '{s += $1} END {printf "%d", s}')
     local want=$(( raw - $(for f in "$title/sce_sys"/*; do [ "$(basename "$f")" = param.json ] || stat -f %z "$f"; done \
         | awk '{s += $1} END {printf "%d", s}') ))

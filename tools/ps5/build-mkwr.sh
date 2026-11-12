@@ -99,3 +99,6 @@ fi
 title_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["titleId"])' "$MKW_ROOT/titles/mkw/param.json")
 mkdir -p "$OUT/$title_id/game/padart"
 cp "$pad"/*.astc "$OUT/$title_id/game/padart/"
+# The pipeline cache seed (D-102: tools/ps5/harvest-pipelines.sh made it from a console), into game/ when it was made by
+# the RADV linked here; a stale one is removed from the title folder.
+"$MKW_ROOT/tools/ps5/pipeline-seed.sh" stage "$OUT/$title_id/game" || true

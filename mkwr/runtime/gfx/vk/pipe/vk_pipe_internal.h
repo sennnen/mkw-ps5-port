@@ -77,6 +77,8 @@ typedef struct Pipe {
     VkPipeline fast;                   // GPL: the fast-linked pipeline (kept until shutdown: recorded draws use it)
     uint8_t fast_tried;
     uint8_t gave_up;                   // a draw waited its whole wait_ms for it: later draws skip it without waiting
+    uint8_t used;                      // MKW_PIPE_WARM: a draw has looked it up (its record's use is noted)
+    int32_t rec;                       // MKW_PIPE_WARM: index + 1 of the key record it was warmed from, 0 none
     size_t key_size;
     uint8_t key[];
 } Pipe;
@@ -159,6 +161,7 @@ typedef struct Job {
     uint8_t low;                       // in the low queue, or running at below-normal priority
     uint8_t prebuild, demanded;        // from the key file; a draw asked for it before it was ready
     int worker;                        // running on A.thread[worker]; -1 queued
+    int32_t rec;                       // MKW_PIPE_WARM: index + 1 of its key record, 0 none
     VkPipeState s;
     GKey k;
 } Job;
@@ -189,7 +192,9 @@ typedef struct {
     char path[PLAT_PATH_MAX * 2];
     int header_ok;                     // the file exists with our header: append
     uint64_t *seen;                    // open addressing set of record hashes (0 empty)
+    uint32_t *seen_idx;                // the record's index in the file (records are only appended: indices stay)
     uint32_t seen_cap, seen_n;
+    uint32_t total;                    // records in the file and noted since: the index of the next new one
     KeyRec *pend;                      // records not written yet
     uint32_t pend_n, pend_cap;
     uint8_t *file;                     // the file as read at boot, until the prewarm is done with it
@@ -201,6 +206,14 @@ typedef struct {
     uint32_t left;                     // prebuild jobs queued or running
     uint32_t built, failed, promoted;
     double t0;                         // now_ms() when the prebuild started
+    // use history (pipeline-keys.use, MKW_PIPE_WARM's order): the records this run used, in first-use order
+    uint32_t *use, use_n, use_cap;
+    uint8_t *use_bit;                  // bit per record index: noted this run
+    uint32_t use_bit_cap;              // bytes
+    uint32_t *use_old, use_old_words;  // earlier runs as read: {n, n indices} each, newest first
+    uint32_t use_old_runs;
+    int use_dirty;
+    int seeded;                        // the records came from the shipped seed (pipe_seed_path)
 } KeyFile;
 extern KeyFile K;
 
@@ -259,7 +272,22 @@ int pipe_delta_compact_due(void);
 void pipe_delta_compacted(void);
 void pipe_delta_shutdown(void);
 void keys_open(void);
+void keys_use_flush(void);                        // the use history and the vertex output unions to their files
 void workers_drain(void);
+// The shipped seed (vk_pipeline.c): <dir>/pipeline-cache.seed.<ext> where dir is MKW_PIPE_SEED, /app0/game on the PS5,
+// or the cache's own directory; 1 when that file exists. MKW_PIPE_SEED=0: no seed.
+int pipe_seed_path(const char *ext, char *out, size_t cap);
+// vk_pipe_delta.c: a file of cache records (the delta format) into a new cache; bytes merged, 0 when not used (*why)
+uint64_t pipe_records_load(const char *path, VkPipelineCache *out, const VkPhysicalDeviceProperties *props, uint32_t *n,
+                           char *why, size_t cap);
+void pipe_delta_counts(int64_t *hits, int64_t *misses);
+// vk_pipe_layout.c: vertex output unions kept across runs (pipeline-vsouts.bin), so a vertex shader's module, and the
+// cache entries made from it, do not depend on which fragment shaders a run met first
+void vsouts_open(const char *path, const char *seed);
+int vsouts_save(void);
+// vk_pipe_keys.c: MKW_PIPE_WARM
+void warm_start(void);
+void warm_stop(void);   // P.lock held
 VkPipeline pipe_graphics(const VkPipeState *s, const VkPipeInfo **info, int async, int *pending, uint32_t wait_ms,
                            int low);
 void prebuild_start(void);

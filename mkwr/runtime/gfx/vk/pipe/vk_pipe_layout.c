@@ -287,6 +287,87 @@ Layout *layout_pair(Bindings *B, Bindings *F) {
 // fragment shader of one pipeline. Unwritten ones read (0, 0, 0, 1) as before. MKW_VS_OUTS=all declares all 32.
 VsOutsCache VO = {.lock = PLAT_MUTEX_INIT};
 
+// The unions of earlier runs (ours, PS5 port, D-102): pipeline-vsouts.bin next to the key file, one entry per vertex
+// program (input id): its union and types. A vertex shader met for the first time in a run starts from its entry, so
+// its module is the same in every run once the union has stopped growing, and the pipeline cache (and the shipped
+// seed) answers its pipelines; built from whatever fragment shaders a run had met so far, the module, and so the
+// cache key, changed with the order of play. Sorted by id; under VO.lock once loaded.
+#define VOUT_MAGIC "MKW_VOUT"
+typedef struct { uint8_t iid[32]; uint32_t mask; GfxShaderIo io[32]; } VoutEnt;
+static struct { VoutEnt *e; uint32_t n; char path[PLAT_PATH_MAX * 2]; int dirty; } VT;
+
+static int vout_cmp(const void *a, const void *b) { return memcmp(a, b, 32); }
+
+// Reads the file (or, when it is missing, the seed's). Before any pipeline is made (keys_open, under P.lock).
+void vsouts_open(const char *path, const char *seed) {
+    snprintf(VT.path, sizeof VT.path, "%s", path);
+    const char *from = path;
+    uint64_t size = 0;
+    uint8_t *f = plat_file_read(path, &size);
+    if (!f && seed) f = plat_file_read(seed, &size), from = seed, VT.dirty = f != NULL;
+    const size_t hdr = 16, ent = 32 + 4 + 32 * sizeof(GfxShaderIo);
+    uint32_t n = 0;
+    if (f && size >= hdr && !memcmp(f, VOUT_MAGIC, 8) && ((uint32_t *)(void *)f)[2] == 1) memcpy(&n, f + 12, 4);
+    if (n && size >= hdr + (uint64_t)n * ent && (VT.e = calloc(n, sizeof *VT.e))) {
+        for (uint32_t i = 0; i < n; i++) {
+            const uint8_t *p = f + hdr + (size_t)i * ent;
+            memcpy(VT.e[i].iid, p, 32), memcpy(&VT.e[i].mask, p + 32, 4), memcpy(VT.e[i].io, p + 36, 32 * sizeof(GfxShaderIo));
+        }
+        VT.n = n;
+        qsort(VT.e, n, sizeof *VT.e, vout_cmp);
+        rt_log("vk_pipeline: vertex output unions of earlier runs: %u vertex programs (%s)", n, from);
+    } else if (f) {
+        rt_log("vk_pipeline: %s has another format; the unions start again", from);
+    }
+    free(f);
+}
+
+// The unions known now, to the file, when they grew (the autosave thread, or exit). 1 when written.
+int vsouts_save(void) {
+    if (!VT.path[0]) return 0;
+    plat_mutex_lock(&VO.lock);
+    if (!VT.dirty) {
+        plat_mutex_unlock(&VO.lock);
+        return 0;
+    }
+    VoutEnt *t = calloc((size_t)VT.n + VO.n + 1, sizeof *t);
+    uint32_t n = VT.n;
+    if (!t) {
+        plat_mutex_unlock(&VO.lock);
+        return 0;
+    }
+    if (VT.n) memcpy(t, VT.e, VT.n * sizeof *t);
+    for (uint32_t j = 0; j < VS_OUTS_CAP; j++) {
+        if (!VO.vs[j] || !VO.mask[j]) continue;
+        const uint8_t *id = gfx_shader_input_id(VO.vs[j]);
+        VoutEnt *e = VT.n ? bsearch(id, VT.e, VT.n, sizeof *VT.e, vout_cmp) : NULL;
+        e = e ? t + (e - VT.e) : NULL;
+        for (uint32_t k = VT.n; !e && k < n; k++)   // an id met twice this run (a base program and its variant)
+            if (!memcmp(t[k].iid, id, 32)) e = &t[k];
+        if (!e) e = &t[n++], memcpy(e->iid, id, 32);
+        for (int i = 0; i < 32; i++)
+            if (VO.mask[j] >> i & 1 && !(e->mask >> i & 1)) e->io[i] = VO.io[j][i], e->mask |= 1u << i;
+    }
+    qsort(t, n, sizeof *t, vout_cmp);
+    free(VT.e);
+    VT.e = t, VT.n = n, VT.dirty = 0;
+    const size_t hdr = 16, ent = 32 + 4 + 32 * sizeof(GfxShaderIo);
+    uint8_t *buf = malloc(hdr + (size_t)n * ent);
+    if (buf) {
+        uint32_t v = 1;
+        memcpy(buf, VOUT_MAGIC, 8), memcpy(buf + 8, &v, 4), memcpy(buf + 12, &n, 4);
+        for (uint32_t i = 0; i < n; i++) {
+            uint8_t *p = buf + hdr + (size_t)i * ent;
+            memcpy(p, t[i].iid, 32), memcpy(p + 32, &t[i].mask, 4), memcpy(p + 36, t[i].io, 32 * sizeof(GfxShaderIo));
+        }
+    }
+    plat_mutex_unlock(&VO.lock);
+    int ok = buf && plat_file_write_atomic(VT.path, buf, hdr + (size_t)n * ent);
+    if (!ok) rt_log("vk_pipeline: cannot write %s", VT.path);
+    free(buf);
+    return ok;
+}
+
 // Adds fs's inputs (packed ones excepted) to vs's union; returns the union, types in io (the first type met wins).
 uint32_t vs_outs(const GfxShader *vs, const GfxShader *fs, GfxShaderIo io[32]) {
     GfxShaderIo fin[32];
@@ -305,11 +386,17 @@ uint32_t vs_outs(const GfxShader *vs, const GfxShader *fs, GfxShaderIo io[32]) {
             if (need >> i & 1) io[i] = fin[i];
         return need;
     }
-    if (!VO.vs[j]) VO.vs[j] = vs, VO.n++;
+    if (!VO.vs[j]) {
+        VO.vs[j] = vs, VO.n++;
+        const VoutEnt *e = VT.n ? bsearch(gfx_shader_input_id(vs), VT.e, VT.n, sizeof *VT.e, vout_cmp) : NULL;
+        if (e) VO.mask[j] = e->mask, memcpy(VO.io[j], e->io, sizeof e->io);
+    }
+    uint32_t before = VO.mask[j];
     for (int i = 0; i < 32; i++)
         if (!(need >> i & 1)) continue;
         else if (!(VO.mask[j] >> i & 1)) VO.io[j][i] = fin[i], VO.mask[j] |= 1u << i;
-        else if (VO.io[j][i].type == fin[i].type && VO.io[j][i].comps < fin[i].comps) VO.io[j][i].comps = fin[i].comps;
+        else if (VO.io[j][i].type == fin[i].type && VO.io[j][i].comps < fin[i].comps) VO.io[j][i].comps = fin[i].comps, VT.dirty = 1;
+    if (VO.mask[j] != before) VT.dirty = 1;
     mask = VO.mask[j];
     memcpy(io, VO.io[j], 32 * sizeof *io);
     plat_mutex_unlock(&VO.lock);

@@ -12,6 +12,8 @@
 #   deps      zstd, xxHash, Opus, libvpx for the PS5; VMA and Vulkan headers         tools/ps5/deps-mkwr.sh
 #   art       home-screen art from the dump                                            tools/ps5/make-art.sh
 #   title     compile on the Mac, link and sign in the container                      tools/ps5/build-mkwr.sh
+#   pipelines the pipeline cache seed, shipped only when made by the RADV linked here   tools/ps5/pipeline-seed.sh
+#             (tools/ps5/harvest-pipelines.sh makes it from a console; a stale one is left out, D-102)
 #   pkgtools  the package tools (ps5upload's fpkg crates, or UFS2Tool)                tools/ps5/setup-pkgtool.sh
 #   package   the .pkg (or .ffpkg / .exfat image)                                      tools/ps5/make-pkg.sh
 #   data      (--with-data) romfs.img and spirv/ for the console's data folder
@@ -28,7 +30,7 @@ set -euo pipefail
 HERE=$(cd -- "$(dirname -- "$0")" && pwd)
 ROOT=$(cd -- "$HERE/../.." && pwd)
 M="$ROOT/mkwr"
-STAGES="dump pydeps generate spec shaders container deps art title pkgtools package data"
+STAGES="dump pydeps generate spec shaders container deps art title pipelines pkgtools package data"
 
 usage() { sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; }
 die() { printf 'build-ps5-pkg: %s\n' "$*" >&2; exit 1; }
@@ -129,7 +131,7 @@ disk_of() {
     dump) echo 0 ;;           # a folder is used in place; an image/container is unpacked: see dump_extra
     pydeps) echo 400 ;; generate) echo 900 ;; spec) echo 150 ;; shaders) echo 1200 ;;
     container) echo 0 ;;      # inside the Colima VM's own disk: ~8 GiB (image 0.5, driver volume 4.5, python images)
-    deps) echo 100 ;; art) echo 5 ;; title) echo 1400 ;; pkgtools) echo 900 ;;
+    deps) echo 100 ;; art) echo 5 ;; title) echo 1400 ;; pipelines) echo 0 ;; pkgtools) echo 900 ;;
     package) if [ "$layout" = full ]; then echo 26000; elif [ "$format" = exfat ]; then echo 400; else echo 800; fi ;;
     data) echo 24000 ;;
     esac
@@ -139,7 +141,7 @@ time_of() {
     dump) echo "seconds (folder); ~10-30 min for an image or a container" ;;
     pydeps) echo "~1 min" ;; generate) echo "~3 min" ;; spec) echo "~7 min (x86-64 emulation, 116 MB download)" ;;
     shaders) echo "~1 h (4 processes)" ;; container) echo "~1-1.5 h (RADV build)" ;; deps) echo "~5 min" ;;
-    art) echo "~10 s" ;;
+    art) echo "~10 s" ;; pipelines) echo "seconds" ;;
     title) if [ -f "$OBJ/link.txt" ]; then echo "incremental: minutes for runtime changes, ~75 min if the lifted code changed; + ~5 min link/sign"
            else echo "~75 min compile at 2 jobs + ~5 min link/sign"; fi ;;
     pkgtools) echo "~5-10 min" ;; package) echo "~1-2 min (full: ~15 min)" ;; data) echo "~10 min" ;;
@@ -148,7 +150,7 @@ time_of() {
 tools_of() {
     case "$1" in
     dump) echo python3 ;; pydeps|generate) echo uv ;; spec|container) echo "colima docker" ;;
-    shaders) echo "uv glslc" ;; deps) echo "curl tar make" ;; art) echo "magick python3" ;;
+    shaders) echo "uv glslc" ;; deps) echo "curl tar make" ;; art) echo "magick python3" ;; pipelines) echo cc ;;
     title) echo "python3 ninja colima docker xcrun" ;;
     pkgtools) [ "$format" = pkg ] && echo "git cargo" || echo "git curl" ;;
     package) [ "$format" = exfat ] && echo "hdiutil newfs_exfat diskutil mkfile sips" || echo "sips" ;;
@@ -188,10 +190,27 @@ read_param() { read -r title_id content_id < <(param "$ROOT/titles/mkw/param.jso
 image_path() {
     case "$format" in pkg) echo "$out/$content_id.pkg" ;; ffpkg) echo "$out/$title_id.ffpkg" ;; exfat) echo "$out/$title_id.exfat" ;; esac
 }
+seed_key() {   # the seed the package would ship (none when missing or stale)
+    if "$ROOT/tools/ps5/pipeline-seed.sh" check "$W/mkwr/pipelines" >/dev/null 2>&1; then
+        shasum -a 256 "$W/mkwr/pipelines/pipeline-cache.seed.txt" | cut -c1-8
+    else
+        echo none
+    fi
+}
+pipelines_status() {   # informational: the package stage ships the seed or leaves it out
+    local msg st=0
+    msg=$("$ROOT/tools/ps5/pipeline-seed.sh" check "$W/mkwr/pipelines" 2>&1) || st=$?
+    case $st in
+    0) echo "ok shipped: $msg" ;;
+    3) echo "ok NOT shipped, $msg (tools/ps5/harvest-pipelines.sh on a console running this build)" ;;
+    4) echo "ok none: pipelines compile at first use on the console (tools/ps5/harvest-pipelines.sh, docs/BUILD.md)" ;;
+    *) echo "ok NOT shipped: $msg" ;;
+    esac
+}
 key_package() {
     local t="$TITLE_DIR/$title_id"
     echo "$dump_id-$format-$layout-$( (cd "$t" && find . -type f -exec stat -f '%N %z %m' {} + 2>/dev/null | LC_ALL=C sort) |
-        shasum -a 256 | cut -c1-12)-$(hash_tree tools/ps5/make-pkg.sh)-$( [ "$layout" = full ] && stamp_get shaders | cut -c1-40)"
+        shasum -a 256 | cut -c1-12)-$(hash_tree tools/ps5/make-pkg.sh)-$( [ "$layout" = full ] && stamp_get shaders | cut -c1-40)-seed$(seed_key)"
 }
 deps_ok() {
     local f
@@ -250,6 +269,7 @@ status() {
     deps) deps_ok ;;
     art) keyed art "$(key_art)" test -f "$W/mkwr/art/icon0.png" ;;
     title) title_status ;;
+    pipelines) pipelines_status ;;
     pkgtools) pkgtools_status ;;
     package) keyed package "$(key_package)" test -f "$(image_path)" ;;
     data) keyed data "$dump_id-$(stamp_get shaders | cut -c1-40)" test -f "$out/data/romfs.img" ;;
@@ -293,6 +313,7 @@ run_stage() {
         fi ;;
     art) "$ROOT/tools/ps5/make-art.sh" ;;
     title) "$ROOT/tools/ps5/build-mkwr.sh" --jobs "$jobs" ;;
+    pipelines) "$ROOT/tools/ps5/pipeline-seed.sh" check "$W/mkwr/pipelines" || true ;;
     pkgtools) "$ROOT/tools/ps5/setup-pkgtool.sh" "$format" ;;
     package)
         "$ROOT/tools/ps5/make-pkg.sh" --format "$format" --layout "$layout" --out "$out" \

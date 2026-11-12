@@ -69,9 +69,10 @@ build at once with the reason. Only 1.0.0 is supported (an update's ExeFS is a d
 | 7 | deps | zstd/xxHash/Opus/libvpx for the PS5, VMA, Vulkan headers | ~5 min | 0.1 GB |
 | 8 | art | home-screen art from the dump (`make-art.sh`) | seconds | - |
 | 9 | title | compile on the Mac, link and sign (`build-mkwr.sh`) | ~75 min + ~5 min | 1.4 GB |
-| 10 | pkgtools | ps5upload's fpkg crates (pkg) or UFS2Tool (ffpkg) | ~5-10 min | 0.9 GB |
-| 11 | package | `make-pkg.sh`: build, verify, extract again and compare | ~1 min (full: ~15 min) | 0.1-0.4 GB (full: 25 GB) |
-| 12 | data | `--with-data`: `romfs.img` + `spirv/` for the console | ~10 min | ~23 GB |
+| 10 | pipelines | the pipeline cache seed: shipped when made by the RADV linked here (`pipeline-seed.sh check`) | seconds | - |
+| 11 | pkgtools | ps5upload's fpkg crates (pkg) or UFS2Tool (ffpkg) | ~5-10 min | 0.9 GB |
+| 12 | package | `make-pkg.sh`: build, verify, extract again and compare | ~1 min (full: ~15 min) | 0.1-0.4 GB (full: 25 GB) |
+| 13 | data | `--with-data`: `romfs.img` + `spirv/` for the console | ~10 min | ~23 GB |
 
 A first build from nothing takes about **3.5-4 hours** and ~5 GB in the work dir plus ~8 GB in Colima (and the 23 GB
 dump itself). A re-run with nothing changed takes seconds; after a change to the port's runtime only the title (an
@@ -86,6 +87,32 @@ with other builds on the Mac; the builder also holds its own lock (`<work>/pkgbu
 Other options: `--out DIR` (default `<work>/pkgbuilder/out`; never inside the repository), `--layout split|full`,
 `--format pkg|ffpkg|exfat`, `--jobs N`, `--with-data`, `--clean` (the builder's own state: logs, stamps, unpacked
 dumps) and `--clean all --yes` (also every stage's output: hours to make again; without `--yes` it only lists them).
+
+## Pipeline cache seed: no compile stutter on the first play (D-102)
+
+The SPIR-V is made at build time (stage 5), but RADV compiles each GPU pipeline on the console at its first use
+(30-60 ms, some seconds) and keeps it in `pipeline-cache.bin`. That file is thrown away whenever the driver build
+changes, and a new console starts with none: the first session then hitches while ~2 000+ pipelines compile. The
+seed is a console's cache, shipped in the title's `game/` folder, which the title takes when its own cache is missing
+or was made by another driver, and only if the seed was made by the same RADV (every PS5 has the same GPU; the
+cache's UUID is RADV's build id, which our RADV build sets to its Mesa revision). It is game-derived (compiled game
+shaders): it lives in `<work>/mkwr/pipelines`, never in the repository.
+
+1. Play (or let `tools/ps5/harvest-tour.sh` drive every cup and mode overnight) on a console running a title built
+   with the RADV you will ship.
+2. `tools/ps5/harvest-pipelines.sh` pulls `pipeline-cache.bin` and its pieces, `pipeline-keys.bin` (what to build),
+   `pipeline-keys.use` (which runs used what) and `pipeline-vsouts.bin` (vertex output unions) over FTP and writes
+   `pipeline-cache.seed.{bin,keys,use,vsouts,txt}`; it refuses a cache made by another RADV than the one this build
+   links (`--force` takes it anyway; it is still not shipped).
+3. `tools/ps5/build-mkwr.sh` copies a current seed into the title folder's `game/`; `make-pkg.sh` and this builder's
+   `pipelines` stage put it in the package. `tools/ps5/pipeline-seed.sh check` says whether the seed matches; a stale
+   one (after a RADV update) is left out with a warning until it is harvested again.
+
+On the console the title logs `vk_pipeline: driver pipeline cache UUID ...` and `... the seed /app0/game/pipeline-cache.seed.bin
+taken: N records`, and builds the recorded pipelines in the background at low priority (`MKW_PIPE_WARM`, PS5 default 1:
+the most used first, at most 4 ms of build time per 16.7 ms on one worker; `vk_pipeline: warm ...` lines). With the
+seed each of those builds is a cache lookup. Off: `MKW_PIPE_WARM=0`, `MKW_PIPE_SEED=0` (no seed), `MKW_PIPE_SEED=<dir>`
+(another folder).
 
 ## Layouts and formats
 

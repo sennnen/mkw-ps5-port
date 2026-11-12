@@ -49,6 +49,10 @@ lifted/
 *.lifted.c
 *.spv
 *.pipecache
+pipeline-cache.bin*
+pipeline-cache.seed.*
+pipeline-keys.*
+pipeline-vsouts.bin
 radv-shader-cache/
 captures/
 # Build output
