@@ -276,33 +276,20 @@ static void done_cb(void *arg) {   // the completion thread, before the fence's 
     free(r);
 }
 
-static void line(void) {
+static void line(void) {   // three lines: the console's log keeps 300 characters of each
     double s = c_subs ? (double)c_subs : 1.0;
-    rt_log("vk: late reads in %llu submits: per submit %.0f ranges in %.0f regions, MiB referenced: vertex %.2f index %.2f "
-           "storage %.2f indirect %.3f copy-src %.2f (not in a host pool %.2f); hashed %.2f MiB (%.0f chunks, %.0f known "
-           "to change) in %.3f ms at the submit; at the fence %.3f ms a submit; changed in between: %llu chunks in %llu "
-           "frames (vertex %llu index %llu storage %llu indirect %llu copy-src %llu; CPU_CACHED %llu CPU_UNCACHED %llu), "
-           "written by the GPU itself %llu, left alone while watched %llu, ring overruns %llu; CPU-rewritten textures "
-           "checked at the recording %llu, changed since the submit %llu (not hashed at it %llu)",
+#define X(v) (unsigned long long)__atomic_exchange_n(&(v), 0, __ATOMIC_RELAXED)
+    rt_log("vk: late reads in %llu submits, per submit: %.0f ranges, %.0f regions, MiB vertex %.2f index %.2f storage %.2f "
+           "indirect %.3f copy-src %.2f, not in a host pool %.2f",
            (unsigned long long)c_subs, c_ranges / s, c_regions / s, c_bytes[0] / s / 1048576.0, c_bytes[1] / s / 1048576.0,
-           c_bytes[2] / s / 1048576.0, c_bytes[3] / s / 1048576.0, c_bytes[4] / s / 1048576.0, c_unres / s / 1048576.0,
-           c_hashed / s / 1048576.0, c_chunks / s, c_hot / s, c_ns / s / 1e6,
-           __atomic_exchange_n(&d_ns, 0, __ATOMIC_RELAXED) / s / 1e6,
-           (unsigned long long)__atomic_exchange_n(&d_changed, 0, __ATOMIC_RELAXED),
-           (unsigned long long)__atomic_exchange_n(&d_frames_late, 0, __ATOMIC_RELAXED),
-           (unsigned long long)__atomic_exchange_n(&d_kind[0], 0, __ATOMIC_RELAXED),
-           (unsigned long long)__atomic_exchange_n(&d_kind[1], 0, __ATOMIC_RELAXED),
-           (unsigned long long)__atomic_exchange_n(&d_kind[2], 0, __ATOMIC_RELAXED),
-           (unsigned long long)__atomic_exchange_n(&d_kind[3], 0, __ATOMIC_RELAXED),
-           (unsigned long long)__atomic_exchange_n(&d_kind[4], 0, __ATOMIC_RELAXED),
-           (unsigned long long)__atomic_exchange_n(&d_cls_cached, 0, __ATOMIC_RELAXED),
-           (unsigned long long)__atomic_exchange_n(&d_cls_unc, 0, __ATOMIC_RELAXED),
-           (unsigned long long)__atomic_exchange_n(&d_gpu, 0, __ATOMIC_RELAXED),
-           (unsigned long long)__atomic_exchange_n(&d_watched, 0, __ATOMIC_RELAXED),
-           (unsigned long long)__atomic_exchange_n(&d_ring, 0, __ATOMIC_RELAXED),
-           (unsigned long long)__atomic_exchange_n(&t_checks, 0, __ATOMIC_RELAXED),
-           (unsigned long long)__atomic_exchange_n(&t_changed, 0, __ATOMIC_RELAXED),
-           (unsigned long long)__atomic_exchange_n(&t_missing, 0, __ATOMIC_RELAXED));
+           c_bytes[2] / s / 1048576.0, c_bytes[3] / s / 1048576.0, c_bytes[4] / s / 1048576.0, c_unres / s / 1048576.0);
+    rt_log("vk: late reads hashed per submit: %.2f MiB, %.0f chunks (%.0f known to change), %.3f ms at the submit, %.3f ms "
+           "at the fence", c_hashed / s / 1048576.0, c_chunks / s, c_hot / s, c_ns / s / 1e6, X(d_ns) / s / 1e6);
+    rt_log("vk: late reads CHANGED %llu chunks in %llu frames (v %llu i %llu s %llu ind %llu cp %llu; cached %llu uncached "
+           "%llu); GPU's %llu, watched %llu, overruns %llu; textures %llu checks, CHANGED %llu, unhashed %llu",
+           X(d_changed), X(d_frames_late), X(d_kind[0]), X(d_kind[1]), X(d_kind[2]), X(d_kind[3]), X(d_kind[4]),
+           X(d_cls_cached), X(d_cls_unc), X(d_gpu), X(d_watched), X(d_ring), X(t_checks), X(t_changed), X(t_missing));
+#undef X
     __atomic_store_n(&d_logged, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&t_logged, 0, __ATOMIC_RELAXED);
     c_subs = c_ranges = c_regions = c_unres = c_hashed = c_chunks = c_hot = c_ns = 0;
