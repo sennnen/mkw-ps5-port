@@ -25,7 +25,6 @@ curl -s -Q "-MKD $game/shots-$name" "$ftp/" >/dev/null 2>&1 || true
     echo "MKW_SEQ_NODES=/app0/game/seq_nodes.tsv"
     echo "MKW_SKIP_MOVIES=1"
     echo "MKW_PS5_STATS=60"
-    echo "MKW_PIPELINE_CACHE=/app0/game/pc-play/pipeline-cache.bin"   # 2026-11-12: game/pipeline-cache.* turned the 3D black
     echo "MKW_LOG=verbose"   # the summaries below and the analyses read the periodic lines (D-100: play is quiet)
     # Quiet: no vibration in test runs (the console runs unattended, often at night); a KEY=VALUE argument overrides.
     echo "MKW_RUMBLE_STRENGTH=0"; echo "MKW_RUMBLE_TRIGGERS=0"; echo "MKW_PS5_TRIGGERS=0"

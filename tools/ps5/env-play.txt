@@ -4,6 +4,3 @@ MKW_PS5_STATS=60
 MKW_RUMBLE_STRENGTH=0
 MKW_RUMBLE_TRIGGERS=0
 MKW_PS5_TRIGGERS=0
-# 2026-11-12: the saved pipeline cache in game/ turned all 3D black (run title5; a fresh cache draws: bk1). Play and
-# tests use their own folder until the cause is fixed; the bad files are kept on the Mac for analysis.
-MKW_PIPELINE_CACHE=/app0/game/pc-play/pipeline-cache.bin
