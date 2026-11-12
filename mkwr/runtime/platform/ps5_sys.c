@@ -45,6 +45,8 @@ static struct {   // the minute line's sums (atomics: in the synchronous mode ev
     uint64_t peak, full_n, full_ns, direct, put_ns;
 } ls;
 static uint64_t ls_t0;
+static _Thread_local int lq_writer;   // the writer thread: its writes are not a caller's cost
+static uint64_t ls_spent;            // callers' time in log writes and queueing, in all (never reset: plat_log_spent_ns)
 
 static void lq_acquire(void) {
     for (unsigned n = 0; __atomic_exchange_n(&lq_lock, 1, __ATOMIC_ACQUIRE); n++)
@@ -65,6 +67,7 @@ static void klog_out(const char *z, size_t n) {   // z: NUL-terminated, n its le
     __atomic_add_fetch(&ls.klog_n, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&ls.klog_bytes, n, __ATOMIC_RELAXED);
     __atomic_add_fetch(&ls.klog_ns, d, __ATOMIC_RELAXED);
+    if (!lq_writer) __atomic_add_fetch(&ls_spent, d, __ATOMIC_RELAXED);
     ls_max(&ls.klog_max, d);
 }
 
@@ -75,6 +78,7 @@ static void file_out(PlatAppend *f, const char *p, size_t n) {
     __atomic_add_fetch(&ls.file_n, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&ls.file_bytes, n, __ATOMIC_RELAXED);
     __atomic_add_fetch(&ls.file_ns, d, __ATOMIC_RELAXED);
+    if (!lq_writer) __atomic_add_fetch(&ls_spent, d, __ATOMIC_RELAXED);
     ls_max(&ls.file_max, d);
 }
 
@@ -113,6 +117,7 @@ static int lq_put(int sink, const char *p, size_t n) {
     uint64_t d = plat_now_ns() - t0;
     if (waited) __atomic_add_fetch(&ls.full_ns, d, __ATOMIC_RELAXED);
     __atomic_add_fetch(&ls.put_ns, d, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&ls_spent, d, __ATOMIC_RELAXED);
     lq_in = 0;
     return 1;
 }
@@ -159,11 +164,7 @@ static size_t lq_drain(char *buf, size_t cap, char *fbuf, size_t fcap) {
 }
 
 uint64_t plat_log_spent_ns(void);   // perf.c (weak there): what logging cost the threads that logged, so far
-uint64_t plat_log_spent_ns(void) {
-    if (__atomic_load_n(&lq_on, __ATOMIC_RELAXED)) return __atomic_load_n(&ls.put_ns, __ATOMIC_RELAXED);
-    return __atomic_load_n(&ls.klog_ns, __ATOMIC_RELAXED) + __atomic_load_n(&ls.file_ns, __ATOMIC_RELAXED) +
-           __atomic_load_n(&ls.put_ns, __ATOMIC_RELAXED);
-}
+uint64_t plat_log_spent_ns(void) { return __atomic_load_n(&ls_spent, __ATOMIC_RELAXED); }
 
 static void ls_report(void) {   // once a minute, by the writer (or, synchronous, by whichever thread logs then)
     uint64_t now = plat_now_ns(), t = __atomic_load_n(&ls_t0, __ATOMIC_RELAXED);
@@ -192,6 +193,7 @@ static void ls_report(void) {   // once a minute, by the writer (or, synchronous
 
 static void lq_main(void *arg) {
     (void)arg;
+    lq_writer = 1;
     plat_thread_priority(PLAT_PRIO_BELOW_NORMAL);
     static char buf[128u << 10], fbuf[64u << 10];
     for (;;) {

@@ -2617,4 +2617,13 @@ and a capped heap got as low as 6 MiB of room.
 - **New figures**: `platform: log writer in 60 s` (console log lines, KiB, ms, us a byte, longest call; file writes;
   ring peak; waits for room; lines written by their own thread) and `log lines` (ms, all threads' time writing log
   lines since the previous present) on the `frametime: worst frame` and `mean per frame` lines.
-- UNVERIFIED on the console until lg1 (defaults) and lg0 (`MKW_PS5_LOG_ASYNC=0`, same build) are read.
+- **Runs lg1 (defaults) and lg0 (`MKW_PS5_LOG_ASYNC=0`), same build and scene** (PERF_60.md (l)): the console log
+  costs 22-30 us a byte (longest call 15-46 ms), the file 0.2-1.0 s a minute (longest write 3-6 ms); in lg0 worst
+  frames carry 47-80 ms of `log lines`, in lg1 none. Frames over 25 ms a race minute 144/125/66/95 against
+  227/154/116; fps 53.7/55.0/57.3/57.3 against 51.9/54.4/58.5, within noise. The stalls moved frames from 25-40 ms
+  into 17-25 ms, which still miss their vblank: the log lines were a structured slice of the tail, not the fps gap.
+  Kept on (default 1): it removes the stalls and keeps diagnostic runs (census, `MKW_TRACE=perf`) from making their
+  own 90-180 ms frames. What is left: the body (frames 1-8 ms over a vblank: pipeline throughput) and the replay
+  spikes (40-200 ms, 8-16 a minute, no log/pipeline/upload time); next counters in PERF_60.md (l).
+- Fix after lg0: `plat_log_spent_ns` read sums the minute line resets (lg0's `log lines` mean underflowed); now a
+  total of its own, callers only (built, not run).

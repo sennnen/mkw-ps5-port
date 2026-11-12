@@ -7,8 +7,10 @@ Last updated: 2026-11-12 (D-075 to D-090). Read this and DECISIONS.md first.
 Seen working on the console today:
 - **60 fps mode** (`MKW_FPS=60 MKW_REPLAY_PAR=1 MKW_FRAME_STEP=1`): 57-58 fps at 0.997x and full resolution in a
   24-racer race; on the display 95-98% of frames stay one vblank (D-098). The system-call diet (D-086), the replay
-  chunking (D-084) and the game's dynamic resolution left at 1.0 (D-091) got it there. What is left is the tail of
-  late frames (being analysed: PERF_60.md).
+  chunking (D-084) and the game's dynamic resolution left at 1.0 (D-091) got it there. Our log lines were stalling
+  their threads at ~25 us a byte (klog); a writer thread takes them now (D-099, `MKW_PS5_LOG_ASYNC`, lg1/lg0): frames
+  over 25 ms -33%, fps unchanged. Left: frames 1-8 ms over a vblank (throughput) and 40-200 ms replay spikes
+  (PERF_60.md (l): next counters).
 - **Rendering**: the title scene's garbage frames are fixed (D-094: trims keep GPU-rendered content); the purple
   backdrops (D-069); depth bias in D24 steps and uniforms snapshotted at the submit (D-085), by eye still to do.
 - **Memory**: `MKW_PS5_CRAM=1` is the PS5 default (D-077). Grand Prix cup 0 with all four races (cr5), Knockout Tour

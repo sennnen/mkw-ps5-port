@@ -510,6 +510,36 @@ stalls, two-vblank frames toward the floor of the frames made, fps toward 59.9; 
 byte on the writer thread and `log lines` ~0 in the frame lines. If the minute line shows a fast console log instead
 (a few us a byte), the stalls were the file's `write`, which the same thread now takes too.
 
+**Results, lg1 (defaults) and lg0 (`MKW_PS5_LOG_ASYNC=0`), the same build, the same scene (ReadyRace 69.6/70.5 s).**
+- The price is confirmed and measured: the console log took **22-30 us a byte** (longest call 15-46 ms) and the file
+  0.2-1.0 s a minute (longest write 3-6 ms): 1.7-2.0 s of klog plus 0.3-0.6 s of file a race minute. In lg0 that time
+  is on the callers: worst frames with `log lines` 47-80 ms (frame 9674: 69.2 ms, replay 12.8, log lines 65.5; 3541:
+  124.8 ms, 69.0 of it log). In lg1 it is on the writer (ring peak 3-7 KiB, 0 waits for room) and `log lines` is 0.0
+  in every frame.
+- **The tail shrinks, the frame rate does not move.** Race minutes, lg1 against lg0 (and dv5): frames over 25 ms
+  144/125/66/95 against 227/154/116 (236/149/113/131), over 50 ms 22/16/5/10 against 23/11/8 (32/10/12/11); mean fps
+  53.7/55.0/57.3/57.3 against 51.9/54.4/58.5 (52.2/56.6/58.5/57.5): within run-to-run noise. Two-vblank frames on the
+  display 9.0/7.8/4.0/3.3% against 11.9/8.5/1.7%: noise too. From the histograms, the time over 16.7 ms in frames of
+  25-40 ms fell by ~0.5 s a minute and the same time reappeared in frames of 17-25 ms: a frame that lost its 6-15 ms log
+  stall still misses its vblank, because what it is late by without the stall is the 1-8 ms of the body below.
+- So the log lines were a real, structured part of the tail (each 5 s source, the census and `MKW_TRACE=perf` bursts,
+  the ASTC progress line on the replay thread) and are gone from the frames; they were not the fps gap. D-099 keeps
+  the writer on (it also makes diagnostic runs like tl1 and perf-s1 honest: their own lines no longer add 90-180 ms
+  frames). My "4.7% of the wall time" counted every thread's log time as if it were on the path; most of it was not.
+
+**What is left, by the same histograms (lg1 race minutes, time over 16.68 ms a minute):** frames of 17-20 ms 0.7-1.6 s,
+20-25 ms 1.2-2.6 s, 25-40 ms 0.6-1.4 s, and 16-31 frames of 40 ms and more (8-16 a minute over 50 ms, all "replay"
+by the split, 40-200 ms, `log lines` 0, texture upload under 12 ms). Two different things:
+1. *The body*: most of the lost vblanks are frames 1-8 ms over a vblank, i.e. the pipeline's throughput (the game to
+   its last submit ~12-14 ms, the replay's 7-9 ms of CPU starting ~4-5 ms after the first submit, the replay thread's
+   `drain` 3-6.5 ms a frame), not a stall. No single periodic source shows in them.
+2. *The replay spikes*: 40-200 ms with no log, pipeline or upload time, ~8-16 a minute. One counter would name them:
+   per frame, the replay thread's longest single wait or call and its kind (waiting for a chunk thread, a
+   vkQueueSubmit2, a lock, a fault in guest memory, the present drain), on the worst-frame line. For the game's own
+   cadence (AI, 24 karts' animation), the measurement is a per-frame series of the guest's time to its last submit
+   (MKW_FLIGHT's per-frame records, or a 2 000-frame ring dumped once) to autocorrelate; the 300-frame averages and
+   the five worst frames a minute cannot show a 2nd/4th/8th-frame pattern.
+
 ## Ranked plan (expected ms a frame on the path, risk)
 
 1. **System-call cost** (section c; D-086 took ~6 fps of it in our code, section f; what is left: ~250 futex waits and
