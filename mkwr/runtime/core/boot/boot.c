@@ -248,7 +248,11 @@ static void series_shot(const tex_t *t, uint64_t n) {
     }
     uint32_t w = t->d.width, h = t->d.height, ow = full ? w : 480, oh = full ? h : 270;
     uint8_t *px = malloc(4ull * w * h), *out = malloc(4ull * ow * oh);
-    if (!px || !out) rt_fatal("boot: out of memory for a MKW_SHOTS frame");
+    if (!px || !out) {   // ours (D-083, run gq7): a diagnostic must not end the run when memory is short
+        free(px), free(out);
+        rt_log("boot: MKW_SHOTS: no memory for present %llu's frame (%u x %u): no shot", (unsigned long long)n, w, h);
+        return;
+    }
     view_t view;
     memset(&view, 0, sizeof view);
     NVNcopyRegion r = {.width = (int)w, .height = (int)h, .depth = 1};
