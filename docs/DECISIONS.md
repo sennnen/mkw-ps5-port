@@ -2081,3 +2081,22 @@ replay and GPU. So the replay (CPU) paces the frame. Instruments added first (no
   reaches neither our log nor klog.
 Runs m0-m4 (the user's): m0 census; m1 + `MKW_TRACE=perf MKW_TRACE_TL=300 MKW_LOCK_PROF=1`; m2 `MKW_PS5_PROF=200`; m3 as
 m1 with `MKW_SUBMIT_CATCHUP=0`; m4 `MKW_TRACE=perf,draw` (serial: time per op class and per draw stage).
+
+## D-083 (2026-11-12) Console results of the night: a full Grand Prix with the packed store; 60 fps mode at full speed
+
+- **MKW_PS5_CRAM=1 (D-077) carried a whole Grand Prix** (run cr3, cup 0, 1300 s): four races, the results, and the first
+  race of a second cup, no FATAL, speed 0.947 over 236 samples. At the end 1207 MiB of guest memory sat in 275 MiB
+  (ratio 0.23), 5065 MiB packed in 14.6 s in all, 3574 MiB brought back in 7.3 s over 57 185 loads (longest 10.4 ms),
+  0 bad loads; free memory went as low as ~205 MiB. Without it the same cup dies in race 4 (gpe0, d70a, d72a). It
+  needed the lock-order fix of 08b888b (sparse -> upload -> queue): with the store on, the boot deadlocked at
+  SequenceSetup in cr1 and cr2. Still off by default until the cup sweep (gq5-gq7, gq4) has run with it.
+- 60 fps mode (MKW_FPS=60 MKW_REPLAY_PAR=1 MKW_FRAME_STEP=1) holds 0.996-0.998x at 41-48 fps (pf1, pf2, pr1-pr3)
+  with D-075's fixes; at 0.72x before the frame step. The output size does not matter: 2160, 1080 and 720 lines
+  give the same fps (pr1, pr2), and the GPU does 3-4 ms of work a frame (gt1's profile). The limit is the replay.
+- `MKW_GPU_PROFILE=1` itself costs heavily (gt0, gt1, gt30: 24 fps, 0.81x): a diagnostic only.
+- The console's mkw.ini held resolution = 2160 all along (tex_quality half, aniso 8, minimap_3d 0): the runs
+  without MKW_RESOLUTION in env.txt rendered a 3840x2160 output.
+- Video capture (D-079) works: run race1, 60 s at 1280x720, 30 fps with audio, 14 of 1745 frames dropped, 7.9 ms to
+  encode a frame, the game at 1.00x meanwhile.
+- `MKW_USNAP_AT_SUBMIT=1` (pr3): no "changed between the submit and the recording" lines and no fps cost; tx1 had
+  1904 such lines.
