@@ -137,6 +137,8 @@ static void present_minute(uint64_t t1, uint64_t last) {
     rt_log("present:   intervals: under 12.5 ms %.1f%%, ~16.7 %.1f%%, ~25 %.1f%%, ~33.3 %.1f%%, longer %.1f%%",
            100.0 * bin[32] / n, 100.0 * bin[33] / n, 100.0 * bin[34] / n, 100.0 * bin[35] / n, 100.0 * bin[36] / n);
     vblank_minute();
+    if (gfx_vblank_stalled_s && gfx_vblank_stalled_s() > 2)   // the display clock's thread should loop every vblank
+        rt_log("present:   the vblank thread has not looped for %.1f s: no display: lines", gfx_vblank_stalled_s());
     memset(bin, 0, sizeof bin);
     n = 0, t0 = t1;
 }

@@ -2560,3 +2560,12 @@ and a capped heap got as low as 6 MiB of room.
   run shows fifo or vblank better on the `display:` lines.
 - Runs asked: dv2 (default), dv3 (`MKW_PRESENT_PACE=fifo`).
 
+## D-097 (2026-11-12) The vblank thread's stall (uninitialised residual) fixed; dv4 voided
+
+- dv2-dv4 had no `display:` line: an uninitialised residual wrapped the vblank thread's wake-up ~2^63 ns ahead after
+  its first vblank, and the grid it published carried the garbage, so dv4's vblank lock ran on a meaningless phase
+  and its "could not make their vblank" count says nothing. Fixed (initialised residuals, sleeps capped at 50 ms,
+  offsets over a vblank restart the baseline, a stall reported by the present thread's minute line).
+- Defaults unchanged: the 60 Hz grid. dv2 (grid) and dv3 (fifo) at 57-58 fps with the warm pipeline cache: no pacing
+  mode changes the rate. Run asked: dv5 (default) for the first `display:` lines.
+

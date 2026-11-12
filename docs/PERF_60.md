@@ -449,6 +449,10 @@ default path between rd0 and them is none in effect; the rebuilt RADV emptied th
 about half rd0's page faults (UNVERIFIED as the cause). Next: dv2 (default, cache warm, `display:` lines), dv3
 (`MKW_PRESENT_PACE=fifo`); OUTPUT_MODES.md section 5.
 
+dv2-dv4 (D-097): with the pipeline cache warm, grid (dv2), fifo (dv3) and the lock (dv4) all 57-58 fps; the dv0/dv1
+59-59.9 went with the empty cache. dv4's lock ran on a garbage phase (an uninitialised residual in the vblank thread,
+which also stopped the `display:` lines); fixed, dv5 for the display truth.
+
 ## Ranked plan (expected ms a frame on the path, risk)
 
 1. **System-call cost** (section c; D-086 took ~6 fps of it in our code, section f; what is left: ~250 futex waits and

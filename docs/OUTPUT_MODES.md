@@ -293,3 +293,18 @@ Runs: dv2 = rd0's env (default grid, display clock fixed: the first `display:` l
 `MKW_PRESENT_PACE=fifo`. If dv2's `display:` lines show the grid already near the floor (2-vblank share ~ 59.94 -
 fps), the lock has nothing to add at 60 Hz; otherwise dv4 `MKW_PRESENT_PACE=vblank`.
 
+### dv2-dv4 (D-097): the display lines never came, and dv4's lock was not a valid test
+
+- The vblank thread put its first residual in `resid[0]` while counting two (`nres` 1 at start, `ires` 0), so
+  `resid[1]`, never written, entered the minimum. A large negative garbage value wrapped the wake-up time ~2^63 ns
+  ahead: the thread slept for good after its first vblank, so no `display:` line in dv2-dv4. The grid it had
+  published carried the same garbage in its time: dv4's `MKW_PRESENT_PACE=vblank` placed its slots and judged "could
+  not make their vblank" (4.0%) on a phase unrelated to the real vblanks. So dv4 does not show that the lock makes no
+  difference; dv2/dv3 (grid, fifo) are unaffected (the clock only fed the missing display lines there).
+- Fixed: the residuals start initialised (`nres` 1, `ires` 1), a sleep never exceeds 50 ms, an offset over one
+  vblank restarts the baseline (logged), and the present thread's minute line reports `the vblank thread has not
+  looped for N s` if it stops again.
+- The grid stays the default (dv2/dv3 equal within noise; fifo no better).
+- Run: **dv5** = dv2's env (default grid). Look for `display: N frames shown over M vblanks ...` each minute, and no
+  `vblank thread has not looped`. Optional later: dv6 = dv4's env, the lock on a real phase.
+

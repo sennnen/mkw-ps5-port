@@ -137,7 +137,8 @@ static void vblank_start(void);
 static _Atomic uint32_t flip_n;                // our successful presents (= RADV's flip arguments)
 static _Atomic uint8_t flip_steps[256];        // the content steps of present n % 256 (0 unknown)
 static _Atomic int64_t pace_slip;              // vblanks the presents slipped past their targets, in all
-static _Atomic int32_t pace_slack_us = 6000;   // MKW_PACE_SLACK_MS (auto: vk_backend.c adapts it)
+static _Atomic int32_t pace_slack_us = 6000;
+static _Atomic uint64_t vb_alive;              // kern_now_ns at the vblank thread's last loop (0: not running)   // MKW_PACE_SLACK_MS (auto: vk_backend.c adapts it)
 
 void gfx_flip_record(int steps) {
     uint32_t n = atomic_fetch_add_explicit(&flip_n, 1, memory_order_relaxed) + 1;
@@ -156,6 +157,12 @@ int gfx_vblank_grid(int64_t *c, uint64_t *t, uint64_t *p) {
 
 // Vblanks per 60 Hz step on this output: 1 at 59.94 Hz, 2 at 119.88 Hz; 0 under VRR (no vblank grid to lock to).
 int gfx_vblank_vps(void) { return g_vrr ? 0 : g_out_hz > 100 ? 2 : 1; }
+
+// For the present thread's minute line: seconds since the vblank thread last looped (-1 when it never ran).
+double gfx_vblank_stalled_s(void) {
+    uint64_t a = atomic_load_explicit(&vb_alive, memory_order_relaxed);
+    return a ? (kern_now_ns() - a) / 1e9 : -1;
+}
 
 int64_t gfx_pace_slack_ns(void) { return (int64_t)atomic_load_explicit(&pace_slack_us, memory_order_relaxed) * 1000; }
 void gfx_pace_slack_set_ns(int64_t ns) { atomic_store_explicit(&pace_slack_us, (int32_t)(ns / 1000), memory_order_relaxed); }
@@ -219,9 +226,12 @@ static void vblank_main(void *arg) {
     int64_t cref = c1, clast = c1;
     uint64_t tref = t1, p = nominal;
     // the offset of the grid: the smallest residual of recent precise observations (a poll only ever sees a move late)
-    int64_t resid[16];
-    int nres = 0, ires = 0;
-    resid[nres++ % 16] = 0;
+    // dv2-dv4: resid[0] was set with nres 1 but ires 0, so the first precise observation went to resid[0] and nres
+    // became 2 with resid[1] never written: stack garbage entered the minimum, and a large negative one wrapped the
+    // wake-up time ~2^63 ns ahead: the thread slept for good after its first vblank (no display: line), and the grid it
+    // had published carried that garbage in its time, so dv4's lock and its misses were on a meaningless phase.
+    int64_t resid[16] = {0};
+    int nres = 1, ires = 1;
     // what the screen showed: the flip on screen, since which vblank; per-minute counts
     int64_t cur = flip_shown(), since = c1;
     int seen_ok = 1;
@@ -233,7 +243,8 @@ static void vblank_main(void *arg) {
         for (int i = 0; i < (nres < 16 ? nres : 16); i++) off = resid[i] < off ? resid[i] : off;
         uint64_t next = tref + (uint64_t)((clast + 1 - cref) * (int64_t)p) + (uint64_t)off;
         uint64_t now = kern_now_ns(), wake = precise ? next - 600000 : next + 1000000;
-        if (wake > now) plat_wait_ns(wake - now);
+        atomic_store_explicit(&vb_alive, now, memory_order_relaxed);
+        if (wake > now) plat_wait_ns(wake - now < 50000000 ? wake - now : 50000000);   // never more than 3 vblanks
         uint64_t t = 0;
         if (precise) t = vb_poll(clast, &c, &calls);
         else if (calls++, !vb_count(&c)) break;
@@ -256,6 +267,10 @@ static void vblank_main(void *arg) {
             if (nres < 16) nres++;
             int64_t o3 = INT64_MAX;
             for (int i = 0; i < nres; i++) o3 = resid[i] < o3 ? resid[i] : o3;
+            if (o3 < -(int64_t)p || o3 > (int64_t)p) {   // more than a vblank off the baseline: start it again here
+                rt_log("display: vblank grid offset %.3f ms out of range: baseline restarted", o3 / 1e6);
+                tref = t, cref = c, o3 = 0, nres = 1, ires = 1, resid[0] = 0;
+            }
             plat_mutex_lock(&vb_lock);
             vb_grid.c = cref, vb_grid.t = tref + (uint64_t)o3, vb_grid.p = p, vb_grid.ok = 1;
             plat_mutex_unlock(&vb_lock);

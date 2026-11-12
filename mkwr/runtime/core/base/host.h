@@ -311,7 +311,8 @@ int frame_step_on(void);                                   // 1 while the host's
 int frame_step_pace_content(int on);                       // game.c: present at the game's content clock (VRR, D-089)
 // gfx_window_ps5.c (D-095): the display's vblank clock and the state of MKW_PRESENT_PACE=vblank; NULL off the PS5
 int gfx_vblank_grid(int64_t *c, uint64_t *t, uint64_t *p) __attribute__((weak));   // a vblank's count and time, period
-int gfx_vblank_vps(void) __attribute__((weak));                 // vblanks per 60 Hz step (1, 2), 0 under VRR
+int gfx_vblank_vps(void) __attribute__((weak));
+double gfx_vblank_stalled_s(void) __attribute__((weak));         // seconds since the vblank thread last looped, -1 never                 // vblanks per 60 Hz step (1, 2), 0 under VRR
 int64_t gfx_pace_slack_ns(void) __attribute__((weak));          // MKW_PACE_SLACK_MS: release this long before the vblank
 void gfx_pace_slack_set_ns(int64_t ns) __attribute__((weak));
 int64_t gfx_pace_slip(int64_t add) __attribute__((weak));      // vblanks the presents slipped past their targets, total
