@@ -8,7 +8,10 @@ race:map_hint
 race:cram_log
 race:swap_log
 race:mem_line
-# The test itself: main moves the reclaimer's mark (reclaim_below_mib) once, after the passes that only follow.
+# The test itself: main moves the reclaimer's marks (reclaim_below_mib, and the packing marks of D-090) once, after the
+# passes that only follow.
 race:reclaim_below_mib
+race:swap_below_mib
+race:cram_high_mib
 # A texture's stamp read without the lock (ps5_mem_cold_check, D-064): a stamp changing under it only costs a hash.
 race:ps5_mem_cold_check

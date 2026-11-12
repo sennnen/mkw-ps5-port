@@ -532,20 +532,62 @@ static _Thread_local int back_saved;
 // The owner's thread id: a fault on the thread that holds back_lock must not wait for it (it would spin forever,
 // run 28's hang); the handler sends such a fault straight to the crash report.
 static volatile int32_t back_owner;
+// D-090: the reclaimer's passes against everyone else. perf-s1's worst frames (62-440 ms, a submission's chunks up to
+// 387 ms) sat inside one 2.5 s pass that released 487 MiB of zero units one at a time (protect, reserve, release: three
+// VM calls under back_lock per unit) while the replay's and the game's threads faulted on memory it held or wanted. A
+// waiter here spun, then sched_yield'ed (~25 us a call with kstuff) and caught the lock only if it was free at that
+// instant: the pass let go of it for a few hundred ns between units, so a waiter could miss it for the whole pass; and
+// the reclaimer ran at the default priority, below the replay threads and the game's high-priority threads
+// (MKW_REPLAY_PRIO, kernel.c), so once preempted while holding the lock it waited for a core those waiters held
+// (yielding, they keep their core from lower priorities). So now: a waiter is counted (back_waiters) and a pass gives
+// the lock up between steps until nobody waits (pass_step); a waiter that has yielded 64 times sleeps 20 us at a time
+// (MKW_PS5_BACK_NAP, 1), which frees its core for a holder of lower priority; the reclaimer runs above the others
+// (MKW_PS5_RECLAIM_PRIO) and paces itself (MKW_PS5_PASS_DUTY). The waits are counted (the "mem stalls" line).
+static volatile int32_t back_waiters;           // threads waiting for back_lock now, a pass's own thread not counted
+static _Thread_local int in_pass;               // this thread runs a pass: 1 paced, 2 urgent (a caller waits for it)
+static _Thread_local uint64_t back_t0;          // a pass's thread: when it took back_lock
+static int back_nap = 1;                        // MKW_PS5_BACK_NAP
+static volatile uint64_t st_wait_n, st_wait_ns, st_wait_max;   // other threads' waits for back_lock when it was taken
+static volatile uint64_t st_hold_ns;            // back_lock held by passes
+static volatile uint64_t st_fault_n, st_fault_ns, st_fault_max;   // faults in the handler, all kinds
+static volatile uint64_t st_rfault_n, st_rfault_ns;               // of them on units a pass held read-only
+static void st_max(volatile uint64_t *m, uint64_t v) {
+    uint64_t o = __atomic_load_n(m, __ATOMIC_RELAXED);
+    while (v > o && !__atomic_compare_exchange_n(m, &o, v, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+}
+static void nap_ns(uint64_t ns) {   // a real sleep (plat_sleep_ns ends in a yield loop that holds the core)
+    struct timespec ts = {(time_t)(ns / 1000000000ull), (long)(ns % 1000000000ull)};
+    nanosleep(&ts, NULL);
+}
 static void lock_back(void) {
     int s = ps5_in_futex;
     ps5_in_futex = 1;
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    // Spin briefly, then yield: pure spinning can starve the holder when more threads spin than there are CPUs or
-    // the spinners outrank it (runs 28 and 30 hung with every thread spinning here).
-    for (int i = 0; __atomic_exchange_n(&back_lock, 1, __ATOMIC_ACQUIRE); i++)
-        if (i < 256) plat_pause();
-        else sched_yield();
+    // Spin briefly, then yield, then nap: pure spinning can starve the holder when more threads spin than there are
+    // CPUs or the spinners outrank it (runs 28 and 30 hung with every thread spinning here).
+    if (__atomic_exchange_n(&back_lock, 1, __ATOMIC_ACQUIRE)) {
+        int other = !in_pass;
+        uint64_t t0 = plat_now_ns();
+        if (other) __atomic_add_fetch(&back_waiters, 1, __ATOMIC_RELAXED);
+        for (uint32_t i = 0; __atomic_load_n(&back_lock, __ATOMIC_RELAXED) || __atomic_exchange_n(&back_lock, 1, __ATOMIC_ACQUIRE); i++)
+            if (i < 256) plat_pause();
+            else if (i < 256 + 64 || !back_nap) sched_yield();
+            else nap_ns(20000);
+        if (other) {
+            __atomic_sub_fetch(&back_waiters, 1, __ATOMIC_RELAXED);
+            uint64_t dt = plat_now_ns() - t0;
+            __atomic_add_fetch(&st_wait_n, 1, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&st_wait_ns, dt, __ATOMIC_RELAXED);
+            st_max(&st_wait_max, dt);
+        }
+    }
+    if (in_pass) back_t0 = plat_now_ns();
     __atomic_store_n(&back_owner, (int32_t)pthread_getthreadid_np(), __ATOMIC_RELAXED);
     back_saved = s;
 }
 static void unlock_back(void) {
     int s = back_saved;
+    if (in_pass) __atomic_add_fetch(&st_hold_ns, plat_now_ns() - back_t0, __ATOMIC_RELAXED);
     __atomic_store_n(&back_owner, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&back_lock, 0, __ATOMIC_RELEASE);
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
@@ -953,6 +995,41 @@ static int back_starved(uint64_t a) {
              waited / 1e6, (unsigned long long)starved_n, (unsigned long long)starved_lost);
     ps5_log(line);
     return ok;
+}
+
+// ---- a pass's steps (D-090). Called by a pass between two steps, back_lock not held: first the lock to whoever waits
+// for it (MKW_PS5_PASS_FAIR, 1: until nobody waits, at most 2 ms: a spin of 20 us, then naps of 50 us, which free the
+// core for a waiter of lower priority), then the pacing: after MKW_PS5_PASS_SLICE_US (2000) of work the pass sleeps so
+// that it works MKW_PS5_PASS_DUTY percent (50; 100: never sleeps) of its time. Not paced while a thread of the game
+// waits for memory (back_starved) or a caller waits for the pass (plat_mem_emergency).
+static int pass_fair = 1;
+static uint32_t pass_slice_us = 2000, pass_duty = 50;
+static _Thread_local uint64_t slice_t0;
+static volatile uint64_t st_yield_n, st_yield_ns, st_nap_ns, st_pass_ns, st_passes;
+static void pass_begin(int urgent) {
+    in_pass = urgent ? 2 : 1;
+    slice_t0 = plat_now_ns();
+}
+static void pass_step(void) {
+    if (!in_pass) return;
+    if (pass_fair && __atomic_load_n(&back_waiters, __ATOMIC_RELAXED)) {
+        uint64_t t0 = plat_now_ns(), t = t0;
+        while (__atomic_load_n(&back_waiters, __ATOMIC_RELAXED) && (t = plat_now_ns()) - t0 < 2000000ull) {
+            if (t - t0 < 20000) plat_pause();
+            else nap_ns(50000);
+        }
+        __atomic_add_fetch(&st_yield_n, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&st_yield_ns, plat_now_ns() - t0, __ATOMIC_RELAXED);
+    }
+    if (in_pass != 1 || pass_duty >= 100 || __atomic_load_n(&starving, __ATOMIC_RELAXED)) return;
+    uint64_t t = plat_now_ns(), w = t - slice_t0;
+    if (w < (uint64_t)pass_slice_us * 1000u) return;
+    uint64_t nap = w * (100u - pass_duty) / (pass_duty ? pass_duty : 1);
+    if (nap > 100000000ull) nap = 100000000ull;
+    nap_ns(nap);
+    uint64_t t2 = plat_now_ns();
+    __atomic_add_fetch(&st_nap_ns, t2 - t, __ATOMIC_RELAXED);
+    slice_t0 = t2;
 }
 
 // ---- cold units (D-064, see the top). back_lock held for all of these.
@@ -1597,7 +1674,7 @@ static _Thread_local uint64_t seen;   // fault_handler: a second fault at the sa
 void ps5_mem_tls_touch(void) {
     volatile uint64_t sink = 0;
     sink += (uint64_t)plat_fault_write + plat_fault_pc + plat_fault_ret + seen + ww_again + (uint64_t)back_saved +
-            (uint64_t)ps5_in_futex;
+            (uint64_t)ps5_in_futex + (uint64_t)in_pass + back_t0;
     (void)sink;
 }
 
@@ -1619,8 +1696,11 @@ static void fault_handler_in(int sig, siginfo_t *si, void *uc) {
     if ((sig == SIGSEGV || sig == SIGBUS) && !own_lock) {
         uint64_t ru = __atomic_load_n(&reclaim_addr, __ATOMIC_ACQUIRE), re = __atomic_load_n(&reclaim_end, __ATOMIC_ACQUIRE);
         if (ru && a >= ru && a < re) {   // the reclaimer has it read-only for a moment: wait, then retry
+            uint64_t t0 = plat_now_ns();
             lock_back();
             unlock_back();
+            __atomic_add_fetch(&st_rfault_n, 1, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&st_rfault_ns, plat_now_ns() - t0, __ATOMIC_RELAXED);
             return;
         }
         if (is_allowed(a) && !is_backed(a)) {
@@ -1684,9 +1764,16 @@ static void fault_handler_in(int sig, siginfo_t *si, void *uc) {
 
 // errno kept: the handler's system calls (backing, protections) must not change what the interrupted code reads after
 // a failed call of its own (an EINTR retry loop, a timed wait's ETIMEDOUT).
+// D-090: every fault's time in the handler (backing, unpacking, opening, waiting for the reclaimer), for the "mem
+// stalls" line.
 static void fault_handler(int sig, siginfo_t *si, void *uc) {
     int saved = errno;
+    uint64_t t0 = plat_now_ns();
     fault_handler_in(sig, si, uc);
+    uint64_t dt = plat_now_ns() - t0;
+    __atomic_add_fetch(&st_fault_n, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&st_fault_ns, dt, __ATOMIC_RELAXED);
+    st_max(&st_fault_max, dt);
     errno = saved;
 }
 
@@ -1866,7 +1953,8 @@ static void dmem_census(uint64_t *total, uint32_t *blocks, int *more) {
     while (n && asked < 512) {
         int64_t lo = st[--n].lo, hi = st[n].hi, at = 0;
         size_t sz = 0;
-        asked++;
+        if (in_pass && !(++asked & 31)) pass_step();   // D-090: ~0.7 ms of calls at a time
+        else if (!in_pass) asked++;
         if (hi - lo < (int64_t)UNIT || sceKernelAvailableDirectMemorySize(lo, hi, UNIT, &at, &sz) || !sz) continue;
         *total += sz, (*blocks)++;
         if (at > lo) st[n].lo = lo, st[n++].hi = at;
@@ -1932,6 +2020,7 @@ static uint64_t swap_pass(uint64_t want) {
                 n++, k++;
             }
             unlock_back();
+            pass_step();
             p += k + skip;
         }
         if (!n) break;
@@ -2037,6 +2126,7 @@ static uint64_t swap_pass(uint64_t want) {
             }
             __atomic_store_n(&reclaim_addr, 0, __ATOMIC_RELEASE);
             unlock_back();
+            pass_step();
             i = j;
         }
     }
@@ -2099,6 +2189,7 @@ static uint64_t cram_pass(uint64_t want) {
                 k++;
             }
             unlock_back();
+            pass_step();
             n = k;
             p += k + skip;
         }
@@ -2120,6 +2211,7 @@ static uint64_t cram_pass(uint64_t want) {
             if (!swap_candidate(m, a) || *unit_stamp(a) != it[i].stamp) {   // written, opened, pinned or decommitted since
                 cram_cancelled++;
                 unlock_back();
+                pass_step();
                 continue;
             }
             if (!it[i].csize) {   // not worth its slots: left as it is until a write opens it
@@ -2157,6 +2249,7 @@ static uint64_t cram_pass(uint64_t want) {
             }
             __atomic_store_n(&reclaim_addr, 0, __ATOMIC_RELEASE);
             unlock_back();
+            pass_step();
         }
     }
     swap_cur = (start + p) % N;
@@ -2322,7 +2415,22 @@ static void swap_start(void) {
     ps5_log(line);
 }
 
-static uint64_t reclaim_below_mib = 1024;   // MKW_PS5_ZERO_RECLAIM_MIB: passes run only below this much free memory
+static uint64_t reclaim_below_mib = 1024;   // MKW_PS5_ZERO_RECLAIM_MIB: zero units are given back only below this much free memory
+// D-090: what "free" is for the marks. MKW_PS5_RECLAIM_GATE=total (default): every free block added up (dmem_census);
+// "largest": the largest free block, as before. perf-s1 ran a pass every 10 s for its last 20 minutes (largest block
+// 896 MiB < 1024) with 1.5-1.7 GiB free in all, and its 2.5 s pass gave back 487 MiB at 1.5 GiB free.
+static int gate_largest;
+// D-090: packing ahead. Between MKW_PS5_SWAP_BELOW_MIB (1536, where the passes pack what is missing, up to
+// MKW_PS5_SWAP_PASS_MIB a pass) and MKW_PS5_CRAM_HIGH_MIB (2048) of free memory the store packs at a steady
+// MKW_PS5_CRAM_RATE_MIB a second (4; 0 off), in a step every 2 s on the reclaimer's thread, so memory is packed before
+// it is short instead of in bursts once it is; the passes choose idle memory for it at the same rate.
+static uint64_t cram_high_mib = 2048, cram_rate_mib = 4;
+static unsigned reclaim_period_s = 10;
+// D-090: MKW_PS5_ZERO_RUN (16): neighbouring zero units given back together (one protection, one reservation, a release
+// per contiguous piece of direct memory); 1: a unit at a time.
+static uint32_t zero_run = 16;
+static volatile uint64_t last_free_total;   // bytes, at the last census of a pass or a step
+static uint64_t zero_bytes;                 // given back by zero_flush (back_lock)
 
 static volatile int32_t pass_busy;         // one pass at a time (the reclaimer's thread, plat_mem_emergency's callers)
 static volatile uint64_t pass_end_ns;     // when the last one ended
@@ -2336,6 +2444,58 @@ static int unit_rw(uint64_t a) {
     return 1;
 }
 
+// D-090: the run of units [lo, lo + n units) of one GiB map, each all zeroes at this pass and the last, given back
+// under one hold of back_lock: write-protected in one call, checked again, and each part still all zeroes reserved in
+// one call with its direct memory released in contiguous pieces; a part written before the protection took hold gets
+// its write access back. The run stops at the first unit that is no longer backed, read-write, unpinned and unwatched
+// (the rest waits for the next pass). A thread touching the run meanwhile waits in the fault handler (reclaim_addr).
+static void zero_flush(GibMap *m, uint64_t lo, uint32_t n, uint64_t *freed, uint64_t *kept) {
+    if (!n) return;
+    lock_back();
+    uint32_t k = 0;
+    while (k < n) {
+        uint64_t a = lo + ((uint64_t)k << 16);
+        if (!unit_bit(m->backed, a) || unit_bit(m->pinned, a) || unit_bit(m->watched, a) || !unit_rw(a)) break;
+        k++;
+    }
+    uint64_t e = lo + ((uint64_t)k << 16);
+    if (k) {
+        __atomic_store_n(&reclaim_end, e, __ATOMIC_RELEASE);
+        __atomic_store_n(&reclaim_addr, lo, __ATOMIC_RELEASE);
+        if (!sceKernelMprotect((void *)(uintptr_t)lo, e - lo, PS5_KERNEL_PROT_CPU_READ)) {
+            for (uint64_t a = lo; a < e;) {
+                int z = unit_zero(a), done = 0;
+                uint64_t b = a + UNIT;
+                while (b < e && unit_zero(b) == z) b += UNIT;
+                void *at = (void *)(uintptr_t)a;
+                if (z && !sceKernelReserveVirtualRange(&at, b - a, PS5_KERNEL_MAP_FIXED, UNIT) && at == (void *)(uintptr_t)a) {
+                    for (uint64_t w = a; w < b;) {   // direct memory in contiguous pieces
+                        uint64_t x = w + UNIT;
+                        while (x < b && *unit_phys(x) == *unit_phys(w) + (uint32_t)((x - w) >> 16)) x += UNIT;
+                        sceKernelReleaseDirectMemory((int64_t)*unit_phys(w) << 16, x - w);
+                        w = x;
+                    }
+                    for (uint64_t w = a; w < b; w += UNIT) unit_clear(m->backed, w);
+                    hp_set(a, b, -1);
+                    __atomic_sub_fetch(&backed_bytes, (int64_t)(b - a), __ATOMIC_RELAXED);
+                    released_bytes += b - a, zero_bytes += b - a;
+                    done = 1;
+                }
+                if (!done)   // written in between, or the reservation was refused: read-write again
+                    sceKernelMprotect((void *)(uintptr_t)a, b - a, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE);
+                *(done ? freed : kept) += b - a;
+                a = b;
+            }
+        } else {
+            *kept += e - lo;
+        }
+        __atomic_store_n(&reclaim_addr, 0, __ATOMIC_RELEASE);
+    }
+    unlock_back();
+    for (uint64_t a = lo; a < e; a += UNIT) unit_clear(m->zseen, a);
+    pass_step();
+}
+
 // MKW_PS5_CRAM (D-077): idle memory. The pass reads every backed read-write unit anyway (the zero check), so it
 // also keeps a hash of each: a unit whose hash did not change over cram_idle_ticks ticks (60 s) is made cold by the
 // reclaimer itself, as the texture cache makes a texture's storage cold (write-protected, a stamp), and the packing
@@ -2347,25 +2507,46 @@ static int unit_rw(uint64_t a) {
 static uint64_t cram_quota = 32ull << 20, cram_chosen_bytes, cram_hashed_bytes;
 static uint32_t cram_last_back, cram_last_out;   // of the last period: chosen units that came back, that were packed
 
-// force (D-063, D-070): an allocation just failed or a fault waits for memory: the pass runs whatever is free.
+// force (D-063, D-070): an allocation just failed or a fault waits for memory: the pass runs whatever is free; 2: a
+// caller waits for it (plat_mem_emergency): not paced, no hashing.
+// What a pass does (D-090, the marks against the free memory in all unless MKW_PS5_RECLAIM_GATE=largest):
+//   zero units given back      below MKW_PS5_ZERO_RECLAIM_MIB (1024), or forced
+//   packing what is missing    below MKW_PS5_SWAP_BELOW_MIB (1536; MKW_PS5_CRAM / MKW_PS5_SWAP), or forced (64 MiB)
+//   hashing (idle memory)      below twice MKW_PS5_ZERO_RECLAIM_MIB or MKW_PS5_CRAM_HIGH_MIB, whichever is higher;
+//                              idle memory chosen for the packing at the deficit, or at the steady rate below the high mark
 static void reclaim_pass(int force) {
     int64_t st = 0;
     size_t avail = 0;
     sceKernelAvailableDirectMemorySize(0, dmem_end, UNIT, &st, &avail);
     const int cram = __atomic_load_n(&cram_on, __ATOMIC_RELAXED);
-    int track = 0;
-    if (!force && (uint64_t)avail >> 20 >= reclaim_below_mib) {   // not short of memory: the game would only touch it again
+    uint64_t hi_mark = 2 * reclaim_below_mib;
+    if (cram && cram_rate_mib && cram_high_mib > hi_mark) hi_mark = cram_high_mib;
+    if (!force && (uint64_t)avail >> 20 >= hi_mark) {   // the largest block alone is above every mark
         __atomic_store_n(&short_flag, 0, __ATOMIC_RELAXED);
-        // D-077: from twice the mark down the pass only follows what is idle (hashes, no release, no packing), so
-        // that idle memory can be chosen as soon as memory is short instead of a minute later.
-        if (!cram || !cram_idle_ticks || (uint64_t)avail >> 20 >= 2 * reclaim_below_mib) return;
-        track = 1;
+        return;
     }
     while (__atomic_exchange_n(&pass_busy, 1, __ATOMIC_ACQUIRE)) plat_sleep_ms(1);
-    uint64_t freed = 0, kept = 0, t0 = plat_now_ns();
-    uint64_t paged = 0, total = 0;
+    int prev_in = in_pass;
+    pass_begin(force == 2);
+    uint64_t t0 = plat_now_ns(), hold0 = __atomic_load_n(&st_hold_ns, __ATOMIC_RELAXED);
+    uint64_t nap0 = __atomic_load_n(&st_nap_ns, __ATOMIC_RELAXED), yn0 = __atomic_load_n(&st_yield_n, __ATOMIC_RELAXED);
+    uint64_t total = avail;
     uint32_t blocks = 0;
     int more = 0;
+    if (!gate_largest) dmem_census(&total, &blocks, &more);
+    __atomic_store_n(&last_free_total, total, __ATOMIC_RELAXED);
+    const uint64_t free_mib = total >> 20, below = swap_below_mib << 20;
+    const int zero = force || free_mib < reclaim_below_mib;
+    uint64_t want = !__atomic_load_n(&swap_on, __ATOMIC_RELAXED) ? 0 : force ? 64ull << 20 : total < below ? below - total : 0;
+    const int steady = cram && cram_rate_mib && free_mib < cram_high_mib;
+    const int hash = cram && cram_idle_ticks && force != 2 && free_mib < hi_mark;
+    if (!zero && !want && !hash) {
+        __atomic_store_n(&short_flag, free_mib < SHORT_MIB, __ATOMIC_RELAXED);
+        in_pass = prev_in;
+        __atomic_store_n(&pass_busy, 0, __ATOMIC_RELEASE);
+        return;
+    }
+    uint64_t freed = 0, kept = 0, paged = 0;
     static uint64_t tick_ns, choose_from, out_before;   // the pass's (pass_busy)
     uint64_t choose_left = 0, chosen_last = 0;
     int tick = 0;
@@ -2379,17 +2560,20 @@ static void reclaim_pass(int force) {
             else if (outp && back * 16 < outp) cram_quota = cram_quota * 2 < swap_pass_bytes ? cram_quota * 2 : swap_pass_bytes;
             cram_last_back = back, cram_last_out = outp;
         }
-        if (!track) {
-            dmem_census(&total, &blocks, &more);
-            uint64_t below = swap_below_mib << 20, want = force ? 64ull << 20 : total < below ? below - total : 0;
-            if (cram_idle_ticks) choose_left = want * 2 < cram_quota ? want * 2 : cram_quota;   // a packed unit frees a part of itself
+        if (hash) {   // a packed unit frees a part of itself: twice what is missing
+            uint64_t cw = want * 2, sw = steady ? (cram_rate_mib << 20) * reclaim_period_s : 0;
+            if (cw < sw) cw = sw;
+            choose_left = cw < cram_quota ? cw : cram_quota;
         }
     }
-    for (uint64_t g = 0; g < (PS_LIMIT >> GIB_SHIFT); g++) {
+    const int choosing = choose_left != 0;
+    for (uint64_t g = 0; (zero || hash) && g < (PS_LIMIT >> GIB_SHIFT); g++) {
         GibMap *m = gib[g];
         if (!m) continue;
         GibIdle *ix = m->idle;
         if (cram && !ix && m->tracked && (ix = calloc(1, sizeof *ix))) __atomic_store_n(&m->idle, ix, __ATOMIC_RELEASE);
+        uint64_t run_lo = 0;
+        uint32_t run_n = 0;
         for (uint64_t u = 0; u < UNITS_PER_GIB; u++) {
             uint8_t bit = (uint8_t)(1u << (u & 7));
             if (!(map_hint(m->backed, u >> 3) & bit) || (map_hint(m->pinned, u >> 3) & bit) || (m->watched[u >> 3] & bit)) {
@@ -2398,10 +2582,11 @@ static void reclaim_pass(int force) {
             }
             uint64_t a = (g << GIB_SHIFT) | (u << 16);
             if (cram && ix && (map_hint(m->ro, u >> 3) & bit)) {   // write-protected: unchanged for another tick
-                if (tick) {
+                if (tick && hash) {
                     lock_back();
                     if (unit_bit(m->ro, a) && ix->same[u] < 255) ix->same[u]++;
                     unlock_back();
+                    pass_step();
                 }
                 m->zseen[u >> 3] &= (uint8_t)~bit;
                 continue;
@@ -2410,7 +2595,7 @@ static void reclaim_pass(int force) {
             lock_back();   // the unit stays backed, mapped and readable while it is read
             int ok = unit_bit(m->backed, a) && !unit_bit(m->pinned, a) && unit_rw(a);
             int z = ok && unit_zero(a);
-            if (ok && !z && cram && ix) {
+            if (ok && !z && hash && ix) {
                 uint32_t h = (uint32_t)XXH3_64bits((const void *)(uintptr_t)a, UNIT), heat = ix->heat[u];
                 if (ix->hash[u] != h) ix->hash[u] = h, ix->same[u] = 0;
                 else if (tick && ix->same[u] < 255) ix->same[u]++;
@@ -2428,70 +2613,82 @@ static void reclaim_pass(int force) {
                 }
             }
             unlock_back();
-            if (!z || track) { m->zseen[u >> 3] &= (uint8_t)~bit; continue; }
+            pass_step();
+            if (!z || !zero) { m->zseen[u >> 3] &= (uint8_t)~bit; continue; }
             if (!(m->zseen[u >> 3] & bit)) { m->zseen[u >> 3] |= bit; continue; }   // zero twice in a row first
-            lock_back();
-            if (!unit_bit(m->backed, a) || unit_bit(m->pinned, a) || !unit_rw(a)) { unlock_back(); continue; }
-            __atomic_store_n(&reclaim_end, a + UNIT, __ATOMIC_RELEASE);
-            __atomic_store_n(&reclaim_addr, a, __ATOMIC_RELEASE);
-            int done = 0;
-            if (!sceKernelMprotect((void *)(uintptr_t)a, UNIT, PS5_KERNEL_PROT_CPU_READ)) {
-                if (unit_zero(a)) {
-                    void *at = (void *)(uintptr_t)a;
-                    if (!sceKernelReserveVirtualRange(&at, UNIT, PS5_KERNEL_MAP_FIXED, UNIT) && at == (void *)(uintptr_t)a) {
-                        sceKernelReleaseDirectMemory((int64_t)*unit_phys(a) << 16, UNIT);
-                        unit_clear(m->backed, a);
-                        hp_set(a, a + UNIT, -1);
-                        __atomic_sub_fetch(&backed_bytes, (int64_t)UNIT, __ATOMIC_RELAXED);
-                        released_bytes += UNIT;
-                        done = 1;
-                    }
-                }
-                if (!done)   // written in between, or the reservation was refused: read-write again
-                    sceKernelMprotect((void *)(uintptr_t)a, UNIT, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE);
+            if (run_n && (a != run_lo + ((uint64_t)run_n << 16) || run_n >= zero_run)) {
+                zero_flush(m, run_lo, run_n, &freed, &kept);
+                run_n = 0;
             }
-            __atomic_store_n(&reclaim_addr, 0, __ATOMIC_RELEASE);
-            unlock_back();
-            m->zseen[u >> 3] &= (uint8_t)~bit;
-            if (done) freed += UNIT; else kept += UNIT;
+            if (!run_n) run_lo = a;
+            run_n++;
         }
+        zero_flush(m, run_lo, run_n, &freed, &kept);
     }
-    if (cram && !track) choose_from = choose_left ? 0 : chosen_last;   // the quota ran out: the next pass goes on from there
-    if (track) {
-        __atomic_store_n(&pass_busy, 0, __ATOMIC_RELEASE);
-        return;
-    }
+    if (choosing) choose_from = choose_left ? 0 : chosen_last;   // the quota ran out: the next pass goes on from there
     reclaimed_total += freed;
-    // D-064, D-067: then cold units to the swap file, only while less than MKW_PS5_SWAP_BELOW_MIB is free in all
-    // (every free block: the largest alone stayed under the reclaimer's mark with 1.3 GiB free in pieces, so run sw0
-    // paged at every pass), as much as is missing and at most MKW_PS5_SWAP_PASS_MIB; an emergency (an allocation just
-    // failed, on the caller's thread): 64 MiB whatever is free. The packed store (D-077) takes twice the units: each
-    // frees a part of itself.
-    dmem_census(&total, &blocks, &more);
-    if (__atomic_load_n(&swap_on, __ATOMIC_RELAXED)) {
-        uint64_t below = swap_below_mib << 20;
-        uint64_t want = force ? 64ull << 20 : total < below ? below - total : 0;
+    // D-064, D-067: then cold units to the swap file or the store, as much as is missing and at most
+    // MKW_PS5_SWAP_PASS_MIB; forced: 64 MiB whatever is free. The packed store (D-077) takes twice the units: each frees a
+    // part of itself.
+    if (want) {
+        want = want > freed ? want - freed : 0;
         if (cram) want *= 2;
-        paged = swap_pass(want < swap_pass_bytes ? want : swap_pass_bytes);
+        if (want) paged = swap_pass(want < swap_pass_bytes ? want : swap_pass_bytes);
         reclaimed_total += paged;
     }
     if (freed || paged) __atomic_store_n(&holes_exist, 1, __ATOMIC_RELAXED);   // MKW_PS5_HOLE_FILL: back() fills them
-    char line[260];
-    snprintf(line, sizeof line, "platform: zero reclaim: %llu MiB given back this pass (%llu MiB in all), %llu MiB changed "
-             "meanwhile, %lld MiB backed now (largest free block %zu MiB before), %.0f ms; %llu MiB %s",
-             (unsigned long long)(freed >> 20), (unsigned long long)(reclaimed_total >> 20),
-             (unsigned long long)(kept >> 20), (long long)(__atomic_load_n(&backed_bytes, __ATOMIC_RELAXED) >> 20),
-             avail >> 20, (plat_now_ns() - t0) / 1e6, (unsigned long long)(paged >> 20),
-             cram ? "packed (MKW_PS5_CRAM)" : "paged out (MKW_PS5_SWAP)");
-    ps5_log(line);
-    if (paged) dmem_census(&total, &blocks, &more);
-    snprintf(line, sizeof line, "platform: direct memory free now: %s%llu MiB in %u blocks%s (hole filling %s; MKW_PS5_HOLE_FILL)",
-             more ? "at least " : "", (unsigned long long)(total >> 20), blocks, more ? " and more, smaller ones" : "",
-             __atomic_load_n(&hole_fill, __ATOMIC_RELAXED) ? "on" : "off");
-    ps5_log(line);
+    uint64_t wall = plat_now_ns() - t0;
+    __atomic_add_fetch(&st_passes, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&st_pass_ns, wall, __ATOMIC_RELAXED);
+    if (zero || want) {   // a pass that only hashed says nothing
+        char line[400];
+        snprintf(line, sizeof line, "platform: zero reclaim: %llu MiB given back this pass (%llu MiB in all), %llu MiB changed "
+                 "meanwhile, %lld MiB backed now (free %s%llu MiB, largest block %zu MiB before), %.0f ms (%.0f holding the "
+                 "lock, %.0f paced, %llu times it waited for other threads); %llu MiB %s",
+                 (unsigned long long)(freed >> 20), (unsigned long long)(reclaimed_total >> 20),
+                 (unsigned long long)(kept >> 20), (long long)(__atomic_load_n(&backed_bytes, __ATOMIC_RELAXED) >> 20),
+                 gate_largest ? "largest " : more ? ">" : "", (unsigned long long)free_mib, avail >> 20, wall / 1e6,
+                 (__atomic_load_n(&st_hold_ns, __ATOMIC_RELAXED) - hold0) / 1e6,
+                 (__atomic_load_n(&st_nap_ns, __ATOMIC_RELAXED) - nap0) / 1e6,
+                 (unsigned long long)(__atomic_load_n(&st_yield_n, __ATOMIC_RELAXED) - yn0), (unsigned long long)(paged >> 20),
+                 cram ? "packed (MKW_PS5_CRAM)" : "paged out (MKW_PS5_SWAP)");
+        ps5_log(line);
+        if (freed || paged || gate_largest) dmem_census(&total, &blocks, &more);
+        __atomic_store_n(&last_free_total, total, __ATOMIC_RELAXED);
+        snprintf(line, sizeof line, "platform: direct memory free now: %s%llu MiB in %u blocks%s (hole filling %s; MKW_PS5_HOLE_FILL)",
+                 more ? "at least " : "", (unsigned long long)(total >> 20), blocks, more ? " and more, smaller ones" : "",
+                 __atomic_load_n(&hole_fill, __ATOMIC_RELAXED) ? "on" : "off");
+        ps5_log(line);
+        __atomic_store_n(&pass_end_ns, plat_now_ns(), __ATOMIC_RELAXED);
+    }
     // D-070: under SHORT_MIB the texture cache gives its released textures back (plat_mem_short, vk_texture_pressure).
     __atomic_store_n(&short_flag, (total >> 20) < SHORT_MIB, __ATOMIC_RELAXED);
-    __atomic_store_n(&pass_end_ns, plat_now_ns(), __ATOMIC_RELAXED);
+    in_pass = prev_in;
+    __atomic_store_n(&pass_busy, 0, __ATOMIC_RELEASE);
+}
+
+// D-090: packing ahead, a step every 2 s from the reclaimer's thread (MKW_PS5_CRAM_RATE_MIB, MKW_PS5_CRAM_HIGH_MIB).
+static uint64_t steady_bytes;
+static void steady_step(uint64_t dt_ns) {
+    if (!__atomic_load_n(&cram_on, __ATOMIC_RELAXED) || !cram_rate_mib || !cram_gather) return;
+    int64_t st = 0;
+    size_t avail = 0;
+    sceKernelAvailableDirectMemorySize(0, dmem_end, UNIT, &st, &avail);
+    if ((uint64_t)avail >> 20 >= cram_high_mib) return;   // the largest block alone is above the mark
+    if (__atomic_exchange_n(&pass_busy, 1, __ATOMIC_ACQUIRE)) return;
+    int prev_in = in_pass;
+    pass_begin(0);
+    uint64_t total = avail;
+    uint32_t blocks = 0;
+    int more = 0;
+    if (!gate_largest) dmem_census(&total, &blocks, &more);
+    __atomic_store_n(&last_free_total, total, __ATOMIC_RELAXED);
+    if (total >> 20 < cram_high_mib) {
+        uint64_t got = cram_pass((cram_rate_mib << 20) * dt_ns / 1000000000ull * 2);   // unit bytes: a packed unit frees a part
+        __atomic_add_fetch(&steady_bytes, got, __ATOMIC_RELAXED), reclaimed_total += got;
+        if (got) __atomic_store_n(&holes_exist, 1, __ATOMIC_RELAXED);
+    }
+    in_pass = prev_in;
     __atomic_store_n(&pass_busy, 0, __ATOMIC_RELEASE);
 }
 
@@ -2686,42 +2883,120 @@ static void mem_line(void) {
     ps5_log(line);
 }
 
+// D-090: every 5 s, when memory work or a wait happened: what the passes cost the other threads.
+//   waits      other threads' waits for back_lock that found it taken: count, ms in all, the longest
+//   faults     the fault handler's time (backing, unpacking, opening cold units, waiting), and the faults on units a pass
+//              held read-only at that moment
+//   passes     passes and steps, their wall time, back_lock held by them, paced (asleep), given up to waiting threads
+static void stall_line(void) {
+    static uint64_t last[11], last_ns;
+    uint64_t now = plat_now_ns();
+    volatile uint64_t *const src[11] = {&st_wait_n, &st_wait_ns, &st_fault_n, &st_fault_ns, &st_rfault_n, &st_rfault_ns,
+                                        &st_hold_ns, &st_nap_ns, &st_yield_n, &st_yield_ns, &st_pass_ns};
+    uint64_t c[11];
+    for (int i = 0; i < 11; i++) c[i] = __atomic_load_n(src[i], __ATOMIC_RELAXED);
+    uint64_t wmax = __atomic_exchange_n(&st_wait_max, 0, __ATOMIC_RELAXED);
+    uint64_t fmax = __atomic_exchange_n(&st_fault_max, 0, __ATOMIC_RELAXED);
+    if (last_ns && (c[0] != last[0] || c[6] != last[6] || c[4] != last[4] || c[3] - last[3] > 50000000ull)) {
+        double s = (now - last_ns) / 1e9;
+        char line[480];
+        snprintf(line, sizeof line, "platform: mem stalls in %.1f s: back_lock waits %llu, %.1f ms (longest %.2f); faults %llu, "
+                 "%.1f ms (longest %.2f), %llu on units a pass held, %.1f ms; passes %.0f ms, back_lock held %.1f ms, paced "
+                 "%.0f ms, gave way %llu times (%.1f ms); free %llu MiB at the last census, %llu MiB packed ahead so far",
+                 s, (unsigned long long)(c[0] - last[0]), (c[1] - last[1]) / 1e6, wmax / 1e6,
+                 (unsigned long long)(c[2] - last[2]), (c[3] - last[3]) / 1e6, fmax / 1e6,
+                 (unsigned long long)(c[4] - last[4]), (c[5] - last[5]) / 1e6, (c[10] - last[10]) / 1e6,
+                 (c[6] - last[6]) / 1e6, (c[7] - last[7]) / 1e6, (unsigned long long)(c[8] - last[8]),
+                 (c[9] - last[9]) / 1e6, (unsigned long long)(__atomic_load_n(&last_free_total, __ATOMIC_RELAXED) >> 20),
+                 (unsigned long long)(__atomic_load_n(&steady_bytes, __ATOMIC_RELAXED) >> 20));
+        ps5_log(line);
+    }
+    memcpy(last, c, sizeof c);
+    last_ns = now;
+}
+
 // Every `period` seconds, and at once when a pass is asked for (reclaim_now: plat_mem_relief, a fault waiting for
-// memory), looked at every 20 ms. The memory line every MKW_PS5_MEM_LINE seconds beside it.
+// memory), looked at every 20 ms. The memory line every MKW_PS5_MEM_LINE seconds beside it, the packing step every 2 s,
+// the stall line every 5 s. D-090: the thread runs at MKW_PS5_RECLAIM_PRIO (above: the replay threads' level; normal,
+// highest, below) so that it is not preempted holding back_lock by the threads that wait for it, and paces its work.
 static volatile int32_t reclaim_thread_on;
 static unsigned mem_line_s = 30;
+static int reclaim_prio = PLAT_PRIO_ABOVE_NORMAL;
 static void reclaim_main(void *arg) {
     unsigned period = (unsigned)(uintptr_t)arg;
-    uint64_t next = plat_now_ns() + (uint64_t)period * 1000000000ull, line_at = plat_now_ns() + 10000000000ull;
+    plat_thread_priority(reclaim_prio);
+    in_pass = 1;   // the thread's own work (the census, the lines) is paced too, and its waits are not the others'
+    uint64_t t = plat_now_ns(), next = t + (uint64_t)period * 1000000000ull, line_at = t + 10000000000ull;
+    uint64_t steady_at = t + 2000000000ull, stall_at = t + 5000000000ull;
     for (;;) {
-        plat_sleep_ns(20000000ull);
-        uint64_t t = plat_now_ns();
+        nap_ns(20000000ull);
+        t = plat_now_ns();
         if (mem_line_s && t >= line_at) {
+            slice_t0 = plat_now_ns();
             mem_line();
             line_at = t + (uint64_t)mem_line_s * 1000000000ull;
         }
+        if (t >= stall_at) {
+            stall_line();
+            stall_at = t + 5000000000ull;
+        }
         int now = __atomic_exchange_n(&reclaim_now, 0, __ATOMIC_RELAXED);
-        if (!now && (!period || t < next)) continue;
-        reclaim_pass(now);
-        swap_log();
-        next = plat_now_ns() + (uint64_t)period * 1000000000ull;
+        if (now || (period && t >= next)) {
+            reclaim_pass(now);
+            swap_log();
+            next = plat_now_ns() + (uint64_t)period * 1000000000ull;
+        } else if (period && t >= steady_at) {
+            uint64_t sw = swap_out_bytes;
+            steady_step(t - steady_at + 2000000000ull);
+            if (swap_out_bytes != sw) swap_log();
+            steady_at = plat_now_ns() + 2000000000ull;
+        }
     }
 }
 
 // Default on (every 10 s, below 1 GiB of free direct memory): a reserve for long sessions (D-061); "0" off.
+static uint64_t env_u64(const char *name, uint64_t def) {
+    const char *e = getenv(name);
+    return e && *e ? (uint64_t)atoll(e) : def;
+}
 void ps5_mem_reclaim_start(void) {
     const char *e = getenv("MKW_PS5_ZERO_RECLAIM"), *b = getenv("MKW_PS5_ZERO_RECLAIM_MIB");
     unsigned period = e && *e ? (unsigned)atoi(e) : 10;
     if (b && *b) reclaim_below_mib = (uint64_t)atoll(b);
     const char *hf = getenv("MKW_PS5_HOLE_FILL");
     if (hf && !strcmp(hf, "0")) __atomic_store_n(&hole_fill, 0, __ATOMIC_RELAXED);
+    // D-090: the passes against the other threads (see lock_back, pass_step, reclaim_pass, steady_step).
+    back_nap = (int)env_u64("MKW_PS5_BACK_NAP", 1);
+    pass_fair = (int)env_u64("MKW_PS5_PASS_FAIR", 1);
+    pass_slice_us = (uint32_t)env_u64("MKW_PS5_PASS_SLICE_US", 1000);
+    pass_duty = (uint32_t)env_u64("MKW_PS5_PASS_DUTY", 50);
+    if (pass_duty < 5) pass_duty = 5;
+    zero_run = (uint32_t)env_u64("MKW_PS5_ZERO_RUN", 16);
+    if (zero_run < 1) zero_run = 1;
+    if (zero_run > 512) zero_run = 512;
+    cram_high_mib = env_u64("MKW_PS5_CRAM_HIGH_MIB", 2048);
+    cram_rate_mib = env_u64("MKW_PS5_CRAM_RATE_MIB", 4);
+    const char *gt = getenv("MKW_PS5_RECLAIM_GATE");
+    gate_largest = gt && !strcmp(gt, "largest");
+    const char *pr = getenv("MKW_PS5_RECLAIM_PRIO");
+    if (pr && *pr)
+        reclaim_prio = !strcmp(pr, "normal") ? PLAT_PRIO_NORMAL : !strcmp(pr, "highest") ? PLAT_PRIO_HIGHEST
+                     : !strcmp(pr, "below") ? PLAT_PRIO_BELOW_NORMAL : PLAT_PRIO_ABOVE_NORMAL;
     swap_start();
     if (!period && swap_on) period = 10;   // the swap's passes are the reclaimer's
+    reclaim_period_s = period ? period : 10;
     const char *ow = getenv("MKW_PS5_OOM_WAIT_MS");
     if (ow && *ow) oom_wait_ms = (uint32_t)atoi(ow);
     const char *ml = getenv("MKW_PS5_MEM_LINE");
     if (ml && *ml) mem_line_s = (unsigned)atoi(ml);
     if (!dmem_end) dmem_end = sceKernelGetDirectMemorySize();
+    char line[320];
+    snprintf(line, sizeof line, "platform: reclaimer at priority %d (MKW_PS5_RECLAIM_PRIO), paced %u%% in %u us slices "
+             "(MKW_PS5_PASS_DUTY, _SLICE_US), gives way to waiters %s (MKW_PS5_PASS_FAIR), zero runs of %u units, marks on "
+             "the %s free memory; packing ahead %llu MiB/s below %llu MiB free (MKW_PS5_CRAM_RATE_MIB, _HIGH_MIB)",
+             reclaim_prio, pass_duty, pass_slice_us, pass_fair ? "on" : "off", zero_run, gate_largest ? "largest block of"
+             : "total", (unsigned long long)cram_rate_mib, (unsigned long long)cram_high_mib);
+    ps5_log(line);
     // The thread also writes the memory line: it runs with the reclaimer off too (period 0: no passes of its own).
     if ((period || mem_line_s) && plat_thread_spawn(reclaim_main, (void *)(uintptr_t)period, "ps5 reclaim", 0))
         __atomic_store_n(&reclaim_thread_on, period != 0, __ATOMIC_RELAXED);
@@ -2734,7 +3009,7 @@ int plat_mem_emergency(void) {
     sceKernelAvailableDirectMemorySize(0, dmem_end, UNIT, &st, &avail);
     if (avail >> 20 >= 512) return 0;   // the shortage is the GPU budget's, not the direct pool's: nothing to gain here
     uint64_t before = reclaimed_total;
-    reclaim_pass(1);   // run regardless of the free memory
+    reclaim_pass(2);   // run regardless of the free memory; D-090: the caller waits: not paced, no hashing
     return reclaimed_total > before;
 }
 

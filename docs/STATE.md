@@ -1,6 +1,6 @@
 # State
 
-Last updated: 2026-11-12 10:15 (D-075 to D-088). Read this and DECISIONS.md first.
+Last updated: 2026-11-12 (D-075 to D-090). Read this and DECISIONS.md first.
 
 ## Where it stands (2026-11-12, 10:15)
 
@@ -11,7 +11,11 @@ Seen working on the console today:
   vsync on the 59.94 Hz output; the rest take two. The generated code at -O2 gave nothing (o2a, o2b).
 - **Memory**: `MKW_PS5_CRAM=1` is the PS5 default (D-077; 356a27c fixed the entry). Soak runs on it: Grand Prix cup 0
   with all four races and into the next cup (cr5, 0.968x), Knockout Tour 25 min (ko1, 0.977x), Free Roam 27 min
-  (fr1, 0.999x), no fatal error. Memory pressure still causes the big stalls (PERF_60.md (h)): being worked on.
+  (fr1, 0.999x), no fatal error. Memory pressure still causes the big stalls (PERF_60.md (h), (i)). D-090 (built,
+  console runs pending): the reclaimer gives back_lock up to waiters, runs at the replay's priority and paced, gives zero
+  units back in runs, marks on the total free memory, packs ahead at 4 MiB/s below 2 GiB; the GPU heap is trimmed at
+  each present to its margin (released entries idle 16 submissions); new 5 s lines `platform: mem stalls` and
+  `vk: GPU memory`. Next: a Knockout Tour soak and a 60 fps race on it, compare the frames over 33 ms with ko1/pfin1.
 - **Local multiplayer** with a fake second pad (mp1); the controller guide's DualSense in the game's grey, approved
   by the user, on the pause screen (pad2); video capture; RADV at PS5_Mesa 0f86253f674; the home-screen metadata.
 - Flicker: the defaults show no whole-frame flashes in 60 fps captures (fl0, fl2); `MKW_SUBMIT_CATCHUP=queued` is

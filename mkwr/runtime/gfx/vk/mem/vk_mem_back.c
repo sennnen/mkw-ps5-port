@@ -222,6 +222,8 @@ uint64_t chunk_len(const PoolRec *r, uint32_t i) {
 }
 
 int64_t phys_backed_n, phys_backed_bytes, phys_failed_n;   // phys_lock
+static volatile uint64_t phys_failed_pending;   // D-090: bytes of chunks refused since the present last looked
+uint64_t vk_phys_failed_take(void) { return __atomic_exchange_n(&phys_failed_pending, 0, __ATOMIC_RELAXED); }
 
 // Serializes chunk allocation: made outside pool_lock (the zero fill records an upload) and published under it.
 PlatMutex phys_lock = PLAT_MUTEX_INIT;
@@ -251,8 +253,10 @@ static int alloc_chunk(VkCtx *c, uint64_t size, PhysChunk *out) {
                                    .requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT};
     if ((res = vmaAllocateMemory(c->vma, &req, &aci, &out->alloc, NULL)) != VK_SUCCESS ||
         (res = vmaBindBufferMemory(c->vma, out->alloc, out->buf)) != VK_SUCCESS) {
-        rt_log("vk: physical pool chunk of %#llx bytes: device-local allocation failed (%d)", (unsigned long long)size,
-               (int)res);
+        int64_t nf = phys_failed_n + 1;   // phys_lock: phys_back counts it after this
+        if (nf <= 8 || !(nf & (nf - 1)))   // D-090: the first 8, then at 16, 32, ...: pfin1 logged 60 in a row
+            rt_log("vk: physical pool chunk of %#llx bytes: device-local allocation failed (%d; %lld so far)",
+                   (unsigned long long)size, (int)res, (long long)nf);
         if (out->alloc) vmaFreeMemory(c->vma, out->alloc);
         vkDestroyBuffer(c->device, out->buf, NULL);
         *out = (PhysChunk){0};
@@ -281,6 +285,7 @@ void phys_back(PoolRec *r, uint32_t first, uint32_t last) {
         PhysChunk ch = {0};   // use 0: no part names it yet (MKW_GPU_GUARD read garbage there: --probe-vkmem stopped)
         if (!alloc_chunk(c, chunk_len(r, i), &ch)) {
             if (++phys_failed_n <= 8) vram_log(0);
+            __atomic_add_fetch(&phys_failed_pending, chunk_len(r, i), __ATOMIC_RELAXED);   // D-090: the next present trims
             continue;
         }
         plat_mutex_lock(&pool_lock);   // resolves read the chunk under the shared lock

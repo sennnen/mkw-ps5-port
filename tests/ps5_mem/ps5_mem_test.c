@@ -185,6 +185,7 @@ void plat_sleep_ms(uint32_t ms) { plat_sleep_ns((uint64_t)ms * 1000000ull); }
 void plat_mutex_lock(PlatMutex *m) { spin_lock((volatile int *)(void *)&m->p); }
 void plat_mutex_unlock(PlatMutex *m) { spin_unlock((volatile int *)(void *)&m->p); }
 int plat_exe_path(char *out, size_t n) { (void)out, (void)n; return 0; }
+void plat_thread_priority(int prio) { (void)prio; }
 _Noreturn void plat_exit(int code) { _exit(code); }
 
 void alt_stack(void) {
@@ -231,10 +232,17 @@ int plat_thread_spawn(PlatThreadFn fn, void *arg, const char *name, size_t stack
 #define PIN_HI 320u
 #define OWN_LO 256u                      // [256, GUEST_UNITS): the workers'
 #define WORKERS 4
+#define ZERO_LO 2560u                    // [2560, GUEST_UNITS): never written at the start, so the zero passes give back
+                                         // runs of them (D-090) while the workers read and write them
 static uint32_t ver[GUEST_PAGES];        // the page's version: its owner's only (0: zeroes)
 static volatile int stop, pinned_done, running;
 static volatile int64_t verify_errors, kernel_fail, ops_done[WORKERS + 4], efault_retries, decommits, tex_nostamp;
 static volatile int64_t invariant_errors, invariant_checks;
+static volatile uint64_t op_max_ns;      // the longest single operation of a worker or a reader (a stall)
+static void op_time(uint64_t t0) {
+    uint64_t dt = plat_now_ns() - t0, o = __atomic_load_n(&op_max_ns, __ATOMIC_RELAXED);
+    while (dt > o && !__atomic_compare_exchange_n(&op_max_ns, &o, dt, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+}
 
 static uint64_t ua(uint32_t u) { return GUEST_BASE + (uint64_t)u * UNIT; }
 static uint64_t pa(uint32_t p) { return GUEST_BASE + (uint64_t)p * PG; }
@@ -338,6 +346,7 @@ static void worker(void *arg) {
         uint32_t page = u * PAGES_PER_UNIT + (uint32_t)(rnd(&s) % PAGES_PER_UNIT);
         int pinned = u >= PIN_LO && u < PIN_HI;
         uint32_t op = (uint32_t)(rnd(&s) % 1000);
+        uint64_t op_t0 = plat_now_ns();
         if (op < 550) {
             check_page("read", page, ver[page]);
         } else if (op < 800) {   // a write: faults in and opens what is packed or write-protected
@@ -375,6 +384,7 @@ static void worker(void *arg) {
             ver[page] = 0;
             __atomic_add_fetch(&decommits, 1, __ATOMIC_RELAXED);
         }
+        op_time(op_t0);
         __atomic_add_fetch(&ops_done[id], 1, __ATOMIC_RELAXED);
     }
     close(fd);
@@ -387,7 +397,9 @@ static void reader(void *arg) {
     __atomic_add_fetch(&running, 1, __ATOMIC_RELAXED);
     while (!__atomic_load_n(&stop, __ATOMIC_RELAXED)) {
         uint32_t page = (uint32_t)(rnd(&s) % (TEXA_UNITS * PAGES_PER_UNIT));
+        uint64_t op_t0 = plat_now_ns();
         check_page("texture read", page, 1);
+        op_time(op_t0);
         __atomic_add_fetch(&ops_done[WORKERS + id], 1, __ATOMIC_RELAXED);
     }
     __atomic_sub_fetch(&running, 1, __ATOMIC_RELEASE);
@@ -490,6 +502,11 @@ static void reclaimer(void *arg) {
     __atomic_add_fetch(&running, 1, __ATOMIC_RELAXED);
     while (!__atomic_load_n(&stop, __ATOMIC_RELAXED)) {
         reclaim_pass(++n % 25 == 0);   // a forced pass (an allocation failed) now and then
+        if (n % 10 == 5) {   // a packing-ahead step (D-090), as the module's thread makes every 2 s
+            in_pass = 1;
+            steady_step(2000000000ull);
+            in_pass = 0;
+        }
         swap_log();
         invariants();
         plat_sleep_ms(20);
@@ -524,6 +541,10 @@ int main(int argc, char **argv) {
     setenv("MKW_PS5_SWAP_PASS_MIB", "16", 1);
     setenv("MKW_PS5_ZERO_RECLAIM", "1", 1);         // the module's own reclaim thread too, every second
     setenv("MKW_PS5_MEM_LINE", "2", 1);
+    setenv("MKW_PS5_CRAM_HIGH_MIB", "0", 1);        // D-090: no packing ahead in the first passes (set after them)
+    setenv("MKW_PS5_CRAM_RATE_MIB", "64", 1);
+    setenv("MKW_PS5_PASS_SLICE_US", "500", 1);      // paced passes, small slices
+    setenv("MKW_PS5_ZERO_RUN", "8", 1);
     alt_stack();
     ps5_mem_init();
     if (!plat_mem_reserve(GUEST_BASE, (uint64_t)GUEST_UNITS * UNIT, 0) || !plat_mem_commit(GUEST_BASE, (uint64_t)GUEST_UNITS * UNIT)) {
@@ -531,7 +552,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     uint8_t buf[PG];
-    for (uint32_t p = 0; p < GUEST_PAGES; p++) {   // everything written once (version 1)
+    for (uint32_t p = 0; p < ZERO_LO * PAGES_PER_UNIT; p++) {   // everything written once (version 1) but the zero units
         ver[p] = 1;
         gen(buf, p, 1);
         memcpy((void *)(uintptr_t)pa(p), buf, PG);
@@ -542,6 +563,8 @@ int main(int argc, char **argv) {
     sceKernelAvailableDirectMemorySize(0, dmem_end, UNIT, &st, &avail);
     reclaim_below_mib = (avail >> 20) * 2 / 3;
     ps5_mem_reclaim_start();
+    uint64_t below_keep = swap_below_mib;
+    swap_below_mib = 0;   // D-090: packing what is missing is gated on the free memory alone now: none in the first passes
     if (!__atomic_load_n(&cram_on, __ATOMIC_RELAXED)) { fprintf(stderr, "cram did not start (see the log)\n"); return 2; }
     if (small) cram_chunks = 64;   // a 4 MiB store: it runs full
     for (int i = 0; i < 4; i++) reclaim_pass(0);
@@ -549,6 +572,8 @@ int main(int argc, char **argv) {
     int64_t tracked_ok = cram_hashed_bytes > 0 && !cram_packed_units;
     __atomic_store_n(&pass_busy, 0, __ATOMIC_RELEASE);
     reclaim_below_mib = 100000;   // short of memory from now on
+    swap_below_mib = getenv("HT_STEADY_ONLY") ? 0 : below_keep;   // HT_STEADY_ONLY=1: only the packing-ahead steps pack
+    cram_high_mib = 100000;       // and packing ahead (D-090) in the module thread's steps
 
     for (int i = 0; i < WORKERS; i++) plat_thread_spawn(worker, (void *)(uintptr_t)i, "worker", 0);
     for (int i = 0; i < 2; i++) plat_thread_spawn(reader, (void *)(uintptr_t)i, "reader", 0);
@@ -603,12 +628,18 @@ int main(int argc, char **argv) {
            (unsigned long long)cram_mine_out, (unsigned long long)(swap_in_bytes / UNIT), (unsigned long long)cram_cancelled,
            (unsigned long long)cram_kept_units, (unsigned long long)cram_full, (long long)efault_retries, (long long)decommits,
            (unsigned long long)cold_opens, tracked_ok ? "yes" : "NO");
+    printf("stalls: longest operation %.1f ms; back_lock waits by other threads %llu (%.1f ms); faults %llu (%.1f ms, %llu on "
+           "units a pass held); passes held back_lock %.1f ms, paced %.1f ms, gave way %llu times; zero units given back %llu MiB, "
+           "packed ahead %llu MiB\n",
+           op_max_ns / 1e6, (unsigned long long)st_wait_n, st_wait_ns / 1e6, (unsigned long long)st_fault_n, st_fault_ns / 1e6,
+           (unsigned long long)st_rfault_n, st_hold_ns / 1e6, st_nap_ns / 1e6, (unsigned long long)st_yield_n,
+           (unsigned long long)(zero_bytes >> 20), (unsigned long long)(steady_bytes >> 20));
     printf("errors: %lld content, %lld invariant (of %lld checks), %lld model, %lld kernel calls, %llu bad loads, %lld bad log "
            "lines, %lld textures without a stamp\n",
            (long long)verify_errors, (long long)invariant_errors, (long long)invariant_checks, (long long)model_errors,
            (long long)kernel_fail, (unsigned long long)cram_bad, (long long)log_bad_unpack, (long long)tex_nostamp);
     int fail = verify_errors || invariant_errors || model_errors || kernel_fail || cram_bad || log_bad_unpack ||
-               !cram_packed_units || !(swap_in_bytes / UNIT) || !tracked_ok;
+               !cram_packed_units || !(swap_in_bytes / UNIT) || !tracked_ok || op_max_ns > 2000000000ull;
     printf("%s\n", fail ? "FAIL" : "PASS");
     fflush(stdout);
     _exit(fail);   // the module's reclaim thread still runs: no teardown under it

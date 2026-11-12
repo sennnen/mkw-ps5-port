@@ -2363,3 +2363,61 @@ for every imported pool, though by NVN's rule nothing queued or in flight names 
   time; flip rate 0. Default paths unchanged (the 60 Hz grid, threshold 1 vsync).
 - Every 60 s a `present:` line of host present intervals (1 ms bins and ~16.7/~25/~33.3 shares; `MKW_PRESENT_LOG=0`).
 
+
+## D-090 (2026-11-12) Memory work off the other threads' backs: a fair, paced reclaimer; GPU budget trimmed to the deficit
+
+From perf-s1, sys1, pfin1, ko1, cr5, fr1 and the code (PERF_60.md section i).
+- **Why a pass stalled the replay for hundreds of ms.** perf-s1's 62-440 ms frames (6541-6548; one submission's chunks
+  387 ms) sit inside a 2 472 ms pass that gave back 487 MiB of zero units: ~7 800 units, each protected, re-checked,
+  reserved and released under back_lock (three VM calls, ~270 us a unit; the hash work of a pass is ~300 ms alone).
+  back_lock is a spin lock taken in the fault handler: a waiter spun 256 pauses, then looped on sched_yield (~25 us a
+  call with kstuff) and got the lock only if it was free at that instant; the pass let it go for a few hundred ns
+  between units, so a fault (on a unit being released, a packed unit, a fresh unit's backing, a cold unit's write) could
+  wait for most of the pass. And the reclaimer ran at the default priority, below the replay threads and the game's
+  high-priority threads: preempted while holding the lock, it waited for a core those waiters held by yielding (a
+  priority inversion; PS5 scheduling semantics UNVERIFIED). The pass also ran whenever the largest free block was under
+  1024 MiB: perf-s1 made one every 10 s (280-420 ms of hashing each) for 20 minutes with 1.5-1.7 GiB free in all;
+  ko1/cr5 passes have a median of 550 ms.
+- **Changes** (ps5_mem.c; PS5 defaults, each with a switch):
+  - waiters are counted; a pass gives the lock up between steps until nobody waits (`MKW_PS5_PASS_FAIR`, 1; at most
+    2 ms a step); a waiter sleeps 20 us at a time after 64 yields (`MKW_PS5_BACK_NAP`, 1), freeing its core;
+  - the reclaimer thread runs at the replay's level (`MKW_PS5_RECLAIM_PRIO=above`; normal, highest, below) and is
+    paced: `MKW_PS5_PASS_DUTY` 50% in `MKW_PS5_PASS_SLICE_US` 1000 slices (real sleeps; not while a game thread waits
+    for memory; `plat_mem_emergency`'s synchronous pass is neither paced nor hashes);
+  - zero units go in runs of up to `MKW_PS5_ZERO_RUN` 16 (one protection, one reservation, a release per contiguous
+    piece of direct memory; 1 = a unit at a time);
+  - the marks are on the free memory in all (`MKW_PS5_RECLAIM_GATE=total`; `largest` as before): zero units given back
+    below 1024 MiB, packing what is missing below 1536 (as D-077 meant), hashing below 2048;
+  - packing ahead: below `MKW_PS5_CRAM_HIGH_MIB` 2048 the store packs `MKW_PS5_CRAM_RATE_MIB` 4 MiB/s in a step every
+    2 s, and the passes choose idle memory at that rate, instead of bursts of up to 128 MiB at the low mark;
+  - new line every 5 s, `platform: mem stalls in 5.0 s`: other threads' waits for back_lock (count, ms, longest), the
+    fault handler's time (count, ms, longest; faults on units a pass held), the passes' wall time, lock time, paced and
+    given-way time; the `zero reclaim` line carries the lock, pacing and give-way figures of its pass.
+- **The GPU heap at its cap.** The cap (`MKW_GPU_MEM_LIMIT` 4608) splits 1536 MiB host heap / 3072 MiB device-local
+  heap; images and physical pool chunks need the device-local one, which sat within 256 MiB of its cap for all 8 192
+  presents of perf-s1 (heap1 3060/3072 at frame 6450, 958 render targets 1.5 GiB, ASTC 1 GiB, 479 MiB released).
+  The game's dynamic resolution (D-082 made it move: scale 0.65-1.0 in races) makes render targets at each new size
+  (the reliefs were for 22-44 MB images); the old sizes are released within frames, but the present's trim gave back
+  only released entries idle for 64 submissions, 32 MiB a present, so the replay's threads met the cap (vk_mem_relieve:
+  trim, send the uploads, wait for the whole GPU, 1.5-27 ms; 28+ in perf-s1, 29 in pfin1) and physical chunks were
+  refused (123 in perf-s1, 90 in pfin1, 60 in a row once): a refused chunk is not retried at once, it stays without
+  memory and its virtual pages resolve as unmapped until a later request: missing GPU data, not only time.
+  - vk_tex_evict.c: a present gives back what is missing to the margin (at least 32 MiB, at most 512 MiB and 256
+    entries), released entries idle for `MKW_GPU_TRIM_IDLE` (PS5 16, ~3 frames; elsewhere 64) submissions. The image
+    path already destroys released entries of any age when it fails, so this moves the same frees earlier, off the
+    replay's threads (the present thread; tex_lock by trylock as before).
+  - vk_mem_back.c: a refused chunk makes the next present a level-2 one (released and idle mirrored textures, at least
+    twice the refused bytes); its log line is limited (8, then powers of two, with the count).
+  - New line every 5 s, `vk: GPU memory in 5.0 s`: reliefs on the replay's threads (count, ms, longest), presents
+    after a refused chunk, the presents' frees, the least room a capped heap had.
+  - **Not done: a budget that moves between the GPU and the guest.** perf-s1 had 1.5 GiB of the direct pool free while
+    the GPU heap was full, but ko1 went down to 356 MiB free and only the store carried it: GPU memory given while the
+    pool is roomy can only be taken back if it is released or idle, and live render targets are neither. A bigger
+    `MKW_GPU_MEM_LIMIT` is the simple experiment once the trims are measured (5120 with the store on).
+- Host test (tests/ps5_mem): never-written zero units given back in runs while the workers read and write them, the
+  packing-ahead step, paced passes; the longest single operation is reported and fails the test over 2 s. 20 s runs
+  pass plain, small store, ASan+UBSan and TSan (two test-only suppressions: main moves the marks once).
+- Risks: the reclaimer above the game's normal threads takes a core for up to a slice (1 ms) at a time; packing ahead
+  packs memory earlier (more page-ins if the idle choice is wrong; the quota still halves when a quarter comes back);
+  at 16-submission idleness a released render target the game takes back after 3+ frames is made again (its content
+  from storage), as the failing image path already did. Built; console runs pending.

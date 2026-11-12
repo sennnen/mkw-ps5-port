@@ -275,6 +275,35 @@ missing draw for a frame instead of a stall; the log line names it, and `MKW_POO
 Verification run: the defaults, `pf1` below; look for `pool_fini ... 0 waited`, no "finalized with the replay still
 queued" lines, and the frames over 33 ms a minute against sys1 (42-52).
 
+## (i) The memory stalls, from the code (D-090)
+
+**The reclaimer's pass.** perf-s1's worst frames sit inside a 2 472 ms pass that gave back 487 MiB of zero units one
+unit at a time, three VM calls each under back_lock (~270 us a unit). back_lock's waiters spun, then yielded, and caught
+the lock only when it happened to be free (the pass let go of it for a few hundred ns between units); the reclaimer ran
+below the replay's priority, so once preempted holding the lock it could not run while its higher-priority waiters kept
+their cores by yielding. Faults that wait on it: a unit being given back (the fault handler waits on reclaim_addr), a
+packed unit (page_in takes the lock twice), a fresh unit's backing, a write to a cold unit, the texture cache's cold
+calls. Now: waiters counted and given way to between steps, waiters nap after 64 yields, the reclaimer at the replay's
+level and paced (50% in 1 ms slices), zero units in runs of 16, marks on the free memory in all (perf-s1 passed every
+10 s for 20 minutes on its largest block alone), packing ahead at 4 MiB/s below 2 GiB free. Lines: `platform: mem
+stalls in 5.0 s` (waits, fault time, pass time) and the pass's own figures on the `zero reclaim` line.
+
+**The GPU heap.** The device-local heap (3 072 MiB of the 4 608 cap) held 958 render targets (1.5 GiB) at frame 6450:
+the game's dynamic resolution makes targets at each new scale (22-44 MB; the reliefs' sizes) and releases the old ones
+within frames, but the present's trim gave back only released entries idle for 64 submissions, 32 MiB a present. So
+the replay's threads met the cap (vk_mem_relieve: 1.5-27 ms of GPU waits, 28+ in perf-s1) and physical pool chunks were
+refused (123 in perf-s1, 60 in a row in pfin1: missing GPU data until a later request). Now a present gives back what is
+missing to the 256 MiB margin, released entries idle for 16 submissions, and a refused chunk makes the next present a
+level-2 trim. Line: `vk: GPU memory in 5.0 s` (reliefs, refused chunks, frees, the least room). A budget that moves
+between the GPU and the guest was not done: ko1 went down to 356 MiB free with the store carrying it, and GPU memory
+cannot be taken back while live targets hold it; a larger `MKW_GPU_MEM_LIMIT` (5120) is the experiment after these.
+
+**Other repeated 33 ms+ frames in these logs.** pfin1 (newest build, no reclaim pass, pool finalizes 0 waited after
+D-088) still has 9-50 frames a minute over 50 ms, all "replay" by the worst-frame split, with image reliefs (29) and
+refused chunks (90) the only memory events: the GPU heap, above. The 30 fps soak runs (ko1, cr5) have 35-111 frames over
+50 ms a minute and a pass every 10 s of median 550 ms (p90 ~900 ms): the pass work, above. `MKW_TRACE=perf`'s own
+every-1800-frame log (~195 ms) is an artefact of the trace.
+
 ## Ranked plan (expected ms a frame on the path, risk)
 
 1. **System-call cost** (section c; D-086 took ~6 fps of it in our code, section f; what is left: ~250 futex waits and

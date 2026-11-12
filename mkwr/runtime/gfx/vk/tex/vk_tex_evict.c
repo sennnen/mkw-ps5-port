@@ -89,11 +89,22 @@ int vk_texture_trim(uint64_t bytes) {
 // is done with is freed at once. Skipped when the texture lock is taken.
 // MKW_GPU_TRIM_MIB (ours, perf D-075; PS5 default 256, elsewhere 0 = off): the GPU's own budget too. When the bytes
 // allocated in a capped heap (MKW_GPU_MEM_LIMIT) come within this many MiB of its cap, a present counts as level 1
-// (released entries idle for EVICT_IDLE submissions go), within a quarter of it as level 2 (idle mirrored textures
+// (released entries idle for MKW_GPU_TRIM_IDLE submissions go), within a quarter of it as level 2 (idle mirrored textures
 // too), so an image or staging allocation on the replay thread seldom finds the heap full: each such miss trims, sends
 // the open uploads and waits for the whole GPU there (vk_mem_relieve: 60-123 ms, 17 in a 7-minute race at 60 fps,
 // fs3; at least 32 in a Grand Prix at 30 fps, d72a, where its log stops counting).
-static int gpu_budget_level(VkCtx *c) {
+// D-090: that was not enough at 60 fps with the game's dynamic resolution moving: perf-s1 spent every one of its 8 192
+// presents within 256 MiB of the device-local heap's 3 072 MiB cap and still met it 28+ times on the replay's threads
+// (1.5-27 ms each), and 123 physical pool chunks were refused (a chunk without memory resolves as unmapped: missing
+// GPU data, not just time). The render targets the game makes at each new scale (22-44 MB each) are released within a
+// few frames, and level 1 gave back only those idle for 64 submissions, 32 MiB a present. Now a present gives back what
+// is missing to the margin (at least 32 MiB, at most 256 entries), released entries idle for MKW_GPU_TRIM_IDLE (PS5 16,
+// ~3 frames; elsewhere 64) submissions; the image path already gives back released entries of any age when it fails
+// (create_tex), so this changes when, not what. A refused physical chunk makes the next present a level-2 one.
+#define TRIM_MAX_N 256
+static int trim_idle = -1;
+static uint64_t room_min = UINT64_MAX;   // the least room left in a capped heap at a present since the last line
+static int gpu_budget_level(VkCtx *c, uint64_t *deficit) {
     static int trim_mib = -1;
     if (trim_mib < 0) {
         const char *e = cfg_get("MKW_GPU_TRIM_MIB");
@@ -103,7 +114,16 @@ static int gpu_budget_level(VkCtx *c) {
         trim_mib = e && *e ? atoi(e) : 0;
 #endif
         if (trim_mib < 0) trim_mib = 0;
-        if (trim_mib) rt_log("vk: idle textures trimmed while a GPU heap has less than %d MiB left (MKW_GPU_TRIM_MIB)", trim_mib);
+        const char *i = cfg_get("MKW_GPU_TRIM_IDLE");
+#ifdef __PROSPERO__
+        trim_idle = i && *i ? atoi(i) : 16;
+#else
+        trim_idle = i && *i ? atoi(i) : EVICT_IDLE;
+#endif
+        if (trim_idle < 1) trim_idle = 1;
+        if (trim_mib)
+            rt_log("vk: idle textures trimmed while a GPU heap has less than %d MiB left (MKW_GPU_TRIM_MIB), released ones "
+                   "idle for %d submissions (MKW_GPU_TRIM_IDLE)", trim_mib, trim_idle);
     }
     if (!trim_mib) return 0;
     VmaBudget b[VK_MAX_MEMORY_HEAPS];
@@ -112,8 +132,12 @@ static int gpu_budget_level(VkCtx *c) {
     int level = 0;
     for (uint32_t h = 0; h < c->mem_props.memoryHeapCount; h++) {
         uint64_t used = b[h].statistics.allocationBytes, cap = b[h].budget;
-        if (!cap || used + m <= cap) continue;
-        level = used + m / 4 > cap ? 2 : level > 1 ? level : 1;
+        if (!cap) continue;
+        uint64_t room = used < cap ? cap - used : 0;
+        if (room < room_min) room_min = room;
+        if (room >= m) continue;
+        if (m - room > *deficit) *deficit = m - room;
+        level = room < m / 4 ? 2 : level > 1 ? level : 1;
     }
     return level;
 }
@@ -122,23 +146,28 @@ void vk_texture_pressure(void) {
     VkCtx *c = vk_ctx();
     if (!c) return;
     int level = plat_mem_short();
-    static uint64_t n_gpu;
-    uint64_t trim = 128ull << 20;
+    static uint64_t n_gpu, n_failed;
+    uint64_t trim = 128ull << 20, deficit = 0, failed = vk_phys_failed_take(), goal = 32ull << 20;
     if (level < 2) {
-        int g = gpu_budget_level(c);
-        if (g > level) level = g, n_gpu++, trim = 32ull << 20;   // the GPU's budget: a smaller step a present
+        int g = gpu_budget_level(c, &deficit);
+        if (failed) g = 2, n_failed++, deficit = deficit > 2 * failed ? deficit : 2 * failed;   // D-090: a chunk was refused
+        if (g > level) {
+            level = g, n_gpu++;
+            goal = deficit > goal ? (deficit < (512ull << 20) ? deficit : 512ull << 20) : goal;
+            trim = goal;   // the GPU's budget: what is missing to the margin a present
+        }
     }
-    if (!level) return;
-    static uint64_t n_calls, n_dropped, bytes_dropped, n_trims;
+    static uint64_t n_calls, n_dropped, bytes_dropped, n_trims, line_ns, last_dropped, last_bytes, last_trims;
     if (level > 1) {
         n_trims += vk_texture_trim(trim) != 0;
         vk_mem_collect();
-    } else if (plat_rmutex_trylock(&tex_lock)) {
+    } else if (level && plat_rmutex_trylock(&tex_lock)) {
         uint64_t freed = 0;
-        // Not the ones used within the last EVICT_IDLE submissions: the game finalizes and initializes transient
+        uint32_t idle = trim_idle > 0 ? (uint32_t)trim_idle : EVICT_IDLE;
+        // Not the ones used within the last `idle` submissions: the game finalizes and initializes transient
         // textures every frame, and those are taken back within frames (sweep_released).
-        for (int n = 0; rel_head && freed < (32ull << 20) && n < 64; n++) {
-            if ((uint32_t)(submit_epoch - rel_head->seen) <= EVICT_IDLE) break;
+        for (int n = 0; rel_head && freed < goal && n < TRIM_MAX_N; n++) {
+            if ((uint32_t)(submit_epoch - rel_head->seen) <= idle) break;
             VmaAllocationInfo vi = {0};
             if (rel_head->alloc) vmaGetAllocationInfo(c->vma, rel_head->alloc, &vi);
             freed += vi.size, n_dropped++;
@@ -147,12 +176,33 @@ void vk_texture_pressure(void) {
         bytes_dropped += freed;
         unlock();
     }
-    n_calls++;
-    if (!(n_calls & (n_calls - 1)))   // at call 1, 2, 4, 8, ...
-        rt_log("vk: memory short (level %d) at %llu presents so far (%llu by the GPU budget, MKW_GPU_TRIM_MIB): %llu "
-               "released textures given back (%.0f MiB), %llu trims of idle ones", level, (unsigned long long)n_calls,
-               (unsigned long long)n_gpu, (unsigned long long)n_dropped, bytes_dropped / 1048576.0,
-               (unsigned long long)n_trims);
+    if (level) {
+        n_calls++;
+        if (!(n_calls & (n_calls - 1)))   // at call 1, 2, 4, 8, ...
+            rt_log("vk: memory short (level %d) at %llu presents so far (%llu by the GPU budget, MKW_GPU_TRIM_MIB): %llu "
+                   "released textures given back (%.0f MiB), %llu trims of idle ones", level, (unsigned long long)n_calls,
+                   (unsigned long long)n_gpu, (unsigned long long)n_dropped, bytes_dropped / 1048576.0,
+                   (unsigned long long)n_trims);
+    }
+    // D-090: every 5 s, what the GPU's budget cost the replay: vk_mem_relieve's waits, refused physical chunks, the
+    // presents' trims and the least room a capped heap had.
+    uint64_t now = plat_now_ns();
+    if (!line_ns) line_ns = now;
+    if (now - line_ns >= 5000000000ull) {
+        static uint64_t last_n, last_ns, last_failed;
+        uint64_t rn = 0, rns = 0, rmax = 0;
+        vk_mem_relief_stats(&rn, &rns, &rmax);
+        if (rn != last_n || n_failed != last_failed || n_dropped != last_dropped || n_trims != last_trims)
+            rt_log("vk: GPU memory in %.1f s: %llu reliefs on the replay's threads, %.1f ms (longest %.1f); %llu presents after "
+                   "a refused physical chunk; presents gave back %llu released textures (%.0f MiB) and trimmed %llu times; "
+                   "least room in a capped heap %.0f MiB (MKW_GPU_MEM_LIMIT, MKW_GPU_TRIM_MIB)", (now - line_ns) / 1e9,
+                   (unsigned long long)(rn - last_n), (rns - last_ns) / 1e6, rmax / 1e6,
+                   (unsigned long long)(n_failed - last_failed), (unsigned long long)(n_dropped - last_dropped),
+                   (bytes_dropped - last_bytes) / 1048576.0, (unsigned long long)(n_trims - last_trims),
+                   room_min == UINT64_MAX ? -1.0 : room_min / 1048576.0);
+        last_n = rn, last_ns = rns, last_failed = n_failed, last_dropped = n_dropped, last_bytes = bytes_dropped;
+        last_trims = n_trims, line_ns = now, room_min = UINT64_MAX;
+    }
 }
 
 int owned_lower(uint64_t a) {

@@ -306,6 +306,8 @@ void *vk_staging(VkDeviceSize size, VkBuffer *buf, VmaAllocation *alloc);
 // Out of memory for what (a log name): textures trimmed, the open batch sent when no vk_upload_begin is open, the GPU
 // waited for and what it held freed; the caller tries once more
 void vk_mem_relieve(uint64_t bytes, const char *what);
+void vk_mem_relief_stats(uint64_t *n, uint64_t *ns, uint64_t *max_ns);   // D-090: vk_mem_relieve's calls and time so far, longest since the last call
+uint64_t vk_phys_failed_take(void);   // D-090: bytes of physical pool chunks refused since the last call (vk_mem_back.c)
 // vk_upload_begin plus vk_staging(size, buf, NULL) into *map, sending the open batch first when out of memory
 VkCommandBuffer vk_upload_begin_staging(VkDeviceSize size, VkBuffer *buf, void **map);
 uint64_t vk_upload_flush(int wait);

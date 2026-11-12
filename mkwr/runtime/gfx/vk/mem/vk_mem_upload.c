@@ -262,6 +262,12 @@ void *vk_staging(VkDeviceSize size, VkBuffer *buf, VmaAllocation *alloc) { retur
 // another's: the lock waits for it), the open batch is sent and waited for; then the GPU and the batches in flight are
 // waited for and what they held is freed. What was released or evicted while the batch was open waits for it (defer),
 // and nothing inside the batch can send it (tt4, 09/11/2026: 978 releases still pending after waiting for the GPU).
+static volatile uint64_t relief_n, relief_ns, relief_max;   // D-090: for the "GPU memory" line (vk_tex_evict.c)
+void vk_mem_relief_stats(uint64_t *n, uint64_t *ns, uint64_t *max_ns) {
+    *n = __atomic_load_n(&relief_n, __ATOMIC_RELAXED), *ns = __atomic_load_n(&relief_ns, __ATOMIC_RELAXED);
+    *max_ns = __atomic_exchange_n(&relief_max, 0, __ATOMIC_RELAXED);
+}
+
 void vk_mem_relieve(uint64_t bytes, const char *what) {
     static volatile int32_t n_logged;
     VkCtx *c = vk_ctx();
@@ -277,6 +283,10 @@ void vk_mem_relieve(uint64_t bytes, const char *what) {
     // The PS5 gives back the guest's all-zero memory when its direct memory is short (D-063), on its own thread
     // (D-070): done here, each pass stopped this one for 410-746 ms (run gpe0).
     plat_mem_relief();
+    uint64_t dt = plat_now_ns() - t0, mx = __atomic_load_n(&relief_max, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&relief_n, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&relief_ns, dt, __ATOMIC_RELAXED);
+    while (dt > mx && !__atomic_compare_exchange_n(&relief_max, &mx, dt, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
     int32_t nl = plat_inc32(&n_logged);
     if (nl <= 32 || !(nl & (nl - 1)))   // the first 32, then at 64, 128, ...: the count goes on
         rt_log("vk: out of memory for %s of %llu bytes (%d so far): textures trimmed, %s, GPU waited for (%.1f ms)", what,
