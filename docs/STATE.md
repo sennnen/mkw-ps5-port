@@ -1,21 +1,32 @@
 # State
 
-Last updated: 2026-11-12 (D-083: replay performance at 60 fps). Read this and DECISIONS.md first.
+Last updated: 2026-11-12 06:15 (the night's console results; D-075 to D-083). Read this and DECISIONS.md first.
 
-## Replay at 60 fps (D-083, 2026-11-12, runs m0-m4, n0-n3, p0-p4, q0b-q3 on the console)
+## Where it stands (2026-11-12 morning)
 
-A race frame is one submit of 1 700-2 600 draws plus four small ones; the replay records the big one in chunks on
-several threads (MKW_REPLAY_PAR). Its span was set by one long chunk (passes over one depth buffer were never cut).
-PS5 defaults now: 5 chunk threads, 256-draw chunks, cuts at target changes over a one-layer depth image
-(MKW_REPLAY_PAR_SAMEDEPTH) and inside passes at one chunk size (MKW_REPLAY_PAR_INPASS_X), replay threads above the
-guest's priority (MKW_REPLAY_PRIO), texture storage hashed without tex_lock (MKW_TEX_HASH_UNLOCK), repeated GPU-written
-marks skipped (MKW_TEX_WRITTEN_MEMO), frees and timestamp moves after the fence's waiters wake (MKW_CB_LATE). Same-build
-A/B q0b/q3: 40.4/48.3/52.1 against 38.8/41.2/45.5 fps in the race windows. Measurement: MKW_REPLAY_CENSUS=1 (Vulkan
-calls, submits, waits, chunk balance), the fence-wait split (always on), `frametime:   frames by ms` (1 ms bins) and the
-within/over-16.7 ms timeline split (MKW_TRACE_TL), `crit_path.py --sites`. Not default: MKW_SUBMIT_CATCHUP=queued (~4
-ms off the critical path in crit-q2; visual check of a long race needed). Next: the remaining longest chunk (~6.4 ms,
-MKW_REPLAY_PAR_DEPTH=0 to test: layered shadow clears forbid cuts), the guest's ~15 ms of the path (-O2 for generated
-code?), read traps on the PS5 to drop the catch-up, the 47+ ms outliers ("none of these" in the frametime lines).
+Seen working on the console tonight:
+- **A full Grand Prix** with `MKW_PS5_CRAM=1` (idle guest memory packed in RAM, D-077): cups 0, 5 and 6 ran their
+  four races with no crash at 0.95-0.97x (cr3, gq5, gq6); without it race 4 dies. Still off by default: cups 7 and 4
+  are running; turn it on in ps5_sys.c's defaults when they pass.
+- **Local multiplayer**: two-player split screen with a fake second pad (mp1, D-076). A second DualSense joining by
+  its PS button and the DUALSHOCK 4 over USB (`MKW_PS5_DS4=1`) are UNVERIFIED: they need the user's hands.
+- **60 fps mode** (`MKW_FPS=60 MKW_REPLAY_PAR=1 MKW_FRAME_STEP=1`): full game speed (0.99x) at 40-52 fps (q0b).
+  The output is 59.94 Hz, so a frame is 16.7 or 33.3 ms: ~77% of race frames make one vsync. The GPU does 3-4 ms of
+  work a frame and the output size does not matter (2160 = 1080 = 720): the limit is the replay (D-083).
+- **RADV at PS5_Mesa 0f86253f674** (D-080), the purple menu backdrops gone (D-069), **video capture** to the Mac
+  (`tools/ps5/record-video.sh`, D-079), the home screen's icon/background/name (appmeta, D-080), the lock-order
+  fix for a boot deadlock (08b888b).
+- Test runs and the play settings keep vibration off (`MKW_RUMBLE_STRENGTH=0`; never `MKW_RUMBLE=0`: it stalls the boot).
+
+Not seen on the console yet: the real `.pkg` installed (it builds and verifies: `./build-ps5-pkg.sh`, D-081); the
+DualSense controller-guide art (v4, off until the user approves: `MKW_PS5_PAD_ART`); PS5 keyboard and save data
+(`MKW_PS5_IME`, `MKW_PS5_SAVEDATA`); the text fixes of D-078 by eye; the title screen's attract scene.
+
+Open: 60 fps proper (replay work continues); the game's dynamic resolution now gets real GPU times (D-082) but
+whether it changes the 3D size is UNVERIFIED; native mesh shaders on the new RADV (not tried unattended: an earlier
+try killed the console's shell); 120 Hz/VRR output (the display offered only 59.94 Hz modes with the TV off);
+pausing kstuff (the user's decision); the console's control service drops now and then (run gq6 lost its log
+stream; the harness restarts it).
 
 ## Package builder (D-081, 2026-11-12)
 
