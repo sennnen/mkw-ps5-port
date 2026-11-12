@@ -45,6 +45,7 @@
 #include "input.h"
 #include "nvn_api.h"
 #include "platform/platform.h"
+#include "vk_video.h"
 
 #define MAIN_BASE 0x7000000000ull
 #define MAIN_SPAN 0x10000000ull
@@ -203,6 +204,7 @@ static void set_active(int k, uint8_t on, uint64_t frame, const char *why) {
         rt_log("seq: %s %s frame %llu at %.1f s%s", on ? "enter" : "leave", nodes[k].name, (unsigned long long)frame,
                (kern_now_ns() - rt_guest_start_ns) / 1e9, why);
         if (on) input_script_phase(nodes[k].name);   // MKW_INPUT_SCRIPT lines that wait for this phase
+        if (on) vk_video_phase(nodes[k].name);       // MKW_VIDEO_FRAMES=<node>+<s0>-<s1>
         if (until_at < nuntil && k == until_node[until_at] && on == until_on[until_at] && ++until_at == nuntil &&
             seq_on) {
             seq_on = 0;

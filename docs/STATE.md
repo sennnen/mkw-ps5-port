@@ -44,6 +44,8 @@ What works on the console (PPSA99203, `tools/ps5/build-mkwr.sh` then `run-title.
 - DualSense light bar set red at pad open (MKW_PS5_LIGHTBAR; the call returns 0; the colour is UNVERIFIED by eye).
 - The platform layer, checked piece by piece by `titles/platprobe` (DECISIONS D-055).
 
+- **Gameplay video** (D-078, not yet run on the console): `tools/ps5/record-video.sh NAME SCRIPT SECONDS MKW_VIDEO_FRAMES=ReadyRace+0-60` streams MJPEG 1280x720 at 30 fps and the audio to this Mac (nc) and makes `logs/video/NAME.mp4`. Check the `video:` log lines (dropped frames, encode ms, host cached).
+
 PS5-native features (D-064 to D-066; each has a switch, see DECISIONS):
 - Controller guide (pause menu): a DualSense picture in the game's style in place of the Pro Controller (D-068;
   the mechanism works on the console, run pad1). The art (v4, D-074, `tools/ps5/pad_art.swift`, files in game/padart/)
@@ -93,6 +95,13 @@ Grand Prix memory (D-077, built 2026-11-12, NOT run on the console; off by defau
   unpacks them (fault handler, ps5_mem_touch for the kernel). Host test `tests/ps5_mem/run.sh` (plain, asan, tsan)
   passes. New log line every 30 s with or without it: `platform: mem:` (pool free, guest by region, packed, ratio,
   page-ins/s, title heap, GPU driver). Console runs to make: cr0/cr1 in D-077.
+
+Rendering consistency (D-078, built, NOT run on the console yet): glyph caches the CPU fills (no WriteTexels) were hashed only every
+8th check (more with the D-075 backoff), so new text showed late or wrong: CPU-rewritten textures now hashed every check
+(`MKW_TEX_HASH_EXACT_KIB=8192`); one-level ASTC UI pictures stay RGBA8 (`MKW_ASTC_UI_RGBA=1024`, costs memory: check);
+draws wait up to 3 ms a frame for a building pipeline (`MKW_PIPE_WAIT_MS=3`). Runs tx1 (with MKW_USNAP_CMP=1: the uniform
+race of upstream #61) and tx0 (all three off), D-078. Next: read tx1/tx0; if tx1 shows uniform ranges changing in menus,
+A/B `MKW_USNAP_AT_SUBMIT=1`; watch Grand Prix memory with the RGBA8 UI textures.
 
 Broken / to do:
 - Since D-061 the zero-unit reclaimer gives back all-zero guest memory when less than 1 GiB is free: Knockout Tour

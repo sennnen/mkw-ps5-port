@@ -40,6 +40,7 @@
 #include "ps5_ds4.h"
 #include "ps5_int.h"
 #include "ps5_system.h"
+#include "vk_video.h"
 
 int scePadInit(void);
 int scePadOpen(int32_t user_id, int32_t type, int32_t index, const void *param);
@@ -933,6 +934,7 @@ static void audio_main(void *arg) {
         due += grain_ns;
         s->have = 0;
         s->cb(s->user, s, (int)(GRAIN * (uint32_t)s->nch * sizeof(float)), (int)(GRAIN * (uint32_t)s->nch * sizeof(float)));
+        vk_video_audio(s->buf, s->nch, s->have);   // MKW_VIDEO_AUDIO (vk_video.c): a copy for the recording
         grain_convert(s, out, rear);
         uint64_t t0 = plat_now_ns();
         int r = sceAudioOutOutput(s->handle, out);

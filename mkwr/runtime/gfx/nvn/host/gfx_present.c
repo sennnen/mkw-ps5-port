@@ -26,6 +26,7 @@
 #include "nvn_api.h"
 #include "ui/menu/menu.h"
 #include "vk.h"
+#include "vk_video.h"
 #include "platform/platform.h"
 
 #define FRAMES 2
@@ -555,6 +556,7 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
         g_th_tag[g_th_pending[slot] % (uint64_t)g_th_n] = g_th_pending[slot];
         g_th_pending[slot] = 0;
     }
+    vk_video_fence_done(slot);   // MKW_VIDEO: a frame that submission captured is complete
 
     int cx = 0, cy = 0, cw = w, ch = h;
     if (crop && crop[2] > 0 && crop[3] > 0) { cx = crop[0]; cy = crop[1]; cw = crop[2]; ch = crop[3]; }
@@ -648,6 +650,9 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
         last_write = 0;
         record_thumb(cb, dst, slot);
     }
+    if (src)   // MKW_VIDEO (vk_video.c): a scaled copy into its readback ring, when this present starts a tick
+        vk_video_record(cb, dst, g_sc_fmt, g_sc_ext.width, g_sc_ext.height, slot,
+                        __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), &last, &last_stage, &last_write);
     sync_barrier(cb, dst, last, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, last_stage, last_write, VK_PIPELINE_STAGE_2_NONE, 0);
     vkEndCommandBuffer(cb);
 

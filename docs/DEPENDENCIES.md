@@ -23,6 +23,7 @@ with their licences); paths are configured in `config/local.env`.
 | Vulkan headers (`$MKW_WORK_DIR/vk-include`) | 1.4.357 | Apache-2.0 OR MIT | mkw-recomp's runtime on the PS5 | Headers only |
 | zstd, xxHash, Opus, libvpx (VP9 decoder) | 1.5.7, 0.8.3, 1.5.2, 1.15.2 | BSD-3, BSD-2, BSD-3, BSD-3 | Built for the PS5 by `tools/ps5/deps-mkwr.sh` into `$MKW_WORK_DIR/ps5-deps` (not in the repository) | Yes: the title |
 | libc++, libc++abi (from the payload SDK) | as in the SDK | Apache-2.0 WITH LLVM-exception | The runtime's C++ (menu, VMA) | Yes: the title |
+| FFmpeg (Homebrew, with libx264) | 9.0.2 | LGPL-2.1+ / GPL-2+ with x264 (run as a program, not linked) | `tools/ps5/video_demux.py` turns MKW_VIDEO's stream into an mp4; `tests/vk_jpeg/run.sh` checks the JPEG encoder (D-078). The JPEG encoder itself (`vk_jpeg.c`) is ours, no third-party code | No (tools) |
 | shaderc `glslc`, SPIRV-Tools (Homebrew) | as installed | Apache-2.0 | mkw-recomp's offline shader translation (`tools/shaders/translate.py`) | No (tools) |
 | CUDA 12.8 `nvdisasm` (NVIDIA, fetched by `sm86/spec/spec.py`) | 12.8 | NVIDIA EULA: fetched to `$MKW_WORK_DIR/mkwr/nvidia`, run in an x86-64 container, never distributed | Builds the SM86 instruction spec the translator decodes with | No |
 | macOS `mkfile`, `hdiutil`, `newfs_exfat`, `diskutil`, `sips` | as in macOS | Apple (system tools) | `tools/ps5/make-pkg.sh` makes the exFAT image ShadowMountPlus mounts (docs/PS5_PKG.md); `sips` also encodes `tools/ps5/pad_art.swift`'s pictures to ASTC 4x4 | No |
