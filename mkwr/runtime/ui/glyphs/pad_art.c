@@ -54,7 +54,11 @@ static int enabled(void) {
     static int on = -1;
     if (on < 0) {
         const char *e = cfg_get("MKW_PS5_PAD_ART");
-        on = e && *e && atoi(e) > 0;  // off everywhere until the art is redone (the user: "looks horrible")
+#ifdef __PROSPERO__
+        on = !(e && *e && !atoi(e));   // on on the PS5 since the user approved the v4 art in the game's grey (2026-11-12)
+#else
+        on = e && *e && atoi(e) > 0;
+#endif
     }
     return on;
 }

@@ -25,8 +25,8 @@
 // Usage:  swiftc -O -swift-version 5 tools/ps5/pad_art.swift -o pad_art && ./pad_art OUT_DIR [--png-only]
 // writes OUT_DIR/<name>.png (upright, straight alpha) and OUT_DIR/<name>.astc (ASTC 4x4 by macOS ImageIO `sips`, rows
 // top-down as the game's storage has them; ImageIO writes images bottom-up, so it is given the picture flipped).
-// Options for looking at variants: --body LIGHT,DARK (grey at the body's top and bottom: default 210,142, the white
-// pad; the game's own grey is 140,78), --light-buttons (the white pad's own light buttons instead of the game's dark
+// Options for looking at variants: --body LIGHT,DARK (grey at the body's top and bottom: default 140,78, the game's own grey; the
+// white pad is 210,142), --light-buttons (the white pad's own light buttons instead of the game's dark
 // ones), --only NAME, --bare (the controller alone with nothing called out, for laying over the reference).
 
 import CoreGraphics
@@ -42,7 +42,7 @@ let yellow = (244.0, 183.0, 31.0)   // highlighted controls and callout lines
 let ink = 33.0                      // tag letters
 let symbolGrey = 176.0              // symbols on dark buttons
 let buttonGrey = (68.0, 58.0)       // dark buttons, top to bottom
-var bodyGrey = (210.0, 142.0)       // body gradient between gradY.0 and gradY.1 (the game's grey pad: 140, 78)
+var bodyGrey = (140.0, 78.0)        // body gradient between gradY.0 and gradY.1: the game's own grey (the user's choice, 2026-11-12; the white pad: --body 210,142)
 let gradY = (205.0, 565.0)
 let darkGrey = (66.0, 40.0)         // the black centre piece, between the same rows
 let lightBarGrey = 232.0            // the light bars beside the touchpad
