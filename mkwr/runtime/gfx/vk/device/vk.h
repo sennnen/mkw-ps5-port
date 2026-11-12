@@ -458,6 +458,8 @@ int vk_texture_checked(int id, uint32_t ep);   // unlocked: slot id's check in s
 int vk_texture_leased(int id, uint32_t ep);
 int vk_texture_lease_mode(void);
 int vk_texture_lease_verify(int id);
+int vk_texture_precheck_mode(void);                          // MKW_TEX_PRECHECK (vk_tex_slots.c, D-109): 0 off, 1 on, 2 verified
+void vk_texture_precheck(const uint64_t *handles, int n);    // the replay thread, before a submission's chunks start
 // What vk_texture_by_id(id) returns can change only when this does: the slot is registered again, or a texture entry at
 // its storage address is created, dropped, released or taken back into use. Unlocked; read it before the lookup it
 // guards (a lookup may create an entry). 0 when the slot was never registered: nothing is kept under 0.

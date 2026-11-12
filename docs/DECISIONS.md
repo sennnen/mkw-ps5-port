@@ -2975,3 +2975,19 @@ with no console in the loop. Done; baked and checked here on made-up pipelines, 
 - The queue lock (`g_ql`): 2.8-6.2 s of waits a race minute, unattributed (the profiler named the wrapper).
   `plat_rmutex_lock_from` (common.c, every OS) and `vk_queue_lock` passing its caller: the next MKW_LOCK_PROF run names
   the waiters and holders. No behaviour change.
+
+## D-109 (2026-11-12) Ground "fighting" in motion: CPU-rewritten textures taken at the submit, a stale-texture detector; the texture lock's checks moved before the chunks
+
+- The user sees two contents in turn on the road and the ground, only while moving fast. Candidates weighed from the
+  code (docs/PERF_60.md (o)): the late read of CPU-rewritten storage (D-093 found it under `prev` too), staleness from
+  the hash interval for a texture's first change and for anything over 8 MiB, the streamed 8192x8192x68 ground arrays
+  whose top level the PS5 leaves out (`MKW_SPARSE_SKIP=1`: writes to it dropped, levels shifted by one), anisotropy;
+  a temporal pass one frame off is not supported by anything in the code (SMAA 1x). D-105's leases are sound for this:
+  an exact texture never gets one, and a lease only covers checks the interval would skip.
+- `MKW_TEX_AT_SUBMIT=<KiB>` (PS5 1024, elsewhere 0; vk_tex_atsubmit.c): D-078's set hashed at each submit and copied when
+  changed; the replay uploads from the copy at or before the submission it records. `MKW_TEX_AT_SUBMIT=0`: as before.
+- `MKW_TEX_STALE_CMP=1` (measurement): checks that skip the hash hash anyway; per texture, what the interval showed late
+  and by how many submissions, with format, size and pass. Leases off meanwhile.
+- `MKW_TEX_PRECHECK` (PS5 1, elsewhere 0; =2 verified): D-108's convoy: before a parallel submission's chunks start, the
+  replay thread checks every slot the submission binds, so the chunks' first bindings need no lock and no check.
+- Built, UNVERIFIED on the console. Runs: a detector run with video, an eyes-on A/B, the check-mode run, st4.

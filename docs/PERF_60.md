@@ -708,6 +708,69 @@ on st3's race reports (recordings of 20 ms or more: 0.1-0.7 s a minute of them):
   (`radv_ps5_map_fixed` was on st1's chains). Built: `vk_queue_lock` passes its caller (`plat_rmutex_lock_from`), so the
   next run names who waits and who holds.
 
+## (o) Ground and road "fighting" while moving fast; the texture lock's long holds (D-109)
+
+**What the user sees** (eyes, not video: whole-frame differencing finds nothing): two contents in turn on the road and
+the ground, only while moving fast. Not the depth-bias change (an A/B with `MKW_DEPTH_BIAS_D24=0` looks the same).
+
+**Candidates, from the code:**
+1. *Late read of CPU-rewritten texture storage* (D-093's detector): the replay reads D-078's set when it records a
+   submission, not at the submit, and the game rewrites some of it right after its submit. lr0 (`prev`) and lr1 found
+   it for a pair of 16x16 linear textures (boot) and a 1024x8192 R8 linear texture (8 MiB, 4 times a race); the
+   detector only looked at the set, and only from a texture's first change on. **Fixed in principle, `MKW_TEX_AT_SUBMIT`**
+   (below): the content is taken at the submit.
+2. *Stale by the hash interval* (MKW_TEX_HASH=8 checks, the backoff to MKW_TEX_HASH_MAX checks or 250 ms, D-103's
+   baked sample, D-064's cold stamp): a texture's change shows when its next due check comes. D-078 makes a texture of
+   up to 8 MiB exact (hashed at every check) after its first observed change, so what stays exposed is the first change
+   of each texture (up to ~250 ms) and anything over 8 MiB at every change. Double-buffered textures stale by different
+   amounts would show two ages in turn while their content moves. D-105's leases are sound for this: an exact texture
+   never gets a lease (its lazy branch is skipped, so no checks are counted ahead), and a lease covers only checks the
+   interval would skip anyway (the same staleness, not more). **Measured by `MKW_TEX_STALE_CMP=1`** (below).
+3. *The streamed ground array* (8192x8192x68 BC7, three of them; the game maps its pages and copies its levels while the
+   kart moves): on the PS5 its Vulkan image leaves out the top level (`MKW_SPARSE_SKIP=1`, D-056: the 32 GiB mapping
+   budget), and binds, copies and targets of that level are dropped; the shaders sample guest level g at Vulkan level
+   g-1. If the game's shaders pick levels or tile coordinates themselves (explicit LOD, texel math on the size), a
+   moving camera crosses between content of two levels. Only eyes or a dump can tell; `MKW_SPARSE_SKIP=0` costs a
+   quarter more mappings per array (watch for an out-of-memory line).
+4. *A temporal pass one frame off*: nothing in the code shows one. The game's SMAA is the 1x variant (three passes:
+   edges, blend weights, neighbourhood blend; nvn2.c's metrics), no jittered projection or history resolve has been seen,
+   and the replay renders every render target in the game's order (GPU-only state cannot be a frame off). Low; to
+   measure, `MKW_DUMP_PASSES` on two consecutive moving frames, comparing a pass that reads the previous frame's output.
+5. Anisotropy and re-encoded ASTC (`MKW_ANISO` PS5 16; BC7/BC1 from ASTC): shimmer at grazing angles, which looks like
+   texture fighting in motion; an eyes-on toggle (`MKW_ANISO=game`).
+
+**`MKW_TEX_AT_SUBMIT=<KiB>`** (PS5 1024, elsewhere 0; vk_tex_atsubmit.c): at each submit (the game's thread, before the
+submission is queued) every texture of D-078's set up to the size is hashed and, when changed, copied, the copy stamped
+with the submit's number. The replay's check for submission S uploads from the newest copy stamped at or before S
+(`refresh`: the content the submit saw, neither earlier nor later). Copies older than the newest one at or before the
+replayed submits are freed. Cost: the set's bytes hashed per submit (~1.5 MiB without the 8 MiB texture: ~0.12 ms of
+the submitting thread) plus the copies of what changed; one line every 3 600 submits. Larger textures keep the
+record-time read.
+
+**`MKW_TEX_STALE_CMP=1`** (a measurement): every check that skips the hash hashes anyway; a change it skipped makes the
+texture stale on screen until the check that uploads it. Per 5 s: checks that skipped a change, uploads that came late
+(average and maximum, in submissions: ~5 a frame), and per texture the format, size, layers, levels, linear, the
+reasons (1 interval, 2 backoff, 4 baked sample, 8 cold stamp) and the largest pass it was checked in (a 3D scene's
+is the output size). Leases are off meanwhile. Run it with `MKW_TEX_PRECHECK=0`, or the pass sizes read 0x0 (the
+pre-check runs outside any pass).
+
+**The texture lock (D-108's convoy).** A slot's freshness check runs once per submission, under tex_lock, on whichever
+chunk thread binds it first; at ~0.35 ms a hold (hash, upload, cold-begin mprotect) the other chunks slept behind it
+(~8-10 s a race minute). **`MKW_TEX_PRECHECK`** (PS5 1; vk_tex_slots.c): before a parallel submission's chunks start,
+the replay thread checks every slot the submission binds (OP_BIND_TEX and OP_BIND_IMG handles), one lock per slot, so
+the game's registrations get in between. The chunks' first bindings then find the slot checked in this submission
+(`vk_texture_checked`, unchanged) and keep their descriptor memo without the lock; what still takes the lock on a chunk
+(memo misses, the feedback scan's `sampled_sub`) is a lookup with no check left in it, microseconds instead of 0.35 ms.
+The same function runs earlier, in the same order of effects: storage read closer to the submit; a slot registered again
+afterwards is checked again where it is bound (its schk no longer matches). D-094 (take-back), D-078 (exact set), D-103
+(baked sample) and D-105 (leases) are unchanged: the pre-check is the locked lookup they already go through.
+`MKW_TEX_PRECHECK=2` verifies it: every binding that skipped its check because of it also takes the locked lookup, which
+must upload nothing (`vk: texture bind check: ... uploaded at a binding that skipped its check` otherwise).
+Not done: the lookup itself per entry instead of one lock, `vk_texture_register` off the draw path's lock (its waits were
+behind the long holds, which the pre-check removes from the chunks), the hash and the cold-begin mprotect outside the lock
+below MKW_TEX_HASH_UNLOCK's 256 KiB (now on the replay thread before the chunks, where only the game's registrations
+wait for them). The queue lock g_ql (2.8-6.2 s a minute) is not touched.
+
 ## Ranked plan (expected ms a frame on the path, risk)
 
 1. **System-call cost** (section c; D-086 took ~6 fps of it in our code, section f; what is left: ~250 futex waits and

@@ -586,6 +586,7 @@ int vk_exec_par(VkExec *ex, const uint64_t *handles, int n, int diag) {
     uint64_t t0 = kern_now_ns();
     if (!plan(ex, handles, n, P.chunk_draws)) return 0;
     if (P.nch < 2) return P.n_serial[WHY_FEW]++, 0;
+    vk_texture_precheck(handles, n);   // MKW_TEX_PRECHECK (D-109): the chunks' first bindings find their slots checked
     uint64_t t1 = kern_now_ns();
     P.handles = handles, P.n = n, P.fence = ex->fence, P.ex = ex, P.sent = 0, P.t_job = t1;
     for (int k = 0; k < P.nch; k++) __atomic_store_n(&P.ready[k], 0, __ATOMIC_RELEASE);

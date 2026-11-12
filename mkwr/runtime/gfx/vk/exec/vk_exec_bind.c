@@ -412,7 +412,11 @@ static void tex_info(VkExec *ex, const GfxShaderRes *r, uint64_t h, int storage,
             // MKW_TEX_CHECKED=0 takes the lock every time, to measure
             static int chk = -1;
             if (chk < 0) chk = !cfg_get("MKW_TEX_CHECKED") || strcmp(cfg_get("MKW_TEX_CHECKED"), "0") != 0;
-            if (!chk || !vk_texture_checked((int)(h & 0xfffff), ep)) {
+            int pc_verify = chk && vk_texture_precheck_mode() == 2;   // MKW_TEX_PRECHECK=2: skipped checks verified
+            if (pc_verify && vk_texture_checked((int)(h & 0xfffff), ep)) {
+                tex_lock_once(locked);
+                vk_texture_lease_verify((int)(h & 0xfffff));
+            } else if (!chk || !vk_texture_checked((int)(h & 0xfffff), ep)) {
                 int lm = chk ? vk_texture_lease_mode() : 0;   // MKW_TEX_LEASE: a lookup that would change nothing
                 int ls = lm > 0 && vk_texture_leased((int)(h & 0xfffff), ep);
                 if (ls && lm == 2) ls = lease_check(ex, r, h, separate, m->out, locked);

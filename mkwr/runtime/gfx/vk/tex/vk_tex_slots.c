@@ -97,13 +97,92 @@ int vk_texture_lease_verify(int id) {
         static int nlog;
         if (nlog++ < 16) {
             const TexSlot *s = &tslots[id];
-            rt_log("vk: texture bind check: slot %d (%#llx fmt %#x %ux%u) uploaded while leased (epoch %u)", id,
+            rt_log("vk: texture bind check: slot %d (%#llx fmt %#x %ux%u) uploaded at a binding that skipped its check "
+                   "(a lease, or MKW_TEX_PRECHECK) (epoch %u)", id,
                    (unsigned long long)(uintptr_t)s->t.mem, s->t.d.format, s->t.d.width, s->t.d.height, submit_epoch);
         }
     }
     (void)r;
     unlock();
     return bad;
+}
+
+// ---------------------------------------------------------------- pre-check (MKW_TEX_PRECHECK, D-109)
+// st3 (D-108): the replay's long recordings were chunk threads asleep on tex_lock while another chunk held it over a
+// texture's freshness check (XXH3 of the storage, an upload, ps5_mem_cold_begin's mprotect: ~0.35 ms a hold). A slot's
+// check runs once per submission (cepoch, schk): whoever binds it first pays it under the lock, the others wait. Here
+// the replay thread checks every slot the submission binds (OP_BIND_TEX, OP_BIND_IMG handles) before its chunks start,
+// one lock per slot (the game's vk_texture_register gets in between). The chunks' first bindings then find the slot
+// checked in this submission (vk_texture_checked) and keep their descriptor memo without the lock; what they still lock
+// for (memo misses, the feedback scan) is a lookup with no check left in it. Same function, same order of effects, only
+// earlier: the storage is read closer to the submit, the registrations seen are the ones applied by then (a slot
+// registered again later is checked again where it is bound: its schk no longer matches). Slots bound only through
+// handles the shaders read from memory (bindless) are checked where they are bound, as before.
+// MKW_TEX_PRECHECK=0: off; 1 (PS5 default): on; 2: on, and every binding that skips its check because of it also takes the
+// locked lookup, which must upload nothing (vk_texture_lease_verify's line), a proof for one run.
+static int precheck_mode = -1;
+int vk_texture_precheck_mode(void) {
+    if (precheck_mode < 0) {
+#ifdef __PROSPERO__
+        precheck_mode = rt_knob("TEX_PRECHECK", "1");
+#else
+        precheck_mode = rt_knob("TEX_PRECHECK", "0");
+#endif
+        if (precheck_mode)
+            rt_log("vk: texture slots checked by the replay thread before a submission's chunks start (MKW_TEX_PRECHECK=%d%s)",
+                   precheck_mode, precheck_mode == 2 ? ": skipped checks verified" : "");
+    }
+    return precheck_mode;
+}
+static uint32_t *pc_seen;   // per slot id: the submit_epoch it was pre-checked in (the replay thread only)
+static uint64_t pc_subs, pc_slots, pc_ns;
+static void pc_walk(const op_hdr *h, int depth, int *ids, int *n, int cap) {
+    for (;;) {
+        if (h->size < sizeof *h || (h->size & 7) || h->op >= OP_COUNT_) return;   // (the recording validates it)
+        const void *a = nvn_op_payload(h);
+        if (h->op == OP_END) return;
+        if (h->op == OP_JUMP) {
+            h = (const op_hdr *)(uintptr_t)((const p_jump *)a)->target;
+            continue;
+        }
+        if (h->op == OP_CALL && depth < 16) pc_walk(nvn_op_first(((const p_jump *)a)->target), depth + 1, ids, n, cap);
+        if (h->op == OP_BIND_TEX || h->op == OP_BIND_IMG) {
+            const p_bind_handles *b = a;
+            for (int i = 0; i < b->n && i < 32; i++) {
+                uint64_t hv = b->h[i];
+                int id = (int)(hv & 0xfffff);
+                if (!hv || id >= ntslots || pc_seen[id] == submit_epoch || *n == cap) continue;
+                pc_seen[id] = submit_epoch;
+                ids[(*n)++] = id;
+            }
+        }
+        h = nvn_op_next(h);
+    }
+}
+void vk_texture_precheck(const uint64_t *handles, int n) {
+    if (vk_texture_precheck_mode() <= 0 || n <= 0) return;
+    uint64_t t0 = kern_now_ns();
+    static int *ids;
+    enum { CAP = 16384 };
+    lock();
+    if (!pc_seen && ntslots) pc_seen = calloc(1 << 20, sizeof *pc_seen);
+    if (!ids) ids = malloc(sizeof *ids * CAP);
+    int k = 0;
+    if (pc_seen && ids)
+        for (int i = 0; i < n; i++)
+            if (handles[i]) pc_walk(nvn_op_first(handles[i]), 0, ids, &k, CAP);
+    unlock();
+    for (int i = 0; i < k; i++) {   // one lock each: the game's registrations and the chunks' lookups get in between
+        lock();
+        if (ids[i] < ntslots && tslots[ids[i]].used) vk_texture_by_id_locked(ids[i], NULL, NULL);
+        unlock();
+    }
+    pc_subs++, pc_slots += (uint64_t)k, pc_ns += kern_now_ns() - t0;
+    if (pc_subs >= 3600) {
+        rt_log("vk: texture pre-check: %.0f slots a submission, %.3f ms (MKW_TEX_PRECHECK)", (double)pc_slots / (double)pc_subs,
+               (double)pc_ns / (double)pc_subs / 1e6);
+        pc_subs = pc_slots = pc_ns = 0;
+    }
 }
 
 // ---------------------------------------------------------------- descriptor slots
