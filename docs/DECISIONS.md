@@ -2268,7 +2268,7 @@ Changes (each a switch; PS5 defaults on, elsewhere off or unchanged):
   of sched_yield; a thread yielding in a loop (<100 us apart) still makes a real sched_yield once a millisecond. The yield
   takes G only when some thread waits for a core (a racy look, as rt_spin_gate's). Horizon semantics kept: the core goes
   to a waiter of equal or better priority as before, and on the Switch a yield with nobody to run returns at once.
-- **`MKW_PS5_NWAKE`** (1), ps5_sync.c, kernel.c: `plat_cond_signal_many` (new in platform.h; a loop elsewhere): the
+- **`MKW_PS5_NWAKE`** (now 0, see the runs), ps5_sync.c, kernel.c: `plat_cond_signal_many` (new in platform.h; a loop elsewhere): the
   signals deferred under one lock hold (kw_unlock_flush, SignalToAddress's wakes) go out in one umtx NWAKE_PRIVATE (21)
   call when two or more find sleepers. NWAKE wakes every waiter of each word: the threads' own condition variables have
   one; a shared one wakes spuriously, which waiters tolerate. A self-test at the start (a thread asleep on a word must
@@ -2288,4 +2288,24 @@ guest's sleeps (already spun under 120 us), the present thread's yield loop (gfx
 Risks: CPU (bounded by the cap and the windows; the stats line shows the spinning cores), a yield loop waiting on a
 host thread starved of CPUs (a real yield each millisecond), NWAKE on this kernel (self-tested). Runs sys1 (defaults),
 sys0 (`MKW_PS5_SPIN=fixed MKW_YIELD_SPIN_US=0 MKW_PS5_NWAKE=0`), sys2 (`MKW_PS5_SPIN_MAX_US=400 MKW_PS5_SPINNERS=6`):
-requested, results below when they come.
+same build (eaf98ae's changes in all three), VS race at `MKW_FPS=60 MKW_REPLAY_PAR=1 MKW_FRAME_STEP=1`:
+
+| | sys0 (off) | sys1 (defaults) | sys2 (400 us, 6 spinners) |
+|---|---|---|---|
+| race fps (median of 5 s windows) | 49.9 | **55.8** | 53.6 |
+| frames within 16.75 ms (race windows) | 23 / 6 / 26% | **43 / 61 / 68%** | 38 / 44 / 67% |
+| futex wait a frame (locks) | 382 (12) | 251 (12) | 206 (13) |
+| futex wake a frame (locks) | 371 (17) | 241 (17) | 197 (18) |
+| sched_yield a frame | 358 | 6 | 5.5 |
+| cond waits a frame: caught in 15 us / longer / slept | 197 / 0 / 372 | 206 / 86 / 241 | 215 / 116 / 195 |
+| spinning cores, mean window | 0.3, 15 us | 0.9, 45 us | 1.4, 85 us |
+| CPU cores user / kernel | 4.5 / 2.1 | 5.7 / 1.4 | 6.2 / 1.3 |
+
+Game speed 0.996 / 0.999 / 0.991, no fatal. The yields' callers confirm the accounting: with the diet off 361 a frame
+come from kern_svc (the guest's SVC 0x0B; `kernel: guest yields` 17 900 a second by sched_yield), 0.3 from the rest;
+on, the guest makes ~43 000 yields a second (its polling loops turn faster), 200 of them real sched_yields (the 1 ms
+rule), and the present thread's `wait_until` 0.3-0.6 a frame. NWAKE passed its self-test on the console (a sleeper woke
+in 0.09 ms) but never had work: 0 of ~28 000 deferred sends a second carried two signals, so its default is now 0
+(MKW_PS5_NWAKE=1 turns it on). A wider spin (sys2) traded 0.5 core for 45 fewer sleeps a frame and no gain: the
+defaults stay 200 us and 4 spinners. Kernel time fell 0.7 core, user time rose 1.2 (0.6 spinning, the rest the guest's
+faster loops and more frames).

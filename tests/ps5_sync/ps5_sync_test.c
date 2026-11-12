@@ -320,6 +320,7 @@ int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "plain";
     int secs = argc > 2 ? atoi(argv[2]) : 6;
     setenv("MKW_PS5_SPINNERS", "2", 0);
+    setenv("MKW_PS5_NWAKE", "1", 0);   // off by default on the console (D-086); tested here
     printf("ps5_sync host test (%s, %d s a phase)\n", mode, secs);
     pthread_t wd;
     pthread_create(&wd, NULL, watchdog, NULL);

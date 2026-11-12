@@ -43,11 +43,13 @@ on the PS5 to drop the catch-up.
 
 ## System calls on the hand-off path (D-086, 2026-11-12)
 
-~18 000 futex waits, ~17 500 wakes, 12-17 000 sched_yield a second in a race at ~25 us each (PERF_60.md f). Built:
-adaptive spin before condition-variable sleeps (`MKW_PS5_SPIN`), guest yields as a 2 us spin (`MKW_YIELD_SPIN_US`),
-batched wakes (`MKW_PS5_NWAKE`, self-tested), and 5 s lines of system calls a frame by kind. Host test
-`tests/ps5_sync/run.sh tsan`. Next: runs sys1/sys0/sys2 decide the defaults; the yield callers line confirms the
-guest's yields are the bulk; then the present thread's yield loop (gfx/vk) if it shows.
+~18 000 futex waits, ~17 500 wakes, 12-17 000 sched_yield a second in a race at ~25 us each (PERF_60.md f). PS5
+defaults now: adaptive spin before condition-variable sleeps (`MKW_PS5_SPIN`, 15-200 us, 4 spinners) and guest yields
+as a 2 us spin (`MKW_YIELD_SPIN_US`); batched wakes (`MKW_PS5_NWAKE`) off (nothing to batch). Same-build A/B: race
+**55.8 fps against 49.9** (sys1/sys0), frames within 16.75 ms 43-68% against 6-26%, sched_yield 358 -> 6 a frame,
+futex 382/371 -> 251/241. New 5 s lines: `platform: system calls a frame`, `cond waits a frame`, `sched_yield a frame
+by caller`, `kernel: guest yields`. Host test `tests/ps5_sync/run.sh tsan`. Next: the ~240 hand-offs a frame that
+still sleep (crit trace with the diet on: which are on the path), kstuff pause (the user's call) for the rest.
 
 ## Package builder (D-081, 2026-11-12)
 

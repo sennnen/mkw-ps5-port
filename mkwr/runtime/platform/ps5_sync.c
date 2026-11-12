@@ -560,8 +560,9 @@ void plat_cond_broadcast(PlatCond *c) {
 // ---- several signals in one system call (ours, D-086): the kernel's deferred wakes (kernel.c kw_unlock_flush) go
 // to the threads' own condition variables, which only their thread waits on. FreeBSD's _umtx_op NWAKE_PRIVATE (21)
 // wakes every waiter of each of n words in one call; a condition variable may wake spuriously, so a shared one woken
-// that way is still correct. MKW_PS5_NWAKE (default 1) uses it once a self-test at the start has seen it wake a
-// sleeping thread (ps5_sync_init); otherwise, and for one word, one wake call per sleeper as before.
+// that way is still correct. MKW_PS5_NWAKE=1 uses it once a self-test at the start has seen it wake a sleeping thread
+// (ps5_sync_init; it passed on the console, sys1). Default 0: in a race no lock release sent two signals at once (runs
+// sys0/sys1: 0 of ~28 000 sends a second), so it saves nothing yet; otherwise one wake call per sleeper as before.
 #define UMTX_NWAKE_PRIVATE 21
 static int nwake_ok;
 static volatile uint64_t n_nwake[2];   // NWAKE calls, words in them
@@ -604,7 +605,7 @@ static void *nw_waiter(void *a) {
 // the PS5's kernel answering it is UNVERIFIED until this test passes on the console).
 void ps5_sync_init(void) {
     const char *e = getenv("MKW_PS5_NWAKE"), *f = getenv("MKW_PS5_FUTEX");
-    if ((e && !strcmp(e, "0")) || (f && !strcmp(f, "emul"))) return;
+    if (!(e && !strcmp(e, "1")) || (f && !strcmp(f, "emul"))) return;
     pthread_t th;
     if (pthread_create(&th, NULL, nw_waiter, NULL)) return;
     struct timespec d = {0, 30000000};

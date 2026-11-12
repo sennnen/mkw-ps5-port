@@ -165,6 +165,10 @@ The diet (D-086), each behind a switch, PS5 defaults on:
 3. `MKW_PS5_NWAKE` 1 (ps5_sync.c, kernel.c): the deferred signals of one lock release go out in one umtx NWAKE call
    when two or more find sleepers (self-tested at the start; how often a release wakes several is what the new line
    counts).
+Measured (runs sys0/sys1/sys2, one build, D-086): race 49.9 fps with the diet off, **55.8 with it**, 53.6 with a
+wider spin; frames within 16.75 ms 6-26% -> 43-68%; a frame's futex waits 382 -> 251, wakes 371 -> 241, sched_yield 358
+-> 6 (the 361 a frame were all the guest's SVC 0x0B, as inferred above); kernel CPU 2.1 -> 1.4 cores, user 4.5 -> 5.7
+(0.9 of it spinning). NWAKE never had two signals to batch: default off.
 Not done, and why: direct core hand-off (wake_to_core already grants or queues under G; the cost was the signal, which
 1 removes when the woken thread spins); a timer for the guest's sleeps (they are already spun); the present thread's
 yield loop (gfx/vk, the rendering helper's files; at most ~1 ms a frame off the path); RADV's own yields (not ours).
@@ -177,7 +181,8 @@ and shrink, the spinner cap, the NWAKE self-test; a lost wake fails it, checked 
 
 ## Ranked plan (expected ms a frame on the path, risk)
 
-1. **System-call cost** (section c): with kstuff paused after boot (the user's decision, etaHEN), each call drops
+1. **System-call cost** (section c; D-086 took ~6 fps of it in our code, section f; what is left: ~250 futex waits and
+   wakes a frame, of which ~240 are hand-offs no spin of up to 200 us catches): with kstuff paused after boot (the user's decision, etaHEN), each call drops
    from ~22 us to ~1 us: the wake latency and the hand-off calls on the path (estimated 2-5 ms) and ~25 ms of CPU a
    frame across threads. One run answers it; risk: kstuff may be needed later (fself page-ins: UNVERIFIED): the
    user's call. In our code, without kstuff changes: cut the 18 000 yields a second (kernel spin hand-off yields, the
