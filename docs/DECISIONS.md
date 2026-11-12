@@ -2325,3 +2325,22 @@ faster loops and more frames).
   that switch stays off.
 - The controller guide's DualSense (v4, game grey, D-074) is on by default and seen on the pause screen (pad2).
 - `MKW_GEN_OPT=-O2` (build.py): the generated code at -O2 builds in 9 min (eboot +1.5 MiB); console A/B pending.
+
+## D-088 (2026-11-12) Pool finalize without the replay drain and the GPU idle wait (MKW_POOL_FINI_WAIT)
+
+From crit-s1 and perf-s1 (PERF_60.md section h). The critical path with the D-086 diet is 22.96 ms under tracing (run
+11.2, host 8.85 of which the submit catch-up 7.0 and the present 1.75, virtual-core waits 1.56, wake latency 0.66).
+The 40-440 ms replay spikes are memory pressure (a 2.5 s zero-reclaim/store pass with failed physical-chunk allocations
+around perf-s1's worst frames; out-of-memory reliefs of 1.5-27 ms), not the replay's work. The pool finalize waits
+(~10 ms each, 25-30 a minute in a race, feeding the frames over 33 ms) drained the whole replay queue and idled the GPU
+for every imported pool, though by NVN's rule nothing queued or in flight names a pool the game finalizes.
+- `MKW_POOL_FINI_WAIT` (vk_memory.c; PS5 default 0, elsewhere 1 = as before): an imported pool that is not placed
+  finalizes at once: out of the pool index now, its images through the deferred destruction, its VkBuffer and imported
+  memory destroyed once the issued submissions and the one being recorded are done (`mirror_retire` via
+  `vk_completion_add(vk_sync_issued() + 1)`). The PS5's imports are the guest's pinned pages (ps5_mem_pin: they stay
+  backed), so the buffer outliving the finalize holds nothing the guest needs. Placed pools keep the wait
+  (placed_release gives the guest its pages back and must finish before the game writes them).
+- Check: `vk: replay queue at frame N: pool_fini ... 0 waited`; no "resolved in a pool finalized with the replay still
+  queued" lines (a queued replay that still named the pool binds nothing and is logged: the existing guard).
+- Risk: a draw missing for a frame if the game ever freed a pool its queued work uses; `MKW_POOL_FINI_WAIT=1` restores
+  the wait. Built, not run. Verification run pf1 (defaults).

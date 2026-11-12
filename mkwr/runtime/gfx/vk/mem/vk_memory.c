@@ -116,11 +116,32 @@ static GoneRange gone[GONE_N];
 static uint32_t gone_at;
 static volatile int32_t n_gone_hits;
 
+// MKW_POOL_FINI_WAIT (ours, D-088; PS5 default 0, elsewhere 1 = as before): whether finalizing a pool whose GPU
+// storage is guest memory (an import) waits for the replay queue and the GPU. NVN's rule is that the game finalizes a
+// pool only after waiting for the GPU's last use of it, so the replay queued after that wait and the GPU's work in
+// flight do not name it; the wait (replay_drain + vkQueueWaitIdle, ~10 ms each, 25-30 a minute in a race: runs sys1,
+// perf-s1) only covered work that by that rule is unrelated. With 0 the finalize returns at once: the record leaves the
+// index now (a later replay that still resolves an address in it binds nothing and says so: "resolved in a pool
+// finalized with the replay still queued"), and its VkBuffer and imported memory go once the submissions issued so far
+// and the one being recorded are done. Only where the import is a host pointer into pinned guest pages, which stay
+// backed (ps5_mem_pin): a placed pool (VK_EXT_map_memory_placed) gives the guest its pages back in placed_release,
+// which must happen before the game writes them again, and keeps the wait.
+int vk_pool_fini_waits(void) {
+    static int v = -1;
+#ifdef __PROSPERO__
+    if (v < 0) v = rt_knob("POOL_FINI_WAIT", "0");
+#else
+    if (v < 0) v = rt_knob("POOL_FINI_WAIT", "1");
+#endif
+    return RT_KNOB_ON(v);
+}
+
 int vk_pool_needs_drain(const pool_t *p) {
     plat_mutex_lock_shared(&pool_lock);
     const pidx_ent *e = pidx_find(&pool_index, (uintptr_t)p->mem, 0);
     const PoolRec *r = e && e->key == p ? e->buf : NULL;
     int need = r && r->kind == POOL_IMPORT && r->mem;   // imported or placed: its GPU storage is guest memory
+    if (need && !r->placed && !vk_pool_fini_waits()) need = 0;   // MKW_POOL_FINI_WAIT=0: no drain (above)
     plat_mutex_unlock_shared(&pool_lock);
     return need;
 }
@@ -158,7 +179,8 @@ void vk_pool_fini(pool_t *p) {
     // submissions issued so far are done, without holding the game (the idle wait cost ~24 ms per finalize while
     // loading a course, live35).
     int guest_storage = r->kind == POOL_IMPORT && r->mem;   // not a shadow, nor a lazy pool never backed
-    if (r->used && guest_storage) {
+    int later = guest_storage && !r->placed && !vk_pool_fini_waits();   // MKW_POOL_FINI_WAIT=0 (above)
+    if (r->used && guest_storage && !later) {
         vk_upload_flush(1);
         vk_queue_lock();
         vkQueueWaitIdle(c->gfx_queue);
@@ -172,7 +194,7 @@ void vk_pool_fini(pool_t *p) {
     // A shadow or physical pool's storage goes once the GPU is done with what was submitted: the game used the pool last
     // before its wait, so neither the submission being recorded nor a queued one names it. Waiting for the next
     // submission instead held freed storage while loading, and a staging buffer found the host heap full (rt-b0).
-    if (r->mbuf) mirror_retiring(r), vk_completion_add(vk_sync_issued() + 1, mirror_retire, r);
+    if (r->mbuf || later) mirror_retiring(r), vk_completion_add(vk_sync_issued() + 1, mirror_retire, r);
     else if (r->used && !guest_storage && r->kind != POOL_VIRT) {
         if (vk_guard_on()) {
             uint64_t part, f = vk_sync_issued_pair(&part);

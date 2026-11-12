@@ -233,6 +233,48 @@ Off by default since; the code stays (`MKW_PS5_NWAKE=1`).
 3. `sys0b`: a second `MKW_PS5_SPIN=fixed MKW_YIELD_SPIN_US=0` run, to put a noise bar on the +6 fps (sys0's later
    60 s windows came within 2-5 fps of sys1's).
 
+## (h) crit-s1, perf-s1 and the pool finalize without a wait (D-088)
+
+**Critical path with the diet on** (crit-s1, frames 5000-5300 under `MKW_TRACE=sched`, `crit_path.py --sites`): a frame
+is 22.96 ms (q1 at build 4: 28.8): guest code running 11.21 (15.2: the yields' system calls were inside "run"), host
+calls 8.85 (9.8), waiting for a virtual core 1.56 (2.6), wake latency 0.66 (1.0), sleeps 0.66. Host time on the path is
+`nvnQueueSubmitCommands` 7.0 ms over the four render workers and the present thread (the catch-up waiting for the
+previous submit's replay and GPU) and `nvnQueuePresentTexture` 1.75. So the sleeps still on the path are ~0.66 ms of
+wake latency (~10 hand-offs that slept, ~70 us each) and 1.56 ms of virtual-core waits; the larger half of the path is
+the replay catch-up (host) and the game's own code. A wake helper or pre-waking could take at most the ~0.66 ms; the
+catch-up (read traps, section b) stays the big structural item.
+
+**The replay spikes** (perf-s1, `MKW_TRACE=perf`). The largest (frames 6541-6548: 62, 272, 440, 80, 154, 400 ms; the
+replay's chunks took up to 387 ms for one submission) sit inside a `zero reclaim` pass that took 2 472 ms (487 MiB given
+back, 86 MiB packed by the store) with 11 failed device-local allocations of physical pool chunks and an image
+out-of-memory relief around them: the replay's threads fault on guest memory the reclaimer holds, and the GPU heap is
+at its cap. The others are out-of-memory reliefs (`vk: out of memory for an image ... GPU waited for`: 1.5-27 ms each,
+8 in sys1, 28 in perf-s1) and failed chunk allocations (64 in sys1). perf-s1 ran with more memory in use than sys1
+(no reclaim pass in sys1); the spikes are memory pressure, not the replay's own work. Frames 9001, 10801, 12601 and
+14401 (~195 ms, "fence/present wait 150") are `MKW_TRACE=perf`'s own every-1800-frame log (`replay_log`), absent
+without it. Direction: keep the reclaimer's pass off the replay's pages (or shorter passes), keep the GPU heap below
+its cap (MKW_GPU_TRIM_MIB earlier).
+
+**The pool finalize waits.** `vk_be_pool_fini` drained the whole replay queue (`replay_drain`) and then `vk_pool_fini`
+ran `vkQueueWaitIdle` for every pool whose GPU storage is guest memory (an import), "since the guest gets the storage
+back on return". On the PS5 every CPU-visible pool is an import of the guest's pinned pages (`mem: mode import`;
+placed pools 0; `ps5_mem_pin` keeps them backed for good). The waits: 9-28 of 37-100 finalizes a half minute, 80-296 ms
+in all (~10 ms each), plus the GPU idle wait that the line does not count. What it waited for is everything queued
+and in flight, while NVN's rule (the game finalizes a pool only after waiting for the GPU's last use of it, which the
+runtime already relies on for physical pools, shadows and MapVirtual) says none of that names the pool. On the Switch
+a finalize returns at once. **Change, `MKW_POOL_FINI_WAIT`** (PS5 default 0; 1 = as before; elsewhere 1): an import that
+is not placed finalizes without the drain and without the idle wait: it leaves the pool index at once (a later replay
+that still resolved an address in it binds nothing and logs "resolved in a pool finalized with the replay still
+queued", the existing check), its images go through the deferred destruction as before, and its VkBuffer and imported
+memory are destroyed when the submissions issued so far plus the one being recorded are done (the mirrors' path,
+`vk_completion_add(issued + 1, mirror_retire)`). A placed pool keeps the wait: giving the guest its pages back
+(`placed_release`) must finish before the game writes them again. Expected: the ~10 ms finalize stalls gone from the
+guest thread (~25-30 frames a minute that crossed 33 ms), so a better 1% low; the mean moves little.
+Risk: a game that frees a pool its queued work still uses (it would have been a bug on the Switch too) now shows as a
+missing draw for a frame instead of a stall; the log line names it, and `MKW_POOL_FINI_WAIT=1` restores the wait.
+Verification run: the defaults, `pf1` below; look for `pool_fini ... 0 waited`, no "finalized with the replay still
+queued" lines, and the frames over 33 ms a minute against sys1 (42-52).
+
 ## Ranked plan (expected ms a frame on the path, risk)
 
 1. **System-call cost** (section c; D-086 took ~6 fps of it in our code, section f; what is left: ~250 futex waits and
