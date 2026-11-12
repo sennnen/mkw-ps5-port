@@ -174,9 +174,10 @@ static int64_t flip_shown(void) {
     return (int64_t)st[3];
 }
 
-// Polls from now until the count passes `after` (at most 4 ms): the time it was first seen moved, 0 when it did not.
+// Polls from now until the count passes `after` (at most 40 ms, more than two vblanks at 59.94 Hz: dv0/dv1's 4 ms
+// was shorter than one, so the clock never started): the time it was first seen moved, 0 when it did not.
 static uint64_t vb_poll(int64_t after, int64_t *c, unsigned *calls) {
-    uint64_t end = kern_now_ns() + 4000000;
+    uint64_t end = kern_now_ns() + 40000000;
     for (;;) {
         uint64_t t = kern_now_ns();
         (*calls)++;
@@ -194,10 +195,13 @@ static void vblank_main(void *arg) {
     int64_t c0, c1, c;
     // Bootstrap: two moves of the count, polled, give a first period; then it must agree with the output's rate.
     if (!vb_count(&c0)) { rt_log("display: sceVideoOutGetVblankStatus refused handle %d: no vblank clock", vb_handle); return; }
+    int64_t cfirst = c0;
+    c1 = -1;
     uint64_t t0 = vb_poll(c0, &c0, &calls), t1 = t0 ? vb_poll(c0, &c1, &calls) : 0;
-    if (!t1 || c1 != c0 + 1) {
-        rt_log("display: the vblank count did not move once a vblank (handle %d, %lld then %lld): no vblank clock",
-               vb_handle, (long long)c0, (long long)(t1 ? c1 : -1));
+    if (!t0 || !t1 || c1 != c0 + 1) {
+        rt_log("display: the vblank count did not move once a vblank (handle %d: %lld, then %s %lld, then %s %lld): no "
+               "vblank clock", vb_handle, (long long)cfirst, t0 ? "moved to" : "not moved in 40 ms:", (long long)c0,
+               t1 ? "moved to" : "not moved in 40 ms:", (long long)c1);
         return;
     }
     uint64_t nominal = (uint64_t)(1e9 / g_out_hz);
@@ -305,7 +309,7 @@ static void vblank_start(void) {
     for (int h = 0; h < 64 && vb_handle < 0; h++)
         if (sceVideoOutGetFlipStatus(h, st) == 0) vb_handle = h;
 #endif
-    if (vb_handle < 0) {
+    if (vb_handle < 0) {   // RADV's handle was 1309671680 (0x4e100000) in dv0: probing small numbers finds nothing
         rt_log("display: no VideoOut handle 0..63 answered: no vblank clock (tools/ps5/patches/ps5_mesa-videoout-handle.patch "
                "and MKW_RADV_VIDEOOUT_HANDLE give RADV's)");
         return;

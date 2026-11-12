@@ -2549,3 +2549,14 @@ and a capped heap got as low as 6 MiB of room.
   (59.94 and 119.88 Hz); under VRR the content pacing of D-089 stays.
 - Two runs asked: dv0 (today's settings: the display truth), dv1 (`MKW_PRESENT_PACE=vblank`).
 
+## D-096 (2026-11-12) dv0/dv1 read: the clock's start-up fixed, dv1 was the grid, MKW_PRESENT_PACE=fifo
+
+- The vblank clock did not start in dv0/dv1: the start-up poll gave up after 4 ms, under one vblank. Now 40 ms. RADV's
+  handle (0x4e100000) and the vblank status call worked.
+- With no clock `MKW_PRESENT_PACE=vblank` falls back to the 60 Hz grid with no side effect: dv1 ran the same pacing as
+  dv0; their gain over rd0 is not D-095 (its default path is unchanged in effect). The rebuilt RADV emptied the
+  pipeline cache, and the dv runs had half rd0's page faults: the likely cause, UNVERIFIED.
+- `MKW_PRESENT_PACE=fifo` added (no host slot; RADV's FIFO back-pressure paces). The default stays the grid until a
+  run shows fifo or vblank better on the `display:` lines.
+- Runs asked: dv2 (default), dv3 (`MKW_PRESENT_PACE=fifo`).
+

@@ -681,6 +681,20 @@ volatile int gfx_present_steps;
 volatile int64_t gfx_present_vbt = -1;
 volatile int64_t gfx_present_slip;
 
+// MKW_PRESENT_PACE=fifo (D-096): no host slot at all. The present goes out as soon as the frame is ready and the
+// acquire never sleeps; RADV's FIFO (3 images, flip rate 0) shows one flip a vblank and blocks the present thread's
+// image acquire when two flips wait, which holds the replay and then the game: the display's own clock paces, at the
+// cost of up to two queued frames of latency (the grid's slot holds none).
+static int pace_fifo_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = cfg_get("MKW_PRESENT_PACE");
+        on = e && !strcmp(e, "fifo");
+        if (on) rt_log("nvn: presents not paced by the host: FIFO's vblank holds them (MKW_PRESENT_PACE=fifo)");
+    }
+    return on;
+}
+
 static int pace_vblank_on(void) {
     static int on = -1;
     if (on < 0) {
@@ -827,7 +841,8 @@ NVN_API(nvnQueuePresentTexture) {
     uint64_t period = present_period(o), now = kern_now_ns(), slot;
     gfx_present_vbt = -1;
     gfx_present_steps = o->interval;
-    if (!(pace_vblank_on() && pace_vblank(o, now, &slot, &period))) slot = now + pace(&o->pace, now, period);
+    if (pace_fifo_on()) slot = o->pace = now, period = 0;
+    else if (!(pace_vblank_on() && pace_vblank(o, now, &slot, &period))) slot = now + pace(&o->pace, now, period);
     else o->pace = slot;   // the 60 Hz grid takes over from here if the clock stops
     gfx_backend()->present(t, o->crop, slot);
     o->ticket[idx] = o->presents;

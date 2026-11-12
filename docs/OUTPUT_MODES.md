@@ -263,3 +263,33 @@ script and env as rd0 (`MKW_FPS=60 MKW_REPLAY_PAR=1 MKW_FRAME_STEP=1` plus the p
 On the 120 Hz TV the lock is `MKW_PS5_REFRESH=120 MKW_PRESENT_PACE=vblank` (section 4's run 2 with it); under VRR it
 does nothing (content pacing there).
 
+### dv0/dv1 (2026-11-12, VS race, 60 Hz output) and what they show (D-096)
+
+- **The clock never started** in either: `display: the vblank count did not move once a vblank (handle 1309671680,
+  394 then -1)`. The handle is RADV's (patch applied, PS5_Mesa `cc0d2bd7994`; 0x4e100000, which is why probing 0..63
+  found nothing) and `sceVideoOutGetVblankStatus` answered it (394 vblanks ~ 6.6 s since VideoOut opened: word 0 is
+  plausibly the count). The bug was ours: the start-up poll gave up after 4 ms, shorter than one 16.7 ms vblank, so
+  it saw no move (the "-1" was printed for the second poll that never ran). Fixed: 40 ms.
+- **dv1 ran the default pacing.** With no clock, `pace_vblank` returns 0 before touching anything and the 60 Hz grid
+  runs, exactly as in dv0 (no `nvn: presents locked` line in dv1). So dv1 against dv0 is run-to-run spread, not the
+  lock. Both are healthy: game steps nearly all 1 (`frame step host: 299-300 at 1 vsync, 0-1 at 2` in dv1's race
+  windows), speed 0.996, host presents = frames (dv1 3593 presents in 60 s, 3596 vblanks).
+- **dv0/dv1 against rd0**: D-095's default path is the same code as before (the slot, the period and the acquire
+  gating are unchanged when `MKW_PRESENT_PACE` is unset; the new work is two stores and an atomic per present, and the
+  vblank thread exited within 4 ms). The other change between rd0 and dv0 is the rebuilt RADV: both dv runs started
+  with `pipeline-cache.bin was written by another device or driver; starting empty` (main file 0 MiB against rd0's
+  15.4 MiB), and both took about half rd0's page faults (105-150 a 5 s window against rd0 207 and dr1 200; 27-40 ms
+  against 41 ms). That a smaller pipeline set and fewer faults made the difference is UNVERIFIED; the windows are also
+  not aligned (dv0's first was loading: 2.65 ms of pipeline build a frame). A third default run with the cache now
+  warm (dv2) tells whether the gain stays.
+- **"No own grid, let FIFO block"** was not run (dv1 was the grid). It is now `MKW_PRESENT_PACE=fifo`: no slot, no
+  acquire sleep; RADV's swapchain (3 images; flip rate 0) blocks the present thread's acquire when two flips wait, and
+  that holds the replay and then the game. It cannot drift and needs no slack, but it holds up to two frames queued
+  (~33 ms more latency than the grid's at most one vblank), and its back-pressure reaches the game through the
+  present drain (`vk_present_drain`, 3-6 ms a frame already), which may cost production. Not the default until a run
+  shows it.
+
+Runs: dv2 = rd0's env (default grid, display clock fixed: the first `display:` lines), dv3 = the same plus
+`MKW_PRESENT_PACE=fifo`. If dv2's `display:` lines show the grid already near the floor (2-vblank share ~ 59.94 -
+fps), the lock has nothing to add at 60 Hz; otherwise dv4 `MKW_PRESENT_PACE=vblank`.
+

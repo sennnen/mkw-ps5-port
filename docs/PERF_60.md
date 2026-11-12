@@ -443,6 +443,12 @@ the display's vblanks, period measured, slips fed forward; slack auto from the l
 OUTPUT_MODES.md section 5. Expected: fewer two-vblank frames down toward the 5.7% floor and more "even" frames, at
 ~S ms of latency (auto, 2..12).
 
+dv0/dv1 (D-096): the clock did not start (our 4 ms start-up poll was shorter than a vblank; fixed), so dv1 ran the
+default grid like dv0: their 59-59.9 fps against rd0's 56.7-57.9 is not the lock. The only code change on the
+default path between rd0 and them is none in effect; the rebuilt RADV emptied the pipeline cache and the dv runs had
+about half rd0's page faults (UNVERIFIED as the cause). Next: dv2 (default, cache warm, `display:` lines), dv3
+(`MKW_PRESENT_PACE=fifo`); OUTPUT_MODES.md section 5.
+
 ## Ranked plan (expected ms a frame on the path, risk)
 
 1. **System-call cost** (section c; D-086 took ~6 fps of it in our code, section f; what is left: ~250 futex waits and
