@@ -2309,3 +2309,19 @@ in 0.09 ms) but never had work: 0 of ~28 000 deferred sends a second carried two
 (MKW_PS5_NWAKE=1 turns it on). A wider spin (sys2) traded 0.5 core for 45 fewer sleeps a frame and no gain: the
 defaults stay 200 us and 4 spinners. Kernel time fell 0.7 core, user time rose 1.2 (0.6 spinning, the rest the guest's
 faster loops and more frames).
+
+## D-087 (2026-11-12) Console results of the morning: 57-58 fps, the soak runs
+
+- The system-call diet (D-086) on the console: 60 fps mode renders 57.0 / 58.4 / 56.7 fps (three 60 s race windows,
+  1% low 29) at 0.999x (run sys1); the same build with it off 48.8 / 53.3 / 54.6 (sys0). sched_yield 361 -> 11 a
+  frame, futex waits 394 -> 256.
+- Soak runs on that build with `MKW_PS5_CRAM=1` as the default (356a27c: the entry had been left inside a comment):
+  Knockout Tour 25 min, 0 fatal, 0.977x, free memory down to ~356 MiB (ko1); Free Roam 26.7 min, 0 fatal, 0.999x,
+  2475 MiB packed into 639 (fr1; runs 92 and 94 died at 17-25 min). The Grand Prix run (cr4) held 0.996x but its kart
+  never drove: the script's Auto-Accelerate step had missed and it only tapped A (as in gq4); `race-gp.txt` now holds
+  A between presses. Rerun as cr5.
+- Flicker: 40 s of race captured at 60 fps show no whole-frame one-frame flashes with the defaults before and after
+  PR #141's fix (fl0, fl2: tools' frame differencing). What the user saw at 07:00 ran `MKW_SUBMIT_CATCHUP=queued` (r2):
+  that switch stays off.
+- The controller guide's DualSense (v4, game grey, D-074) is on by default and seen on the pause screen (pad2).
+- `MKW_GEN_OPT=-O2` (build.py): the generated code at -O2 builds in 9 min (eboot +1.5 MiB); console A/B pending.
