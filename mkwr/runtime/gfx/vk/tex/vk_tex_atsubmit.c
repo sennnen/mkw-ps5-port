@@ -12,6 +12,10 @@
 // the replay reads guest memory as before. Larger textures (the 8 MiB R8 one of a race: hashing it at every submit costs
 // ~0.65 ms of the game's thread) stay with the record-time read. Copies older than the newest one at or before the
 // replayed submits are freed at the next submit. One line every 3 600 submits: textures, MiB hashed and copied, ms.
+// Only textures seen changing lately are taken (st4: the whole set, 1-2.5 MiB, cost 0.08-0.23 ms a submit for almost no
+// copies in a race): a texture is "hot" for HOT_SUBMITS after a change (the replay's check found new content, or the
+// capture did); a cold one is not hashed at the submit and has no copy, so the replay reads guest memory as before, and
+// a change it finds there makes it hot again (vk_tex_at_submit_heat).
 #include <stdlib.h>
 #include <string.h>
 
@@ -23,9 +27,10 @@
 
 #define ITEMS 512   // open addressing by storage address (at most half used)
 #define IDLE_SUBMITS 3600   // an item no check asked for in this many submits leaves the set (storage freed or reused)
+#define HOT_SUBMITS 1800    // taken at the submit for this long after a change (~6 s at ~5 submits a frame)
 
 typedef struct Snap { struct Snap *older; uint64_t no, hash; uint8_t bytes[]; } Snap;
-typedef struct { uint64_t addr, size, last_hash, asked_no; Snap *snaps; } Item;
+typedef struct { uint64_t addr, size, last_hash, asked_no, hot_until; Snap *snaps; } Item;
 
 static Item items[ITEMS];
 static int nitems;
@@ -99,6 +104,10 @@ void vk_tex_at_submit_take(uint64_t no) {
             free_snaps(it->snaps), it->snaps = NULL, it->size = 0, st_dropped++;
             continue;   // (the slot stays taken: open addressing keeps no holes; a later add reuses it)
         }
+        if (no > it->hot_until) {   // cold: no copies; dropped once no recording can be using one
+            if (it->snaps && it->asked_no < replayed) free_snaps(it->snaps), it->snaps = NULL, it->last_hash = 0;
+            continue;
+        }
         if (!plat_mem_readable(it->addr, it->size)) continue;
         uint64_t h = vk_texpre_hash((const void *)(uintptr_t)it->addr, it->size);
         st_hashed += it->size;
@@ -108,6 +117,7 @@ void vk_tex_at_submit_take(uint64_t no) {
         memcpy(s->bytes, (const void *)(uintptr_t)it->addr, it->size);
         // (a write between the hash and the copy: the copy holds newer bytes than its hash; hashed again from the copy)
         s->hash = vk_texpre_hash(s->bytes, it->size), s->no = no, s->older = it->snaps;
+        if (it->snaps) it->hot_until = no + HOT_SUBMITS;   // a change seen here (not the first copy)
         it->snaps = s, it->last_hash = s->hash;
         st_copied += it->size, st_copies++;
     }
@@ -116,7 +126,7 @@ void vk_tex_at_submit_take(uint64_t no) {
     if (++st_subs >= 3600) {
         double n = (double)st_subs;
         rt_log("vk: textures taken at the submit, per submit: %d in the set, %.1f KiB hashed, %.1f KiB copied (%.2f copies), "
-               "%.3f ms; %.1f uploads from a copy; %llu left the set (MKW_TEX_AT_SUBMIT)", nitems, st_hashed / n / 1024.0,
+               "%.3f ms; %.1f uploads from a copy; %llu left the set (MKW_TEX_AT_SUBMIT, hot only)", nitems, st_hashed / n / 1024.0,
                st_copied / n / 1024.0, st_copies / n, st_ns / n / 1e6, st_hits / n, (unsigned long long)st_dropped);
         st_subs = st_hashed = st_copied = st_copies = st_ns = st_hits = st_dropped = 0;
     }
@@ -143,3 +153,13 @@ const uint8_t *vk_tex_at_submit_get(uint64_t storage, uint64_t size, uint64_t no
 }
 
 void vk_tex_at_submit_hit(void) { __atomic_fetch_add(&st_hits, 1, __ATOMIC_RELAXED); }
+
+// The replay found new content in storage of the set (or it joined the set by changing): taken at the submits from now on.
+void vk_tex_at_submit_heat(uint64_t storage, uint64_t size) {
+    if (vk_tex_at_submit_kib() <= 0 || !storage || size > (uint64_t)kib << 10) return;
+    vk_tex_at_submit_add(storage, size);
+    plat_mutex_lock(&as_lock);
+    Item *it = slot_of(storage, 0);
+    if (it) it->hot_until = __atomic_load_n(&vk_replay_submit, __ATOMIC_RELAXED) + HOT_SUBMITS;
+    plat_mutex_unlock(&as_lock);
+}

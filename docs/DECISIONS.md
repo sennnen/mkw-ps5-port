@@ -2991,3 +2991,11 @@ with no console in the loop. Done; baked and checked here on made-up pipelines, 
 - `MKW_TEX_PRECHECK` (PS5 1, elsewhere 0; =2 verified): D-108's convoy: before a parallel submission's chunks start, the
   replay thread checks every slot the submission binds, so the chunks' first bindings need no lock and no check.
 - Built, UNVERIFIED on the console. Runs: a detector run with video, an eyes-on A/B, the check-mode run, st4.
+- **pc2, tx2, st4 read; revised.** pc2: the pre-check is correct. tx2: 0 stale checks, 0 late uploads, 0 input changes,
+  1 texture change in the race: the CPU-written texture classes are not the ground fighting; the streamed sparse arrays
+  (top level left out) and filtering remain, for eyes. st4: 45-52 fps against st3's 57: the pre-check removed the chunks'
+  convoy but put 2.8 ms of serial lookups a big submission on the replay thread and made the game's registrations wait
+  2.1 s a period. Now: `MKW_TEX_PRECHECK` default 0 (kept for its verify mode); `MKW_TEX_HASH_UNLOCK` PS5 16 KiB (was 256)
+  with the cold-begin mprotect inside the unlocked window; `MKW_TEX_AT_SUBMIT` only for textures changed in the last
+  ~1 800 submissions (it cost 0.08-0.23 ms a submit for almost no copies). Old behaviour: `MKW_TEX_AT_SUBMIT=0
+  MKW_TEX_HASH_UNLOCK=256`. Not done: per-entry locks, `vk_texture_register` off the draw path's lock, g_ql.

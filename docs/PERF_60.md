@@ -771,6 +771,28 @@ behind the long holds, which the pre-check removes from the chunks), the hash an
 below MKW_TEX_HASH_UNLOCK's 256 KiB (now on the replay thread before the chunks, where only the game's registrations
 wait for them). The queue lock g_ql (2.8-6.2 s a minute) is not touched.
 
+**Runs pc2, tx2, st4 (build fbf1329) and the revision.**
+- pc2 (`MKW_TEX_PRECHECK=2`): no binding that skipped its check uploaded: the pre-check is correct.
+- tx2 (`MKW_TEX_STALE_CMP=1 MKW_LATE_READ_CMP=1`): **0 checks skipped changed storage, 0 late uploads, 0 input chunks
+  changed, 1 CPU-rewritten texture changed between submit and recording in the whole run.** For this race the
+  CPU-written texture classes (candidates 1 and 2) are cleared: the ground fighting is not texture content the CPU
+  writes. What remains is GPU-side: the streamed ground arrays with their top level left out (candidate 3), filtering
+  (5); eyes-on with `MKW_SPARSE_SKIP=0` and `MKW_ANISO=game`.
+- st4 (the new defaults with the profiler) ran 45-52 fps against st3's 57 on the previous build. The pre-check did
+  remove the chunks' convoy (st3's top tex_lock waits, `bind_resources` ~4.3 s and `sampled_sub` ~2.4 s a profiler
+  period, are no longer among st4's), but its 1 055 slots took 2.8 ms a big submission serially on the replay thread,
+  before the chunks: the work moved onto the critical path. The game's `vk_texture_register` waited 2.1 s a period
+  (st3: 0.8) behind its 14-25 000 one-slot holds. `MKW_TEX_AT_SUBMIT` cost 0.08-0.23 ms a submit (1-2.5 MiB hashed) for
+  0.04 copies and no uploads from a copy: in a race the set hardly changes.
+- **Revision (defaults now):** `MKW_TEX_PRECHECK` 0. The expensive parts of a chunk's check leave the lock where they
+  happen: storage of 16 KiB or more is hashed with tex_lock dropped (`MKW_TEX_HASH_UNLOCK`, PS5 16, was 256: the
+  existing path with its generation recheck), and D-064's cold-begin mprotect runs in the same unlocked window (it must
+  come before the hash, not under the lock). What a chunk still holds the lock for is the lookup, the upload when there is
+  one, and hashes under 16 KiB (~1 us). `MKW_TEX_AT_SUBMIT` stays on but takes only textures seen changing in the last
+  ~1 800 submissions (a change found by the replay's check or by a capture): the others are not hashed at the submit and
+  are read at the recording as before, so a quiet race costs nothing and a texture rewritten per frame is taken exactly.
+  Old behaviour for an A/B: `MKW_TEX_AT_SUBMIT=0 MKW_TEX_HASH_UNLOCK=256`.
+
 ## Ranked plan (expected ms a frame on the path, risk)
 
 1. **System-call cost** (section c; D-086 took ~6 fps of it in our code, section f; what is left: ~250 futex waits and

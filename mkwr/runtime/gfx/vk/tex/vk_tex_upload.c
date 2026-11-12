@@ -605,7 +605,7 @@ static int hash_unlock_kib(void) {
     if (unlock_kib < 0) {
         const char *s = cfg_get("MKW_TEX_HASH_UNLOCK");
 #ifdef __PROSPERO__
-        int v = s && *s ? atoi(s) : 256;
+        int v = s && *s ? atoi(s) : 16;   // D-109: 256 before; st3's holds were hashes below it on the chunk threads
 #else
         int v = s && *s ? atoi(s) : 0;
 #endif
@@ -616,14 +616,20 @@ static int hash_unlock_kib(void) {
 }
 
 // The storage hash, with tex_lock dropped when allowed: *gone set when e may no longer exist (nothing of it is read then).
-static uint64_t storage_hash(Tex *e, int may_unlock, int *gone) {
+// cold: D-064's write-protection of the storage's whole units goes before the hash (a write from then on opens them
+// again); it is an mprotect when units were opened, so it goes into the unlocked window too (D-109: st3's holds of
+// tex_lock were these hashes and mprotects on the chunk threads).
+static uint64_t storage_hash(Tex *e, int may_unlock, int *gone, int cold) {
     const void *mem = e->t.mem;
     uint64_t size = e->t.L.size;
     int k = may_unlock ? hash_unlock_kib() : 0;
-    if (!k || size < (uint64_t)k << 10 || tex_lock.depth != 1 || tex_lock.owner != plat_thread_id())
+    if (!k || size < (uint64_t)k << 10 || tex_lock.depth != 1 || tex_lock.owner != plat_thread_id()) {
+        if (cold) ps5_mem_cold_begin(mem, size);
         return vk_texpre_hash(mem, size);
+    }
     uint64_t mod = tex_unlock_mod;
     unlock();
+    if (cold) ps5_mem_cold_begin(mem, size);
     uint64_t h = vk_texpre_hash(mem, size);
     lock();
     hu_n++;
@@ -746,6 +752,7 @@ static int refresh(Tex *e, int ch) {
             }
             H.uploads++, H.exact_up += known;
             e->hash_same = 0;
+            vk_tex_at_submit_heat(addr, e->t.L.size);
             if (known && e->hash_changes < 0xffff) e->hash_changes++;
             uint8_t *live = e->t.mem;
             e->t.mem = (uint8_t *)(uintptr_t)src;   // upload() reads the storage through t.mem only
@@ -820,9 +827,8 @@ static int refresh(Tex *e, int ch) {
             return 0;
         }
     }
-    if (cold) ps5_mem_cold_begin(e->t.mem, e->t.L.size);   // before the hash: a write from here on opens them again
     int gone = 0;
-    uint64_t h = storage_hash(e, may_unlock, &gone);   // before the upload reads the storage
+    uint64_t h = storage_hash(e, may_unlock, &gone, cold);   // before the upload reads the storage (cold: units protected first)
     if (gone) return 1;
     known = e->uploaded && e->hashed;      // (another thread may have checked it while the lock was dropped)
     H.bytes += e->t.L.size + en, H.ns += plat_now_ns() - t0;
@@ -838,6 +844,7 @@ static int refresh(Tex *e, int ch) {
         if (known) {   // changed after its first upload: the CPU rewrites it in place
             if (e->hash_changes < 0xffff) e->hash_changes++;
             if (fits) exact_take(e, 1);
+            if (e->hash_exact && fits) vk_tex_at_submit_heat((uint64_t)(uintptr_t)e->t.mem, e->t.L.size);   // D-109
             if (e->hash_exact) H.exact_up++;
         }
         up_hash_e = e, up_hash = h;

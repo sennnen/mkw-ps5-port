@@ -361,6 +361,7 @@ void vk_tex_at_submit_add(uint64_t storage, uint64_t size);
 void vk_tex_at_submit_take(uint64_t submit_no);
 const uint8_t *vk_tex_at_submit_get(uint64_t storage, uint64_t size, uint64_t submit_no, uint64_t *hash);
 void vk_tex_at_submit_hit(void);
+void vk_tex_at_submit_heat(uint64_t storage, uint64_t size);   // new content found: taken at the submits for a while
 int vk_tex_stale_cmp_on(void);   // MKW_TEX_STALE_CMP (vk_tex_upload.c): checks that skip the hash hash anyway
 uint64_t vk_texpre_region_bytes(const VkTexpreRegion *r);   // BC7 bytes of a region
 int vk_texpre_has(uint64_t h);          // 1: the directory held BC7 for h when it was listed

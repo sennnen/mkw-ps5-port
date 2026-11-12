@@ -118,16 +118,14 @@ int vk_texture_lease_verify(int id) {
 // earlier: the storage is read closer to the submit, the registrations seen are the ones applied by then (a slot
 // registered again later is checked again where it is bound: its schk no longer matches). Slots bound only through
 // handles the shaders read from memory (bindless) are checked where they are bound, as before.
-// MKW_TEX_PRECHECK=0: off; 1 (PS5 default): on; 2: on, and every binding that skips its check because of it also takes the
+// MKW_TEX_PRECHECK=0 (default, st4): off; 1: on; 2: on, and every binding that skips its check because of it also takes the
 // locked lookup, which must upload nothing (vk_texture_lease_verify's line), a proof for one run.
 static int precheck_mode = -1;
 int vk_texture_precheck_mode(void) {
     if (precheck_mode < 0) {
-#ifdef __PROSPERO__
-        precheck_mode = rt_knob("TEX_PRECHECK", "1");
-#else
+        // Default 0 (st4): 1 055 slots a submission in 2.8 ms, serial on the replay thread before the chunks: the work moved
+        // onto the critical path (45-52 fps against st3's 57). Kept for its verify mode and a later per-entry design.
         precheck_mode = rt_knob("TEX_PRECHECK", "0");
-#endif
         if (precheck_mode)
             rt_log("vk: texture slots checked by the replay thread before a submission's chunks start (MKW_TEX_PRECHECK=%d%s)",
                    precheck_mode, precheck_mode == 2 ? ": skipped checks verified" : "");
