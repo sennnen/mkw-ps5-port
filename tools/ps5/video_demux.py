@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MKW_VIDEO's stream (mkwr/runtime/gfx/vk/diag/vk_video.c, D-078) to an mp4: H.264 at the stream's frame rate, AAC
+"""MKW_VIDEO's stream (mkwr/runtime/gfx/vk/diag/vk_video.c, D-079) to an mp4: H.264 at the stream's frame rate, AAC
 audio when the stream has it. Ticks the console skipped (a present took longer than a tick, or the ring was full)
 repeat the frame before, so the video keeps real time; audio gaps become silence.
     tools/ps5/video_demux.py STREAM OUT.mp4 [--audio-offset-ms N] [--crf 18]

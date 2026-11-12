@@ -1,4 +1,4 @@
-// MKW_VIDEO=<fps>[:<width>]: a video of what the player sees, cheap enough to leave on during play. Ours (D-078).
+// MKW_VIDEO=<fps>[:<width>]: a video of what the player sees, cheap enough to leave on during play. Ours (D-079).
 //
 // Each present whose time falls on a new tick of the video clock (1/fps; a present at most per tick, the nearest)
 // also blits the finished swapchain image down on the GPU (halving blits while the ratio is above two, then one to

@@ -1,5 +1,5 @@
 // A small baseline JPEG encoder for MKW_VIDEO (vk_video.c): 8-bit RGBA or BGRA in, YCbCr 4:2:0 out, the standard
-// (Annex K) quantisation and Huffman tables. Ours (D-078), no dependencies: tests/vk_jpeg/ checks it against ffmpeg.
+// (Annex K) quantisation and Huffman tables. Ours (D-079), no dependencies: tests/vk_jpeg/ checks it against ffmpeg.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>

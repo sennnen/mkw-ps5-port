@@ -1,4 +1,4 @@
-// Baseline JPEG encoder (vk_jpeg.h). Ours (D-078), written for MKW_VIDEO: one 16x16 MCU at a time (four luma blocks,
+// Baseline JPEG encoder (vk_jpeg.h). Ours (D-079), written for MKW_VIDEO: one 16x16 MCU at a time (four luma blocks,
 // one Cb and one Cr from 2x2 averages), the float AAN forward DCT with the quantiser folded into its output scale, and
 // the standard Huffman tables. ~10 ms for a 1280x720 frame on one desktop core at -O2 (tests/vk_jpeg/).
 #include "vk_jpeg.h"

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# A video of a scripted run (MKW_VIDEO, D-078): listens on this Mac with nc, runs tools/ps5/harness.sh with the title
+# A video of a scripted run (MKW_VIDEO, D-079): listens on this Mac with nc, runs tools/ps5/harness.sh with the title
 # streaming JPEG frames (and audio) to it, then makes logs/video/NAME.mp4 with tools/ps5/video_demux.py (ffmpeg).
 #   tools/ps5/record-video.sh NAME SCRIPT SECONDS [KEY=VALUE ...]
 #   e.g. tools/ps5/record-video.sh clip1 tools/ps5/race-vs.txt 240 MKW_VIDEO_FRAMES=ReadyRace+0-60

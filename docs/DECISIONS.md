@@ -1851,7 +1851,7 @@ MKW_FPS=60), d72a (Grand Prix, 30 fps), p60 (profile) and the code. Ranked by me
   `bash tools/build-radv.sh release` in the container (incremental: only changed files recompile), then
   `tools/ps5/build-mkwr.sh --link-only` and a console boot and Grand Prix run.
 
-## D-078 (2026-11-12) Gameplay video: MKW_VIDEO streams JPEG frames and audio to the Mac (not console-tested)
+## D-079 (2026-11-12) Gameplay video: MKW_VIDEO streams JPEG frames and audio to the Mac (not console-tested)
 
 The user wants gameplay videos to show friends. `MKW_SHOTS` stalls ~0.5 s a picture, and the console's storage takes
 only ~1.5 MiB/s during play, so the video goes over the network as MJPEG instead of to disk.
@@ -1876,6 +1876,8 @@ only ~1.5 MiB/s during play, so the video goes over the network as MJPEG instead
   runs harness.sh with `MKW_VIDEO_OUT=tcp:<this Mac>:5600`, then `video_demux.py` makes `logs/video/NAME.mp4` (H.264
   CRF 18, AAC). Tested on the Mac: a synthetic stream with dropped ticks and a lost grain through nc and the demuxer.
 - Homebrew's ffmpeg 8.1 no longer started (x265 had moved on): upgraded to 9.0.2.
+- The code went into git inside commit 6524df8 ("STATE: rendering consistency"): another helper committed while
+  these files were staged (one shared index). Numbered D-079 afterwards: D-078 was taken at the same time.
 - UNVERIFIED on the console: that the title may open a TCP connection to the Mac (and that the Mac's firewall lets
   nc take it), whether the readback ring is host-cached memory (the log says; uncached reads would make the encoder
   slow), the encode time on the PS5's cores (estimated 6-10 ms a 720p frame), the effect on the game's frame rate,
