@@ -483,3 +483,25 @@ copied with their notice (D-054 rules); GPL ones are ideas only.
   moved to the GPU's end at the fence (`MKW_REPORT_AT_SUBMIT`, `MKW_REPORT_GPU_END`); a time per report needs a GPU
   timestamp query at each report in the replay, and the parallel replay (`MKW_REPLAY_PAR`) records chunks twice and
   leaves the reports to the first recording. With the frame step the game's interval no longer reads them.
+
+## The controller guide's DualSense drawing (2026-11-12, D-074)
+
+- **e7d/gamepad-viewer, DualSense skin** (MIT, Copyright (c) 2017-2020 Michael "e7d" Ferrand; licence kept as
+  `tools/ps5/LICENSE.gamepad-viewer`): https://github.com/e7d/gamepad-viewer/tree/563552931253a2e558cf6fd5fc7fd254eefd9b2f/templates/dualsense
+  (commit `563552931253a2e558cf6fd5fc7fd254eefd9b2f`). Downloaded to `$MKW_WORK_DIR/padart-src/gamepad-viewer-dualsense/`
+  (not in the repository; read as data only). sha256:
+  `8cfac8257c3c3a9b9e0974ef51502c866a72b49437775d4859e16187f412faeb` base-white.png,
+  `127fefcdf6a0469ce6da094a45424744c1021282e107929884d61f865cebe015` dpad.png,
+  `af97a2ebe41892c95d823468507beb33337962b5ae57c24cf47b30f2d7b6701f` buttons.png,
+  `caaa4e14cad5d35e0bd1df4d74086964cf79f3338e628e5c39167012c4f1afd5` select.png,
+  `ca37b9ce5872c081582aa7b56d2710f9158a4a6990023386fa7a642976b06fb5` sticks.png,
+  `e46d2476afe9e144ee867692f3462864efcacf7df8cb3362c926b0bb625970f1` bumper.png,
+  `d1506de02a9f57a4ed2a071936d8ba9ed9066b41e2179091aa2d5f7a1856c3ba` template.css,
+  `206036d8e17ab58d80936e13f460b36d6e7a50a6ecc1d18900a033d3bbd79dd7` LICENSE.
+  Used: outlines and places traced by `tools/ps5/pad_trace.py` into the Bezier tables of `tools/ps5/pad_art.swift`
+  (numbers only; no pixel of the skin is in our pictures). The repository's README credits its skins as "largely
+  reworked from" mrmcpowned's gamepadviewer.com assets; whether that applies to the DualSense skin, and under what
+  terms those assets were, is UNVERIFIED (mrmcpowned/gamepadviewer is no longer on GitHub); the skin was added to
+  gamepad-viewer itself and is under the repository's MIT licence there.
+- Looked at, not used: Wikimedia Commons photos of the DualSense (CC BY-SA / CC0; perspective and skins make them
+  poor references for a flat front view), in `$MKW_WORK_DIR/padart-src/commons-*` and `flickr-dualsense-by`.

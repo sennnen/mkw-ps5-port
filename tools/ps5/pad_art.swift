@@ -1,14 +1,20 @@
-// DualSense art for the game's controller guide (the pause menu's "how to drive" picture). PS5 port, D-068 / D-073.
+// DualSense art for the game's controller guide (the pause menu's "how to drive" picture). PS5 port, D-068 / D-074.
 //
-// A DualSense (CFI-ZCT1) seen from the front, drawn from our own geometry (millimetres, below) in the look of the
-// game's controller pictures: a grey body with a vertical gradient, fine grain and a black outline, thin black inner
-// lines, dark buttons with light symbols, the controls that matter in yellow (#F4B71F) with 3 px yellow callout lines
-// to white tags with a translucent black border. Nothing of Nintendo's or Sony's art is used: every shape is a number
-// in this file; from the game's picture only colours, line weights and the places of its tags were read, as numbers
-// (the game writes its labels beside the tags, so they must stay where they are). No PlayStation logo.
+// A DualSense seen from the front in the look of the game's controller pictures: a body with a vertical gradient,
+// fine grain and a black outline, thin black inner lines, the controls that matter in yellow (#F4B71F) with 3 px
+// yellow callout lines to white tags with a translucent black border.
 //
-// Vector drawing: Core Graphics paths (cubic Beziers), rendered at 4x and averaged down in premultiplied space, then
-// grain, straight alpha, colours bled into the transparent pixels (as the game's picture has them).
+// Shape and proportions are not ours: the outlines (shell, centre piece, touchpad, bumper, d-pad key) and the places
+// and sizes of the parts are read off the DualSense template of e7d/gamepad-viewer (MIT, Copyright (c) 2017-2020
+// Michael "e7d" Ferrand; tools/ps5/LICENSE.gamepad-viewer, docs/REFERENCES.md) by tools/ps5/pad_trace.py, which fits
+// them with cubic Beziers; its tables are the two TRACED blocks below (D-073 drew the pad from memory and its
+// proportions were wrong). The look is the game's: from its picture only colours, line weights and the places of its
+// tags were read, as numbers (the game writes its labels beside the tags, so they must stay where they are). Nothing
+// of Nintendo's art and no pixel of the reference is in the pictures; no PlayStation logo (the PS button is a plain
+// round button).
+//
+// Vector drawing: Core Graphics paths, rendered at 4x and averaged down in premultiplied space, then grain, straight
+// alpha, colours bled into the transparent pixels (as the game's picture has them).
 //
 // The runtime (mkwr/runtime/ui/glyphs/pad_art.c) puts these in place of the game's GuideController_00..03, 08, 09
 // textures (1263x660 ASTC 4x4 sRGB) as they are uploaded; tools/ps5/build-mkwr.sh runs this into the title's
@@ -19,8 +25,9 @@
 // Usage:  swiftc -O -swift-version 5 tools/ps5/pad_art.swift -o pad_art && ./pad_art OUT_DIR [--png-only]
 // writes OUT_DIR/<name>.png (upright, straight alpha) and OUT_DIR/<name>.astc (ASTC 4x4 by macOS ImageIO `sips`, rows
 // top-down as the game's storage has them; ImageIO writes images bottom-up, so it is given the picture flipped).
-// Options for looking at variants: --body LIGHT,DARK (grey at the body's top and bottom, default 210,142; the game's own grey is 140,78),
-// --only NAME.
+// Options for looking at variants: --body LIGHT,DARK (grey at the body's top and bottom: default 210,142, the white
+// pad; the game's own grey is 140,78), --light-buttons (the white pad's own light buttons instead of the game's dark
+// ones), --only NAME, --bare (the controller alone with nothing called out, for laying over the reference).
 
 import CoreGraphics
 import Foundation
@@ -38,6 +45,7 @@ let buttonGrey = (68.0, 58.0)       // dark buttons, top to bottom
 var bodyGrey = (210.0, 142.0)       // body gradient between gradY.0 and gradY.1 (the game's grey pad: 140, 78)
 let gradY = (205.0, 565.0)
 let darkGrey = (66.0, 40.0)         // the black centre piece, between the same rows
+let lightBarGrey = 232.0            // the light bars beside the touchpad
 let outlineW = 3.3                  // the silhouette
 let lineW = 1.5                     // inner lines
 let buttonLineW = 1.8               // button outlines
@@ -58,11 +66,27 @@ let stickIcon = CGRect(x: 256, y: 278, width: 81, height: 76)
 let stickCalloutStart = CGPoint(x: 351, y: 316)
 let tiltArrowBox = CGRect(x: 285, y: 225, width: 71, height: 306)   // left one; the right one is its mirror image
 
-// ---- the controller's place: millimetres to pixels. 160 mm wide; the face buttons' centre on the A tag's row.
+// ---- the DualSense: places and sizes in millimetres, x from its centre line, y from the top of the shell; the
+// silhouette is 160 mm wide. Read off the reference drawing by tools/ps5/pad_trace.py (see the head of this file).
+// TRACED PLACES BEGIN (tools/ps5/pad_trace.py)
+// Places and sizes (millimetres), from template.css and the sprites.
+let dpadC = (-50.65, 29.81)   // left/right keys reach 12.74 mm, up/down 12.84 mm
+let faceC = (51.16, 30.01)
+let faceOffset = 12.03, faceOffsetY = 12.13, faceR = 5.55
+let stickC = (26.39, 52.74)
+let stickCapR = 11.01, stickRimR = 9.17, stickDishR = 7.13
+let createC = (38.21, 12.23), createHalf = (2.19, 4.28), createLean = 12.79   // degrees, top outwards
+let psC = (0.0, 50.8)
+let speakerRows: [(y: Double, xs: [Double])] = [(40.71, [-5.91, -2.85, 0.2, 3.06, 6.11]), (43.36, [-4.59, -1.53, 1.43, 4.48])]
+let speakerR = 0.64
+let muteC = (0.0, 61.09), muteHalf = (3.77, 0.71)
+let lightBarY = (2.09, 32.05)
+// TRACED PLACES END
+
+// ---- the controller's place: millimetres to pixels. The face buttons' centre is on the A tag's row.
 let cx = 631.5
 let mm = 3.2
-let faceY = 29.5                    // mm from the top: d-pad and face button centres
-let top = faceTagY - faceY * mm
+let top = faceTagY - faceC.1 * mm
 
 func P(_ x: Double, _ y: Double, _ sx: Double = 1) -> CGPoint { CGPoint(x: cx + sx * mm * x, y: top + mm * y) }
 
@@ -111,10 +135,10 @@ func clipped(_ p: CGPath, _ body: () -> Void) {
 }
 
 // ---- paths
-/// A closed outline symmetric about the controller's centre line, from its right half: a start point and cubic
-/// segments (6 numbers: two control points and the end) or lines (2 numbers), in millimetres.
-func symmetric(_ start: (Double, Double), _ segs: [[Double]]) -> CGPath {
-    var pts: [(CGPoint, CGPoint, CGPoint, CGPoint)] = []   // p0 c1 c2 p1 in mm
+/// A closed outline symmetric about x = 0 from its right half: a start point and cubic segments (6 numbers: two
+/// control points and the end) or lines (2 numbers); the closure places a point (x, y) of the outline on the canvas.
+func symmetricPath(_ start: (Double, Double), _ segs: [[Double]], at: (Double, Double) -> CGPoint) -> CGPath {
+    var pts: [(CGPoint, CGPoint, CGPoint, CGPoint)] = []   // p0 c1 c2 p1
     var cur = CGPoint(x: start.0, y: start.1)
     for s in segs {
         let end = CGPoint(x: s[s.count - 2], y: s[s.count - 1])
@@ -127,13 +151,15 @@ func symmetric(_ start: (Double, Double), _ segs: [[Double]]) -> CGPath {
         cur = end
     }
     let p = CGMutablePath()
-    p.move(to: P(start.0, start.1))
-    for s in pts { p.addCurve(to: P(s.3.x, s.3.y), control1: P(s.1.x, s.1.y), control2: P(s.2.x, s.2.y)) }
-    p.addLine(to: P(cur.x, cur.y, -1))
-    for s in pts.reversed() { p.addCurve(to: P(s.0.x, s.0.y, -1), control1: P(s.2.x, s.2.y, -1), control2: P(s.1.x, s.1.y, -1)) }
+    p.move(to: at(start.0, start.1))
+    for s in pts { p.addCurve(to: at(s.3.x, s.3.y), control1: at(s.1.x, s.1.y), control2: at(s.2.x, s.2.y)) }
+    p.addLine(to: at(-cur.x, cur.y))
+    for s in pts.reversed() { p.addCurve(to: at(-s.0.x, s.0.y), control1: at(-s.2.x, s.2.y), control2: at(-s.1.x, s.1.y)) }
     p.closeSubpath()
     return p
 }
+/// The same about the controller's centre line, in millimetres.
+func symmetric(_ start: (Double, Double), _ segs: [[Double]]) -> CGPath { symmetricPath(start, segs) { P($0, $1) } }
 
 /// One side's path in millimetres (sx = -1 mirrors it): "m", "l", "c" and "z" steps.
 final class Side {
@@ -150,88 +176,129 @@ final class Side {
 
 func circle(_ c: CGPoint, _ r: Double) -> CGPath { CGPath(ellipseIn: CGRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r), transform: nil) }
 
-/// A closed polygon with rounded corners (one radius per corner).
-func roundedPolygon(_ pts: [CGPoint], _ radii: [Double]) -> CGPath {
-    let p = CGMutablePath()
-    let n = pts.count
-    let a = pts[n - 1], b = pts[0]
-    p.move(to: CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2))
-    for i in 0..<n { p.addArc(tangent1End: pts[i], tangent2End: pts[(i + 1) % n], radius: radii[i % radii.count]) }
-    p.closeSubpath()
-    return p
-}
-
-/// Points given about an origin, turned by a multiple of 90 degrees, in millimetres -> pixels.
-func turned(_ pts: [(Double, Double)], quarter k: Int, about o: (Double, Double)) -> [CGPoint] {
-    pts.map { q in
-        var (x, y) = q
-        for _ in 0..<k { (x, y) = (-y, x) }
-        return P(o.0 + x, o.1 + y)
-    }
-}
-
-// ---- the DualSense, millimetres from its centre line (x) and its top (y). 160 wide, 106 tall.
-// Right half of the silhouette of the shell, clockwise from the top centre.
-let shell = symmetric((0, 1.9), [
-    [14, 1.7, 26, 1.7, 36, 2.1],             // the top edge over the touchpad
-    [47, 2.5, 57.5, 3.6, 64.2, 6.3],         // the wing's top, falling to the shoulder
-    [70.4, 8.8, 74.2, 13.2, 75.8, 19.6],     // the shoulder
-    [77.3, 25.8, 79.7, 34, 80, 44.5],        // out to the widest place
-    [80.4, 56, 79.4, 69, 76.8, 80],          // the grip's outer side
-    [74.6, 89, 72.6, 96.5, 68.2, 101.6],
-    [63.6, 106.8, 54.6, 107.2, 50.6, 101.2], // the grip's round end
-    [47, 95.8, 41.6, 84, 37.2, 76.6],        // its inner side
-    [35.2, 73.2, 32.2, 70.6, 27.4, 70.6],    // into the lower edge of the centre
-    [18, 70.6, 9, 70.9, 0, 70.9],
+// ---- the DualSense's outlines (millimetres), fitted to the reference drawing by tools/ps5/pad_trace.py
+// TRACED OUTLINES BEGIN (tools/ps5/pad_trace.py)
+// The silhouette of the shell and the centre piece, right half, clockwise from the top centre.
+let shell = symmetric((0, 0), [
+    [4.43, 0, 8.88, -0.02, 13.31, 0.19],
+    [17, 0.37, 20.67, 0.75, 24.34, 1.09],
+    [26.02, 1.24, 27.72, 1.38, 29.38, 1.65],
+    [30.4, 1.82, 31.32, 2.2, 32.39, 2.28],
+    [33.46, 2.36, 34.57, 2.21, 35.65, 2.26],
+    [40.15, 2.47, 44.61, 2.93, 49.04, 3.74],
+    [52.64, 4.4, 56.22, 5.09, 59.79, 5.84],
+    [60.63, 6.01, 62.88, 6.38, 63.5, 6.82],
+    [63.84, 7.05, 64.06, 7.44, 64.28, 7.77],
+    [67.02, 11.94, 69.19, 16.5, 70.99, 21.14],
+    [76.34, 34.91, 78.89, 49.97, 79.61, 64.69],
+    [79.86, 69.81, 80.09, 74.93, 79.96, 80.06],
+    [79.93, 81.06, 79.97, 82.07, 79.91, 83.07],
+    [79.73, 86.31, 79.59, 89.56, 79.45, 92.8],
+    [79.39, 94.06, 79.37, 96.82, 78.96, 97.91],
+    [78.58, 98.9, 77.86, 99.82, 77.18, 100.61],
+    [75.58, 102.47, 73.5, 104.05, 71.21, 104.94],
+    [70.59, 105.18, 69.95, 105.31, 69.33, 105.5],
+    [68.12, 105.87, 66.97, 106.19, 65.72, 106.39],
+    [64.73, 106.54, 61.55, 107.02, 60.72, 106.72],
+    [60.58, 106.67, 60.48, 106.54, 60.34, 106.49],
+    [59.63, 105.46, 59.28, 104.16, 58.85, 102.98],
+    [58.33, 101.55, 57.78, 100.12, 57.22, 98.71],
+    [55.12, 93.44, 52.89, 88.24, 50.51, 83.09],
+    [49.44, 80.77, 48.34, 78.46, 46.83, 76.38],
+    [46.08, 75.33, 45.16, 74.36, 44.3, 73.41],
+    [43.38, 72.39, 42.45, 71.36, 41.3, 70.6],
+    [37.07, 67.84, 32, 69.33, 27.3, 69.55],
+    [23.61, 69.72, 19.9, 69.66, 16.2, 69.66],
+    [10.8, 69.66, 5.4, 69.66, 0, 69.66],
 ])
 
-// The black centre piece, by its seam with the light shell (everything inside the seam, cut to the silhouette).
-let seam = symmetric((0, -4), [
-    [35.2, -4],
-    [35.2, 2.1],
-    [34.45, 13.5, 33.15, 22, 31.75, 29.2],   // down the touchpad's side, behind the light bar
-    [31.2, 32.6, 32, 35.4, 34.2, 38.4],      // out under the wing ...
-    [37.6, 42.9, 40.8, 47, 42.6, 52],        // ... around the stick
-    [44.1, 56.6, 44.9, 60, 45.5, 64],
-    [46.7, 72, 49.4, 82, 50.6, 89.5],        // down the grip's inner face
-    [51.2, 93.8, 50.9, 97, 49.6, 99.7],      // to nothing near its end
-    [44, 112],
-    [0, 112],
+// Everything between the two light wings (the centre piece and the touchpad): its seam with the wings.
+let seam = symmetric((0, 0), [
+    [4.45, 0, 8.92, -0.03, 13.36, 0.19],
+    [16.86, 0.37, 20.34, 0.73, 23.82, 1.04],
+    [26.07, 1.24, 28.46, 1.31, 30.62, 1.99],
+    [31.33, 2.22, 32.07, 2.11, 32.65, 2.66],
+    [33.69, 3.63, 34.55, 5.22, 34.52, 6.66],
+    [34.5, 7.54, 34.26, 8.41, 34.08, 9.27],
+    [33.87, 10.28, 33.69, 11.3, 33.46, 12.31],
+    [32.96, 14.47, 32.51, 16.65, 32.01, 18.81],
+    [31.45, 21.22, 30.83, 23.62, 30.51, 26.08],
+    [30.23, 28.23, 29.89, 30.6, 30.57, 32.72],
+    [31.03, 34.16, 32.2, 35.42, 33.1, 36.61],
+    [34.92, 38.99, 36.84, 41.29, 38.7, 43.65],
+    [39.98, 45.29, 41.29, 46.93, 42.43, 48.68],
+    [43.17, 49.82, 43.81, 51.04, 44.5, 52.22],
+    [46.03, 54.88, 47.53, 57.56, 48.98, 60.27],
+    [50.63, 63.37, 52.25, 66.5, 53.72, 69.7],
+    [56.39, 75.51, 58.79, 81.68, 60.99, 87.69],
+    [61.83, 89.96, 62.7, 92.23, 63.43, 94.53],
+    [64.4, 97.6, 65.22, 101.06, 66.86, 103.84],
+    [67.11, 104.26, 67.39, 104.66, 67.74, 104.99],
+    [67.98, 105.21, 68.27, 105.39, 68.45, 105.64],
+    [67.54, 106.42, 62.23, 106.93, 60.98, 106.76],
+    [60.71, 106.73, 60.57, 106.57, 60.34, 106.49],
+    [59.63, 105.46, 59.28, 104.16, 58.85, 102.98],
+    [58.33, 101.55, 57.78, 100.12, 57.22, 98.71],
+    [55.12, 93.44, 52.89, 88.24, 50.51, 83.09],
+    [49.44, 80.77, 48.34, 78.46, 46.83, 76.38],
+    [46.08, 75.33, 45.16, 74.36, 44.3, 73.41],
+    [43.38, 72.39, 42.45, 71.36, 41.3, 70.6],
+    [37.07, 67.84, 32, 69.33, 27.3, 69.55],
+    [23.61, 69.72, 19.9, 69.66, 16.2, 69.66],
+    [10.8, 69.66, 5.4, 69.66, 0, 69.66],
 ])
 
-let touchpad = symmetric((0, 3.3), [
-    [14, 3.1, 25, 3.1, 30.4, 3.2],
-    [32.5, 3.2, 33.6, 4.3, 33.3, 6.3],
-    [32.5, 14, 31.2, 22, 29.8, 28.8],
-    [28.9, 33.7, 26, 37.1, 20.6, 37.5],
-    [13.5, 38, 7, 38.2, 0, 38.2],
+// The touchpad.
+let touchpad = symmetric((0, 0), [
+    [4.45, 0, 8.92, -0.03, 13.36, 0.19],
+    [17.04, 0.38, 20.72, 0.75, 24.39, 1.09],
+    [25.55, 1.2, 26.72, 1.32, 27.89, 1.46],
+    [30.14, 1.74, 31.89, 2.04, 32.49, 4.61],
+    [32.95, 6.58, 32.36, 8.57, 31.94, 10.49],
+    [31.72, 11.5, 31.53, 12.51, 31.3, 13.52],
+    [30.41, 17.5, 29.67, 21.53, 28.84, 25.52],
+    [28.59, 26.69, 28.45, 27.91, 28.09, 29.05],
+    [27.28, 31.62, 25.3, 34.18, 22.8, 35.28],
+    [21.54, 35.83, 20.19, 35.72, 18.85, 35.72],
+    [17.7, 35.72, 16.54, 35.72, 15.39, 35.72],
+    [10.26, 35.72, 5.13, 35.72, 0, 35.72],
 ])
 
-func lightBar(_ sx: Double) -> CGPath {
-    Side(sx).m(34.5, 7.2).c(33.75, 14.4, 32.45, 22.2, 31.05, 29.2).c(30.15, 34.1, 27.8, 37.5, 23.6, 38.65).p
-}
-
-/// L1 / R1 as they show above the shell from the front.
+// L1 / R1 as they show above the shell (traced on the left, given for the right).
 func bumper(_ sx: Double) -> CGPath {
-    Side(sx).m(37.2, 6).l(37.2, 2.3)
-        .c(40, 0.3, 44, -1.3, 49, -1.3)
-        .c(57, -1.3, 65.2, 1.5, 70.5, 5.7)
-        .c(72.5, 7.3, 72.95, 11.3, 74.19, 15.17)  // ends on the shoulder, along it
-        .l(68, 14).l(50, 8).z().p
+    Side(sx).m(39.89, 2.3)
+        .c(39.98, 2.33, 40.05, 2.43, 40.14, 2.46)
+        .c(40.76, 2.69, 41.97, 2.68, 42.68, 2.77)
+        .c(44.51, 3.02, 46.35, 3.28, 48.18, 3.59)
+        .c(50.88, 4.05, 53.58, 4.53, 56.25, 5.1)
+        .c(57.89, 5.44, 59.96, 6.06, 61.58, 6.11)
+        .c(61.6, 6.03, 61.7, 5.97, 61.72, 5.89)
+        .c(61.76, 5.62, 61.66, 5.3, 61.61, 5.04)
+        .c(61.28, 3.32, 59.63, 2.64, 58.25, 1.88)
+        .c(53.33, -0.85, 50.84, -1.19, 45.21, -0.85)
+        .c(44.31, -0.8, 43.4, -0.76, 42.49, -0.72)
+        .c(42.05, -0.7, 41.59, -0.75, 41.17, -0.62)
+        .c(40.19, -0.31, 39.7, 0.88, 39.76, 1.83)
+        .c(39.77, 2.02, 39.86, 2.13, 39.89, 2.3)
+        .z().p
 }
 
-let stickC = (26.0, 54.6)
-let stickWellR = 13.3, stickCapR = 9.7, stickDishR = 6.9
-let dpadC = (-52.0, faceY)
-let faceC = (52.0, faceY)
-let faceOffset = 12.6, faceR = 5.5
+// One d-pad key about the d-pad's centre, pointing up (right half).
+let dpadKey: (start: (Double, Double), segs: [[Double]]) = ((0, -12.84), [
+    [0.91, -12.84, 2.02, -13.04, 2.77, -12.4],
+    [3.92, -11.41, 3.59, -9.48, 3.57, -8.15],
+    [3.56, -7.53, 3.68, -6.8, 3.48, -6.2],
+    [3.28, -5.56, 2.85, -5.11, 2.42, -4.61],
+    [1.84, -3.93, 0.94, -2.45, 0, -2.45],
+])
+// TRACED OUTLINES END
 
 enum Face: String { case cross, circle }
 enum Kind: String { case stick, tilt }
 
 func faceCentre(_ i: Int) -> CGPoint {   // 0 triangle (top), 1 circle (right), 2 cross (bottom), 3 square (left)
-    let d = [(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)][i]
-    return P(faceC.0 + d.0 * faceOffset, faceC.1 + d.1 * faceOffset)
+    let d = [(0.0, -faceOffsetY), (faceOffset, 0.0), (0.0, faceOffsetY), (-faceOffset, 0.0)][i]
+    return P(faceC.0 + d.0, faceC.1 + d.1)
 }
 
 /// PlayStation face symbols as plain line figures about a centre, half-size r pixels.
@@ -257,106 +324,112 @@ func faceSymbol(_ i: Int, _ c: CGPoint, _ r: Double) -> CGPath {
     return p
 }
 
-func darkButton(_ p: CGPath, _ y0: Double, _ y1: Double) {
-    gradient(p, buttonGrey.0, y0, buttonGrey.1, y1)
+/// Buttons: the game's dark buttons with a light symbol on either body (--light-buttons: light with a dark symbol, as
+/// the white DualSense's own; judged worse against the game's pictures, kept for comparison).
+var lightButtons = false
+func button(_ p: CGPath, _ y0: Double, _ y1: Double) {
+    if lightButtons { bodyGradient(p, lift: -17) } else { gradient(p, buttonGrey.0, y0, buttonGrey.1, y1) }
     stroke(p, black, buttonLineW)
 }
 
-func controller(litStick: Bool, litFace: Int) {
+func controller(litStick: Bool, litFace: Int, litBumpers: Bool = true) {
     // the bumpers, behind the shell
     for sx in [-1.0, 1.0] {
         let b = bumper(sx)
-        fill(b, yellowC)
-        stroke(b, black, outlineW - 0.6)
+        if litBumpers { fill(b, yellowC) } else { gradient(b, 60, P(0, -1).y, 40, P(0, 6).y) }
+        stroke(b, black, outlineW - 0.8)
     }
-    // the shell and the black centre piece
+    // the shell, and between its two wings the black centre piece with the touchpad
     bodyGradient(shell)
     clipped(shell) {
         gradient(seam, darkGrey.0, P(0, 30).y, darkGrey.1, P(0, 100).y)
-        stroke(seam, black, lineW)
-        // the light bars beside the touchpad
-        for sx in [-1.0, 1.0] {
-            let lb = lightBar(sx)
-            stroke(lb, black, 1.0 * mm + 2 * lineW, cap: .round)
-            stroke(lb, grey(204), 1.0 * mm, cap: .round)
-        }
+        // the light bars: the gap between the touchpad and the wings, bright down to where it turns the corner
+        g.saveGState()
+        let gap = CGMutablePath()
+        gap.addPath(seam); gap.addPath(touchpad)
+        g.addPath(gap); g.clip(using: .evenOdd)
+        let bar = CGGradient(colorsSpace: space, colors: [grey(lightBarGrey), grey(lightBarGrey), grey(lightBarGrey, 0)] as CFArray,
+                             locations: [0, 0.72, 1])!
+        g.drawLinearGradient(bar, start: CGPoint(x: 0, y: P(0, lightBarY.0).y), end: CGPoint(x: 0, y: P(0, lightBarY.1 + 3).y),
+                             options: [.drawsBeforeStartLocation])
+        g.restoreGState()
         bodyGradient(touchpad, lift: 7)
         stroke(touchpad, black, lineW)
+        stroke(seam, black, lineW)
     }
 
-    // sticks: the well, the cap with its rim, the dish
+    // sticks: the cap's outer ring, its rim, the dish
     for sx in [-1.0, 1.0] {
         let c = P(stickC.0, stickC.1, sx)
-        let lit = litStick && sx < 0
-        let well = circle(c, stickWellR * mm)
-        gradient(well, 44, c.y - stickWellR * mm, 30, c.y + stickWellR * mm)
-        stroke(well, black, lineW)
         let cap = circle(c, stickCapR * mm)
-        gradient(cap, 84, c.y - stickCapR * mm, 62, c.y + stickCapR * mm)
+        gradient(cap, 36, c.y - stickCapR * mm, 24, c.y + stickCapR * mm)
         stroke(cap, black, buttonLineW)
-        stroke(circle(c, stickCapR * mm - 3.2), black, 1.1)
+        let rim = circle(c, stickRimR * mm)
+        gradient(rim, 58, c.y - stickRimR * mm, 42, c.y + stickRimR * mm)
+        stroke(rim, black, 1.1)
         let dish = circle(c, stickDishR * mm)
-        if lit {
+        if litStick && sx < 0 {
             fill(dish, yellowC)
         } else {
-            gradient(dish, 66, c.y - stickDishR * mm, 80, c.y + stickDishR * mm)
+            gradient(dish, 64, c.y - stickDishR * mm, 80, c.y + stickDishR * mm)
             stroke(dish, black, lineW)
         }
     }
 
     // PS button (a plain round button: no logo), mute button, speaker holes
-    let ps = circle(P(0, 55.4), 3.5 * mm)
-    gradient(ps, 80, P(0, 51.9).y, 62, P(0, 58.9).y)
+    let psR = 3.6
+    let ps = circle(P(psC.0, psC.1), psR * mm)
+    gradient(ps, 80, P(0, psC.1 - psR).y, 60, P(0, psC.1 + psR).y)
     stroke(ps, black, lineW)
-    let mute = CGPath(roundedRect: CGRect(x: cx - 4.4 * mm, y: P(0, 63.1).y, width: 8.8 * mm, height: 2.7 * mm),
-                      cornerWidth: 1.35 * mm, cornerHeight: 1.35 * mm, transform: nil)
-    gradient(mute, 80, P(0, 63.1).y, 64, P(0, 65.8).y)
+    let mh = (muteHalf.0, max(muteHalf.1, 0.95))
+    let mute = CGPath(roundedRect: CGRect(x: P(muteC.0 - mh.0, 0).x, y: P(0, muteC.1 - mh.1).y, width: 2 * mh.0 * mm, height: 2 * mh.1 * mm),
+                      cornerWidth: mh.1 * mm, cornerHeight: mh.1 * mm, transform: nil)
+    gradient(mute, 84, P(0, muteC.1 - mh.1).y, 68, P(0, muteC.1 + mh.1).y)
     stroke(mute, black, lineW)
-    for row in 0..<3 {
-        let n = row == 1 ? 6 : 5
-        for i in 0..<n {
-            let x = (Double(i) - Double(n - 1) / 2) * 1.9
-            fill(circle(P(x, 43.4 + Double(row) * 1.75), 1.15), grey(18))
-        }
+    for row in speakerRows {
+        for x in row.xs { fill(circle(P(x, row.y), speakerR * mm), grey(14)) }
     }
 
-    // Create and Options: slim pills leaning with the touchpad's sides
+    // Create and Options: slim pills leaning outwards at the top
     for sx in [-1.0, 1.0] {
-        let c = P(41.3, 10.8, sx)
-        var t = CGAffineTransform(translationX: c.x, y: c.y).rotated(by: sx * 12.5 * .pi / 180)
-        let pill = CGPath(roundedRect: CGRect(x: -1.75 * mm, y: -4.2 * mm, width: 3.5 * mm, height: 8.4 * mm),
-                          cornerWidth: 1.75 * mm, cornerHeight: 1.75 * mm, transform: &t)
-        darkButton(pill, c.y - 4.2 * mm, c.y + 4.2 * mm)
+        let c = P(createC.0, createC.1, sx)
+        let hw = (createHalf.0 - 0.2) * mm, hl = (createHalf.1 - 0.2) * mm
+        var t = CGAffineTransform(translationX: c.x, y: c.y).rotated(by: sx * createLean * .pi / 180)
+        let pill = CGPath(roundedRect: CGRect(x: -hw, y: -hl, width: 2 * hw, height: 2 * hl), cornerWidth: hw, cornerHeight: hw, transform: &t)
+        button(pill, c.y - hl, c.y + hl)
     }
 
-    // d-pad: four separate keys pointing at the centre, in a cross-shaped well
-    let wellHalf = 6.0, wellArm = 16.2
-    let wellPts: [(Double, Double)] = [
-        (-wellHalf, -wellArm), (wellHalf, -wellArm), (wellHalf, -wellHalf), (wellArm, -wellHalf), (wellArm, wellHalf),
-        (wellHalf, wellHalf), (wellHalf, wellArm), (-wellHalf, wellArm), (-wellHalf, wellHalf), (-wellArm, wellHalf),
-        (-wellArm, -wellHalf), (-wellHalf, -wellHalf),
-    ]
-    let well = roundedPolygon(wellPts.map { P(dpadC.0 + $0.0, dpadC.1 + $0.1) },
-                              [3.4, 3.4, 2.2].map { $0 * mm })
-    bodyGradient(well, lift: -9)
-    stroke(well, black, lineW)
-    let key: [(Double, Double)] = [(0, -3.5), (4.35, -7.85), (4.35, -14.6), (-4.35, -14.6), (-4.35, -7.85)]
+    // d-pad: four separate keys pointing at the centre
     for k in 0..<4 {
-        let p = roundedPolygon(turned(key, quarter: k, about: dpadC), [0.7, 1.0, 1.9, 1.9, 1.0].map { $0 * mm })
-        darkButton(p, P(0, dpadC.1 - 14.6).y, P(0, dpadC.1 + 14.6).y)
+        let key = symmetricPath(dpadKey.start, dpadKey.segs) { x, y in
+            var (a, b) = (x, y)
+            for _ in 0..<k { (a, b) = (-b, a) }
+            return P(dpadC.0 + a, dpadC.1 + b)
+        }
+        button(key, P(0, dpadC.1 - 13).y, P(0, dpadC.1 + 13).y)
+        // its arrow, small and light as the game's d-pad has them
+        let arrow = CGMutablePath()
+        let tri = [(0.0, -9.35), (1.15, -7.45), (-1.15, -7.45)].map { q -> CGPoint in
+            var (a, b) = q
+            for _ in 0..<k { (a, b) = (-b, a) }
+            return P(dpadC.0 + a, dpadC.1 + b)
+        }
+        arrow.addLines(between: tri); arrow.closeSubpath()
+        fill(arrow, lightButtons ? grey(58) : grey(symbolGrey))
+        stroke(arrow, lightButtons ? grey(58) : grey(symbolGrey), 0.8)
     }
 
     // face buttons
     for i in 0..<4 {
         let c = faceCentre(i)
-        let b = circle(c, faceR * mm)
-        let sym = faceSymbol(i, c, 2.85 * mm)
+        let b = circle(c, (faceR - 0.15) * mm)
+        let sym = faceSymbol(i, c, 2.9 * mm)
         if i == litFace {
             fill(b, yellowC)
             stroke(sym, black, 1.6)
         } else {
-            darkButton(b, c.y - faceR * mm, c.y + faceR * mm)
-            stroke(sym, grey(symbolGrey), 1.7)
+            button(b, c.y - faceR * mm, c.y + faceR * mm)
+            stroke(sym, lightButtons ? grey(58) : grey(symbolGrey), 1.7)
         }
     }
 
@@ -456,7 +529,7 @@ func shoulderTags() {
         tag(shoulderTagPath(r, outerLeft: left))
         label(text, centre: CGPoint(x: r.midX + (left ? 0.5 : -0.5), y: r.midY + 0.5), capHeight: 31)
         let line = CGMutablePath()
-        line.move(to: CGPoint(x: x, y: tagCalloutY)); line.addLine(to: CGPoint(x: x, y: P(0, 2).y))
+        line.move(to: CGPoint(x: x, y: tagCalloutY)); line.addLine(to: CGPoint(x: x, y: P(0, 1.2).y))
         stroke(line, yellowC, calloutW)
     }
 }
@@ -530,6 +603,10 @@ func callout(_ pts: [CGPoint]) {
 }
 
 func picture(_ kind: Kind, _ face: Face) {
+    if bare {            // the controller alone, nothing called out: for laying over the reference
+        controller(litStick: false, litFace: -1, litBumpers: false)
+        return
+    }
     let lit = face == .cross ? 2 : 1
     let tagX = kind == .stick ? faceTagX.stick : faceTagX.tilt
     let fc = faceCentre(lit)
@@ -540,11 +617,11 @@ func picture(_ kind: Kind, _ face: Face) {
     // the face button's callout: level from the tag as the game's; to the Cross button it turns down at 45 degrees
     let start = CGPoint(x: tagX - faceTagR - 12, y: faceTagY)
     if abs(fc.y - faceTagY) < 0.5 {
-        callout([start, CGPoint(x: fc.x + faceR * mm - 2, y: faceTagY)])
+        callout([start, CGPoint(x: fc.x + faceR * mm - 3, y: faceTagY)])
     } else {
         let dy = Double(fc.y) - faceTagY
-        let bend = 899.0
-        callout([start, CGPoint(x: bend, y: faceTagY), CGPoint(x: bend - dy, y: fc.y), CGPoint(x: fc.x + faceR * mm - 2, y: fc.y)])
+        let bend = 893.0
+        callout([start, CGPoint(x: bend, y: faceTagY), CGPoint(x: bend - dy, y: fc.y), CGPoint(x: fc.x + faceR * mm - 3, y: fc.y)])
     }
     if kind == .stick {
         let sc = P(stickC.0, stickC.1, -1)
@@ -659,12 +736,15 @@ func writeASTC(_ path: String, _ rgba: [UInt8]) {
 // ---- main
 var args = Array(CommandLine.arguments.dropFirst())
 var pngOnly = false
+var bare = false
 var only: String? = nil
 var outDir: String? = nil
 while !args.isEmpty {
     let a = args.removeFirst()
     switch a {
     case "--png-only": pngOnly = true
+    case "--bare": bare = true
+    case "--light-buttons": lightButtons = true
     case "--only": only = args.removeFirst()
     case "--body":
         let v = args.removeFirst().split(separator: ",").compactMap { Double($0) }
@@ -673,7 +753,7 @@ while !args.isEmpty {
     }
 }
 guard let out = outDir else {
-    FileHandle.standardError.write("usage: pad_art OUT_DIR [--png-only] [--only NAME] [--body LIGHT,DARK]\n".data(using: .utf8)!)
+    FileHandle.standardError.write("usage: pad_art OUT_DIR [--png-only] [--only NAME] [--body LIGHT,DARK] [--bare] [--light-buttons]\n".data(using: .utf8)!)
     exit(2)
 }
 try! FileManager.default.createDirectory(atPath: out, withIntermediateDirectories: true)

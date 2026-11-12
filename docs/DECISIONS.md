@@ -1682,3 +1682,29 @@ drawing is new and `MKW_PS5_PAD_ART` stays off until the user has seen the previ
 - The title is built with it (game/padart/). UNVERIFIED on the console. To judge it there: `MKW_PS5_PAD_ART=1`, pause a
   race.
 
+
+## D-074 (2026-11-12) The guide's DualSense traced from an MIT drawing (v4 previews; still off)
+
+The user rejected D-073's pad ("proportions arent right, its bad, use internet one and modify or something"). The
+mechanism (D-068) and the look (D-073) stay; the shape now comes from an existing accurate drawing.
+
+- **Source**: the DualSense skin of e7d/gamepad-viewer (MIT; URL, commit and sha256 in docs/REFERENCES.md, licence in
+  `tools/ps5/LICENSE.gamepad-viewer`). Chosen over the Wikimedia Commons photos (perspective, skins, CC BY-SA) and
+  over SVG Repo icons (too simplified): it is a flat front view with the parts as separate sprites placed by its CSS,
+  so places and sizes read off exactly. It is PNG, not SVG, so it is traced. The download stays outside the repo
+  (`$MKW_WORK_DIR/padart-src/gamepad-viewer-dualsense/`), is only read as data, and no pixel of it is in our pictures.
+- **Tracing**: `tools/ps5/pad_trace.py` (ours; numpy from mkwr's uv environment) follows the outlines of the
+  silhouette, the seam of the black centre piece, the touchpad, a bumper and a d-pad key on the anti-aliased coverage,
+  makes them symmetric, fits cubic Beziers (0.3 px) and prints them in millimetres (silhouette = 160 mm) with the
+  places of the sticks, face buttons, Create/Options, speaker holes and mute button from the sprites and template.css;
+  the output goes between the TRACED markers of `pad_art.swift`. Rerunning it reproduces the tables in the file exactly.
+- **Check**: our picture with nothing called out (`--bare`), scaled onto the reference: silhouette IoU 0.976, the
+  black centre piece (|x| < 30 mm) 0.928, mean row-width difference 2.2 mm; touchpad, sticks, d-pad, face buttons,
+  Create/Options and speaker holes lie on the reference's (`$MKW_WORK_DIR/mkwr/padart/v4-overlay.png`).
+- **Look changes**: the game's dark buttons with light symbols on the light shell too (light buttons, as the white
+  pad's own, read worse against the game's pictures; `--light-buttons` keeps them for comparison); small light
+  arrows on the d-pad keys as the game's d-pad has. PS button plain (no logo). Callouts: L1/R1 and Circle are
+  straight as the game's; Cross and the left stick sit below the tag row (the d-pad is on the row between the stick
+  icon and the stick), so their callouts leave the tag level and turn 45 degrees once.
+- **Previews** (game-derived, outside the repository): `$MKW_WORK_DIR/mkwr/padart/v4-compare.png`, `v4-ingame.png`,
+  `v4-overlay.png`. `MKW_PS5_PAD_ART` stays off until the user approves them; UNVERIFIED on the console.
