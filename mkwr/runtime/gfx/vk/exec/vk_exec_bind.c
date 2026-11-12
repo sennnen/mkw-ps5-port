@@ -16,6 +16,7 @@
 #include "vk.h"
 #include "vk_draw_internal.h"
 #include "vk_exec.h"
+#include "vk_rec_census.h"
 #include "vk_reuse.h"
 #include "platform/platform.h"
 
@@ -819,7 +820,7 @@ static int ubo_rebind(VkExec *ex, const VkPipeInfo *info) {
 }
 
 void bind_resources(VkExec *ex, const VkPipeInfo *info) {
-    br_on = (rt_trace & RT_TRACE_DRAW) != 0;
+    br_on = (rt_trace & RT_TRACE_DRAW) != 0 || rcn_on;
     if (br_on) br_t = __rdtsc();
     VkWriteDescriptorSet *w = BRA.w;
     VkDescSlot *d = BRA.d;
@@ -979,6 +980,7 @@ void bind_resources(VkExec *ex, const VkPipeInfo *info) {
         uint32_t s = set1_first ? 1 - k : k, i0 = lo[s], i1 = hi[s];
         const VkDescSlot *ds = &d[d0[s]];
         uint32_t dbytes = (uint32_t)(((s + 1 < n_sets ? d0[s + 1] : nd) - d0[s]) * sizeof *d);
+        if (rcn_on) rcn_desc(info, s, ds, dbytes / (uint32_t)sizeof *d, i0, i1);   // MKW_REUSE_CENSUS
         if (s && i1 == i0) {               // no fragment stage: set 1 is empty and unused
             if (set1_first) {              // bound only to drop the layer's push set (comment above)
                 VkDescriptorSet set = alloc_set(ex, info->set_layout1);

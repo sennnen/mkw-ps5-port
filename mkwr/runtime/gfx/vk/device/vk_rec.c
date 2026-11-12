@@ -8,12 +8,14 @@
 // @ a4b53a3, MIT, Copyright (c) 2026 Peiikai); the code is ours.
 #define VK_REC_IMPL
 #include <immintrin.h>
+#include <x86intrin.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "cfg.h"
 #include "host.h"
 #include "vk.h"
+#include "vk_rec_census.h"
 #include "vk_rec_diff.h"
 #include "vk_rec_int.h"
 #include "vk_rec_reuse.h"
@@ -117,7 +119,51 @@ static void wait_space(uint64_t need) {
     RS_.full_ns += now_ns() - t0;
 }
 
+// ---- local packets (MKW_REUSE_CENSUS): this thread's own command buffer, a packet at a time
+
+_Thread_local VkCommandBuffer rec_tl_cb;
+_Thread_local int rec_tl_now;
+static _Thread_local uint64_t *tl_buf;
+static _Thread_local size_t tl_cap;
+static _Thread_local uint32_t tl_n, tl_k;   // words of the packet being built; packets made (the timing sample)
+
+static void exec_packet_cb(uint32_t op, void *p, VkCommandBuffer cb);
+
+void rec_local_begin(VkCommandBuffer cb) {
+    rec_tl_cb = cb, rec_tl_now = 0;
+    rcn_cb_begin();
+}
+
+void rec_local_end(void) { rec_tl_cb = VK_NULL_HANDLE, rec_tl_now = 0; }
+
+static void *tl_put(uint32_t op, size_t bytes) {
+    size_t n = 1 + (bytes + 7) / 8;
+    if (n > tl_cap) {
+        tl_cap = n < 4096 ? 4096 : 2 * n;
+        free(tl_buf);
+        if (!(tl_buf = malloc(8 * tl_cap))) rt_fatal("vk_rec: out of memory (local packets)");
+    }
+    tl_buf[0] = (uint64_t)op | (uint64_t)n << 32;
+    memset(&tl_buf[1], 0, 8 * (n - 1));
+    tl_n = (uint32_t)n;
+    return &tl_buf[1];
+}
+
+// The packet is looked at (the census) and made at once; one call in eight per command is timed (the driver's share).
+static void tl_pub(void) {
+    uint32_t op = (uint32_t)(tl_buf[0] & 0xffff);
+    rcn_packet(op, &tl_buf[1], tl_n - 1);
+    if ((++tl_k & 7) == 0) {
+        uint64_t t = __rdtsc();
+        exec_packet_cb(op, &tl_buf[1], rec_tl_cb);
+        rcn_driver_time(op, __rdtsc() - t);
+    } else {
+        exec_packet_cb(op, &tl_buf[1], rec_tl_cb);
+    }
+}
+
 void *rec_put(uint32_t op, size_t bytes) {
+    if (rec_tl_now) return tl_put(op, bytes);
     uint64_t n = 1 + (bytes + 7) / 8, pos = put_h % RING_WORDS;
     if (n > RING_WORDS / 4) rt_fatal("vk_rec: a packet of %llu bytes", (unsigned long long)bytes);
     if (pos + n > RING_WORDS) {
@@ -138,6 +184,8 @@ void *rec_put(uint32_t op, size_t bytes) {
 }
 
 void rec_pub(void) {
+    if (rec_tl_now) { tl_pub(); return; }
+    if (rcn_on) rcn_packet((uint32_t)(ring[last_pk] & 0xffff), &ring[last_pk + 1], (uint32_t)(ring[last_pk] >> 32) - 1);
     if (rec_diff_on > 0) {
         uint64_t w = ring[last_pk];
         uint32_t op = (uint32_t)(w & 0xffff);
@@ -189,6 +237,7 @@ void rec_begin(VkCommandBuffer cb) {
     RS_.parts_on++;
     rec_cb = cb;   // the recorder is idle: rec_end drained it
     rec_live = 1;
+    if (rcn_on) rcn_cb_begin();
     if (rec_slots_on) rec_slots_reset();
 }
 
@@ -209,7 +258,11 @@ void rec_stats_log(void) {
     memset(&RS_, 0, sizeof RS_);
 }
 
-void rec_fallback(void) { rec_drain(), RS_.fallbacks++, rec_cap_note_fallback(); }
+void rec_fallback(void) {
+    if (rcn_on) rcn_fallback();
+    if (rec_tl_now) return;   // a local packet runs at once: the call made next comes after it
+    rec_drain(), RS_.fallbacks++, rec_cap_note_fallback();
+}
 uint64_t rec_put_pos(void) { return put_h; }
 const uint64_t *rec_ring_word(uint64_t pos) { return &ring[pos % RING_WORDS]; }
 #define put rec_put
@@ -347,8 +400,9 @@ FIXED(WriteTimestamp2, (VkCommandBuffer cb, VkPipelineStageFlags2 s, VkQueryPool
 
 // ---- the recorder's side
 
-static void exec_packet(uint32_t op, void *p) {
-    VkCommandBuffer cb = rec_cb;
+static void exec_packet(uint32_t op, void *p) { exec_packet_cb(op, p, rec_cb); }
+
+static void exec_packet_cb(uint32_t op, void *p, VkCommandBuffer cb) {
     switch (op) {
 #define F(name, ...) case R_##name: { A_##name *a = p; vkCmd##name(cb, __VA_ARGS__); break; }
     F(BeginQuery, a->p, a->q, a->f)

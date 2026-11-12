@@ -136,14 +136,14 @@ static void rec_slot_op(uint32_t op, const uint64_t *p, uint32_t words) {
     }
 }
 
-int rec_owned(VkCommandBuffer cb) { return OWNED(cb); }
+int rec_owned(VkCommandBuffer cb) { return OWNED_RING(cb); }
 
 void rec_cap_note_fallback(void) {
     if (CAP.on) CAP.bad = 2;
 }
 
 int rec_cap_begin(VkCommandBuffer cb, RecWin *w) {
-    if (!OWNED(cb)) return 0;
+    if (!OWNED_RING(cb)) return 0;
     CAP.on = 1, CAP.bad = 0, CAP.pos = rec_put_pos(), CAP.w = w, CAP.pk = CAP.np = 0;
     memcpy(w->before, slot, sizeof slot);
     memset(w->written, 0, sizeof w->written);

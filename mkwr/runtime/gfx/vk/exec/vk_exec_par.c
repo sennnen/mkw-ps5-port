@@ -31,6 +31,7 @@
 #include "nvn_api.h"
 #include "vk.h"
 #include "vk_exec.h"
+#include "vk_rec_census.h"
 #include "platform/platform.h"
 
 #define MAX_CHUNKS VK_SPLIT_EXTRA
@@ -335,6 +336,7 @@ static void chunk_record(int k, int t, int again) {
     if (again) *ex = *c->ex0, memset(&c->counters, 0, sizeof c->counters);   // the first recording is not submitted
     else *c->ex0 = *ex;
     ex->cb = c->cb = chunk_cb(t, P.fence);
+    if (rcn_on) rec_local_begin(c->cb), rcn_chunk_begin(k);   // MKW_REUSE_CENSUS: through local packets
     ex->fence = P.fence;
     vk_mem_recording(P.fence);
     vk_completion_defer(&c->done);
@@ -359,6 +361,7 @@ static void chunk_record(int k, int t, int again) {
     vk_exec_chunk_end(ex);
     // Ended here, on the thread whose pool it comes from (mkw-recomp PR #141): the replay thread that submits it must not
     // touch it, as this thread may then be recording its next chunk from the same pool (vk_sync_split_with).
+    if (rcn_on) rec_local_end(), rcn_chunk_end();
     vkEndCommandBuffer(c->cb);
     vk_exec_cond_use(NULL, 0);
     vk_completion_defer(NULL);
@@ -593,6 +596,7 @@ int vk_exec_par(VkExec *ex, const uint64_t *handles, int n, int diag) {
     plat_mutex_unlock(&P.lock);
     if (!P.sender) take_chunks(0, gen);
     send_ready(1);
+    if (rcn_on) rcn_par(P.nch);
     uint64_t t2 = kern_now_ns();
     if (P.cost_on && P.plan_draws >= 512) cost_learn();
     if (vk_census_on) {

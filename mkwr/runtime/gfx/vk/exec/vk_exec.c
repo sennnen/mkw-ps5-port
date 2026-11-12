@@ -29,6 +29,7 @@
 #include "platform/platform.h"
 
 #include "vk_exec_internal.h"
+#include "vk_rec_census.h"
 #include "vk_rec_diff.h"
 #include "vk_reuse.h"
 // Task/mesh draws (VK_EXT_mesh_shader): drawn by default since mesh1 (01/11/2026: 40 s of race without a hang; with
@@ -560,6 +561,7 @@ static void queue_switch(VkExec *ex, uint64_t id) {
 int vk_exec_op(VkExec *ex, const op_hdr *h) {
     const void *a = nvn_op_payload(h);
     x_pos++;
+    if (rcn_on) rcn_op(h);   // MKW_REUSE_CENSUS
     int ptm = pt_on > 0 && !ex->in_pass;   // MKW_PASS_TIMING: the op's GPU time, outside passes
     if (ptm) vk_pt_mark(ex->cb, 1u << 30 | h->op);
     int drew = 0;
@@ -610,6 +612,7 @@ int vk_exec_op(VkExec *ex, const op_hdr *h) {
         if (!vk_exec_state_op(ex, h->op, a)) rt_fatal("vk: op %s has no replay handler", nvn_op_name(h->op));
     }
     if (ptm && !ex->in_pass) vk_pt_mark(ex->cb, 0);
+    if (rcn_on) rcn_op_end(drew);
     return drew;
 }
 
@@ -712,7 +715,7 @@ int vk_exec_record(VkCommandBuffer cb, const uint64_t *handles, int n, uint64_t 
     uint64_t sl0 = sublog_on ? kern_now_ns() : 0;
     uint64_t sld = vk_exec_frame.draws_seen;
     VkExec *ex = &X;
-    if (!x_ready) state_reset(ex), vk_dump_init(), vk_rtstats_init(), x_ready = 1;
+    if (!x_ready) state_reset(ex), vk_dump_init(), vk_rtstats_init(), rcn_init(), x_ready = 1;
     vk_exec_draw_thread();
     ex->cb = cb;
     ex->fence = fence;
@@ -733,6 +736,7 @@ int vk_exec_record(VkCommandBuffer cb, const uint64_t *handles, int n, uint64_t 
     uint64_t b0 = op_timing > 0 ? __rdtsc() : 0;
     if (n && rec_diff_on > 0) rec_diff_begin();
     if (n) ru_submission(ex);
+    if (n && rcn_on) rcn_sub_begin();
     if (n) vk_mem_mirror_begin(), vk_usnap_begin(handles, n, fence);
     if (pt_on < 0) pt_on = vk_pt_on();
     gp_on = vk_gp_on() > 0;
@@ -750,6 +754,7 @@ int vk_exec_record(VkCommandBuffer cb, const uint64_t *handles, int n, uint64_t 
     if (pt_on > 0 && n) vk_pt_submit_end(ex->cb, fence), ex->recorded++;
     if (n) ex->recorded += vk_mem_mirror_end(ex->cb, fence), vk_usnap_end(fence);   // VRAM mirror bytes the GPU wrote go back to guest memory
     if (n && rec_diff_on > 0) rec_diff_end();
+    if (n && rcn_on) rcn_sub_end();
     views_release(ex);
     ex->cb = VK_NULL_HANDLE;
     if (op_timing > 0) op_tsc[OPX_END] += __rdtsc() - b0, op_cnt[OPX_END]++;

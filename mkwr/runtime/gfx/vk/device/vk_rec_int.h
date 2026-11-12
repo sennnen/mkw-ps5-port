@@ -55,7 +55,18 @@ extern VkCommandBuffer rec_cb;   // the part being recorded (set while the recor
 extern int rec_live;             // producer: rec_begin started the recorder for rec_cb
 extern uint32_t lz[256];         // MKW_REC_DIFF: words of the packet being built hashed as zero in the loose hash
 extern int nlz;
-#define OWNED(cb) (rec_live && (cb) == rec_cb)
+#define OWNED_RING(cb) (rec_live && (cb) == rec_cb)
+// MKW_REUSE_CENSUS (vk_rec_census.c): a thread may record one command buffer of its own (an MKW_REPLAY_PAR chunk)
+// through packets that are made, looked at and run at once on that thread (rec_local_begin); rec_tl_now says the
+// packet being built is such a one. Off: one thread-local load per call.
+extern _Thread_local VkCommandBuffer rec_tl_cb;
+extern _Thread_local int rec_tl_now;
+static inline int rec_owned_tl(VkCommandBuffer cb) {
+    if (cb == rec_tl_cb) return rec_tl_now = 1;
+    rec_tl_now = 0;
+    return OWNED_RING(cb);
+}
+#define OWNED(cb) (__builtin_expect(rec_tl_cb != VK_NULL_HANDLE, 0) ? rec_owned_tl(cb) : OWNED_RING(cb))
 // MKW_REPLAY_CENSUS (diag/vk_census.c): every wrapper counts its call by packet op, on the calling thread.
 #define OWNED_N(cb, op) (VK_CENSUS(op), OWNED(cb))
 #define A8(x) (((x) + 7) & ~(size_t)7)

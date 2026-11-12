@@ -37,7 +37,7 @@ void rc_vkCmdBindDescriptorSets(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPi
     uint8_t *at = (uint8_t *)(a + 1);
     *a = (A_BindDescriptorSets){bp, l, first, n, nd, NULL, NULL};
     a->s = tail_copy(&at, s, sizeof *s * n), a->d = tail_copy(&at, d, sizeof *d * nd);
-    if (rec_diff_on > 0 && nd) {   // the dynamic offsets' words
+    if (rec_diff_on > 0 && nd && !rec_tl_now) {   // the dynamic offsets' words
         uint32_t w0 = (uint32_t)(((uint64_t *)a->d - (uint64_t *)a)), nw = (uint32_t)(A8(sizeof *d * nd) / 8);
         for (uint32_t i = 0; i < nw && nlz < 256; i++) lz[nlz++] = w0 + i;
     }
@@ -168,7 +168,7 @@ void rec_push_tpl(PFN_vkCmdPushDescriptorSetWithTemplateKHR fn, VkCommandBuffer 
     uint8_t *at = (uint8_t *)(a + 1);
     *a = (A_PushTpl){fn, tpl, layout, set, NULL};
     a->data = tail_copy(&at, data, bytes);
-    if (rec_diff_on > 0) {   // buffer descriptors (24-byte slots whose third word is a range, not a layout): buffer, offset
+    if (rec_diff_on > 0 && !rec_tl_now) {   // buffer descriptors (24-byte slots whose third word is a range, not a layout): buffer, offset
         const uint64_t *sw = a->data;
         uint32_t w0 = (uint32_t)((const uint64_t *)a->data - (uint64_t *)a);
         for (uint32_t i = 0; i + 3 <= bytes / 8 && nlz < 255; i += 3)

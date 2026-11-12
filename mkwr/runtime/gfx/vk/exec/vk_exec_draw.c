@@ -27,6 +27,7 @@
 #include "vk.h"
 #include "vk_draw_internal.h"
 #include "vk_exec.h"
+#include "vk_rec_census.h"
 #include "vk_rec_reuse.h"
 #include "vk_reuse.h"
 #include "platform/platform.h"
@@ -492,7 +493,7 @@ _Thread_local uint64_t pd_tsc[PD_N], pd_n;
 #define PD_MARK(i) do { if (pd_on) { uint64_t t_ = __rdtsc(); pd_tsc[i] += t_ - pd_t; pd_t = t_; } } while (0)
 
 int prepare_draw_ex(VkExec *ex, int prim, int32_t count, int restart, int mesh) {
-    pd_on = (rt_trace & RT_TRACE_DRAW) != 0;
+    pd_on = (rt_trace & RT_TRACE_DRAW) != 0 || rcn_on;   // MKW_REUSE_CENSUS sums the stages of every thread
     if (pd_on) pd_t = __rdtsc(), pd_n++;
     if (ex->render_disabled) {
         if (vk_cond_trace > 0) {
