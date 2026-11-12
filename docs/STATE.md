@@ -2,6 +2,15 @@
 
 Last updated: 2026-11-11 afternoon (PS5-native features, memory fixes, 60 fps work; D-054 to D-066). Read this and DECISIONS.md first.
 
+## Package builder (D-080, 2026-11-12)
+
+`./build-ps5-pkg.sh [DUMP] [--format pkg|ffpkg|exfat] [--layout split|full] [--with-data]` runs the whole pipeline from
+the user's dump to `<MKW_WORK_DIR>/pkgbuilder/out/*.pkg`, skipping up-to-date stages (`--doctor`, `--dry-run`, `--clean`,
+`--force/--skip STAGE`); guide in `docs/BUILD.md`. Works with everything cached (18 s to the .pkg); fresh runs of the
+long stages, `--with-data` and NSP/XCI/NCA decryption (user's hactool + keys, UNVERIFIED for Switch 2) not yet run.
+Before a push: `tools/pkgbuilder/check-clean.sh`. Next: a first full run from a clean work dir when the Mac is free;
+try `--with-data`; install the builder's .pkg on the console.
+
 ## Now: mkw-recomp on the PS5 (2026-11-10, D-054, D-055)
 
 The port is mkw-recomp (MIT, `mkwr/`) with a PS5 platform layer of ours. Our own lifter, runtime and

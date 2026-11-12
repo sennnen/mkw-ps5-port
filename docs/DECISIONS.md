@@ -1934,3 +1934,49 @@ The user after play session 1: text renders wrong now and then, "inconsistent". 
 - Local multiplayer (D-076) seen working with a fake second pad: run mp1, split screen, both players racing.
 - Open: Grand Prix cup 4 hangs loading its first course on the build of 2026-11-11 evening (run gq4: speed 0.08x,
   then no frames, CPU idle; a pre-rasterization library took 5.5 s just before).
+
+## D-080 (2026-11-12) One-command PS5 package builder (`build-ps5-pkg.sh`, `tools/pkgbuilder/`)
+
+The user wants the whole pipeline as a simple script for a private GitHub repository: a dump in any form in, a PS5
+package out. Decided:
+- **Entry point** `./build-ps5-pkg.sh [DUMP...] [--out DIR] [--layout split|full] [--format pkg|ffpkg|exfat]` (thin
+  wrapper) over `tools/pkgbuilder/build.sh`, which runs the existing scripts in order rather than re-implementing them:
+  dump, pydeps (`uv sync` in mkwr), generate (`recomp/gen.py`), spec (`sm86/spec/spec.py` in `python:3.14-slim` under
+  x86-64 emulation, D-055), shaders (`extract.py` + `translate.py`), container (`container-setup.sh`), deps
+  (`deps-mkwr.sh`, VMA 3.4.0, Vulkan-Headers 1.4.357), art (`make-art.sh`), title (`build-mkwr.sh`), pkgtools
+  (`setup-pkgtool.sh`), package (`make-pkg.sh`), and data (`--with-data`: `romfs.img` + `spirv/` for `/data/mkw/game`).
+  Default `--format pkg --layout split`; pkg + full stays refused (make-pkg.sh).
+- **Dump forms, by magic bytes** (`tools/pkgbuilder/dump.py`, stdlib Python): decrypted folders (OunceCake's
+  `<label>/exefs` + `romfs`, any depth to 3, `base` before `update`), an ExeFS folder of loose NSOs, RomFS images
+  (extracted by our own reader of the Switch RomFS tables), ExeFS PFS0, zip/tar(.gz/.bz2/.xz/.zst)/7z (7z needs 7zz).
+  NSP/XCI/NCA are encrypted: no decryptor or key is in the repository; the user may point `MKW_HACTOOL`
+  (hactool/hactoolnet) and `MKW_KEYS` (their own prod.keys) at them; the NSP's PFS0 is unpacked here, each NCA run
+  through the tool. UNVERIFIED for Switch 2 containers (key set, NCA layout); the tested route is OunceCake's dump.
+- **Version check** = mkw-recomp's: `exefs/main` NSO build id `9e244438c3d8ef1c...`, RomFS at least 95 % of 205,660
+  files. The dump's identity (build ids of main/sdk/subsdk0/rtld, main.npdm's sha256, RomFS file count) keys the
+  stages. A dump already shaped `<root>/base/{exefs,romfs}` is used in place, so `MKW_DUMP_DIR` and every path the
+  existing objects were built with stay the same (build.py's glue and ninja commands unchanged: no full recompile);
+  other forms become links in `<work>/pkgbuilder/dump/base`. `tools/ps5/env.sh` now lets `MKW_DUMP_DIR`/`MKW_WORK_DIR`
+  from the environment win over `config/local.env`.
+- **Caching**: a key per stage in `<work>/pkgbuilder/stamps` (dump id + a content hash of the scripts the stage runs);
+  output made before the builder is adopted once (`--force STAGE` redoes, `--skip STAGE` takes it as is). The title is
+  up to date when `ninja -n` has no work, no runtime file is newer than `build.ninja`, and the eboot is newer than every
+  object, library, art file and build script. Logs `<work>/pkgbuilder/logs/NN-stage.log`; own lock
+  `<work>/pkgbuilder/lock`; `MKW_BUILD_LOCK` = a lock directory shared with other builds, taken around building stages.
+  `--doctor`, `--dry-run`, `--clean` (builder state), `--clean all --yes` (every stage's output; lists without --yes).
+- **Repository hygiene**: `tools/pkgbuilder/check-clean.sh` fails on anything git would take that looks game-derived or
+  secret (size > 2 MiB, container/key/asset/package extensions, romfs/exefs/spirv/generated folders, NSO/PFS0/NPDM/
+  NCA/XCI/RomFS/SELF/ELF magic in binaries, mkw-recomp's lifted-C marker, key lines, private keys); .gitignore gained
+  keys files, romfs images, game asset formats, packages/images, decryption tools, `*.log`. Docs: `docs/BUILD.md`,
+  README section. The builder is a local tool: a dump never goes to GitHub.
+- Tested 2026-11-12 (Mac, nothing on the console): `--doctor`; `--dry-run` (3 s); a real run with everything cached
+  (`--skip title`: the title was being rebuilt by another session) made the split `.pkg` in 18 s (96 MiB, verified and
+  extracted again by make-pkg.sh) and a second run found every stage up to date; `tools/pkgbuilder/test_detect.py`:
+  16 synthetic cases (folder, OunceCake base+update, cache, wrong build id, short RomFS, zip, tar.gz, zip path escape,
+  ExeFS PFS0, romfs.img made by `build/tools/romfstest` and extracted back identical, NSP/XCI/NCA without a tool, NSP
+  through a stand-in tool, junk, missing path); check-clean on the tree (0 problems) and on planted files (4 of 4
+  caught). Not run: generate, spec, shaders, container, deps, title, pkgtools as fresh runs (hours; up to date here),
+  `--with-data`, real NSP/XCI/NCA decryption.
+- First full run, estimated from the earlier runs: ~3.5-4 h (container/RADV ~1-1.5 h, compile ~75 min, shaders ~1 h,
+  the rest ~30 min); ~5 GB in the work dir (+0.7 GB of objects in `mkwr/build`, ignored) and ~8 GB in Colima's VM,
+  +23 GB for `--with-data` or an image/container dump.

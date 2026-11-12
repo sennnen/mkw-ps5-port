@@ -14,6 +14,35 @@ exefs/
 romfs/
 /dump/
 /game/
+title.keys
+prod.keys
+romfs.img
+romfs.bin
+# Game asset formats (from a RomFS)
+*.bntx
+*.bfres
+*.blarc
+*.sarc
+*.szs
+*.zs
+*.byml
+*.bgyml
+*.bars
+*.bwav
+*.bfstm
+# Packages and images made from the game (tools/ps5/make-pkg.sh, tools/pkgbuilder)
+*.pkg
+*.ffpkg
+*.exfat
+*.ffpfs
+*.ffpfsc
+# Decryption and packaging tools the user supplies or the scripts fetch (they live in the work dir)
+hactool
+hactoolnet
+nstool
+*.exe
+*.dll
+*.dylib
 # Recompiled C output, translated shaders, pipeline caches, derived artefacts
 gen/
 lifted/
@@ -33,8 +62,9 @@ dist/
 *.prx
 *.self
 eboot.bin
-# Logs pulled back from the console
+# Logs pulled back from the console, build logs
 logs/
+*.log
 # Local, possibly sensitive configuration (console IP, paths)
 config/local.env
 .env
