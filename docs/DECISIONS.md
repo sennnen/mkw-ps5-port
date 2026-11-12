@@ -2432,3 +2432,34 @@ From perf-s1, sys1, pfin1, ko1, cr5, fr1 and the code (PERF_60.md section i).
   targets of a new size, which is what ran the device-local heap into its cap (D-090: reliefs of 22-44 MB images).
 - The user's rule is that settings must not cost quality. Default 0 everywhere: the meter reads an idle GPU as before
   D-082 and the scale stays at 1.0. `MKW_GPU_TIMESTAMPS=1` remains for a console where the GPU is the limit.
+
+## D-092 (2026-11-12) MKW_VIDEO: a send queue and sender thread, so a slow socket no longer holds the readback ring
+
+Runs title1 (title-screen attract scene, CATCHUP=prev) and fl1 (race, MKW_SUBMIT_CATCHUP=queued) captured ~1 frame in
+22 ("ring full"); races race1/fl0/fl2 captured ~all. Why, from the logs and the clips (no console run):
+- Not the GPU side. A slot is marked READY in `vk_video_fence_done`, right after each present's `vkWaitForFences`
+  on its fence slot (the fence of two presents ago), and the present path is the same in every scene. Presents in
+  range matched the ticks (2101 presents, 2072 ticks), so there are no doubled or skipped presents.
+- The writer sent each frame itself, blocking in `send()`. The clips show it: title1.mp4 has 92 distinct pictures.
+  The first 7 are on consecutive ticks (the 4 slots plus those freed during the first sends). After that the gaps are
+  9 to 35 ticks (~0.75 s), one picture at a time. A writer slow to wake would have emptied all READY slots at once
+  (runs of 4 consecutive ticks); a writer stuck in send frees one slot per send, and that slot is refilled by the next
+  tick. Throughput was ~0.2 MB/s (title1 13.4 MB in 70 s, fl1 9.7 MB in 40 s) against 3.7-5.3 MB/s in the races. fl1
+  ran between fl0 and fl2 on the same network and build, so the network did not change. The likely cause: `send()`
+  of a 90-150 KB frame blocks several times on a socket buffer that drains piece by piece, and each time the thread
+  has to be scheduled again at the lowest priority (750). In scenes where more higher-priority threads are runnable
+  (the attract scene; the queued catch-up), that takes a long time. Encoding took 8 ms a frame in every run, so the
+  thread ran normally once it had the CPU. UNVERIFIED: the socket buffer size the console grants (now logged).
+- Fix: the writer (now below normal, `MKW_VIDEO_PRIO=lowest|below|normal`) encodes into a byte queue
+  (`MKW_VIDEO_SENDBUF_MB`, 16). A sender thread at above-normal priority (it uses little CPU and is mostly asleep in
+  send) hands the queue to the socket, and asks for a 4 MB send buffer. When the queue is full the packet is dropped
+  and counted as "dropped (network behind)", so the ring is always emptied. New log figures: ready-to-encode latency
+  (mean and max), network MB/s, the longest send() call, the queue's peak, and the send buffer size granted at
+  connect. Together these show whether a future shortfall comes from the CPU, the network or the ring.
+- The ordering question (can the title scene show a frame before its rendering is done?): I found no fault in the
+  present path. The blit's `vkQueueSubmit2` takes the queue lock, which first flushes the parts the submit thread is
+  still holding (`vk_sync_parts_flush`), so the frame's work always comes before the blit on the one graphics queue.
+  The present job is handed over only after the replay thread has run that frame's submits in order. The video's
+  copy is taken in the same submission as the blit, after it, so the video shows exactly what was on screen. The 93
+  title1 frames look right. The user's title-screen glitches therefore look like a rendering problem in that scene,
+  not presentation; the next title clip will show them in motion. No switch added.

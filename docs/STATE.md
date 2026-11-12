@@ -118,7 +118,7 @@ What works on the console (PPSA99203, `tools/ps5/build-mkwr.sh` then `run-title.
 - DualSense light bar set red at pad open (MKW_PS5_LIGHTBAR; the call returns 0; the colour is UNVERIFIED by eye).
 - The platform layer, checked piece by piece by `titles/platprobe` (DECISIONS D-055).
 
-- **Gameplay video** (D-079, not yet run on the console): `tools/ps5/record-video.sh NAME SCRIPT SECONDS MKW_VIDEO_FRAMES=ReadyRace+0-60` streams MJPEG 1280x720 at 30 fps and the audio to this Mac (nc) and makes `logs/video/NAME.mp4`. Check the `video:` log lines (dropped frames, encode ms, host cached).
+- **Gameplay video** (D-079, not yet run on the console): `tools/ps5/record-video.sh NAME SCRIPT SECONDS MKW_VIDEO_FRAMES=ReadyRace+0-60` streams MJPEG 1280x720 at 30 fps and the audio to this Mac (nc) and makes `logs/video/NAME.mp4`. Check the `video:` log lines (dropped frames, encode ms, host cached). D-092: a send queue and sender thread; the title screen and CATCHUP=queued captured ~1 frame in 22 before (a blocking send held the ring).
 
 PS5-native features (D-064 to D-066; each has a switch, see DECISIONS):
 - Controller guide (pause menu): a DualSense picture in the game's style in place of the Pro Controller (D-068;
