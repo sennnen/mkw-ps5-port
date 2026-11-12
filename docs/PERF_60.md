@@ -540,6 +540,25 @@ by the split, 40-200 ms, `log lines` 0, texture upload under 12 ms). Two differe
    (MKW_FLIGHT's per-frame records, or a 2 000-frame ring dumped once) to autocorrelate; the 300-frame averages and
    the five worst frames a minute cannot show a 2nd/4th/8th-frame pattern.
 
+## (m) After the log writer: what lg1's late frames are (D-100)
+
+lg1's 66-144 frames a minute over 25 ms and 5-22 over 50 ms, with `log lines` 0.0 in every worst frame:
+- **No 5 s cadence any more.** The worst frames against the `game: speed` lines (as in (l)): deltas of -116..+136
+  frames with calibration errors of ±2..±120, no cluster at 0 (tl1's ±2 cluster is gone with the census).
+- **All "replay".** Every worst frame of the race is 54-219 ms with 28-197 ms of replay, texture upload 0-11.5, pipeline
+  build 0-3.4, fence/present 1.4-8.9 ms. "Replay" is `vk_exec_record` of one submission (vk_sync.c, recording and the
+  chunk threads it waits for). What is ruled out by the lines around them: pipeline waits (0.6-41 ms per 5 s, under
+  9 ms a draw), slow `vkAllocateMemory` (one in the race, 6.2 ms), GPU heap reliefs (0), reclaimer passes (0), log.
+  Still possible and not measured per frame: page faults on the replay's threads (`mem stalls`: 40-456 faults and
+  6-76 ms per 5 s, longest 0.2-2 ms each, threads not split), the texture churn (the presents give back 6-588
+  released textures, up to 319 MiB per 5 s, and ~40 new ASTC images a second are made: VkImage creation, VMA,
+  deferred destruction), tex_lock against the guests' registrations, RADV's own work in a submit.
+- **The fps gap is mostly the body, not the spikes.** Time over 16.68 ms a race minute in lg1: frames of 17-20 ms
+  0.7-1.6 s, 20-25 ms 1.2-2.6 s, 25-40 ms 0.6-1.4 s, 40 ms and over (16-31 frames) ~1-2 s.
+- **Measurement built (D-100): the profiler's stall mode.** `MKW_PS5_PROF=500 MKW_PS5_PROF_STALL_MS=25` samples the
+  "vk " threads only while a recording has run 25 ms (the spikes); `=12` takes the long body frames as well. Runs st1
+  and st2; tools/ps5/prof.py gives the functions (RADV included).
+
 ## Ranked plan (expected ms a frame on the path, risk)
 
 1. **System-call cost** (section c; D-086 took ~6 fps of it in our code, section f; what is left: ~250 futex waits and
