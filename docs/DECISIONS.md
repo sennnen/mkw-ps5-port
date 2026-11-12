@@ -2463,3 +2463,24 @@ Runs title1 (title-screen attract scene, CATCHUP=prev) and fl1 (race, MKW_SUBMIT
   copy is taken in the same submission as the blit, after it, so the video shows exactly what was on screen. The 93
   title1 frames look right. The user's title-screen glitches therefore look like a rendering problem in that scene,
   not presentation; the next title clip will show them in motion. No switch added.
+
+## D-093 (2026-11-12) Dropping the submit catch-up: read watches for read-backs, a detector for late input reads, snapshots where it finds changes
+
+- The catch-up (`prev`, ~7 ms of a 23 ms traced frame) protects two different things: the game's reads of GPU output
+  (read-backs) and the replay's late reads of the game's inputs (vertex, index, storage, indirect, copy sources, the
+  CPU-rewritten textures), plus registration order (`MKW_REG_QUEUED`, complete, off). Read traps (`MKW_EARLY_READ=3`)
+  cover only read-backs. Write traps on inputs were rejected: a race frame binds 68-113 MiB of vertex ranges and GiBs of
+  storage ranges (dr1's traffic census), a PS5 fault costs ~120-170 us and an mprotect 25-60 us, and the GPU reads
+  imported memory in place, so a trapped writer can only wait (the catch-up again). Inputs that really change get a
+  per-submit copy instead, once a detector names them (docs/PERF_60.md (j)).
+- Built (step 1): access watches on the PS5 without `plat_mem_poke` (`plat_mem_watch_page`: 16 KiB blocks; ps5_mem.c
+  checks that a no-access protection was taken; `mem_watch_init`); memory_early.c watches and releases whole blocks,
+  filler pages neither counted nor waited for; event words as a destination kind (`MKW_EARLY_READ_EVENTS`, PS5 1);
+  `MKW_EARLY_READ` PS5 default 0. `MKW_LATE_READ_CMP=<MiB>` (diag/vk_late_cmp.c): input chunks hashed at the submit and
+  at the fence, GPU writes told apart, CPU-rewritten textures hashed at the submit and compared at the recording;
+  census of distinct MiB per submission by kind. tests/ps5_mem: a 16 KiB block faults once and the hook opens it.
+- Defaults unchanged. UNVERIFIED on the console: all of it, including whether a CPU-none, GPU-read-write mprotect is
+  taken on pinned memory. Runs lr1 (catch-up 0 with EARLY_READ=3, REG_QUEUED=1 and the detector), lr2 (the same without
+  the detector, fps and a video), lr0 (defaults with the detector) decide step 2.
+- Host test note: one asan run of tests/ps5_mem reported a failed kernel write (EFAULT retries ran out under asan's
+  slowness); the runs before and after passed; the watch check is before the worker threads start.

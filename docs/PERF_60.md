@@ -304,6 +304,68 @@ refused chunks (90) the only memory events: the GPU heap, above. The 30 fps soak
 50 ms a minute and a pass every 10 s of median 550 ms (p90 ~900 ms): the pass work, above. `MKW_TRACE=perf`'s own
 every-1800-frame log (~195 ms) is an artefact of the trace.
 
+## (j) Dropping the submit catch-up: traps, snapshots or a mix (D-093)
+
+**What the catch-up protects, split by direction.** With `prev`, submit N returns once N-1 is replayed and done on the
+GPU. Relaxing it (to `queued` or `0`) exposes four things; they need different tools:
+1. *Read-backs* (GPU to CPU): the game reads what N-1 wrote (copies, clears, storage-buffer writes, texture-to-buffer
+   copies into CPU-visible pools, event words) right after submit N, as on the console. Linux runs without a catch-up on
+   `MKW_EARLY_READ=3`: the destinations a submit lists are made inaccessible at the submit, and a read by the game of a
+   byte the previous writer has not finished waits for that writer alone. Upstream's own numbers (cwb3, lwab1): ~60
+   touches of watched pages a frame, 12 real waits per 600 frames. These are *reads of GPU output*, not of inputs: read
+   traps do nothing for (2)-(4).
+2. *Inputs read late* (CPU to GPU): vertex, index, storage, indirect and copy-source bytes are read by the GPU when it
+   runs the part, CPU-rewritten textures when the replay records; uniforms are taken at the submit (D-085), indirect
+   arguments without a count too. A byte the game rewrites before that, without waiting for N's sync, is drawn as the
+   next frame's: the one-frame flash. Whatever the game guards with its syncs is safe at any lag (our sync values cover
+   replay and GPU, in queue order).
+3. *Registrations* (texture and sampler slots): applied in game order unless `MKW_REG_QUEUED=1`, which exists and is
+   complete (the replay thread applies them between submissions, as releases).
+4. *Texture storage* of the CPU-rewritten set (D-078: ~33 small linear textures in a race, ~1.5 MiB, most of them in
+   threes: the game already rotates them over three frames).
+
+**Why not write traps on inputs.** The bound ranges a race frame references (`mem: traffic`, dr1): vertex 68-113 MiB,
+index 2-3 MiB, storage 4-7 GiB summed over bindings (whole pools bound per draw), almost all in CPU_CACHED pools. A
+write trap must arm every input page at the submit and disarm it at the fence: one `mprotect` (25-60 us with kstuff) per
+run per submit each way, a ~120-170 us fault for every write that comes while armed, and the GPU reads imported memory
+in place, so a trapped write cannot be redirected to a copy after the recording: the writer can only wait, which is the
+catch-up again for every ring the game rewrites. One MiB of rewritten vertex data is 64 host pages, ~10 ms of faults a
+frame. Snapshots cost a copy (~0.1 ms a MiB) of what really changes, and only where something does.
+
+**Why read traps for read-backs are still right here.** The set is small (the destinations a submit lists, only pages
+the GPU wrote before, only while their previous writer is unfinished) and the alternative, a catch-up at every submit,
+costs ~7 ms of the path. The PS5 specifics: no `plat_mem_poke` (not needed: watches never write through), and the
+protection unit is the 16 KiB host page, so a watch covers a block of four 4 KiB pages, watched and released together;
+a touch of a filler page lifts the watch without counting or waiting (`memory_early.c`, `plat_mem_watch_page`). A
+no-access protection keeps the GPU's access (pinned pools); whether `sceKernelMprotect` takes CPU none with GPU
+read-write is UNVERIFIED: ps5_mem.c checks each one and logs `platform: no-access protection ... not taken` (the watch is
+then dropped). Event words are listed as destinations on the PS5 (`MKW_EARLY_READ_EVENTS`): the completion thread
+writes them, the game may poll them raw (nobody calls nvnEventGetValue). Cost per watch: one `mprotect` at the submit,
+one fault (~150 us) and one `mprotect` at the first touch. If lr1 shows ~60 touches a frame as on Linux that is ~10 ms of
+CPU a frame spread over threads: the run decides whether to narrow the watched kinds (by the `mem: early reads` line's
+split by kind and reader) or keep `queued` for the submits whose destinations the game reads.
+
+**The plan, each step a switch, defaults unchanged until a run passes:**
+- Step 1 (built): `MKW_EARLY_READ=3` on the PS5 (PS5 default 0) and the detector `MKW_LATE_READ_CMP=<MiB>` (1 = 4 MiB a
+  submission): at the submit the submission's input ranges are merged and cut into 64 KiB chunks, up to the budget hashed
+  (chunks seen changing first, the rest in turn by address); at the fence, before its waiters are released, hashed
+  again; a change no GPU work in flight explains (the replay's `vk_mem_gpu_pending` writes and the submit's listed
+  destinations) is logged as `vk: late read: <address>` with kind and pool class. CPU-rewritten textures are hashed at
+  each submit and compared where the replay checks them for that submission. Its census gives the distinct MiB a
+  submission references by kind, the size any snapshot would have to handle. An upper bound: a binding covers a whole
+  buffer, a draw may read part of it.
+- Runs: lr1 `MKW_SUBMIT_CATCHUP=0 MKW_EARLY_READ=3 MKW_REG_QUEUED=1 MKW_LATE_READ_CMP=1` (the relaxed mode with both
+  detectors), lr2 the same without the detector (fps, and a 60 fps video counted for one-frame flashes), lr0 the
+  defaults with the detector (what changes even under `prev`).
+- Step 2, by the result: if no input changes and the early-read cost is affordable, `MKW_SUBMIT_CATCHUP=0` with
+  `MKW_EARLY_READ=3` and `MKW_REG_QUEUED=1` as the PS5 default after a video. If input chunks change: a per-submit copy
+  of exactly those buffers (the chunks the detector finds changing, learnt as D-078's exact set is, plus their pools'
+  neighbours), bound from an arena as the uniform snapshot is (vk_usnap.c), with the detector left on in a run to prove
+  the copy covers them. If the early reads are too costly: watch only the kinds the game was seen reading early and
+  keep `prev` for the submits that write the others. A bound on the run-ahead (`queued`) stays the fallback.
+- What stays out: write traps on inputs (above); hashing all inputs at every submit (tens of MiB a frame on the game's
+  thread).
+
 ## Ranked plan (expected ms a frame on the path, risk)
 
 1. **System-call cost** (section c; D-086 took ~6 fps of it in our code, section f; what is left: ~250 futex waits and
@@ -313,8 +375,9 @@ every-1800-frame log (~195 ms) is an artefact of the trace.
    user's call. In our code, without kstuff changes: cut the 18 000 yields a second (kernel spin hand-off yields, the
    present thread's yield loop) and the futex calls of the replay's own hand-offs (chunk workers' condition variables,
    the recorder, the submit and completion threads); 1-3 ms, low-medium risk.
-2. **Read traps on the PS5** (section b): plat_mem_poke through a second mapping, then MKW_EARLY_READ=3 and the
-   catch-up off: the guest's frame overlaps the replay; 5-8 ms; medium-high risk, days of work.
+2. **Read traps on the PS5** (sections b, j): built without plat_mem_poke (watches only, 16 KiB blocks), with the
+   late-read detector; the catch-up off once lr0-lr2 show no input changes and an affordable early-read cost (else
+   snapshots of the changing buffers, section j): the guest's frame overlaps the replay; 5-8 ms less the traps' cost.
 3. **Queue-ordered state** (`MKW_REG_QUEUED=1`, `MKW_USNAP_AT_SUBMIT=1`): prerequisites for any catch-up relaxation and
    removes RegisterTexture's tex_lock waits from the guest threads; ~0.5-1 ms; low risk, needs a visual check.
 4. **Balance the big submit by time, not draws** (`MKW_REPLAY_PAR_COST=1`, implemented, off): the longest chunk is
