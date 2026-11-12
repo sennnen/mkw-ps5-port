@@ -16,6 +16,7 @@
 #include "cfg.h"
 #include "nvn_api.h"
 #include "gfx.h"
+#include "gfx_spirv_pack.h"
 #include "host.h"
 #include "platform/platform.h"
 
@@ -129,10 +130,16 @@ static int spirv_complete(const uint32_t *w, uint64_t n) {
 // translated offline, so play never translates. MKW_SPIRV names another directory.
 static char prepared_dir[PATH_CAP];
 
+// Or one file (D-106): MKW_SPIRV naming a .pak (tools/ps5/pack-spirv.py, gfx_spirv_pack.c), or, without MKW_SPIRV and
+// with no spirv/ folder beside the executable, the spirv.pak there.
 static void prepared_init(void *param) {
     (void)param;
     const char *e = cfg_get("MKW_SPIRV");
-    if (e && *e) {
+    size_t el = e ? strlen(e) : 0;
+    if (el > 4 && !strcmp(e + el - 4, ".pak")) {
+        snprintf(prepared_dir, sizeof prepared_dir, "%s", e);
+        gfx_spirv_pack_open(e);
+    } else if (e && *e) {
         snprintf(prepared_dir, sizeof prepared_dir, "%s", e);
     } else {
         char exe[PATH_CAP];
@@ -140,8 +147,21 @@ static void prepared_init(void *param) {
         char *sep = plat_last_sep(exe);
         if (sep) *sep = 0;
         snprintf(prepared_dir, sizeof prepared_dir, "%s/spirv", exe);
+        if (!plat_dir_exists(prepared_dir)) {
+            char pak[PATH_CAP + 16];
+            snprintf(pak, sizeof pak, "%s/spirv.pak", exe);
+            if (plat_file_exists(pak) && gfx_spirv_pack_open(pak)) snprintf(prepared_dir, sizeof prepared_dir, "%s", pak);
+        }
     }
-    rt_log("gfx_shader: prepared SPIR-V from %s", prepared_dir);
+    rt_log("gfx_shader: prepared SPIR-V from %s%s", prepared_dir, gfx_spirv_pack_active() ? " (pack)" : "");
+}
+
+// One prepared file of a program: from the pack when one is open, else <prepared_dir>/<hex><ext>.
+static uint8_t *prepared_read(const uint8_t key[32], const char *hex, int kind, const char *ext, uint64_t *size) {
+    if (gfx_spirv_pack_active()) return gfx_spirv_pack_read(key, kind, size);
+    char p[PATH_CAP + 80];
+    snprintf(p, sizeof p, "%s/%s%s", prepared_dir, hex, ext);
+    return read_file(p, size);
 }
 
 static void prepared_paths(void) {
@@ -150,17 +170,15 @@ static void prepared_paths(void) {
 }
 
 static GfxShader *prepared_load(const uint8_t key[32], const uint8_t *control) {
-    char hex[65], p[PATH_CAP + 80];
+    char hex[65];
     key_hex(key, hex);
     uint64_t spv_size = 0, res_size = 0;
-    snprintf(p, sizeof p, "%s/%s.res.json", prepared_dir, hex);
-    uint8_t *res = read_file(p, &res_size);
+    uint8_t *res = prepared_read(key, hex, GFX_PACK_RES_JSON, ".res.json", &res_size);
     if (!res || !reflection_valid((const char *)res, res_size)) {
         free(res);
         return NULL;
     }
-    snprintf(p, sizeof p, "%s/%s.spv", prepared_dir, hex);
-    uint8_t *spv = read_file(p, &spv_size);
+    uint8_t *spv = prepared_read(key, hex, GFX_PACK_SPV, ".spv", &spv_size);
     uint32_t magic = 0;
     if (spv && spv_size >= 20) memcpy(&magic, spv, 4);
     if (!spv || spv_size % 4 || magic != 0x07230203 || !spirv_complete((const uint32_t *)spv, spv_size / 4)) {
@@ -737,7 +755,7 @@ const GfxShader *gfx_shader_cs_variant(const GfxShader *s) {
         key_hex(s->key, hex);
         snprintf(p, sizeof p, "%s/%s.cs.spv", prepared_dir, hex);
         uint64_t n = 0;
-        uint8_t *spv = read_file(p, &n);
+        uint8_t *spv = prepared_read(s->key, hex, GFX_PACK_CS_SPV, ".cs.spv", &n);
         uint32_t magic = 0;
         if (spv && n >= 20) memcpy(&magic, spv, 4);
         char *res = malloc(s->reflection_size + 1);

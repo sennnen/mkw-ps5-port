@@ -123,7 +123,10 @@ seed each of those builds is a cache lookup. Off: `MKW_PIPE_WARM=0`, `MKW_PIPE_S
 - `--layout split` (default): the package holds the title, its exefs and its art (~0.1 GB as a `.pkg`). The 23 GB
   `romfs.img` and the `spirv/` shaders live in the console's data folder `/data/mkw/game`, copied once per game version
   (`--with-data` makes them in `<out>/data/`).
-- `--layout full`: everything in one ~25 GB image, for a USB drive. Only with `--format ffpkg` or `exfat`.
+- `--layout full`: everything in one ~23.5 GB package or image. With `--format pkg` it is the **one install**: the
+  console needs nothing else (no FTP; the title makes its folder, shows a panel if something is missing; D-106).
+  `--out` on a drive with ~50 GB free (the package and its romfs.img); `--title-id PPSA99204` makes it a second title
+  beside the development folder title (`docs/PS5_PKG.md`, "the safe console test").
 - `--format pkg`: a fake package (fPKG) for etaHEN's package installer. `ffpkg` / `exfat`: images ShadowMountPlus
   mounts. Details and what is unverified: `docs/PS5_PKG.md`.
 

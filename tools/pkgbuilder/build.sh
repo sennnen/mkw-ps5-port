@@ -20,19 +20,22 @@
 #   textures  (--with-textures) every ASTC texture baked for the GPU: texbake.pak     tools/ps5/bake-textures.sh
 #             (~16 GiB, ~1-1.5 h; resumable; for the data folder beside romfs.img, MKW_TEX_BAKED=1; D-103)
 #
-#   build-ps5-pkg.sh [DUMP...] [--out DIR] [--layout split|full] [--format pkg|ffpkg|exfat] [--work DIR]
+#   build-ps5-pkg.sh [DUMP...] [--out DIR] [--layout split|full] [--format pkg|ffpkg|exfat] [--work DIR] [--title-id ID]
 #                    [--with-data] [--with-textures] [--force STAGE[,STAGE]] [--skip STAGE[,STAGE]] [--jobs N] [--dry-run]
 #   build-ps5-pkg.sh --doctor | --clean [all [--yes]]
 #
 # DUMP: one or more paths (a folder, files; e.g. an exefs/ folder and a romfs.img); default MKW_DUMP_DIR from
 # config/local.env. Everything made goes under the work dir (MKW_WORK_DIR, or --work), never into the repository:
 # logs in <work>/pkgbuilder/logs, stage keys in <work>/pkgbuilder/stamps, the package in <work>/pkgbuilder/out.
+# --layout full --format pkg: one package with everything (romfs.img, spirv.pak, the seed, texbake.pak with
+# --with-textures): installed, it needs nothing else on the console (D-106). ~23.5 GB: --out on a drive with ~50 GB free.
+# --title-id PPSA99204: the package as a second title beside the development folder title (its own data folder).
 # MKW_BUILD_LOCK=DIR: a lock directory shared with other builds on this machine, taken around every building stage.
 set -euo pipefail
 HERE=$(cd -- "$(dirname -- "$0")" && pwd)
 ROOT=$(cd -- "$HERE/../.." && pwd)
 M="$ROOT/mkwr"
-STAGES="dump pydeps generate spec shaders container deps art title pipelines pkgtools package data textures"
+STAGES="dump pydeps generate spec shaders container deps art title pipelines pkgtools textures package data"
 NST=$(echo $STAGES | wc -w | tr -d ' ')
 
 usage() { sed -n '2,/^# MKW_BUILD_LOCK/p' "$0" | sed 's/^# \{0,1\}//'; }
@@ -40,13 +43,14 @@ die() { printf 'build-ps5-pkg: %s\n' "$*" >&2; exit 1; }
 say() { printf '%s\n' "$*"; }
 
 # ---- options
-dumps=() out="" layout=split format=pkg force="" skip="" jobs="" dry=0 doctor=0 clean="" yes=0 with_data=0 work="" with_textures=0
+pkg_id="" dumps=() out="" layout=split format=pkg force="" skip="" jobs="" dry=0 doctor=0 clean="" yes=0 with_data=0 work="" with_textures=0
 while [ $# -gt 0 ]; do
     case "$1" in
     --out) out="$2"; shift ;;
     --layout) layout="$2"; shift ;;
     --format) format="$2"; shift ;;
     --work) work="$2"; shift ;;
+    --title-id) pkg_id="$2"; shift ;;
     --force) force="$force,$2"; shift ;;
     --skip) skip="$skip,$2"; shift ;;
     --jobs) jobs="$2"; shift ;;
@@ -64,7 +68,6 @@ while [ $# -gt 0 ]; do
 done
 case "$layout" in split|full) ;; *) die "--layout is split or full" ;; esac
 case "$format" in pkg|ffpkg|exfat) ;; *) die "--format is pkg, ffpkg or exfat" ;; esac
-[ "$format" = pkg ] && [ "$layout" = full ] && die "--format pkg is split only (make-pkg.sh: a 25 GB package would install into the console's own storage); use --format ffpkg --layout full, or --with-data"
 for s in $(echo "$force,$skip" | tr ',' ' '); do
     case " $STAGES all " in *" $s "*) ;; *) die "no stage '$s' (stages: $STAGES)" ;; esac
 done
@@ -136,7 +139,8 @@ disk_of() {
     pydeps) echo 400 ;; generate) echo 900 ;; spec) echo 150 ;; shaders) echo 1200 ;;
     container) echo 0 ;;      # inside the Colima VM's own disk: ~8 GiB (image 0.5, driver volume 4.5, python images)
     deps) echo 100 ;; art) echo 5 ;; title) echo 1400 ;; pipelines) echo 0 ;; pkgtools) echo 900 ;;
-    package) if [ "$layout" = full ]; then echo 26000; elif [ "$format" = exfat ]; then echo 400; else echo 800; fi ;;
+    package) if [ "$layout" = full ] && [ "$format" = pkg ]; then echo 48000   # the .pkg and its romfs.img, at --out
+             elif [ "$layout" = full ]; then echo 26000; elif [ "$format" = exfat ]; then echo 400; else echo 800; fi ;;
     data) echo 24000 ;;
     textures) echo 16500 ;;   # measured on a 1 % sample and a course (D-103): ~11-16.5 GiB
     esac
@@ -149,7 +153,7 @@ time_of() {
     art) echo "~10 s" ;; pipelines) echo "seconds" ;;
     title) if [ -f "$OBJ/link.txt" ]; then echo "incremental: minutes for runtime changes, ~75 min if the lifted code changed; + ~5 min link/sign"
            else echo "~75 min compile at 2 jobs + ~5 min link/sign"; fi ;;
-    pkgtools) echo "~5-10 min" ;; package) echo "~1-2 min (full: ~15 min)" ;; data) echo "~10 min" ;;
+    pkgtools) echo "~5-10 min" ;; package) echo "~1-2 min (full: ~30-40 min: romfs.img, Kraken, the check)" ;; data) echo "~10 min" ;;
     textures) echo "~1-1.5 h (all cores; resumes where it stopped)" ;;
     esac
 }
@@ -200,8 +204,13 @@ key_textures() {   # the baker and everything it decodes or encodes with (a chan
 }
 title_id="" content_id=""
 read_param() { read -r title_id content_id < <(param "$ROOT/titles/mkw/param.json"); }
+pkg_ids() {   # the package's title and content id: the built title's, or --title-id's (make-pkg.sh rewrites param.json)
+    local t=${pkg_id:-$title_id}
+    echo "$t ${content_id:0:7}$t${content_id:16}"
+}
 image_path() {
-    case "$format" in pkg) echo "$out/$content_id.pkg" ;; ffpkg) echo "$out/$title_id.ffpkg" ;; exfat) echo "$out/$title_id.exfat" ;; esac
+    local t c; read -r t c < <(pkg_ids)
+    case "$format" in pkg) echo "$out/$c.pkg" ;; ffpkg) echo "$out/$t.ffpkg" ;; exfat) echo "$out/$t.exfat" ;; esac
 }
 seed_key() {   # the seed the package would ship (none when missing or stale)
     if "$ROOT/tools/ps5/pipeline-seed.sh" check "$W/mkwr/pipelines" >/dev/null 2>&1; then
@@ -220,10 +229,13 @@ pipelines_status() {   # informational: the package stage ships the seed or leav
     *) echo "ok NOT shipped: $msg" ;;
     esac
 }
+texbake_file() {   # texbake.pak in the package: the full layout with --with-textures (the split layout's goes to data/)
+    [ "$with_textures" = 1 ] && [ "$layout" = full ] && echo "$W/texbake/texbake.pak" || true
+}
 key_package() {
     local t="$TITLE_DIR/$title_id"
     echo "$dump_id-$format-$layout-$( (cd "$t" && find . -type f -exec stat -f '%N %z %m' {} + 2>/dev/null | LC_ALL=C sort) |
-        shasum -a 256 | cut -c1-12)-$(hash_tree tools/ps5/make-pkg.sh)-$( [ "$layout" = full ] && stamp_get shaders | cut -c1-40)-seed$(seed_key)"
+        shasum -a 256 | cut -c1-12)-$(hash_tree tools/ps5/make-pkg.sh)-$( [ "$layout" = full ] && stamp_get shaders | cut -c1-40)-seed$(seed_key)-$(hash_tree tools/ps5/pack-spirv.py)-${pkg_id:-same}-tex$( [ -n "$(texbake_file)" ] && stamp_get textures | cut -c1-12)"
 }
 deps_ok() {
     local f
@@ -330,8 +342,10 @@ run_stage() {
     pipelines) "$ROOT/tools/ps5/pipeline-seed.sh" check "$W/mkwr/pipelines" || true ;;
     pkgtools) "$ROOT/tools/ps5/setup-pkgtool.sh" "$format" ;;
     package)
+        local tex; tex=$(texbake_file)
         "$ROOT/tools/ps5/make-pkg.sh" --format "$format" --layout "$layout" --out "$out" \
-            --exefs "$dump_root/base/exefs" --romfs "$dump_root/base/romfs" --spirv "$W/mkwr/spirv" ;;
+            --exefs "$dump_root/base/exefs" --romfs "$dump_root/base/romfs" --spirv "$W/mkwr/spirv" \
+            ${pkg_id:+--title-id "$pkg_id"} ${tex:+--texbake "$tex"} ;;
     data)
         local rt="$ROOT/build/tools/romfstest" d="$out/data"
         [ -x "$rt" ] || { cmake -S "$ROOT" -B "$ROOT/build" -G Ninja >/dev/null && ninja -C "$ROOT/build" romfstest; }
@@ -514,9 +528,12 @@ say "PS5 package ready"
 say "  file    $img"
 say "  size    $size bytes ($(( (size + 1048575) / 1048576 )) MiB)"
 say "  sha256  $sha"
-say "  title   $title_id ($content_id), $layout layout"
+read -r pid pcid < <(pkg_ids)
+pdata=/data/mkw/game; [ "$pid" = PPSA99203 ] || pdata=/data/mkw/$pid
+say "  title   $pid ($pcid), $layout layout"
 [ "$with_data" = 1 ] && [ "$layout" = split ] && say "  data    $out/data (romfs.img + spirv/ for /data/mkw/game)"
-[ "$with_textures" = 1 ] && say "  textures $W/texbake/texbake.pak (to /data/mkw/game beside romfs.img; MKW_TEX_BAKED=1 in env.txt)"
+[ "$with_textures" = 1 ] && [ "$layout" = split ] && say "  textures $W/texbake/texbake.pak (to /data/mkw/game beside romfs.img; MKW_TEX_BAKED=1 in env.txt)"
+[ "$layout" = full ] && say "  holds   everything the title reads: install it and start it, nothing to copy (one install)"
 say ""
 say "Install (docs/BUILD.md; the console steps are UNVERIFIED on a fresh console):"
 if [ "$layout" = split ]; then
@@ -531,4 +548,5 @@ pkg) say "  2. Copy the .pkg to the console (/data/pkg/ or a USB drive), check i
 esac
 tp="$TITLE_DIR/$title_id/sce_sys/param.json"; [ -f "$tp" ] || tp="$ROOT/titles/mkw/param.json"
 say "  3. Start \"$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["localizedParameters"]["en-US"]["titleName"])' "$tp")\" from the home screen."
-say "  Saves and settings: /data/mkw/game/profile and /data/mkw/game/mkw.ini on the console (kept across reinstalls)."
+say "  Saves and settings: $pdata/profile and $pdata/mkw.ini on the console (the title makes the folder; kept across"
+say "  reinstalls and updates). A missing file is shown on the screen at start, not a crash."

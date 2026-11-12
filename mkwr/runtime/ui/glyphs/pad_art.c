@@ -98,6 +98,12 @@ static const uint8_t *art(int i) {
     snprintf(cut, sizeof path - (size_t)(cut - path), "/padart/%s.astc", names[i]);
     uint64_t size = 0;
     uint8_t *f = plat_file_read(path, &size);
+#ifdef __PROSPERO__
+    if (!f) {   // a packaged title's executable folder is its writable data folder; the pictures ship in /app0/game (D-106)
+        snprintf(path, sizeof path, "/app0/game/padart/%s.astc", names[i]);
+        f = plat_file_read(path, &size);
+    }
+#endif
     // the .astc header: magic, block 4x4x1, width, height, depth (3 bytes each)
     int ok = f && size == 16 + ART_BYTES && f[0] == 0x13 && f[1] == 0xab && f[2] == 0xa1 && f[3] == 0x5c && f[4] == 4 &&
              f[5] == 4 && f[6] == 1 && (f[7] | f[8] << 8 | f[9] << 16) == ART_W && (f[10] | f[11] << 8 | f[12] << 16) == ART_H;

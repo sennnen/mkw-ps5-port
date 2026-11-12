@@ -42,6 +42,17 @@ user's decision: system calls cost 22-29 us each); native mesh shaders on the ne
 the console's control service drops now and then (the harness restarts it).
 Test scripts: `race-gp.txt` holds A between presses (a missed Auto-Accelerate toggle parked the kart in gq4, cr4).
 
+## One install (D-106, 2026-11-12, built and tested on the Mac, NOT run on the console)
+
+`./build-ps5-pkg.sh --format pkg --layout full --out /Volumes/<drive>/mkw` makes one ~23.5 GB fake package with
+everything (romfs.img, `spirv.pak` = the shaders in one file, the seed, texbake.pak with `--with-textures`); installed,
+the title makes its own folder (`/data/mkw/game`, or `/download0/mkw/game` if `/data` cannot be written) and shows a
+panel instead of crashing when files are missing. `--title-id PPSA99204` = a second title beside the folder title.
+Tested with a stand-in RomFS (the Mac has ~26 GiB free: the full one needs ~45 GB on an external drive). Next: (1) test
+A of docs/PS5_PKG.md tonight (split PPSA99204, env.txt pointing at the folder title's big files: install, the panel,
+the sandbox's /data, saves in /data/mkw/PPSA99204); (2) test B, the full package from an external drive; (3) then
+decide the release title id and move the saves.
+
 ## Baked textures (D-103, 2026-11-12, built, NOT run on the console)
 
 `tools/ps5/bake-textures.sh scan|bake|verify` bakes the RomFS's 57 073 distinct ASTC textures (37.2 G texels) into the

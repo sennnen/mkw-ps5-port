@@ -725,6 +725,8 @@ extern "C" void menu_banner(const char *text) {
     plat_mutex_unlock(&banner_lock);
 }
 
+extern "C" int menu_banner_on(void) { return g_banner_on.load(std::memory_order_relaxed); }
+
 static void banner_draw(const MenuTarget *t, float scale) {
     if (!g_banner_on.load(std::memory_order_relaxed)) return;
     char text[sizeof g_banner];

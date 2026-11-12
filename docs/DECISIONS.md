@@ -2865,3 +2865,40 @@ copy. Audit and record: `docs/CLEAN_REPO.md` (an engineering record, not legal a
   thread misses once per re-registered slot).
 - UNVERIFIED on the console. Runs asked: tbc (`MKW_TEX_BIND_CHECK=20000`, the whole run checked), tl1 (default,
   `MKW_REUSE_CENSUS=1`, 60 fps video), tl0 (`MKW_TEX_LEASE=0 MKW_REUSE_CENSUS=1`).
+
+## D-106 (2026-11-12) One install: the full layout as one fake package, the shaders in one file, the title's first start
+
+The user: load it on any PS5 and it just works. Decided (built and tested on the Mac, NOT run on the console):
+- **One fPKG carries everything** (`./build-ps5-pkg.sh --format pkg --layout full [--out DRIVE]`, ~23.5 GB): eboot,
+  sce_sys, exefs, `romfs.img`, `spirv.pak`, the pipeline seed (D-102) and with `--with-textures` `texbake.pak` (D-103;
+  the builder's textures stage now runs before the package). Nothing stopped it in the fpkg crate: its inner image
+  covers far more (its own notes: a 234 GiB build; retail games played from its Kraken layout on 5.10, UNVERIFIED by
+  us), PFS has no 4 GiB file limit, it streams. What stopped it was ours: make-pkg.sh's refusal, the staged copy and the
+  full extraction in the check, the Mac's disk. A second package (additional content) or a first-boot copy from USB
+  were not taken: no working DLC route for fake packages known, and a drive at every install.
+- **No second copy on the Mac**: a `.pkg` is staged as symbolic links (fpkg_build follows them); `romfs.img` is
+  written once from the dump to `--romfs-cache` (default `<out>/romfs.img`, reused while the dump is unchanged) or given
+  with `--romfs-img`; the check extracts with `tree_extract` but every `game/` file over 16 MiB goes through a named
+  pipe into `shasum`. Kraken level `fast` for the full layout (balanced: 3.7x the CPU for 2 % less on a stand-in).
+  ~45 GB at `--out`: the Mac has ~26 GiB free, so an external drive. Tested with a 20 MB stand-in RomFS.
+- **`spirv.pak`** (`tools/ps5/pack-spirv.py`, stdlib Python 3.14+ zstd; `gfx/nvn/host/gfx_spirv_pack.c`): the 23 149
+  files the title reads of the translator's 57 859 (`.spv`, `.res.json`, `.cs.spv`; `.glsl`/`.done`/`.result` are by-
+  products) in one file: 32-byte header, zstd frames with checksums, a sorted 56-byte index read once, entries read with
+  pread from any thread. 359 MB into 93 MB in 40 s. The runtime takes it when `MKW_SPIRV` names a `.pak`, or when no
+  `spirv/` is beside the executable; a packaged title's default is `spirv.pak` in the package, then in the data folder,
+  then `spirv/`. The folder title (its `spirv/`) is unchanged.
+- **Second title id for tests**: `--title-id PPSA99204` (make-pkg.sh and the builder) rewrites param.json in the
+  package (titleId, contentId, conceptId, name + " (pkg)"), data folder `/data/mkw/PPSA99204`, so the installed package
+  and the ShadowMountPlus folder title PPSA99203 coexist and the package never writes where the user's saves are.
+- **The title's first start** (ps5_sys.c, packaged titles only): the data folder is made and a file written to it;
+  when that fails, `/download0/mkw/game` (UNVERIFIED that an installed fPKG's sandbox sees `/data` or has
+  `/download0`); the working directory and `TMPDIR` follow it. `ps5_data_gate` (main.c, before the boot) checks
+  exefs, romfs.img, the shaders and the folder and, when anything is missing, shows a panel on black (the menu's banner,
+  `gfx_present.c` draws it without a game image) and a notification, checks again every 2 s and starts once all is
+  there. Saves and settings are outside `/app0`, so an update keeps them.
+- **Write audit** (docs/PS5_PKG.md): every write goes through `plat_exe_path` (the data folder), `MKW_PROFILE_DIR`,
+  `TMPDIR`, the working directory or `/data/mkw/swap.bin` (off); the one read that missed the package, the pad guide
+  pictures, now falls back to `/app0/game/padart`.
+- Console test plan (docs/PS5_PKG.md, "the safe console test"): A, the 95 MiB split package as PPSA99204 with an
+  `env.txt` that points it read-only at the folder title's romfs.img and spirv/; B, the full package from an external
+  drive. Back: delete the PPSA99204 title; PPSA99203 is never touched.

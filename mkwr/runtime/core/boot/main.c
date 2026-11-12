@@ -576,6 +576,10 @@ int main(int argc, char **argv) {
     if (cfg.shot && !cfg.seconds) return usage(argv[0]);
     if (cfg.seconds && mode) return usage(argv[0]);
     log_open(!mode);
+#ifdef __PROSPERO__   // a packaged title without its files says so on the screen and waits (ps5_sys.c, D-106)
+    extern void ps5_data_gate(const char *exefs, const char *romfs);
+    if (!mode || !strcmp(mode, "--boot")) ps5_data_gate(cfg.exefs, cfg.romfs);
+#endif
     if (!mode) {
         cfg.boot = cfg.seconds > 0;   // --seconds starts the game like --boot, with its checkpoints
         rt_boot();

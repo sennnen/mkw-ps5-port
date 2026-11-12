@@ -3,6 +3,7 @@
 // answer "unknown". Ours (D-054).
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <pthread_np.h>
 #include <stdio.h>
@@ -366,12 +367,39 @@ static const char *const ps5_defaults[][2] = {
 };
 
 // A packaged title (tools/ps5/make-pkg.sh, docs/PS5_PKG.md) has /app0/game/packaged.txt: /app0 is then a mounted
-// image, maybe read-only and replaced whole by an update, so what the title writes (profile, mkw.ini, logs, caches,
-// the resolution overlay, env.txt) goes to a folder on /data, the file's first line (default /data/mkw/game), and the
-// game's files are looked for in the image first, then in that folder (romfs.img is too big for most images).
-// Without the file, everything stays in /app0/game as before.
+// image or an installed package, read-only and replaced whole by an update, so what the title writes (profile, mkw.ini,
+// logs, caches, the resolution overlay, env.txt) goes to a folder outside it, the file's first line (default
+// /data/mkw/game), and the game's files are looked for in the package first, then in that folder (the split layout
+// keeps romfs.img there). Without the file, everything stays in /app0/game as before.
+// D-106: the folder is made and a file written to it at the start. An installed package's sandbox may differ from a
+// folder title's (UNVERIFIED that it sees /data): when the folder cannot be written, /download0/mkw/game (the title's
+// download data, downloadDataSize in param.json, 256 MiB) is tried; when neither can, ps5_data_gate says so on the
+// screen. The working directory becomes the folder (relative paths: MKW_SHOTS_DIR ".", video.mkwv), TMPDIR its tmp/.
 static char data_dir[256] = "/app0/game";
 static int packaged = -1;
+static int data_errno;   // packaged: 0 when data_dir can be written, else why not (the first candidate's errno)
+
+static void mkdir_p(char *dir) {
+    for (char *s = dir + 1; *s; s++) {
+        if (*s != '/') continue;
+        *s = 0;
+        mkdir(dir, 0777);
+        *s = '/';
+    }
+    mkdir(dir, 0777);
+}
+
+// 0 when a file can be made, written and removed in dir, else errno.
+static int dir_writable(const char *dir) {
+    char p[300];
+    snprintf(p, sizeof p, "%s/.write-probe", dir);
+    int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return errno ? errno : EACCES;
+    int e = write(fd, "ok\n", 3) == 3 ? 0 : errno ? errno : EIO;
+    close(fd);
+    unlink(p);
+    return e;
+}
 
 static void layout(void) {
     if (packaged >= 0) return;
@@ -382,23 +410,48 @@ static void layout(void) {
     if (!fgets(line, sizeof line, f)) line[0] = 0;
     fclose(f);
     line[strcspn(line, "\r\n")] = 0;
-    snprintf(data_dir, sizeof data_dir, "%s", line[0] == '/' ? line : "/data/mkw/game");
-    for (char *s = data_dir + 1; *s; s++) {   // mkdir -p
-        if (*s != '/') continue;
-        *s = 0;
-        mkdir(data_dir, 0777);
-        *s = '/';
+    char cand[2][256];
+    snprintf(cand[0], sizeof cand[0], "%s", line[0] == '/' ? line : "/data/mkw/game");
+    snprintf(cand[1], sizeof cand[1], "/download0/mkw/game");
+    char msg[600];
+    for (int i = 0; i < 2; i++) {
+        mkdir_p(cand[i]);
+        int e = dir_writable(cand[i]);
+        if (!i) data_errno = e;
+        if (e) {
+            snprintf(msg, sizeof msg, "platform: %s cannot be written (errno %d)", cand[i], e);
+            ps5_log(msg);
+            continue;
+        }
+        snprintf(data_dir, sizeof data_dir, "%s", cand[i]);
+        data_errno = 0;
+        break;
     }
-    mkdir(data_dir, 0777);
+    if (data_errno) snprintf(data_dir, sizeof data_dir, "%s", cand[0]);   // ps5_data_gate tells the player
+    else {
+        char tmp[300];
+        snprintf(tmp, sizeof tmp, "%s/tmp", data_dir);
+        mkdir(tmp, 0777);
+        setenv("TMPDIR", tmp, 0);
+        if (chdir(data_dir)) {
+            snprintf(msg, sizeof msg, "platform: chdir %s failed (errno %d)", data_dir, errno);
+            ps5_log(msg);
+        }
+    }
     packaged = 1;
 }
 
-// The first of /app0/game/<name> and <data dir>/<name> that exists, as the default of var.
-static void packaged_default(const char *var, const char *name) {
+// The first of /app0/game/<name> and <data dir>/<name> that exists, as the default of var; with two names (the shader
+// pack, then the folder) each is looked for in the package first.
+static void packaged_default(const char *var, const char *name, const char *alt) {
     char p[320];
     struct stat st;
-    snprintf(p, sizeof p, "/app0/game/%s", name);
-    if (stat(p, &st)) snprintf(p, sizeof p, "%s/%s", data_dir, name);
+    const char *names[2] = {name, alt};
+    for (int i = 0; i < 2 * (alt ? 2 : 1); i++) {
+        snprintf(p, sizeof p, "%s/%s", i % 2 ? data_dir : "/app0/game", names[i / 2]);
+        if (!stat(p, &st)) break;
+        snprintf(p, sizeof p, "%s/%s", data_dir, name);   // none: the first name in the data folder (the log names it)
+    }
     setenv(var, p, 0);
 }
 
@@ -414,9 +467,9 @@ __attribute__((constructor)) static void ps5_start(void) {
     if (packaged) {
         snprintf(env, sizeof env, "%s/env.txt", data_dir);
         env_file(env);   // the console's own settings beat the image's
-        packaged_default("MKW_EXEFS", "exefs");
-        packaged_default("MKW_ROMFS", "romfs.img");
-        packaged_default("MKW_SPIRV", "spirv");
+        packaged_default("MKW_EXEFS", "exefs", NULL);
+        packaged_default("MKW_ROMFS", "romfs.img", NULL);
+        packaged_default("MKW_SPIRV", "spirv.pak", "spirv");
         char msg[400];
         snprintf(msg, sizeof msg, "platform: packaged title, writable files in %s", data_dir);
         ps5_log(msg);
@@ -430,6 +483,79 @@ __attribute__((constructor)) static void ps5_start(void) {
     ps5_stats_start();
     ps5_mem_reclaim_start();
     ps5_prof_start();
+}
+
+// The packaged title's first start (D-106): before the game starts (main.c), what it needs is checked: the game's
+// exefs (main, main.npdm), romfs.img, the prepared shaders (spirv.pak or spirv/) and a folder it can write. Anything
+// missing is said on the screen (a panel on black, menu_banner over gfx_window_early's frame) and in a system
+// notification, instead of a crash in the boot; the check is made again every two seconds and the game starts as
+// soon as everything is there (the split layout's data copied in while it waits). A folder title is not checked.
+void menu_banner(const char *text);
+void gfx_window_early(void);
+void ps5_notify(const char *text);
+
+static size_t gate_line(char *out, size_t cap, size_t n, const char *fmt, const char *a, const char *b) {
+    if (n >= cap) return n;
+    int k = snprintf(out + n, cap - n, fmt, a, b);
+    return k < 0 ? n : n + (size_t)k;
+}
+
+static size_t gate_missing(char *out, size_t cap, const char *exefs, const char *romfs) {
+    size_t n = 0;
+    struct stat st;
+    char p[400];
+    snprintf(p, sizeof p, "%s/main.npdm", exefs);
+    int ex = !stat(p, &st);
+    snprintf(p, sizeof p, "%s/main", exefs);
+    if (!ex || stat(p, &st)) n = gate_line(out, cap, n, "  - the game's program: %s/main and main.npdm%s\n", exefs, "");
+    if (stat(romfs, &st) || !S_ISREG(st.st_mode) || st.st_size < 0x50)
+        n = gate_line(out, cap, n, "  - the game's files: %s%s\n", romfs, "");
+    const char *sp = getenv("MKW_SPIRV");
+    size_t sl = sp ? strlen(sp) : 0;
+    if (sl > 4 && !strcmp(sp + sl - 4, ".pak") && stat(sp, &st)) {   // copied in while the title waits: either form
+        snprintf(p, sizeof p, "%.*s", (int)(sl - 4), sp);
+        if (!stat(p, &st) && S_ISDIR(st.st_mode)) setenv("MKW_SPIRV", p, 1), sp = getenv("MKW_SPIRV");
+    }
+    if (sp && *sp && stat(sp, &st))
+        n = gate_line(out, cap, n, "  - the prepared shaders: %s%s\n", sp, "");
+    if (data_errno) {
+        char e[32];
+        snprintf(e, sizeof e, " (error %d)", data_errno);
+        n = gate_line(out, cap, n, "  - a folder for saves and settings: %s cannot be written%s\n", data_dir, e);
+    }
+    return n;
+}
+
+void ps5_data_gate(const char *exefs, const char *romfs) {
+    layout();
+    if (!packaged) return;
+    char what[1400], text[2000];
+    for (unsigned round = 0;; round++) {
+        size_t n = gate_missing(what, sizeof what, exefs, romfs);
+        if (!n) {
+            if (round) {
+                menu_banner(NULL);
+                ps5_log("platform: the title's files are there now; the game starts");
+            }
+            return;
+        }
+        snprintf(text, sizeof text,
+                 "The game cannot start: files are missing.\n\n%s\n"
+                 "Reinstall the full package (build-ps5-pkg.sh --layout full), or for the small package copy\n"
+                 "romfs.img and spirv.pak (or spirv/) into %s on the console.\n"
+                 "The game starts by itself once they are there. Press the PS button to leave.",
+                 what, data_dir);
+        menu_banner(text);
+        if (!round) {
+            ps5_log("platform: the title cannot start, missing:");
+            ps5_log(what);
+            ps5_notify("The game cannot start: its files are missing (see the screen)");
+        }
+        for (int i = 0; i < 8; i++) {   // a frame every 250 ms keeps the screen up; the check every 2 s
+            gfx_window_early();
+            usleep(250000);
+        }
+    }
 }
 
 uintptr_t plat_exe_base(void) {
