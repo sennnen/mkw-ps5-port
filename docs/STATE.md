@@ -1,6 +1,21 @@
 # State
 
-Last updated: 2026-11-12 (D-082: GPU timestamps, dynamic resolution, GPU profile). Read this and DECISIONS.md first.
+Last updated: 2026-11-12 (D-083: replay performance at 60 fps). Read this and DECISIONS.md first.
+
+## Replay at 60 fps (D-083, 2026-11-12, runs m0-m4, n0-n3, p0-p4, q0b-q3 on the console)
+
+A race frame is one submit of 1 700-2 600 draws plus four small ones; the replay records the big one in chunks on
+several threads (MKW_REPLAY_PAR). Its span was set by one long chunk (passes over one depth buffer were never cut).
+PS5 defaults now: 5 chunk threads, 256-draw chunks, cuts at target changes over a one-layer depth image
+(MKW_REPLAY_PAR_SAMEDEPTH) and inside passes at one chunk size (MKW_REPLAY_PAR_INPASS_X), replay threads above the
+guest's priority (MKW_REPLAY_PRIO), texture storage hashed without tex_lock (MKW_TEX_HASH_UNLOCK), repeated GPU-written
+marks skipped (MKW_TEX_WRITTEN_MEMO), frees and timestamp moves after the fence's waiters wake (MKW_CB_LATE). Same-build
+A/B q0b/q3: 40.4/48.3/52.1 against 38.8/41.2/45.5 fps in the race windows. Measurement: MKW_REPLAY_CENSUS=1 (Vulkan
+calls, submits, waits, chunk balance), the fence-wait split (always on), `frametime:   frames by ms` (1 ms bins) and the
+within/over-16.7 ms timeline split (MKW_TRACE_TL), `crit_path.py --sites`. Not default: MKW_SUBMIT_CATCHUP=queued (~4
+ms off the critical path in crit-q2; visual check of a long race needed). Next: the remaining longest chunk (~6.4 ms,
+MKW_REPLAY_PAR_DEPTH=0 to test: layered shadow clears forbid cuts), the guest's ~15 ms of the path (-O2 for generated
+code?), read traps on the PS5 to drop the catch-up, the 47+ ms outliers ("none of these" in the frametime lines).
 
 ## Package builder (D-081, 2026-11-12)
 

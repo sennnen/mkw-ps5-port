@@ -2142,3 +2142,23 @@ m1 with `MKW_SUBMIT_CATCHUP=0`; m4 `MKW_TRACE=perf,draw` (serial: time per op cl
   the mean moves only when frames cross 16.7 ms. New lines: `frametime:   frames by ms` (1 ms bins 10-39 of the
   game's present intervals, and the share within 16.75 ms); with MKW_TRACE_TL the timeline is also split into frames
   within and over 16.7 ms (from the first submit: last submit, replay span and CPU, last queue submit, GPU, release).
+- **Fourth build, same-build A/B** (q0b against q3, race windows, fps): new defaults 40.4/48.3/52.1 against the old
+  chunking and callbacks (384 draws, 3 threads, in-pass cut at 2x, no MKW_CB_LATE) 38.8/41.2/45.5: +5-7 fps in the later
+  windows. The big submit's chunks span 7.6 ms (was 10.5-14), its longest chunk 6.4 ms (221 draws at ~29 us a draw:
+  still the bound; 8.5 chunks of 195 draws, 14.8 us a draw on average). A wait: recording its submission 1.3 ms (was
+  3.1-4.5), queued to seen done 1.4 ms (was 2.1-2.9). Replay thread a frame: idle 5.6-6.2, submits 13-14.3 ms (were 19-23).
+- **Critical path at the fourth build** (crit-q1/q2, frames 5000-5300, MKW_TRACE=sched, `crit_path.py --sites
+  q.elf --base 400000`): q1 (prev) 28.8 ms a frame: guest code running 15.2, host calls 9.8 (nvnQueueSubmitCommands
+  8.2 over the render workers and the present thread, nvnQueuePresentTexture 1.5), waiting for a virtual core 2.6, wake
+  latency 1.0. q2 (`MKW_SUBMIT_CATCHUP=queued`) 24.9 ms: run 14.9, host 7.1, core 1.7, wake 1.1. So under tracing the
+  guest's own code is now the larger half of the path; queued takes ~4 ms off it (the GPU tail of the previous submit).
+- Not changed, for later: `MKW_SUBMIT_CATCHUP=queued` as the default (needs a visual check over a long race: p4's
+  shots showed nothing wrong); read traps on the PS5 (plat_mem_poke through a second mapping of the unit's direct
+  memory, as ps5_mem.c's clearing windows map it) would allow MKW_EARLY_READ=3 there and drop the catch-up for the
+  precise wait Linux uses: the structural step to overlap the guest's frame with the replay; the generated code is
+  built at -O1 (build.py GEN_FLAGS), and guest code is ~15 ms of the path.
+- RADV (PS5_Mesa, read-only here; to report): radv_GetQueryPoolResults ~23 us a call (an os_time clock read per query);
+  vkQueueSubmit2 ~0.29 ms a call of which flush + sceAgcDriverSubmitDcb ~0.13 (radv_ps5_cs_submit and radv_ps5_submit
+  read os_time_get_nano ~7 times a submit; the timeline semaphores are vk_sync_timeline emulation over binary syncs in
+  DEFERRED submit mode); every submit waits for the kick thread's sceAgcSuspendPoint (~0.3 ms) before the GPU starts it;
+  the winsys's submission statistics go to stderr, which reaches no log on the console.
