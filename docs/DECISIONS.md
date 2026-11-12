@@ -2627,3 +2627,22 @@ and a capped heap got as low as 6 MiB of room.
   spikes (40-200 ms, 8-16 a minute, no log/pipeline/upload time); next counters in PERF_60.md (l).
 - Fix after lg0: `plat_log_spent_ns` read sums the minute line resets (lg0's `log lines` mean underflowed); now a
   total of its own, callers only (built, not run).
+
+## D-100 (2026-11-12) A quiet log level for play (MKW_LOG); the profiler's stall mode for the replay spikes
+
+- **Quiet by default on the PS5** (`MKW_LOG`, ps5_sys.c): even on the writer thread (D-099) the console log costs ~25 us
+  a byte, 1.7-2 s of a thread a race minute at the old volume, and a system call a line. `quiet` (the default) does not
+  write the periodic diagnostics (the 5 s stats lines, the ASTC progress line, census, timeline, `perf:`, the minute
+  `present:`/`display:` histograms, the frametime block except its first line, and the like: the table `quiet_drop`);
+  errors, warnings, one-off events and `frametime: 60 s` (one status line a minute) stay. `MKW_LOG=verbose` writes
+  everything as before; tools/ps5/harness.sh writes `MKW_LOG=verbose` into env.txt (its summaries and our analyses
+  read the periodic lines); a KEY=VALUE argument overrides it. Dropped at the sink, so both the console log and mkw.log
+  follow the level.
+- **What is left after D-099** (lg1, PERF_60.md (m)): the worst frames are all "replay" (40-220 ms, `log lines` 0, no
+  pipeline or upload time) and no longer fall on the 5 s tick; the fps loss is mostly frames 1-8 ms over a vblank. The
+  logs cannot say where the replay thread is in those 40-200 ms. **Stall mode of the PS5 profiler**
+  (`MKW_PS5_PROF=<hz> MKW_PS5_PROF_STALL_MS=<ms>`, ps5.c): a tick samples only while the replay's current recording
+  (vk_sync_submit, perf.c `perf_stall_since`) has run that long, and only the threads named by `MKW_PS5_PROF_THREADS`
+  (default in this mode: "vk ": replay, chunk threads, submit, completion, present; no guest thread is signalled: r5's
+  crash was SIGPROF in guest code). Wall samples; `prof: stall mode:` per report (ticks, recordings sampled, longest);
+  tools/ps5/prof.py resolves it against the build's llvm-pie.elf (RADV is linked in, so its functions resolve too).

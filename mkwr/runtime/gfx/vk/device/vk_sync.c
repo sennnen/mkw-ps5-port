@@ -702,6 +702,7 @@ uint64_t vk_sync_submit(const uint64_t *handles, int n) {
     VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                                    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     uint64_t t0 = perf_begin();
+    perf_rec_mark(1);
     vkBeginCommandBuffer(s->cb, &bi);
     VK_CENSUS(VK_CN_CB_BEGIN);
     if (vk_guard_on()) vk_guard_cb_begin(s->cb);
@@ -714,6 +715,7 @@ uint64_t vk_sync_submit(const uint64_t *handles, int n) {
     if (recorded) vk_ts_end(s->cb, fence);
     else vk_ts_drop();
     vkEndCommandBuffer(s->cb);
+    perf_rec_mark(0);
     perf_replay(t0);
     if (ss) q1 = kern_now_ns(), ss_ns[SS_RECORD] += q1 - q0, q0 = q1, ss_ns[SS_RECORD_CPU] += thread_cpu_ns() - c0;
     // After the recording: the uploads it asked for (and every earlier one) precede it in queue order, behind the

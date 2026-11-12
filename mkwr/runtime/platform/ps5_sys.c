@@ -207,6 +207,9 @@ static void lq_main(void *arg) {
 
 static void ps5_log_start(void) {
     const char *e = getenv("MKW_PS5_LOG_ASYNC");
+    const char *lv = getenv("MKW_LOG");
+    if (!(lv && !strcmp(lv, "verbose")))
+        ps5_log("platform: log level quiet: periodic diagnostics are not written (MKW_LOG=verbose writes every line)");
     if (e && !strcmp(e, "0")) return;
     __atomic_store_n(&lq_on, 1, __ATOMIC_RELEASE);   // lines queue from here; the thread writes them once it runs
     if (!plat_thread_spawn(lq_main, NULL, "ps5 log", 256u << 10)) {
@@ -236,6 +239,43 @@ void ps5_log_flush(void) {
         while (lq_drain(buf, sizeof buf, fbuf, sizeof fbuf)) {}
 }
 
+// ---- How much is logged (MKW_LOG, PS5 default quiet; D-100). The console log costs ~25 us a byte even on the writer's
+// thread (1.7-2 s of a thread a race minute at the verbose level, lg1) and a system call a line. quiet: the periodic
+// diagnostics below are not written (errors, warnings, one-off events and the "frametime: 60 s" line a minute are);
+// verbose: every line, as before (tools/ps5/harness.sh asks for it: its summaries read the periodic lines).
+static const char *const quiet_drop[] = {
+    "vk: ASTC", "vk: GPU memory in", "vk: GPU fence waits", "vk: texture hash", "vk: census", "vk: timeline",
+    "vk: replay queue at frame", "vk: depth clears", "vk: textures:", "vk: MapVirtual", "vk: memory short",
+    "vk: sparse: page", "vk_exec: pipeline waits", "vk_exec: frame ", "vk_pipeline: gpl:", "vk_pipeline: cache piece",
+    "vk_usnap:", "nvn: submits since", "nvn: queue order", "nvn: asynchronous replay", "nvn: acquires since",
+    "nvn: DrawMeshTasks", "nvn: CPU-visible", "platform: system calls", "platform: cond waits", "platform: sched_yield",
+    "platform: mem stalls", "platform: mprotect,", "platform: log writer", "platform: futex calls",
+    "platform: runtime yields", "platform: a system call costs", "platform: CPU over", "platform: mem: pool",
+    "kernel: wakes a second", "kernel: guest yields", "kernel: frame ", "dynres:", "game: speed",
+    "game: frame step host:", "game: frame step game:", "frametime:   ", "present:", "sdl: audio minute",
+    "audio: minute", "input: script", "mem: census", "mem: traffic", "mem:   ", "mem: vram", "mem: write-watch",
+    "perf: "};
+static int log_quiet = -1;
+static uint64_t quiet_n;
+static int quiet_drops(const char *p, size_t n) {
+    if (log_quiet < 0) {
+        const char *e = getenv("MKW_LOG");
+        log_quiet = !(e && !strcmp(e, "verbose"));
+    }
+    if (!log_quiet) return 0;
+    if (n >= 6 && !memcmp(p, "[mkw] ", 6)) p += 6, n -= 6;
+    if (n >= 7 && !memcmp(p, "[host] ", 7)) p += 7, n -= 7;
+    if (n > 10 && !memcmp(p, "display: ", 9) && p[9] >= '0' && p[9] <= '9') goto drop;   // the minute histogram
+    for (size_t i = 0; i < sizeof quiet_drop / sizeof *quiet_drop; i++) {
+        size_t k = strlen(quiet_drop[i]);
+        if (n >= k && !memcmp(p, quiet_drop[i], k)) goto drop;
+    }
+    return 0;
+drop:
+    __atomic_add_fetch(&quiet_n, 1, __ATOMIC_RELAXED);
+    return 1;
+}
+
 // One line to the kernel log (tools/ps5/klog.sh shows it on the Mac), tagged [mkw]; long lines are cut.
 void ps5_log(const char *line) {
     char buf[1100];
@@ -244,6 +284,7 @@ void ps5_log(const char *line) {
     int k = snprintf(buf, sizeof buf, "[mkw] %.*s\n", (int)(n < 1080 ? n : 1080), line);
     if (k <= 0) return;
     if (k >= (int)sizeof buf) k = sizeof buf - 1;
+    if (quiet_drops(buf, (size_t)k)) return;
     if (lq_put(LQ_KLOG, buf, (size_t)k)) return;
     __atomic_add_fetch(&ls.direct, 1, __ATOMIC_RELAXED);
     klog_out(buf, (size_t)k);
@@ -267,6 +308,7 @@ void ps5_log_raw(const char *p, size_t n) {
         have = 0;
         if (k <= 0) continue;
         if (k >= (int)sizeof out) k = sizeof out - 1;
+        if (quiet_drops(out, (size_t)k)) continue;
         if (lq_put(LQ_KLOG, out, (size_t)k)) continue;
         __atomic_add_fetch(&ls.direct, 1, __ATOMIC_RELAXED);
         klog_out(out, (size_t)k);
@@ -277,6 +319,7 @@ void ps5_log_raw(const char *p, size_t n) {
 // main.c's log file (mkw.log): the same queue, so a line costs its caller a copy.
 void ps5_log_file(PlatAppend *f, const char *p, size_t n) {
     if (!lq_file) lq_file = f;
+    if (quiet_drops(p, n)) return;
     if (f == lq_file && lq_put(LQ_FILE, p, n)) return;
     file_out(f, p, n);
 }

@@ -490,8 +490,26 @@ static unsigned prof_env(const char *name, unsigned def, unsigned lo, unsigned h
     return v < lo ? lo : v > hi ? hi : v;
 }
 
+// Stall mode (MKW_PS5_PROF_STALL_MS=N, D-100): a tick samples only while the replay's current recording has run N ms
+// or more (perf.c perf_stall_since), and only the threads whose names begin with one of MKW_PS5_PROF_THREADS
+// (comma-separated; "vk " by default in this mode: the replay, its chunk threads, submit, completion, present). So the
+// report says where those threads are during the replay's long frames, and nothing else.
+extern volatile uint64_t perf_stall_since __attribute__((weak));
+static uint64_t prof_stall_ns;
+static char prof_only[8][24];
+static int prof_nonly;
+static uint64_t st_ticks, st_runs, st_longest;   // this period: ticks that sampled, recordings sampled, longest one
+
+static int prof_wanted(const char *name) {
+    if (!prof_nonly) return 1;
+    for (int i = 0; i < prof_nonly; i++)
+        if (!strncmp(name, prof_only[i], strlen(prof_only[i]))) return 1;
+    return 0;
+}
+
 static void prof_main(void *arg) {
     unsigned hz = (unsigned)(uintptr_t)arg;
+    uint64_t st_seen = 0;
     unsigned period = prof_env("MKW_PS5_PROF_PERIOD", 30, 1, 3600);
     int ntop = (int)prof_env("MKW_PS5_PROF_TOP", 40, 0, 200);
     int nmore = (int)prof_env("MKW_PS5_PROF_MORE", 300, 0, PROF_KEEP);
@@ -505,11 +523,32 @@ static void prof_main(void *arg) {
         }
         next += tick;
         if (next < now) next = now + tick;   // fell behind: no burst
-        plat_mutex_lock(&reg_lock);
-        for (int i = 0; i < REG_MAX; i++)
-            if (reg[i].live && !pthread_equal(reg[i].t, pthread_self())) pthread_kill(reg[i].t, SIGPROF);
-        plat_mutex_unlock(&reg_lock);
+        int sample = 1;
+        if (prof_stall_ns) {
+            uint64_t since = &perf_stall_since ? __atomic_load_n(&perf_stall_since, __ATOMIC_RELAXED) : 0;
+            sample = since && now > since && now - since >= prof_stall_ns;
+            if (sample) {
+                st_ticks++;
+                if (since != st_seen) st_runs++, st_seen = since;
+                if (now - since > st_longest) st_longest = now - since;
+            }
+        }
+        if (sample) {
+            plat_mutex_lock(&reg_lock);
+            for (int i = 0; i < REG_MAX; i++)
+                if (reg[i].live && !pthread_equal(reg[i].t, pthread_self()) && prof_wanted(reg[i].name))
+                    pthread_kill(reg[i].t, SIGPROF);
+            plat_mutex_unlock(&reg_lock);
+        }
         if (now >= report) {
+            if (prof_stall_ns) {
+                char line[200];
+                snprintf(line, sizeof line, "prof: stall mode: %llu ticks sampled in %llu recordings of %llu ms or more "
+                         "(longest %.0f ms) over %us", (unsigned long long)st_ticks, (unsigned long long)st_runs,
+                         (unsigned long long)(prof_stall_ns / 1000000), st_longest / 1e6, period);
+                ps5_log(line);
+                st_ticks = st_runs = st_longest = 0;
+            }
             int c = __atomic_load_n(&prof_cur, __ATOMIC_RELAXED);
             __atomic_store_n(&prof_cur, c ^ 1, __ATOMIC_RELEASE);
             plat_sleep_ns(20000000);   // the handlers still on the old table finish
@@ -525,6 +564,16 @@ void ps5_prof_start(void) {
     if (!hz) return;
     title_text();
     prof_wall = prof_env("MKW_PS5_PROF_WALL", 0, 0, 1);
+    prof_stall_ns = (uint64_t)prof_env("MKW_PS5_PROF_STALL_MS", 0, 0, 10000) * 1000000ull;
+    const char *only = getenv("MKW_PS5_PROF_THREADS");
+    if (!only && prof_stall_ns) only = "vk ";
+    for (const char *q = only; q && *q && prof_nonly < 8;) {
+        size_t k = strcspn(q, ",");
+        snprintf(prof_only[prof_nonly], sizeof prof_only[0], "%.*s", (int)(k < 23 ? k : 23), q);
+        if (k) prof_nonly++;
+        q += k + (q[k] == ',');
+    }
+    if (prof_stall_ns) prof_wall = 1;   // a stall is wall time: a sample counts one
     struct timespec a = {0}, b = {0};
     if (!prof_wall && clock_gettime(CLOCK_THREAD_CPUTIME_ID, &a)) prof_wall = 1;   // no thread CPU clock: count samples
     if (!prof_wall) {
@@ -550,9 +599,10 @@ void ps5_prof_start(void) {
     sigaddset(&sa.sa_mask, SIGUSR2);
     sigaction(SIGPROF, &sa, NULL);
     char line[200];
-    snprintf(line, sizeof line, "prof: %u Hz, report every %us, unit %s, title text %#llx-%#llx", hz,
-             prof_env("MKW_PS5_PROF_PERIOD", 30, 1, 3600), prof_wall ? "samples" : "us of thread CPU",
-             (unsigned long long)text_lo, (unsigned long long)text_hi);
+    snprintf(line, sizeof line, "prof: %u Hz, report every %us, unit %s, title text %#llx-%#llx; stall mode %llu ms, "
+             "threads %s", hz, prof_env("MKW_PS5_PROF_PERIOD", 30, 1, 3600), prof_wall ? "samples" : "us of thread CPU",
+             (unsigned long long)text_lo, (unsigned long long)text_hi, (unsigned long long)(prof_stall_ns / 1000000),
+             only ? only : "all");
     ps5_log(line);
     plat_thread_spawn(prof_main, (void *)(uintptr_t)hz, "ps5 prof", 0);
 }

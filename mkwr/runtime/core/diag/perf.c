@@ -91,6 +91,11 @@ void perf_gpu_wait(uint64_t t0) {
 static volatile int64_t replay_ns;         // perf_replay: summed over the window, any thread
 static volatile int64_t frame_replay_ns;   // the same since the previous present (frame-time summary)
 
+// The replay's current recording began at (plat_now_ns), 0 between recordings: the PS5 profiler's stall mode
+// (MKW_PS5_PROF_STALL_MS, ps5.c) samples the replay's threads only while one has run longer than its threshold.
+volatile uint64_t perf_stall_since;
+void perf_rec_mark(int on) { __atomic_store_n(&perf_stall_since, on ? plat_now_ns() : 0, __ATOMIC_RELAXED); }
+
 void perf_replay(uint64_t t0) {
     if (!t0) return;
     int64_t d = (int64_t)(kern_now_ns() - t0);
