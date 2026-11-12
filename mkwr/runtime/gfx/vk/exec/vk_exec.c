@@ -68,6 +68,7 @@ static struct { const uint8_t *mem; uint32_t w, h, fmt, n; } fw[64];   // textur
 static int nfw;
 
 uint64_t vk_exec_recording_fence(void) { return x_cur ? x_cur->fence : 0; }
+void vk_exec_pass_size(uint32_t *w, uint32_t *h) { *w = x_cur ? x_cur->pass_w : 0, *h = x_cur ? x_cur->pass_h : 0; }
 
 void vk_exec_frame_written(const tex_t *t) {
     if (!(rt_trace & RT_TRACE_GFX) || !t) return;

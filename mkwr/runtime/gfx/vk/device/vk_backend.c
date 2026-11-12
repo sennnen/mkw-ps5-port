@@ -763,6 +763,7 @@ static uint64_t vk_be_submit(const uint64_t *handles, int n) {
     vk_mem_shadow_capture(it.submit_no);   // before the replay can sync for it
     vk_usnap_take(handles, n);              // MKW_USNAP_AT_SUBMIT: the uniform blocks as the submit finds them
     void *lc = vk_late_cmp_take(handles, n);   // MKW_LATE_READ_CMP: the bytes the replay will read, as found now
+    vk_tex_at_submit_take(it.submit_no);       // MKW_TEX_AT_SUBMIT: CPU-rewritten textures as the submit finds them
     if (n > 0) {
         it.h = malloc(sizeof *it.h * (size_t)n);
         if (!it.h) rt_fatal("vk: out of memory (replay queue)");
@@ -779,6 +780,7 @@ static uint64_t vk_be_submit_held(void **slot) {
     *slot = h;
     ReplayItem it = {.kind = RI_SUBMIT, .submit_no = nvn_submit_count(), .held = h};
     vk_mem_shadow_capture(it.submit_no);
+    vk_tex_at_submit_take(it.submit_no);   // MKW_TEX_AT_SUBMIT
     return replay_enqueue(&it);
 }
 static void vk_be_held_fill(void *slot, const uint64_t *handles, int n) {

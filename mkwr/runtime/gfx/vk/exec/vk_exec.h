@@ -193,6 +193,7 @@ extern _Thread_local VkExecFrame *vk_exec_frame_cur;
 void vk_exec_frame_add(const VkExecFrame *f);
 void vk_exec_frame_written(const tex_t *t);                    // vk_texture_gpu_written: t rendered or copied into
 uint64_t vk_exec_recording_fence(void);                        // fence of the submission this thread records, else 0
+void vk_exec_pass_size(uint32_t *w, uint32_t *h);                 // render area of this thread's open pass (0 none)
 void vk_exec_frame_log(const tex_t *presented, uint64_t frame);
 // MKW_IND_READ (vk_ind_read.c): an indirect draw's arguments noted, copied out at its pass end and logged at the fence
 void vk_ind_read_note(VkBuffer buf, VkDeviceSize off, uint32_t stride, uint32_t max, VkBuffer cbuf, VkDeviceSize coff,

@@ -57,6 +57,8 @@ typedef struct Tex {
     uint8_t baked;                // MKW_TEX_BAKED (D-103): the last upload came from the bake (vk_texbake.c); 2: one whose
                                   // sample another RomFS texture shares (no MKW_TEX_BAKED_STATIC)
     uint64_t bake_sample;         // vk_texbake_sample of the storage at that upload (MKW_TEX_BAKED_STATIC)
+    uint32_t stale_since;         // MKW_TEX_STALE_CMP (D-109): submit_epoch of the first check that skipped a changed
+    uint8_t stale_why;            // storage (0: none pending), and why it skipped (1 interval, 2 backoff, 4 baked, 8 cold)
 } Tex;
 
 // A slot keeps what vk_texture_by_id resolved for it, so a draw binding skips the key lookup and the address chain: the

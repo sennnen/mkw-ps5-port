@@ -57,7 +57,7 @@ static void lease_cfg(void) {   // tex_lock held
 
 static void lease_grant(int id, const TexSlot *s, Tex *e) {   // tex_lock held, after the slot's check in this submit
     uint32_t k = tex_lease_k;
-    if (!k || !slease || vk_guard_on()) return;
+    if (!k || !slease || vk_guard_on() || vk_tex_stale_cmp_on()) return;   // (MKW_TEX_STALE_CMP: every check runs)
     uint32_t until = submit_epoch + k, ai = (uint32_t)(sinfo[id] & 0xffff);
     if (!until) return;   // wrapped: no lease across the wrap
     __atomic_store_n(&slease[id], 0, __ATOMIC_RELEASE);   // readers that see 0 or a torn pair find no lease

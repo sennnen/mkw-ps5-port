@@ -522,6 +522,7 @@ static void exact_take(Tex *e, uint8_t why) {
     if (was) return;
     tex_lease_drop(e->pub.addr);   // MKW_TEX_LEASE: hashed at every check from now on
     vk_late_cmp_tex_exact((uint64_t)(uintptr_t)e->t.mem, e->t.L.size);   // MKW_LATE_READ_CMP: hashed at each submit too
+    vk_tex_at_submit_add((uint64_t)(uintptr_t)e->t.mem, e->t.L.size);   // MKW_TEX_AT_SUBMIT: taken at each submit
     static volatile int32_t n_taken;
     int32_t k = plat_inc32(&n_taken);
     const nvn_texdesc *d = &e->t.d;
@@ -565,6 +566,7 @@ static int edge_hash(const uint8_t *mem, uint64_t size, uint64_t *h, uint64_t *n
 }
 
 static uint64_t hu_n, hu_redo;   // tex_lock: hashes made without the lock, and those whose lookup was made again
+static void stale_log(void);   // MKW_TEX_STALE_CMP (below)
 static void hash_log(void) {
     uint64_t now = plat_now_ns();
     if (now - H.log_ns < 5000000000ull) return;
@@ -578,7 +580,7 @@ static void hash_log(void) {
                (unsigned long long)H.cold, (unsigned long long)H.paged, (unsigned long long)H.backed,
                (unsigned long long)H.exact, H.exact_bytes / 1048576.0, (unsigned long long)H.exact_up,
                (unsigned long long)H.baked);
-    if (H.log_ns) vk_texbake_log();
+    if (H.log_ns) vk_texbake_log(), stale_log();
     if (H.log_ns && hu_n)
         rt_log("vk: texture hash: %llu hashes made without the texture lock, %llu lookups made again after one "
                "(MKW_TEX_HASH_UNLOCK)", (unsigned long long)hu_n, (unsigned long long)hu_redo);
@@ -629,6 +631,87 @@ static uint64_t storage_hash(Tex *e, int may_unlock, int *gone) {
     return h;
 }
 
+// MKW_TEX_STALE_CMP=1 (a measurement, ours, D-109): which textures the hash interval shows late. Every check that does
+// not hash the storage (the interval MKW_TEX_HASH, the backoff MKW_TEX_HASH_MAX/_MS, D-103's baked sample, D-064's cold
+// stamp) hashes it anyway; storage that differs from what was uploaded is stale on screen from that submission until the
+// check that uploads it. Logged with the hash line: per texture (format, size, layers, levels, linear, the largest pass
+// it was checked in: a 3D scene's is the output size), the checks that missed a change, the uploads that came late and
+// by how many submissions (about five a frame). Texture leases (D-105) are not granted meanwhile: a leased binding skips
+// the check, which would hide the misses (a lease covers only checks the interval would skip: the same staleness).
+// Costs the hashes the interval saves (~8x the texture hash's time).
+static int stale_mode = -1;
+int vk_tex_stale_cmp_on(void) {
+    if (stale_mode < 0) {
+        stale_mode = rt_knob("TEX_STALE_CMP", "0");
+        if (stale_mode) rt_log("vk: texture checks that skip the hash hash anyway, to count what the interval shows late "
+                               "(MKW_TEX_STALE_CMP; texture leases off)");
+    }
+    return stale_mode > 0;
+}
+typedef struct { uint64_t addr, size, missed, late, delay_sum, delay_max; uint32_t fmt, w, h, d, levels, pw, ph; uint8_t linear, why; } StaleRec;
+#define STALE_RECS 48
+static StaleRec srec[STALE_RECS];   // tex_lock
+static int nsrec;
+static uint64_t s_missed, s_late, s_delay_sum, s_delay_max, s_lost;
+static StaleRec *stale_rec(const Tex *e) {
+    for (int i = 0; i < nsrec; i++)
+        if (srec[i].addr == e->pub.addr) return &srec[i];
+    if (nsrec == STALE_RECS) { s_lost++; return NULL; }
+    StaleRec *r = &srec[nsrec++];
+    memset(r, 0, sizeof *r);
+    const nvn_texdesc *d = &e->t.d;
+    r->addr = e->pub.addr, r->size = e->t.L.size, r->fmt = d->format, r->w = d->width, r->h = d->height, r->d = d->depth;
+    r->levels = d->levels, r->linear = (uint8_t)nvn_tex_is_linear(d);
+    return r;
+}
+static void stale_skip(Tex *e, int why) {   // a check that does not hash
+    if (!vk_tex_stale_cmp_on() || !e->uploaded || !e->hashed || !e->t.mem) return;
+    if (vk_texpre_hash(e->t.mem, e->t.L.size) == e->hash) return;
+    if (!e->stale_since) e->stale_since = submit_epoch ? submit_epoch : 1;
+    e->stale_why |= (uint8_t)why;
+    s_missed++;
+    StaleRec *r = stale_rec(e);
+    if (!r) return;
+    uint32_t pw, ph;
+    vk_exec_pass_size(&pw, &ph);
+    r->missed++, r->why |= (uint8_t)why;
+    if ((uint64_t)pw * ph > (uint64_t)r->pw * r->ph) r->pw = pw, r->ph = ph;
+}
+static void stale_seen(Tex *e, uint64_t h) {   // a check that hashed (h): the upload ends a pending staleness
+    if (!e->stale_since) return;
+    if (h != e->hash) {
+        uint64_t dly = submit_epoch - e->stale_since;
+        s_late++, s_delay_sum += dly;
+        if (dly > s_delay_max) s_delay_max = dly;
+        StaleRec *r = stale_rec(e);
+        if (r) {
+            r->late++, r->delay_sum += dly;
+            if (dly > r->delay_max) r->delay_max = dly;
+        }
+    }
+    e->stale_since = 0, e->stale_why = 0;
+}
+static void stale_log(void) {
+    if (!vk_tex_stale_cmp_on()) return;
+    rt_log("vk: stale textures: %llu checks skipped changed storage, %llu uploads came late (%.1f submissions on average, "
+           "%llu at most), %d textures, %llu not listed (MKW_TEX_STALE_CMP)", (unsigned long long)s_missed,
+           (unsigned long long)s_late, s_late ? (double)s_delay_sum / (double)s_late : 0.0,
+           (unsigned long long)s_delay_max, nsrec, (unsigned long long)s_lost);
+    for (int k = 0; k < 8; k++) {   // the most missed first
+        int b = -1;
+        for (int i = 0; i < nsrec; i++)
+            if (srec[i].missed && (b < 0 || srec[i].missed > srec[b].missed)) b = i;
+        if (b < 0) break;
+        StaleRec *r = &srec[b];
+        rt_log("vk: stale texture %#llx fmt %#x %ux%ux%u L%u%s %.0f KiB: %llu missed, %llu late (avg %.1f max %llu subm), "
+               "why %#x, pass %ux%u", (unsigned long long)r->addr, r->fmt, r->w, r->h, r->d, r->levels,
+               r->linear ? " linear" : "", r->size / 1024.0, (unsigned long long)r->missed, (unsigned long long)r->late,
+               r->late ? (double)r->delay_sum / (double)r->late : 0.0, (unsigned long long)r->delay_max, r->why, r->pw, r->ph);
+        r->missed = 0;
+    }
+    nsrec = 0, s_missed = s_late = s_delay_sum = s_delay_max = s_lost = 0;
+}
+
 // 1: the hash ran without the lock and e may be gone (storage_hash): the caller looks it up again.
 static int refresh(Tex *e, int ch) {
     int may_unlock = tex_hash_may_unlock;   // for this check only: not for what an upload below may check
@@ -645,6 +728,37 @@ static int refresh(Tex *e, int ch) {
     int fits = xk && e->t.L.size <= (uint64_t)xk << 10;
     if (fits && !(e->hash_exact & 2) && nvn_tex_is_linear(&e->t.d)) exact_take(e, 2);
     if (e->hash_exact && fits) H.exact++, H.exact_bytes += e->t.L.size;
+    // MKW_TEX_AT_SUBMIT (D-109, vk_tex_atsubmit.c): the content the submit of the submission being recorded saw.
+    if (e->hash_exact && fits && e->t.L.size <= (uint64_t)vk_tex_at_submit_kib() << 10) {
+        uint64_t addr = (uint64_t)(uintptr_t)e->t.mem, sh = 0;
+        vk_tex_at_submit_add(addr, e->t.L.size);
+        const uint8_t *src = vk_tex_at_submit_get(addr, e->t.L.size, __atomic_load_n(&vk_replay_submit, __ATOMIC_RELAXED), &sh);
+        if (src) {
+            t0 = plat_now_ns();
+            e->hash_n = 0, e->hash_t = t0, e->hash_now = 0;
+            vk_late_cmp_tex_check(addr, sh);   // MKW_LATE_READ_CMP: the same as the submit's, by construction
+            stale_seen(e, sh);                 // MKW_TEX_STALE_CMP
+            if (known && sh == e->hash) {
+                H.same++;
+                if (e->hash_same < 255) e->hash_same++;
+                hash_log();
+                return 0;
+            }
+            H.uploads++, H.exact_up += known;
+            e->hash_same = 0;
+            if (known && e->hash_changes < 0xffff) e->hash_changes++;
+            uint8_t *live = e->t.mem;
+            e->t.mem = (uint8_t *)(uintptr_t)src;   // upload() reads the storage through t.mem only
+            up_hash_e = e, up_hash = sh;
+            upload(e);
+            up_hash_e = NULL;
+            e->t.mem = live;
+            e->hash = sh, e->hashed = 1;
+            vk_tex_at_submit_hit();
+            hash_log();
+            return 0;
+        }
+    }
     if (known && n > 1 && !e->wt_n && !e->hash_now && !(e->hash_exact && fits)) {
         uint32_t c = ++e->hash_n, eff = (uint32_t)n << (e->hash_same < 6 ? e->hash_same : 6);
         if (eff > (uint32_t)hash_max) eff = (uint32_t)hash_max;
@@ -656,6 +770,7 @@ static int refresh(Tex *e, int ch) {
         }
         if (!due) {
             H.lazy++;
+            stale_skip(e, c < (uint32_t)n ? 1 : 2);   // MKW_TEX_STALE_CMP
             // MKW_TEX_LEASE: the next eff - 1 - c checks are lazy too, and none is due by time before hash_t + hash_ms:
             // the slot may skip them, which are counted now (a lease ends at a submission, not at a binding, so the
             // hash comes at the same binding or earlier than counted one by one). Under MKW_TEX_BIND_CHECK the checks
@@ -679,6 +794,7 @@ static int refresh(Tex *e, int ch) {
         int same = bst == 2 || vk_texbake_sample(e->t.mem, e->t.L.size) == e->bake_sample;
         vk_texbake_count_sample(same);
         if (same) {
+            stale_skip(e, 4);
             H.ns += plat_now_ns() - t0, H.bytes += bst == 2 ? 0 : 4096;
             e->hash_n = 0, e->hash_t = t0, e->hash_now = 0;
             if (e->hash_same < 255) e->hash_same++;
@@ -695,6 +811,7 @@ static int refresh(Tex *e, int ch) {
     if (cold && known && e->cold_id) {
         int c = ps5_mem_cold_check(e->t.mem, e->t.L.size, e->cold_id);
         if (c && he == e->hash_edge) {   // no write reached its units since the last hash, and its ends are the same
+            stale_skip(e, 8);
             H.bytes += en, H.ns += plat_now_ns() - t0;
             e->hash_n = 0, e->hash_t = t0, e->hash_now = 0;
             if (e->hash_same < 255) e->hash_same++;
@@ -711,6 +828,7 @@ static int refresh(Tex *e, int ch) {
     H.bytes += e->t.L.size + en, H.ns += plat_now_ns() - t0;
     e->hash_n = 0, e->hash_t = t0, e->hash_now = 0;
     if (e->hash_exact && fits) vk_late_cmp_tex_check((uint64_t)(uintptr_t)e->t.mem, h);   // MKW_LATE_READ_CMP
+    stale_seen(e, h);   // MKW_TEX_STALE_CMP
     if (known && h == e->hash) {
         H.same++;
         if (e->hash_same < 255) e->hash_same++;
