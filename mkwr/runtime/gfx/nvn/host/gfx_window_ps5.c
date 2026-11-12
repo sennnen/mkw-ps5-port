@@ -13,6 +13,8 @@
 // (game.c frame_step_pace_content, docs/OUTPUT_MODES.md). MKW_PS5_FLIP_RATE=0|1|2 (sceVideoOutSetFlipRate: a flip
 // shows for at least rate + 1 vblanks): default 1 on a 119.88 Hz output (a frame of the game's 60 Hz steps never shows
 // for one 8.3 ms vblank), 0 otherwise and under vrr. Ours (D-089).
+#include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,6 +33,7 @@ static int g_open;
 static double g_out_hz;          // the output's refresh: 119.88 when RADV listed that mode (it configured it), else 59.94
 static int g_flip_rate = -1;     // the sceVideoOutSetFlipRate rate asked for, -1 none
 static char g_out_note[96];      // for the present thread's minute line (vk_backend.c)
+static int g_vrr;                // MKW_PS5_REFRESH=vrr
 
 // PS5_Mesa wsi_common_videoout.c (aa44fa40bc5, in our 0f86253f674): weak, so an archive without it links and says so
 int wsi_videoout_set_flip_rate(int rate) __attribute__((weak));
@@ -61,6 +64,7 @@ static int display_mode(VkInstance inst, VkPhysicalDevice *pd_out) {
                modes[i].parameters.visibleRegion.height, modes[i].parameters.refreshRate / 1000.0);
     const char *want = cfg_get("MKW_PS5_REFRESH");
     int vrr = want && !strcmp(want, "vrr");
+    g_vrr = vrr;
     uint32_t pick = 0, fast = 0;
     for (uint32_t i = 1; i < nm; i++)
         if (modes[i].parameters.refreshRate > modes[fast].parameters.refreshRate) fast = i;
@@ -107,6 +111,207 @@ static int display_mode(VkInstance inst, VkPhysicalDevice *pd_out) {
 }
 
 const char *gfx_window_output_note(void) { return g_out_note; }
+
+// ---- The display's own clock (D-095, docs/OUTPUT_MODES.md "Vblank lock"). A thread reads VideoOut's vblank and flip
+// status once a vblank (two system calls), and every 32nd vblank polls from just before the predicted vblank until the
+// count moves (~6 calls), so the vblank times come from the console, not from our 60.000 Hz grid. It gives:
+//  - the grid (count, time, period) that MKW_PRESENT_PACE=vblank places the presents on (nvn_api_obj.c pace_vblank);
+//  - what the screen showed: for each flip, the vblanks it stayed on screen, against the steps its frame advanced (a
+//    "display:" line every 60 s, next to frametime: and present:).
+// VideoOut's handle is RADV's: the first handle 0..63 that sceVideoOutGetFlipStatus answers 0 for (read-only calls; the
+// process opens one), or, built with MKW_RADV_VIDEOOUT_HANDLE against a RADV with
+// tools/ps5/patches/ps5_mesa-videoout-handle.patch, RADV's wsi_videoout_handle().
+// The vblank status's first word is the vblank count (the PS4 layout; checked here: it must move at the output's rate,
+// or the thread stops and says so). The flip status's fourth word is the argument of the flip on screen (what RADV
+// itself reads); RADV numbers its flips 1, 2, ... in present order, so flip n is our n-th successful present.
+int sceVideoOutGetVblankStatus(int32_t handle, void *status);
+int sceVideoOutGetFlipStatus(int32_t handle, void *status);
+#ifdef MKW_RADV_VIDEOOUT_HANDLE   // a RADV with tools/ps5/patches/ps5_mesa-videoout-handle.patch (the title's link
+int wsi_videoout_handle(void);    // refuses an unresolved weak symbol, so this is a define, not a weak reference)
+#endif
+
+static PlatMutex vb_lock = PLAT_MUTEX_INIT;
+static struct { int64_t c; uint64_t t, p; int ok; } vb_grid;   // a vblank (count, time) and the period, under vb_lock
+static int vb_handle = -1;
+static void vblank_start(void);
+static _Atomic uint32_t flip_n;                // our successful presents (= RADV's flip arguments)
+static _Atomic uint8_t flip_steps[256];        // the content steps of present n % 256 (0 unknown)
+static _Atomic int64_t pace_slip;              // vblanks the presents slipped past their targets, in all
+static _Atomic int32_t pace_slack_us = 6000;   // MKW_PACE_SLACK_MS (auto: vk_backend.c adapts it)
+
+void gfx_flip_record(int steps) {
+    uint32_t n = atomic_fetch_add_explicit(&flip_n, 1, memory_order_relaxed) + 1;
+    atomic_store_explicit(&flip_steps[n & 255], (uint8_t)(steps > 0 && steps < 255 ? steps : 0), memory_order_relaxed);
+    if (n == 2) vblank_start();   // RADV has registered its buffers and flipped: the handle answers
+}
+
+// 1 with the display's grid: *c a vblank's count, *t its time (kern_now_ns clock), *p the period, all in ns.
+int gfx_vblank_grid(int64_t *c, uint64_t *t, uint64_t *p) {
+    plat_mutex_lock(&vb_lock);
+    int ok = vb_grid.ok;
+    *c = vb_grid.c, *t = vb_grid.t, *p = vb_grid.p;
+    plat_mutex_unlock(&vb_lock);
+    return ok;
+}
+
+// Vblanks per 60 Hz step on this output: 1 at 59.94 Hz, 2 at 119.88 Hz; 0 under VRR (no vblank grid to lock to).
+int gfx_vblank_vps(void) { return g_vrr ? 0 : g_out_hz > 100 ? 2 : 1; }
+
+int64_t gfx_pace_slack_ns(void) { return (int64_t)atomic_load_explicit(&pace_slack_us, memory_order_relaxed) * 1000; }
+void gfx_pace_slack_set_ns(int64_t ns) { atomic_store_explicit(&pace_slack_us, (int32_t)(ns / 1000), memory_order_relaxed); }
+int64_t gfx_pace_slip(int64_t add) { return atomic_fetch_add_explicit(&pace_slip, add, memory_order_relaxed) + add; }
+
+static int vb_count(int64_t *c) {
+    uint64_t st[64] = {0};   // the PS4 layout is 40 bytes; room for a larger one
+    if (sceVideoOutGetVblankStatus(vb_handle, st) != 0) return 0;
+    *c = (int64_t)st[0];
+    return 1;
+}
+
+static int64_t flip_shown(void) {
+    uint64_t st[64] = {0};
+    if (sceVideoOutGetFlipStatus(vb_handle, st) != 0) return -1;
+    return (int64_t)st[3];
+}
+
+// Polls from now until the count passes `after` (at most 4 ms): the time it was first seen moved, 0 when it did not.
+static uint64_t vb_poll(int64_t after, int64_t *c, unsigned *calls) {
+    uint64_t end = kern_now_ns() + 4000000;
+    for (;;) {
+        uint64_t t = kern_now_ns();
+        (*calls)++;
+        if (!vb_count(c)) return 0;
+        if (*c > after) return t;
+        if (t > end) return 0;
+        plat_wait_ns(80000);
+    }
+}
+
+static void vblank_main(void *arg) {
+    (void)arg;
+    plat_thread_priority(PLAT_PRIO_HIGHEST);
+    unsigned calls = 0;
+    int64_t c0, c1, c;
+    // Bootstrap: two moves of the count, polled, give a first period; then it must agree with the output's rate.
+    if (!vb_count(&c0)) { rt_log("display: sceVideoOutGetVblankStatus refused handle %d: no vblank clock", vb_handle); return; }
+    uint64_t t0 = vb_poll(c0, &c0, &calls), t1 = t0 ? vb_poll(c0, &c1, &calls) : 0;
+    if (!t1 || c1 != c0 + 1) {
+        rt_log("display: the vblank count did not move once a vblank (handle %d, %lld then %lld): no vblank clock",
+               vb_handle, (long long)c0, (long long)(t1 ? c1 : -1));
+        return;
+    }
+    uint64_t nominal = (uint64_t)(1e9 / g_out_hz);
+    if (t1 - t0 < nominal / 2 || t1 - t0 > nominal * 2) {
+        rt_log("display: one vblank measured %.3f ms, not the output's %.3f: no vblank clock", (t1 - t0) / 1e6, nominal / 1e6);
+        return;
+    }
+    rt_log("display: vblank clock on VideoOut handle %d (%s), count %lld", vb_handle,
+#ifdef MKW_RADV_VIDEOOUT_HANDLE
+           "from RADV",
+#else
+           "found by probing",
+#endif
+           (long long)c1);
+    int64_t cref = c1, clast = c1;
+    uint64_t tref = t1, p = nominal;
+    // the offset of the grid: the smallest residual of recent precise observations (a poll only ever sees a move late)
+    int64_t resid[16];
+    int nres = 0, ires = 0;
+    resid[nres++ % 16] = 0;
+    // what the screen showed: the flip on screen, since which vblank; per-minute counts
+    int64_t cur = flip_shown(), since = c1;
+    int seen_ok = 1;
+    uint64_t lt0 = t1, nvb = 0, gaps = 0, hist[5] = {0}, held = 0, shorter = 0, even = 0, unknown = 0, skipped = 0, nfr = 0;
+    unsigned lcalls = 0;
+    for (uint64_t k = 0;; k++) {
+        int precise = k % 32 == 0;
+        int64_t off = nres ? INT64_MAX : 0;
+        for (int i = 0; i < (nres < 16 ? nres : 16); i++) off = resid[i] < off ? resid[i] : off;
+        uint64_t next = tref + (uint64_t)((clast + 1 - cref) * (int64_t)p) + (uint64_t)off;
+        uint64_t now = kern_now_ns(), wake = precise ? next - 600000 : next + 1000000;
+        if (wake > now) plat_wait_ns(wake - now);
+        uint64_t t = 0;
+        if (precise) t = vb_poll(clast, &c, &calls);
+        else if (calls++, !vb_count(&c)) break;
+        if (c <= clast) {   // not moved yet (a late timer): poll for it
+            t = vb_poll(clast, &c, &calls);
+            if (!t) { rt_log("display: the vblank count stopped at %lld: no vblank clock", (long long)clast); break; }
+            precise = 0;   // seen late: no use for the offset
+        }
+        if (c != clast + 1) gaps++, seen_ok = 0;
+        nvb += (uint64_t)(c - clast);
+        clast = c;
+        if (precise && t) {
+            if (t - tref > 2000000000ull && c > cref) p = (t - tref) / (uint64_t)(c - cref);   // the period over the baseline
+            if (t - tref > 60000000000ull) {   // a new baseline once a minute (the offset is kept relative to it)
+                int64_t o2 = INT64_MAX;
+                for (int i = 0; i < (nres < 16 ? nres : 16); i++) o2 = resid[i] < o2 ? resid[i] : o2;
+                tref = tref + (uint64_t)((c - cref) * (int64_t)p) + (uint64_t)o2, cref = c, nres = 0, ires = 0;
+            }
+            resid[ires++ % 16] = (int64_t)t - (int64_t)(tref + (uint64_t)((c - cref) * (int64_t)p));
+            if (nres < 16) nres++;
+            int64_t o3 = INT64_MAX;
+            for (int i = 0; i < nres; i++) o3 = resid[i] < o3 ? resid[i] : o3;
+            plat_mutex_lock(&vb_lock);
+            vb_grid.c = cref, vb_grid.t = tref + (uint64_t)o3, vb_grid.p = p, vb_grid.ok = 1;
+            plat_mutex_unlock(&vb_lock);
+        }
+        // the flip on screen at this vblank
+        int64_t a = (calls++, flip_shown());
+        if (a >= 0 && a != cur) {
+            if (cur > 0 && seen_ok) {
+                int64_t d = c - since;   // vblanks the previous flip stayed
+                hist[d < 1 ? 0 : d > 4 ? 4 : d]++;
+                int vps = g_out_hz > 100 ? 2 : 1, st = (uint32_t)cur <= atomic_load_explicit(&flip_n, memory_order_relaxed)
+                    ? atomic_load_explicit(&flip_steps[cur & 255], memory_order_relaxed) : 0;
+                if (!st) unknown++;
+                else if (d == (int64_t)st * vps) even++;
+                else if (d > (int64_t)st * vps) held++;
+                else shorter++;
+                nfr++;
+            }
+            if (cur > 0 && a > cur + 1) skipped += (uint64_t)(a - cur - 1);
+            cur = a, since = c, seen_ok = 1;
+        }
+        uint64_t tn = kern_now_ns();
+        if (tn - lt0 >= 60000000000ull) {
+            double f = nfr ? 100.0 / (double)nfr : 0;
+            rt_log("display: %llu frames shown over %llu vblanks in %.1f s (vblank %.4f ms, %s): on screen 1 vblank %.1f%%, "
+                   "2 %.1f%%, 3 %.1f%%, 4+ %.1f%%; against their steps: even %.1f%%, held longer %.1f%%, shorter %.1f%%, "
+                   "step unknown %.1f%%; not seen on screen %llu, vblanks missed by this thread %llu, %.0f status calls/s",
+                   (unsigned long long)nfr, (unsigned long long)nvb, (tn - lt0) / 1e9, p / 1e6, g_out_note,
+                   hist[1] * f, hist[2] * f, hist[3] * f, hist[4] * f, even * f, held * f, shorter * f, unknown * f,
+                   (unsigned long long)skipped, (unsigned long long)gaps, (calls - lcalls) * 1e9 / (double)(tn - lt0));
+            lt0 = tn, nvb = gaps = held = shorter = even = unknown = skipped = nfr = 0, lcalls = calls;
+            memset(hist, 0, sizeof hist);
+        }
+    }
+    plat_mutex_lock(&vb_lock);
+    vb_grid.ok = 0;
+    plat_mutex_unlock(&vb_lock);
+}
+
+// After the swapchain exists (RADV has opened VideoOut): find the handle and start the thread. MKW_DISPLAY_LOG=0 and
+// MKW_PRESENT_PACE other than vblank: no thread when both are off.
+static void vblank_start(void) {
+    static int started;
+    if (started++) return;
+    const char *pp = cfg_get("MKW_PRESENT_PACE");
+    if (!rt_knob("DISPLAY_LOG", "1") && !(pp && !strcmp(pp, "vblank"))) return;
+#ifdef MKW_RADV_VIDEOOUT_HANDLE
+    vb_handle = wsi_videoout_handle();
+#else
+    uint64_t st[64];
+    for (int h = 0; h < 64 && vb_handle < 0; h++)
+        if (sceVideoOutGetFlipStatus(h, st) == 0) vb_handle = h;
+#endif
+    if (vb_handle < 0) {
+        rt_log("display: no VideoOut handle 0..63 answered: no vblank clock (tools/ps5/patches/ps5_mesa-videoout-handle.patch "
+               "and MKW_RADV_VIDEOOUT_HANDLE give RADV's)");
+        return;
+    }
+    if (!plat_thread_spawn(vblank_main, NULL, "vblank", 0)) rt_log("display: cannot start the vblank thread");
+}
 
 int gfx_window_monitor_size(int *w, int *h) {
     if (!g_extent.width) return 0;

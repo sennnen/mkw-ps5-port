@@ -23,6 +23,7 @@
 #include "gfx.h"
 #include "gfx_wsys.h"
 #include "hacks.h"
+#include "host.h"
 #include "nvn_api.h"
 #include "ui/menu/menu.h"
 #include "vk.h"
@@ -249,6 +250,10 @@ static VkPresentModeKHR pick_present_mode(VkPhysicalDevice pd) {
 
 const char *gfx_window_present_mode(void) { return __atomic_load_n(&g_present_got, __ATOMIC_ACQUIRE); }
 
+static int g_flip_steps;   // the steps of the frame the next flip shows (vk_present_steps), for gfx_flip_record
+
+void vk_present_steps(int steps) { g_flip_steps = steps; }
+
 // Queues the present of a blit vk_present_blit left waiting (g_pl held). A swapchain rebuild and the next blit flush it
 // first; the device release drops it.
 static void flip_locked(void) {
@@ -261,6 +266,8 @@ static void flip_locked(void) {
     vk_queue_lock();
     VkResult r = vkQueuePresentKHR(vk_ctx()->gfx_queue, &pi);
     vk_queue_unlock();
+    if ((r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) && gfx_flip_record) gfx_flip_record(g_flip_steps);   // D-095
+    g_flip_steps = 0;
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);
 }
 

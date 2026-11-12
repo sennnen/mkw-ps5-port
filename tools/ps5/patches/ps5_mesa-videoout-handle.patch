@@ -1,0 +1,24 @@
+--- a/src/vulkan/wsi/wsi_common_videoout.c	2026-11-12 12:32:09
++++ b/src/vulkan/wsi/wsi_common_videoout.c	2026-11-12 12:32:09
+@@ -432,6 +432,21 @@
+    return result;
+ }
+ 
++PUBLIC int wsi_videoout_handle(void);
++
++/* VideoOut's handle for the title's own read-only status calls
++ * (sceVideoOutGetVblankStatus, sceVideoOutGetFlipStatus), opening the output
++ * as listing the modes would; -1 when it does not open. */
++PUBLIC int
++wsi_videoout_handle(void)
++{
++   call_once(&videoout_once, videoout_output_init_once);
++   mtx_lock(&videoout_output.lock);
++   const int handle = videoout_open_locked() ? videoout_output.handle : -1;
++   mtx_unlock(&videoout_output.lock);
++   return handle;
++}
++
+ static void
+ videoout_settle_modes(void)
+ {

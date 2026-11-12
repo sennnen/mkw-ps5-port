@@ -32,7 +32,8 @@
 
 #define WEAK __attribute__((weak))
 
-typedef struct { VkImage image; VkFormat format; int w, h, has_crop, crop[4]; uint64_t frame, at, queued, value; } PresentJob;
+typedef struct { VkImage image; VkFormat format; int w, h, has_crop, crop[4], steps; uint64_t frame, at, queued, value;
+                 int64_t vbt, slip; } PresentJob;   // steps, vbt, slip: nvn_api_obj.c gfx_present_* (D-095)
 
 static PlatMutex pl = PLAT_MUTEX_INIT;
 static PlatCond pcv = PLAT_COND_INIT;   // job queued, job taken, job submitted
@@ -51,6 +52,68 @@ static void wait_until(uint64_t at) {
 // shows each at its next vblank after the blit, or at once under VRR): 1 ms bins and the share near each multiple of
 // the 60 Hz step, to tell the output modes of docs/OUTPUT_MODES.md apart. MKW_PRESENT_LOG=0 turns it off.
 const char *gfx_window_output_note(void) WEAK;   // gfx_window_ps5.c
+
+// MKW_PRESENT_PACE=vblank (D-095), on the present thread when the frame is ready: how late it is against its release
+// time (its target vblank minus the slack), and whether it can still make that vblank (MKW_PACE_MARGIN_MS before it,
+// default 1, the time RADV's flip thread and VideoOut need: UNVERIFIED) behind the previous flip. A frame that cannot
+// moves every later target on by the vblanks it lost (gfx_pace_slip). MKW_PACE_SLACK_MS=auto (default; start 6 ms) or
+// N: auto sets the slack each minute to the margin plus the 95th percentile of the lateness, within 2..12 ms, by at most
+// 2 ms a minute (a game that is not held by the pacing at all makes the lateness follow the slack: the bounds stop it).
+static struct { uint32_t late[129]; uint64_t n, missed; int64_t prev; double margin; int fixed; } vbs = {.prev = -1, .fixed = -1};
+
+static void vblank_check(const PresentJob *j, uint64_t now) {
+    int64_t c;
+    uint64_t vt, vp;
+    if (!gfx_vblank_grid || !gfx_vblank_grid(&c, &vt, &vp) || !vp) return;
+    if (vbs.fixed < 0) {
+        const char *e = cfg_get("MKW_PACE_SLACK_MS"), *m = cfg_get("MKW_PACE_MARGIN_MS");
+        vbs.fixed = e && *e && strcmp(e, "auto") ? 1 : 0;
+        if (vbs.fixed) gfx_pace_slack_set_ns((int64_t)(atof(e) * 1e6));
+        vbs.margin = m && *m ? atof(m) : 1.0;
+    }
+    int64_t s = gfx_pace_slack_ns(), m = (int64_t)(vbs.margin * 1e6);
+    int64_t slip = gfx_pace_slip(0), vbt = j->vbt + (slip - j->slip);   // slips published after it was targeted move it
+    int64_t v = (int64_t)vt + (vbt - c) * (int64_t)vp;
+    int64_t late = (int64_t)now - (v - s);
+    vbs.late[late <= 0 ? 0 : late >= 32000000 ? 128 : late / 250000]++;
+    vbs.n++;
+    int64_t can = c + ((int64_t)now + m - (int64_t)vt + (int64_t)vp - 1) / (int64_t)vp;   // first vblank it can make
+    int gap = gfx_vblank_vps ? gfx_vblank_vps() : 1;   // FIFO: after the previous flip (flip rate 1 at 119.88 Hz: two)
+    if (vbs.prev >= 0 && can < vbs.prev + gap) can = vbs.prev + gap;
+    if (can > vbt) {
+        gfx_pace_slip(can - vbt);
+        vbs.missed++;
+        vbt = can;
+    }
+    vbs.prev = vbt;
+}
+
+static double vbs_pct(double q) {   // ms, upper edge of the bin
+    uint64_t want = (uint64_t)(q * (double)vbs.n), acc = 0;
+    for (int b = 0; b <= 128; b++)
+        if ((acc += vbs.late[b]) >= want && want) return b == 0 ? 0.0 : (b + 1) * 0.25;
+    return 0;
+}
+
+static void vblank_minute(void) {
+    if (!vbs.n) return;
+    double s = gfx_pace_slack_ns() / 1e6, p95 = vbs_pct(0.95), next = s;
+    if (!vbs.fixed) {
+        next = vbs.margin + p95;
+        next = next < 2 ? 2 : next > 12 ? 12 : next;
+        next = next > s + 2 ? s + 2 : next < s - 2 ? s - 2 : next;
+        gfx_pace_slack_set_ns((int64_t)(next * 1e6));
+    }
+    rt_log("present:   vblank lock: slack %.2f ms (%s), margin %.1f ms; lateness against the release p50 %.2f, p90 %.2f, "
+           "p95 %.2f, p99 %.2f ms, late at all %.1f%%; %llu presents (%.1f%%) could not make their vblank%s",
+           s, vbs.fixed ? "MKW_PACE_SLACK_MS" : "auto", vbs.margin, vbs_pct(0.5), vbs_pct(0.9), p95, vbs_pct(0.99),
+           100.0 * (double)(vbs.n - vbs.late[0]) / (double)vbs.n, (unsigned long long)vbs.missed,
+           100.0 * (double)vbs.missed / (double)vbs.n, vbs.fixed ? "" : "");
+    if (!vbs.fixed) rt_log("present:   vblank lock: slack for the next minute %.2f ms", next);
+    memset(vbs.late, 0, sizeof vbs.late);
+    vbs.n = vbs.missed = 0;
+}
+
 static void present_minute(uint64_t t1, uint64_t last) {
     static int on = -1;
     static uint64_t t0, n;
@@ -73,6 +136,7 @@ static void present_minute(uint64_t t1, uint64_t last) {
     rt_log("%s", hb);
     rt_log("present:   intervals: under 12.5 ms %.1f%%, ~16.7 %.1f%%, ~25 %.1f%%, ~33.3 %.1f%%, longer %.1f%%",
            100.0 * bin[32] / n, 100.0 * bin[33] / n, 100.0 * bin[34] / n, 100.0 * bin[35] / n, 100.0 * bin[36] / n);
+    vblank_minute();
     memset(bin, 0, sizeof bin);
     n = 0, t0 = t1;
 }
@@ -103,8 +167,10 @@ static void present_main(void *arg) {
         plat_cond_broadcast(&pcv);
         plat_mutex_unlock(&pl);
         uint64_t t0 = kern_now_ns();
+        if (j.vbt >= 0) vblank_check(&j, t0);
         wait_until(j.at);
         uint64_t t1 = kern_now_ns();
+        vk_present_steps(j.steps);
         vk_present_flip();
         // MKW_TRACE=present: one line per present: the host present's interval, the interval of the game's present
         // calls (when the host present went out before back-edge pacing), the wait and how far past its target it went
@@ -156,7 +222,7 @@ void vk_present_drain(void) {
 // The present after the frame count: resolves the image and hands the blit to the present thread. queued: when the game
 // presented; value: the timeline value queued for this present (asynchronous replay), 0 for the next one (synchronous).
 static void present_image(const tex_t *t, const int crop[4], uint64_t at_ns, uint64_t queued, uint64_t frame,
-                          uint64_t value) {
+                          uint64_t value, int steps, int64_t vbt, int64_t slip) {
     static volatile int32_t n_skipped;
     if (vk_pt_on()) vk_pt_frame(frame);
     vk_gp_frame();   // MKW_GPU_PROFILE
@@ -179,7 +245,7 @@ static void present_image(const tex_t *t, const int crop[4], uint64_t at_ns, uin
         return;
     }
     PresentJob j = {.image = img->image, .format = img->format, .w = (int)img->width, .h = (int)img->height, .frame = frame,
-                    .at = at_ns, .queued = queued, .value = value};
+                    .at = at_ns, .queued = queued, .value = value, .steps = steps, .vbt = vbt, .slip = slip};
     if (crop) {
         j.has_crop = 1;
         for (int i = 0; i < 4; i++) j.crop[i] = crop[i];
@@ -205,6 +271,7 @@ typedef struct { int ready, n; uint64_t *h, submit_no; } Held;
 typedef struct {
     int kind, n, has_crop, crop[4];
     uint64_t value, submit_no, at, queued;
+    int64_t vbt, slip;  // RI_PRESENT: target vblank and slip total (MKW_PRESENT_PACE=vblank); n: the frame's steps
     uint64_t *h;
     Held *held;         // RI_SUBMIT of a held submission: its handles come in there
     const tex_t *tex;   // RI_RELEASE, RI_TEXREG: a copy the item owns (the game may reuse the object's memory)
@@ -417,7 +484,7 @@ static void replay_main(void *arg) {
         } else {
             replay_core();
             uint64_t frame = __atomic_add_fetch(&gfx_counters.frames, 1, __ATOMIC_RELAXED);
-            present_image(it.tex, it.has_crop ? it.crop : NULL, it.at, it.queued, frame, it.value);
+            present_image(it.tex, it.has_crop ? it.crop : NULL, it.at, it.queued, frame, it.value, it.n, it.vbt, it.slip);
             vk_tl_present(it.value, frame);
         }
         if (w0) vk_tl_replay_time(it.kind == RI_SUBMIT ? VK_TL_SUBMIT : it.kind == RI_RELEASE ? VK_TL_RELEASE
@@ -551,7 +618,7 @@ static void vk_be_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
     if (!gfx_replay_async()) {
         uint64_t frame = __atomic_add_fetch(&gfx_counters.frames, 1, __ATOMIC_RELAXED);
         perf_present(frame);   // before vk_exec_frame_log, which resets the frame's exec counts the flight recorder reads
-        present_image(t, crop, at_ns, kern_now_ns(), frame, 0);
+        present_image(t, crop, at_ns, kern_now_ns(), frame, 0, gfx_present_steps, gfx_present_vbt, gfx_present_slip);
         return;
     }
     // Held work goes before the present as it stands (nvn_qorder.c): on the console the present is the main queue's and
@@ -573,7 +640,8 @@ static void vk_be_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
     uint64_t frame = ++game_frames;
     perf_present(frame);
     if (frame % 1800 == 0) replay_log(frame, 0);
-    ReplayItem it = {.kind = RI_PRESENT, .tex = t, .at = at_ns, .queued = kern_now_ns()};
+    ReplayItem it = {.kind = RI_PRESENT, .tex = t, .at = at_ns, .queued = kern_now_ns(), .n = gfx_present_steps,
+                     .vbt = gfx_present_vbt, .slip = gfx_present_slip};
     if (crop) {
         it.has_crop = 1;
         for (int i = 0; i < 4; i++) it.crop[i] = crop[i];

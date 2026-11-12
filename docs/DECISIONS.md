@@ -2530,3 +2530,22 @@ and a capped heap got as low as 6 MiB of room.
   thread's pacing wait and flip: 2.3-6.6 ms a frame of "drain" in the frame split. `MKW_RELEASE_DRAIN=blit` (default
   "flip", as before; vk_backend.c): it waits until the pending blit is submitted only; the release marks the entry and
   its image goes through deferred destruction after the blit's fence. Built, not run.
+
+## D-095 (2026-11-12) The display's vblank clock and a vblank-locked present (MKW_PRESENT_PACE=vblank)
+
+- The free 60.000 Hz grid's phase against the 59.94 Hz vblanks is the slack of every frame the pacing held; it
+  drifts through 0..16.7 ms every ~16.7 s, so a few ms of lateness cost a vblank part of the time (corrects D-089).
+  The doubled vblanks over time cannot fall below 59.94 minus the frames made (5.7% at rd0's 56.7 fps).
+- gfx_window_ps5.c: a "vblank" thread reads VideoOut's vblank count and the flip on screen once a vblank (handle found
+  by probing 0..63 with GetFlipStatus; a PS5_Mesa patch `tools/ps5/patches/ps5_mesa-videoout-handle.patch` adds
+  `wsi_videoout_handle()` for a build with `-DMKW_RADV_VIDEOOUT_HANDLE`, not applied: the title's link refuses an
+  unresolved weak symbol); vblank times from polls every 32nd vblank, period measured. A `display:` line each minute:
+  vblanks each flip stayed on screen (1/2/3/4+) and whether that matched its frame's steps (even / held longer /
+  shorter). Off with `MKW_DISPLAY_LOG=0`. The vblank status layout (count in word 0) is the PS4 one: UNVERIFIED,
+  checked at start.
+- `MKW_PRESENT_PACE=vblank` (default off): targets on the display's vblanks one hold apart, released
+  `MKW_PACE_SLACK_MS` (auto: margin + p95 lateness, 2..12 ms, ±2 ms a minute; start 6) before; a frame that cannot make
+  its vblank (`MKW_PACE_MARGIN_MS`, default 1, UNVERIFIED) moves every later target by what it lost. FIFO outputs only
+  (59.94 and 119.88 Hz); under VRR the content pacing of D-089 stays.
+- Two runs asked: dv0 (today's settings: the display truth), dv1 (`MKW_PRESENT_PACE=vblank`).
+

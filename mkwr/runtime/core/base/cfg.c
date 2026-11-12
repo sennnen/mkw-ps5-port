@@ -55,7 +55,7 @@ static const char *const known[] = {
     "PUSH_CONSTANTS",   // PushGraphicsConstants as constant banks 24-31 (PS5 port; nvn2.c)
     "AUDIO_PREFILL_MAX_MS", "AUDIO_TRIM_MS", "PS5_AUDIO_CHANNELS", "PS5_AUDIO_AHEAD_MS", "PS5_AUDIO_SPIN_US",
     "PS5_AUDIO_REAR",   // audio: adaptive prefill, latency trim, 5.1 output and pacing (PS5 port; audio_mixer.c, ps5_sdl.c)
-    "PS5_REFRESH", "PS5_FLIP_RATE", "PRESENT_PACE", "FRAME_STEP_AT", "PRESENT_LOG",   // output modes (PS5 port, D-089)
+    "PS5_REFRESH", "PS5_FLIP_RATE", "PRESENT_PACE", "FRAME_STEP_AT", "PRESENT_LOG", "DISPLAY_LOG", "PACE_SLACK_MS", "PACE_MARGIN_MS",   // output modes (PS5 port, D-089)
 };
 
 // The mkw.ini section a key cfg_set may write goes to when the file lacks it (mkw.ini.example's sections).

@@ -309,6 +309,16 @@ void frame_rate_host(uint64_t patch_page);                 // game.c MKW_FPS: re
 int frame_step_hold(int interval);                         // game.c MKW_FRAME_STEP: the vsyncs a present holds a frame for
 int frame_step_on(void);                                   // 1 while the host's frame step sets the game's interval
 int frame_step_pace_content(int on);                       // game.c: present at the game's content clock (VRR, D-089)
+// gfx_window_ps5.c (D-095): the display's vblank clock and the state of MKW_PRESENT_PACE=vblank; NULL off the PS5
+int gfx_vblank_grid(int64_t *c, uint64_t *t, uint64_t *p) __attribute__((weak));   // a vblank's count and time, period
+int gfx_vblank_vps(void) __attribute__((weak));                 // vblanks per 60 Hz step (1, 2), 0 under VRR
+int64_t gfx_pace_slack_ns(void) __attribute__((weak));          // MKW_PACE_SLACK_MS: release this long before the vblank
+void gfx_pace_slack_set_ns(int64_t ns) __attribute__((weak));
+int64_t gfx_pace_slip(int64_t add) __attribute__((weak));      // vblanks the presents slipped past their targets, total
+void gfx_flip_record(int steps) __attribute__((weak));          // gfx_present.c: a present went out (its frame's steps)
+extern volatile int gfx_present_steps;                          // nvn_api_obj.c, for the backend's present: the
+extern volatile int64_t gfx_present_vbt;                        // frame's steps and its target vblank (-1 none),
+extern volatile int64_t gfx_present_slip;                       // and gfx_pace_slip's total that target included
 void rt_patches_live(void);                                // patches.c: live settings into their patch sets, once a frame
 void frame_rate_init(uint64_t patch_page);                 // and point the frame object's vtable slot at it
 // ---- boot (boot.c, main.c)

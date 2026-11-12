@@ -670,6 +670,52 @@ static uint64_t pace(uint64_t *target, uint64_t now, uint64_t period) {
     return 0;
 }
 
+// MKW_PRESENT_PACE=vblank (D-095, docs/OUTPUT_MODES.md "Vblank lock"): the slot is MKW_PACE_SLACK_MS before a vblank
+// of the display's own clock (gfx_window_ps5.c), so the phase between our slots and the vblanks is chosen, not drifting
+// with 60.000 against 59.94 Hz. Each frame targets the vblank its hold (one 60 Hz step, 1 or 2 vblanks; the game's
+// steps under content pacing) after the previous frame's target; a frame queued too late for it targets the first one
+// it can make; a frame that slipped later in the present thread (vk_backend.c) moves the targets on by what it lost
+// (gfx_pace_slip: every later target moves with it, those already queued too), so no frame queues behind it. Not under VRR (no vblank grid) and not before
+// the clock runs: then the 60 Hz grid as before. gfx_present_vbt carries the target to the present thread.
+volatile int gfx_present_steps;
+volatile int64_t gfx_present_vbt = -1;
+volatile int64_t gfx_present_slip;
+
+static int pace_vblank_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = cfg_get("MKW_PRESENT_PACE");
+        on = e && !strcmp(e, "vblank");
+    }
+    return on && gfx_vblank_grid && gfx_vblank_vps && gfx_vblank_vps() > 0;
+}
+
+static int pace_vblank(const win_t *o, uint64_t now, uint64_t *slot, uint64_t *period) {
+    static int64_t tgt = -1, applied;
+    static int said;
+    int64_t c;
+    uint64_t vt, vp;
+    if (!gfx_vblank_grid(&c, &vt, &vp) || !vp) return 0;
+    int vps = gfx_vblank_vps(), hold = frame_step_hold(o->interval);
+    if (hold < 1) hold = 1;
+    int64_t s = gfx_pace_slack_ns(), slip = gfx_pace_slip(0), shift = slip - applied;
+    applied = slip;
+    // the first vblank whose release time (vblank - slack) is not past
+    int64_t first = c + ((int64_t)(now + (uint64_t)s) - (int64_t)vt + (int64_t)vp - 1) / (int64_t)vp;
+    int64_t want = tgt >= 0 ? tgt + shift + (int64_t)hold * vps : first;
+    if (want < first) want = first;              // queued too late for it (or the game stopped): the first it can make
+    if (want > first + 4 * vps) want = first;    // a clock jump: start over
+    tgt = want;
+    *slot = vt + (uint64_t)((want - c) * (int64_t)vp) - (uint64_t)s;
+    *period = (uint64_t)hold * (uint64_t)vps * vp;
+    gfx_present_vbt = want;
+    gfx_present_slip = slip;
+    if (!said++)
+        rt_log("nvn: presents locked to the display's vblanks (MKW_PRESENT_PACE=vblank): vblank %.4f ms, %d a step, "
+               "released %.1f ms before", vp / 1e6, vps, s / 1e6);
+    return 1;
+}
+
 static void sleep_until(uint64_t deadline) {
     for (;;) {
         uint64_t now = kern_now_ns();
@@ -778,8 +824,11 @@ NVN_API(nvnQueuePresentTexture) {
     release_note(o, idx);
     nvn_present_fence_note();   // MKW_TRACE=perf: which frame each blocking SyncWait waits for
     const tex_t *t = (const tex_t *)o->tex[idx];
-    uint64_t period = present_period(o), now = kern_now_ns();
-    uint64_t slot = now + pace(&o->pace, now, period);
+    uint64_t period = present_period(o), now = kern_now_ns(), slot;
+    gfx_present_vbt = -1;
+    gfx_present_steps = o->interval;
+    if (!(pace_vblank_on() && pace_vblank(o, now, &slot, &period))) slot = now + pace(&o->pace, now, period);
+    else o->pace = slot;   // the 60 Hz grid takes over from here if the clock stops
     gfx_backend()->present(t, o->crop, slot);
     o->ticket[idx] = o->presents;
     o->avail[idx] = slot + period;

@@ -20,17 +20,23 @@ Yes, from the code and the logs:
   60.000 Hz grid only when the frame is **early**; a frame late by less than a period goes at once and keeps the
   phase, one later than a period restarts the grid at now. `MKW_FRAME_STEP` makes the hold one period whatever step
   the game took (`frame_step_hold`). So nothing of ours holds a late frame past the first vblank after its blit.
-- **Can the grid cost a vblank?** Only by latency, not by a 33 ms interval: slots are 16.667 ms apart and vblanks
-  16.683, so two consecutive slots are never two vblanks apart; an early frame waiting for its slot shows one vblank
-  later than it could but at the same cadence as its neighbours. Every ~16.7 s the 0.06 Hz difference puts two slots
-  in one vblank interval: the FIFO then holds one frame more in its queue until a late frame absorbs it (latency, and
-  eventually one extra 2-step frame of the debt). Not a visible hitch at today's frame times.
+- **Can the grid cost a vblank?** For an early frame only latency (slots 16.667 ms apart never span two vblanks of
+  16.683). But the grid's phase is also **the slack of every frame that waits for its slot**: a frame released at its
+  slot and then L ms late (replay, blit) makes the vblank it was meant for only if L is below the time from the slot
+  to that vblank, and that time drifts through 0..16.7 ms every ~16.7 s (60.000 against 59.94 Hz). So for part of
+  every cycle a few ms of lateness costs a whole vblank, and the next frame then queues behind it in the FIFO
+  (+1 vblank of latency until a later miss drains it). This corrects D-089's "latency only" (coordinator, run rd0);
+  section 5 has the measurement and the vblank lock.
 - **The image acquires**: the NVN acquire sleeps until the image's previous present plus one period (2+ frames ago:
   already past) and for the GPU fence of the frame that replaced it (`MKW_ACQUIRE_GPU`); RADV's acquire waits a
   vblank only when all 5 buffers of the set are queued or on screen. Neither holds a late frame.
 
-So the ~4% two-vsync frames are frames whose work exceeded 16.7 ms plus the blit; FIFO at 59.94 Hz shows them for two
-refreshes. The only cure on this output is less work per frame (docs/PERF_60.md).
+So the two-vsync frames are frames whose work exceeded 16.7 ms plus the blit, **or** frames a few ms late at a phase
+of the grid that left them no slack. Over a long stretch the count of doubled vblanks cannot be below the display's
+rate minus the frames produced (59.94 - 56.7 = 3.2 a second = 5.7% of the frames at rd0's 3402 a minute): no pacing
+shows frames that were not made. What pacing decides is which frames take the doubles and how much latency the queue
+holds; a phase with slack can also let frames that would have made it keep their vblank, which raises the shown rate
+only where the game was held by the pacing (it was: 89.7% of host presents at ~16.7, "pacing 0.99 ms" a frame).
 
 ## 2. 120 Hz output
 
@@ -182,3 +188,78 @@ its info bar ready to read the live refresh.
    `MKW_PRESENT_PACE=content` (120 Hz FIFO with content slots).
 
 Keep the setting that looks best in `game/env.txt`; the param stays a build option until one of these is chosen.
+
+## 5. Vblank lock (D-095): the display's own clock, and what the screen showed
+
+### What was missing
+
+Every statistic so far was host-side (`frametime:` the game's presents, `present:` our `vkQueuePresentKHR` calls).
+Neither says how long each frame stayed on the screen; the coordinator's reading of rd0 (7% of host presents 3-10 ms
+past their slot, then the grid catching up in 14-15 ms intervals) predicts that some of those lost a whole vblank and
+some did not, depending on the drifting phase. Only the display's own counters tell.
+
+### The display's clock (always on, `MKW_DISPLAY_LOG=0` turns it off)
+
+`gfx_window_ps5.c` starts a "vblank" thread after the second present. VideoOut's handle is RADV's: the title probes
+handles 0..63 with `sceVideoOutGetFlipStatus` (read-only; the process has one output open; UNVERIFIED that the
+handle is in that range: the log says `display: no VideoOut handle 0..63 answered` if not, and then
+`tools/ps5/patches/ps5_mesa-videoout-handle.patch` adds `wsi_videoout_handle()` to PS5_Mesa: rebuild RADV as D-080
+does and build mkwr with `-DMKW_RADV_VIDEOOUT_HANDLE`; the title's link refuses a weak reference to a symbol the
+archive lacks, so it cannot be optional at run time). Once a vblank it reads `sceVideoOutGetVblankStatus` (word 0,
+the vblank count: the PS4 layout, checked at start against the output's rate, UNVERIFIED on the PS5 until the first
+run) and the flip status (word 3, the flip on screen: what RADV itself reads); every 32nd vblank it polls from 0.6 ms
+before the predicted vblank until the count moves, which times the vblank to ~0.1 ms. The period comes from the count
+over seconds (59.94 or 119.88 measured, not assumed); the phase from the smallest residual of the recent precise
+observations (a poll only ever sees a move late). Cost: ~2 system calls a vblank plus ~6 every 32nd (~150 a second at
+60 Hz, logged as "status calls/s").
+
+RADV numbers its flips 1, 2, ... in order; each of our successful `vkQueuePresentKHR` is one (`gfx_flip_record`), with
+the steps its frame advanced (the game's interval under the frame step). Each minute:
+
+```
+display: 3402 frames shown over 3596 vblanks in 60.0 s (vblank 16.6834 ms, output 59.94 Hz FIFO, flip rate 0, pace grid):
+  on screen 1 vblank 94.6%, 2 5.1%, 3 0.2%, 4+ 0.1%; against their steps: even 93.0%, held longer 5.6%, shorter 1.4%,
+  step unknown 0.0%; not seen on screen 0, vblanks missed by this thread 0, 150 status calls/s
+```
+
+(figures illustrative). "on screen" is what the user sees; "held longer" is a frame shown longer than its content
+step (the visible hitch: the picture stands still while time goes on), "shorter" one shown shorter than its step (a
+jump: two steps in one vblank). The goal is "even" near 100%: then motion is regular whatever the frame rate.
+
+### The lock (`MKW_PRESENT_PACE=vblank`, off by default)
+
+- `nvn_api_obj.c` `pace_vblank`: each frame targets the vblank one hold after the previous frame's target (the hold:
+  one 60 Hz step = 1 vblank at 59.94 Hz, 2 at 119.88 Hz; the game's steps under content pacing); its slot (release
+  time) is that vblank minus the slack S. A frame queued too late for it targets the first vblank it can make. The
+  period is the display's (no drift), and the acquire gating (`avail` = slot + hold) follows the same grid, so the game
+  is let go in a fixed phase to the vblank.
+- `vk_backend.c` `vblank_check`, when the frame is ready on the present thread: its lateness against the release
+  time is recorded; if it can no longer make its vblank (ready later than the vblank minus `MKW_PACE_MARGIN_MS`,
+  default 1 ms, the flip thread's and VideoOut's own time: UNVERIFIED), or the FIFO's previous flip still holds that
+  vblank, it goes at once and every later target moves on by the vblanks it lost (`gfx_pace_slip`), frames already
+  queued included, so the next frame does not queue behind it.
+- `MKW_PACE_SLACK_MS=auto` (default, starts at 6 ms) or N. Auto: each minute S = margin + the 95th percentile of the
+  lateness, within 2..12 ms, moving at most 2 ms a minute. S costs S ms of latency on every frame the pacing held
+  (the free grid's phase gave 0..16.7, 8.3 on average, varying); with S above the usual lateness, a frame a few ms
+  late keeps its vblank. Where the game is not held by the pacing at all, its lateness follows S (the bounds stop it).
+- Not under VRR (`gfx_vblank_vps` 0: no vblank grid) and not before the clock runs: the 60 Hz grid then, as before.
+- Log: `nvn: presents locked to the display's vblanks ...` once, and each minute `present:   vblank lock: slack ...,
+  lateness p50/p90/p95/p99, late at all, N presents could not make their vblank`, plus the next minute's slack.
+- At 119.88 Hz the same lock applies with 8.34 ms vblanks and a hold of 2 (flip rate 1 keeps the FIFO from showing a
+  frame for one vblank); the `display:` histogram then counts 120 Hz vblanks (2 = 16.7 ms).
+
+### Two runs (60 Hz output; before tonight's TV, or as its run 1)
+
+Upload the build first: `tools/ps5/build-mkwr.sh` (done) then `python3 tools/ps5/run-title.py` as usual. Same race
+script and env as rd0 (`MKW_FPS=60 MKW_REPLAY_PAR=1 MKW_FRAME_STEP=1` plus the play set).
+
+1. **dv0, the truth about today's grid**: rd0's env unchanged. Look for `display: vblank clock on VideoOut handle N`
+   (else `no VideoOut handle` / `did not move`: then the patch above), then the `display:` minute lines beside
+   `present:`. Read: the 2-vblank share against 5.7% (the floor at 56.7 fps), and "held longer" / "shorter".
+2. **dv1, the lock**: rd0's env plus `MKW_PRESENT_PACE=vblank` (slack auto). Look for `nvn: presents locked`, the
+   `present:   vblank lock:` lines (slack settling, presents that could not make their vblank), and the `display:`
+   lines against dv0: fewer 2-vblank frames and more "even" is the gain; `frametime:` mean fps should not drop.
+
+On the 120 Hz TV the lock is `MKW_PS5_REFRESH=120 MKW_PRESENT_PACE=vblank` (section 4's run 2 with it); under VRR it
+does nothing (content pacing there).
+

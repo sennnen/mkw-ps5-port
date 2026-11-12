@@ -33,7 +33,8 @@ and D-085's rendering fixes by eye (text, depth bias); the title screen's attrac
 Open: the last 4% of late frames (memory stalls; the submit catch-up, ~7 ms of a 23 ms traced frame: PERF_60.md);
 120 Hz / VRR output (the user's other TV, tonight: docs/OUTPUT_MODES.md has the reasoning and a 4-run plan; the
 D-089 switches `MKW_PS5_REFRESH=120|vrr`, `MKW_PS5_FLIP_RATE`, `MKW_PRESENT_PACE=content`, build option
-`MKW_PARAM_120HZ`, built, not run); pausing kstuff (the
+`MKW_PARAM_120HZ`, built, not run); the display's vblank clock with a per-minute `display:` histogram of what the
+screen showed, and `MKW_PRESENT_PACE=vblank` (D-095, built, not run: runs dv0/dv1 in OUTPUT_MODES.md section 5); pausing kstuff (the
 user's decision: system calls cost 22-29 us each); native mesh shaders on the new RADV (not tried unattended);
 the console's control service drops now and then (the harness restarts it).
 Test scripts: `race-gp.txt` holds A between presses (a missed Auto-Accelerate toggle parked the kart in gq4, cr4).

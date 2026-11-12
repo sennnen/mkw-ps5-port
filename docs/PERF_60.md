@@ -426,6 +426,23 @@ is a proven candidate for when the replay stops being the tail. The next lever i
 `MKW_RELEASE_DRAIN=blit` (one run decides: the frame split's "drain" should fall to ~0 and the share within 16.75 ms
 rise), then the replay spikes (`MKW_TRACE=perf` on one of the spike frames).
 
+## (k) When frames reach the display: the grid's phase and a vblank lock (D-095, docs/OUTPUT_MODES.md section 5)
+
+rd0's `present:` line: 3402 host presents a minute, 89.7% at ~16.7 ms, 7.3% at ~25, 1.5% at ~33.3, 0.7% under 12.5.
+From the code (nvn_api_obj.c `pace`, vk_backend.c `present_main`, RADV's flip thread): a frame that waited for its
+slot and is then L ms late on the present thread makes its vblank only if L is below the time from the slot to that
+vblank, and with slots on a 60.000 Hz grid against 59.94 Hz vblanks that time drifts through 0..16.7 ms every
+~16.7 s. So small lateness costs a whole vblank for part of each cycle (and the next frame queues behind it): the
+coordinator's reading, which corrects D-089's "latency only". Bound: over time the doubled vblanks cannot be fewer
+than 59.94 minus the frames made (3.2 a second, 5.7% of rd0's frames); the pacer decides which frames take them, the
+queue's latency, and whether a frame the pacing held keeps its vblank.
+
+Built (not run): the display's own clock and a `display:` line each minute of how many vblanks each flip stayed on
+screen against the steps its frame advanced (always on), and `MKW_PRESENT_PACE=vblank` (slots a chosen slack before
+the display's vblanks, period measured, slips fed forward; slack auto from the lateness). Runs dv0/dv1 in
+OUTPUT_MODES.md section 5. Expected: fewer two-vblank frames down toward the 5.7% floor and more "even" frames, at
+~S ms of latency (auto, 2..12).
+
 ## Ranked plan (expected ms a frame on the path, risk)
 
 1. **System-call cost** (section c; D-086 took ~6 fps of it in our code, section f; what is left: ~250 futex waits and
