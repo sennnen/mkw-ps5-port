@@ -2204,3 +2204,43 @@ m1 with `MKW_SUBMIT_CATCHUP=0`; m4 `MKW_TRACE=perf,draw` (serial: time per op cl
   (claim_slot), submitted after the chunks. A prime suspect for the flashing meshes (more threads and smaller chunks
   since build 4). **PR #129**: cached_shader keeps a miss (no prepared SPIR-V) instead of hashing the program at every
   draw. Built, not run on the console.
+
+## D-085 (2026-11-12) Depth bias in D24 steps, uniform snapshot at the submit, upstream diagnostics, what makes meshes flash
+
+- **Depth bias** (`MKW_DEPTH_BIAS_D24`, PS5 1, else 0; vk_device.c, vk_rec.c, vk_exec_cb.c): NVN DEPTH24 (0x33) and
+  DEPTH24_STENCIL8 (0x35) are held as D32_SFLOAT(_S8) (vk_formats.c), where RADV makes a bias unit 2^(e-23) of the
+  primitive's depth exponent (PA_SU_POLY_OFFSET_DB_IS_FLOAT_FMT) instead of D24's fixed 2^-24. With
+  `VK_EXT_depth_bias_control` (RADV: depthBiasControl, forced UNORM = 24 bits, depthBiasExact) a draw into such a
+  target sets its bias through vkCmdSetDepthBias2EXT with the forced-UNORM representation; the recorder's SetDepthBias
+  packet carries it; a pass of the other kind sets the bias again. D16 is D16_UNORM already; DEPTH32F keeps the plain
+  command. The game clears depth to 1.0 (standard Z, the "depth clears" lines), so in a perspective scene the float
+  unit equals the D24 unit wherever depth >= 0.5; the difference is near the camera and in orthographic shadow maps if
+  they are D24 (bias halved per halving of depth: acne, decals fighting the road). A log line says whether it is on.
+  Idea from echora `9817462` (GPL, read only, no code). UNVERIFIED on the console.
+- **MKW_USNAP_AT_SUBMIT=1 is the PS5 default.** Run tx1 (MKW_USNAP_CMP=1) found 1-2 uniform ranges (12-29 bytes of a
+  0x2960-byte block) rewritten between the submit and the recording in 1 904 of ~8 500 frames; pr3 with the take at
+  the submit had none at the same fps. Cost: the take moves to the game's thread, 0.18-0.3 ms a submission (pr3: 371 KiB
+  copied per submission). To measure again: `MKW_USNAP_AT_SUBMIT=0 MKW_USNAP_CMP=1`. Upstream's #61 is read by its
+  maintainer as *vertex* data rewritten "when the game is told the GPU is done"; vertices are not snapshotted, and our
+  syncs are released on the GPU's timeline value (one value per submission, signalled only by its last part, in queue
+  order: Hookshot's e0dbf40 case does not apply), so that part of #61 stays open.
+- **Upstream merged by hand** (mkwr/UPSTREAM.md): PR #80 (`MKW_DUMP_DRAWS`, `MKW_DUMP_DRAWS_RECT`, `MKW_RTSTATS`; with
+  `MKW_REPLAY_PAR=1` chunk threads end passes too, so use `MKW_RTSTATS` with `MKW_REPLAY_PAR=0`), `18c7c34` (time in
+  vkQueueBindSparse), `649bab1` (ASTC regions over the decoder's 32 MiB chunk cut into bands; complementary to our
+  per-upload banding; slow vkAllocateMemory logged). Not #141/#129 (the replay helper's, D-084).
+- **What can make meshes flash for single frames with our defaults**, ranked from the code and the logs:
+  1. `MKW_SUBMIT_CATCHUP=queued` (on in run r2, 06:56-07:02, when the user saw it): submit N returns once N-1 is
+     *queued*, so the game reads N-1's GPU results (visibility, occlusion counts, GPU-written buffers) before they
+     exist: the dark-trees/cacti class of D-066. It also starts writing N+1's CPU-side texture storage while N's
+     texture checks run. Keep `prev`; the videos fl0 (prev) / fl1 (queued) decide.
+  2. Texture storage is read at record time, not at the submit: a per-frame CPU texture rewritten right after its
+     submit (upstream's note: terrain height tiles, 68x68 RGBA16) can be uploaded with the next frame's data.
+     Small under `prev` (N's checks start before submit N returns), real under `queued`. A fix would be a hash/copy at
+     the submit for the CPU-rewritten (D-078 "exact") textures; not done.
+  3. The hash interval/backoff (D-075): a CPU-rewritten texture's first change, and any of one over 8 MiB, waits up to
+     8 checks / 250 ms (stale content, not a one-frame flash).
+  4. Not the pipeline skips: runs r1-r3, fl0, fl1 skipped 47-85 draws in the whole run while 2 300-2 800 draws waited
+     for their pipeline and got it (0 waits ran out; MKW_PIPE_WAIT_MS lines); pre-rasterization libraries averaged
+     0.14-0.21 ms (the driver's cache is warm even with our cache empty). A skipped draw cannot use a fast link
+     instead: pending means its stage libraries are not compiled yet, which the fast link needs.
+  5. Depth bias (above): shimmering of decals and shadows, not whole meshes.

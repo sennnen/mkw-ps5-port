@@ -18,6 +18,9 @@ void rec_begin(VkCommandBuffer cb);   // the submitting thread, sub_lock held
 void rec_end(void);                   // waits for the recorder; no-op when rec_begin did not start it
 void rec_drain(void);                 // waits until the recorder made every call queued so far
 void rec_stats_log(void);             // MKW_TRACE=perf: packets, bytes, drains and waits since the last call
+// The representation vkCmdSetDepthBias calls of this thread are made with (D-085, MKW_DEPTH_BIAS_D24): 0 the plain
+// command, else VkDepthBiasRepresentationEXT + 1 through vkCmdSetDepthBias2EXT.
+extern _Thread_local int vk_depth_bias_rep;
 
 // Extension commands called through device function pointers.
 void rec_push_tpl(PFN_vkCmdPushDescriptorSetWithTemplateKHR fn, VkCommandBuffer cb, VkDescriptorUpdateTemplate tpl,

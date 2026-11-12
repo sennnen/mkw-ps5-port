@@ -37,7 +37,15 @@ static int cmp_on = -1;
 static int mode(void) {
     static int m = -1;
     if (m < 0) {
+        // PS5 default 1 (D-085): run tx1 (MKW_USNAP_CMP=1, the defaults) found 1-2 uniform ranges rewritten between
+        // the submit and the recording in 1 904 of ~8 500 frames (12-29 bytes of a 0x2960-byte block: upstream's #61,
+        // labels drawn with the next frame's data); run pr3 with the take at the submit had none at the same fps. Cost:
+        // the walk and copy move to the game's thread, 0.2-0.3 ms a submission (pr3: 0.18 ms, 371 KiB).
+#ifdef __PROSPERO__
+        m = rt_knob("USNAP_AT_SUBMIT", "1");
+#else
         m = rt_knob("USNAP_AT_SUBMIT", "0");
+#endif
         cmp_on = !m && cfg_get("MKW_USNAP_CMP") && atoi(cfg_get("MKW_USNAP_CMP")) > 0;
         if (cmp_on) m = 1, rt_log("vk_usnap: uniform ranges the game rewrites between its submit and the recording "
                                   "counted per frame (MKW_USNAP_CMP)");

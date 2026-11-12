@@ -164,6 +164,11 @@ draws wait up to 3 ms a frame for a building pipeline (`MKW_PIPE_WAIT_MS=3`). Ru
 race of upstream #61) and tx0 (all three off), D-078. Next: read tx1/tx0; if tx1 shows uniform ranges changing in menus,
 A/B `MKW_USNAP_AT_SUBMIT=1`; watch Grand Prix memory with the RGBA8 UI textures.
 
+Rendering (D-085, built, NOT run on the console): depth bias of D24 targets in D24 steps (`MKW_DEPTH_BIAS_D24=1`),
+`MKW_USNAP_AT_SUBMIT=1` by default (tx1/pr3), upstream PR #80 (`MKW_DUMP_DRAWS`, `MKW_RTSTATS`), 18c7c34, 649bab1.
+"Meshes flashing" (07:00) fell in run r2 with MKW_SUBMIT_CATCHUP=queued: keep prev unless the fl0/fl1 videos say
+otherwise; pipeline skips are ~50 draws a run (not it).
+
 Broken / to do:
 - Since D-061 the zero-unit reclaimer gives back all-zero guest memory when less than 1 GiB is free: Knockout Tour
   lasted 12 min with three rallies (h4). Free memory still runs as low as ~110 MiB there.

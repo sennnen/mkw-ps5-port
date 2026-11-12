@@ -287,8 +287,27 @@ FIXED(ResetQueryPool, (VkCommandBuffer cb, VkQueryPool p, uint32_t f, uint32_t n
 FIXED(SetBlendConstants, (VkCommandBuffer cb, const float c[4]), (cb, c), float c[4])
 #define PACK_SetCullMode a->v = m
 FIXED(SetCullMode, (VkCommandBuffer cb, VkCullModeFlags m), (cb, m), VkCullModeFlags v)
-#define PACK_SetDepthBias *a = (A_SetDepthBias){c, cl, s}
-FIXED(SetDepthBias, (VkCommandBuffer cb, float c, float cl, float s), (cb, c, cl, s), float c, cl, s)
+// Not FIXED (D-085, MKW_DEPTH_BIAS_D24): the packet also carries the bias representation the replay thread chose for
+// the pass (vk_depth_bias_rep, read on the calling thread), made with vkCmdSetDepthBias2EXT; 0 is the plain command.
+typedef struct { float c, cl, s; int32_t rep; } A_SetDepthBias;
+_Thread_local int vk_depth_bias_rep;
+
+static void depth_bias_call(VkCommandBuffer cb, float c, float cl, float s, int rep) {
+    if (!rep) { vkCmdSetDepthBias(cb, c, cl, s); return; }
+    VkDepthBiasRepresentationInfoEXT r = {.sType = VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT,
+                                          .depthBiasRepresentation = (VkDepthBiasRepresentationEXT)(rep - 1)};
+    VkDepthBiasInfoEXT i = {.sType = VK_STRUCTURE_TYPE_DEPTH_BIAS_INFO_EXT, .pNext = &r, .depthBiasConstantFactor = c,
+                            .depthBiasClamp = cl, .depthBiasSlopeFactor = s};
+    vkCmdSetDepthBias2EXT(cb, &i);
+}
+
+void rc_vkCmdSetDepthBias(VkCommandBuffer cb, float c, float cl, float s) {
+    int rep = vk_depth_bias_rep;
+    if (!OWNED_N(cb, R_SetDepthBias)) { depth_bias_call(cb, c, cl, s, rep); return; }
+    A_SetDepthBias *a = put(R_SetDepthBias, sizeof *a);
+    *a = (A_SetDepthBias){c, cl, s, rep};
+    pub();
+}
 #define PACK_SetDepthBiasEnable a->v = v
 FIXED(SetDepthBiasEnable, (VkCommandBuffer cb, VkBool32 v), (cb, v), VkBool32 v)
 #define PACK_SetDepthCompareOp a->v = v
@@ -348,7 +367,7 @@ static void exec_packet(uint32_t op, void *p) {
     F(ResetQueryPool, a->p, a->f, a->n)
     F(SetBlendConstants, a->c)
     F(SetCullMode, a->v)
-    F(SetDepthBias, a->c, a->cl, a->s)
+    case R_SetDepthBias: { A_SetDepthBias *a = p; depth_bias_call(cb, a->c, a->cl, a->s, a->rep); break; }
     F(SetDepthBiasEnable, a->v)
     F(SetDepthCompareOp, a->v)
     F(SetDepthTestEnable, a->v)

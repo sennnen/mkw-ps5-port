@@ -16,6 +16,26 @@ static VkCtx g_vk;
 static int g_ready;
 static PlatMutex g_lock = PLAT_MUTEX_INIT;
 
+// VMA's vkAllocateMemory, timed (upstream 649bab1, MIT, by hand): a new VkDeviceMemory costs the calling thread 8-19 ms
+// or more (the kernel clears its pages; vk_headroom.c), and the title's sparse arrays ask for ~1 GB in one frame. A slow
+// one (5 ms or more) is logged with its thread, the first 8 and then every power of two. (No thread name on the PS5.)
+static VKAPI_ATTR VkResult VKAPI_CALL timed_alloc(VkDevice d, const VkMemoryAllocateInfo *info,
+                                                  const VkAllocationCallbacks *cb, VkDeviceMemory *mem) {
+    static int64_t n_slow, ns_all, bytes_all;
+    uint64_t t0 = plat_now_ns();
+    VkResult r = vkAllocateMemory(d, info, cb, mem);
+    int64_t dt = (int64_t)(plat_now_ns() - t0);
+    int64_t all = plat_add64(&ns_all, dt), bytes = plat_add64(&bytes_all, (int64_t)info->allocationSize);
+    if (dt >= 5000000) {
+        int64_t k = plat_inc64(&n_slow);
+        if (k <= 8 || !(k & (k - 1)))
+            rt_log("vk: vkAllocateMemory of %.1f MiB (type %u) took %.1f ms on thread %u (%lld slow; %.0f ms for "
+                   "%.0f MiB in all so far)", info->allocationSize / 1048576.0, info->memoryTypeIndex, dt / 1e6,
+                   plat_thread_id(), (long long)k, all / 1e6, bytes / 1048576.0);
+    }
+    return r;
+}
+
 static VKAPI_ATTR VkBool32 VKAPI_CALL debug_cb(VkDebugUtilsMessageSeverityFlagBitsEXT sev, VkDebugUtilsMessageTypeFlagsEXT type,
                                                const VkDebugUtilsMessengerCallbackDataEXT *d, void *user) {
     (void)type, (void)user;
@@ -220,7 +240,23 @@ typedef struct {
     VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR lr;
     VkPhysicalDeviceMapMemoryPlacedFeaturesEXT placed;
     VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pexe;
+    VkPhysicalDeviceDepthBiasControlFeaturesEXT dbc;
 } FeatureChain;
+
+// MKW_DEPTH_BIAS_D24 (ours, D-085; default 1 on the PS5, 0 elsewhere): NVN's DEPTH24 and DEPTH24_STENCIL8 are held as
+// D32_SFLOAT(_S8) (vk_formats.c), where a polygon offset unit is 2^(e-23) of the primitive's largest depth exponent e
+// instead of D24's fixed 2^-24: below depth 0.5 (near the camera, and most of an orthographic shadow map) the game's
+// bias shrinks with the depth and decals and shadows z-fight. With VK_EXT_depth_bias_control the bias of draws into
+// such a target is set with the forced-UNORM representation (RADV: 24 bits, PA_SU_POLY_OFFSET_DB_FMT_CNTL), so a unit is
+// a D24 step as on the console. Idea from echora 9817462 (GPL-3.0, read only, no code taken).
+static int depth_bias_d24_wanted(void) {
+    const char *e = cfg_get("MKW_DEPTH_BIAS_D24");
+#ifdef __PROSPERO__
+    return !e || !*e || atoi(e) != 0;
+#else
+    return e && *e && atoi(e) != 0;
+#endif
+}
 
 static int create_device(void) {
     uint32_t ne = 0;
@@ -260,6 +296,9 @@ static int create_device(void) {
     // Ryujinx's SPIR-V declares fragment shader interlock whenever the host reports it (vk_pipeline.c spirv_fixup).
     OPTIONAL_EXT(has_fragment_shader_interlock, VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME, fsi,
                  VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT);
+    if (depth_bias_d24_wanted())
+        OPTIONAL_EXT(has_depth_bias_d24, VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME, dbc,
+                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT);
     // Feedback loops (vk.h VkCtx.feedback): the layout, and barriers inside dynamic rendering
     int has_fbl = 0, has_lr = 0;
     if (has_ext(ep, ne, VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME) &&
@@ -329,6 +368,14 @@ static int create_device(void) {
     vk_caps_features(&c->f2.features);
     if (g_vk.has_exec_props && !c->pexe.pipelineExecutableInfo) g_vk.has_exec_props = g_vk.has_exec_stats = 0;
     if (g_vk.has_exec_props) rt_log("vk: new pipelines are checked for their vertex, mesh or compute stage (MKW_PIPE_CHECK)");
+    if (g_vk.has_depth_bias_d24) {
+        g_vk.has_depth_bias_d24 = c->dbc.depthBiasControl && c->dbc.leastRepresentableValueForceUnormRepresentation;
+        rt_log("vk: depth bias of DEPTH24 targets (held as D32F) in D24 steps: %s (MKW_DEPTH_BIAS_D24)",
+               g_vk.has_depth_bias_d24 ? "on, VK_EXT_depth_bias_control forced UNORM"
+                                       : "off, the driver lacks the forced-UNORM representation");
+    } else if (depth_bias_d24_wanted()) {
+        rt_log("vk: depth bias of DEPTH24 targets: off, no VK_EXT_depth_bias_control (MKW_DEPTH_BIAS_D24)");
+    }
     if (gpl_link) {
         VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT gp = {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT};
@@ -406,6 +453,8 @@ static int create_device(void) {
                                  .flags = (g_vk.has_buffer_device_address ? VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT : 0) |
                                           (g_vk.has_memory_budget ? VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT : 0),
                                  .pDeviceMemoryCallbacks = vk_headroom_callbacks()};
+    static const VmaVulkanFunctions vf = {.vkAllocateMemory = timed_alloc};   // the rest from VMA's static imports
+    ai.pVulkanFunctions = &vf;
     // MKW_GPU_MEM_LIMIT=<MiB>: a cap on what VMA allocates, split over the heaps by size. On an integrated GPU this
     // memory is system RAM outside the process's cgroup (run47: the global OOM killer took other applications), so
     // unset there it is 4096, what every scripted run sets (3072 makes the race black), or more with more RAM

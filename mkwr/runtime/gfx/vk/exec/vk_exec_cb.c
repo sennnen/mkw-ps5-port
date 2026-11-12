@@ -241,6 +241,18 @@ void record_fixed(VkExec *ex) {
         vkCmdSetScissorWithCount(cb, 1, &r);
         ex->recorded++;
     }
+    // MKW_DEPTH_BIAS_D24 (D-085, vk_device.c): into NVN DEPTH24 / DEPTH24_STENCIL8 (held as D32F) the bias is set in
+    // D24 steps (forced UNORM); into any other depth format with the plain command. The representation is dynamic state
+    // of the command buffer, so a pass of the other kind sets the bias again.
+    if (vk_ctx()->has_depth_bias_d24) {
+        static _Thread_local VkCommandBuffer bias_cb;
+        static _Thread_local int bias_rep;
+        int f = ex->depth.image ? ex->depth.nvn_format : 0;
+        int rep = f == 0x33 || f == 0x35 ? 1 + VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT : 0;
+        if (rep != bias_rep || cb != bias_cb) ex->dirty |= VK_EXEC_DIRTY_DEPTH_BIAS;
+        if (ex->dirty & VK_EXEC_DIRTY_DEPTH_BIAS) bias_cb = cb, bias_rep = rep;
+        vk_depth_bias_rep = rep;
+    }
     if (ex->dirty & VK_EXEC_DIRTY_DEPTH_BIAS) {
         vkCmdSetDepthBias(cb, ex->poly_offset.units, ex->poly_offset.clamp, ex->poly_offset.factor);
         ex->recorded++;

@@ -43,6 +43,7 @@ typedef struct VkCtx {
         has_mesh,                           // VK_EXT_mesh_shader with taskShader and meshShader (MKW's 25 task/mesh)
         has_astc_ldr,                       // textureCompressionASTC_LDR (enabled when reported)
         has_calibrated,                     // VK_KHR_calibrated_timestamps, with MKW_TRACE_TL=1 only
+        has_depth_bias_d24,                 // VK_EXT_depth_bias_control used for D24 held as D32F (MKW_DEPTH_BIAS_D24, D-085)
         has_placed;                         // VK_EXT_map_memory_placed with unmap-reserve: pools as driver memory
                                             // mapped at their guest address (vk_memory.c placed_pool)
     // Feedback loops (maxwell.md 1.9, vk_exec_draw.c feedback_prepare): a draw samples a target of its open pass that
