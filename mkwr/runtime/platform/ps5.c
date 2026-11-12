@@ -307,6 +307,50 @@ static uint64_t prof_lost[2];
 static volatile int32_t prof_cur;
 static int prof_wall;
 static uint64_t prof_cap_us;   // a sample weighs at most this (a thread off the CPU for long, the first sample)
+static uint64_t prof_stall_ns;   // stall mode (prof_main): samples are call chains
+
+// Stall mode's samples (D-100): per thread, the interrupted instruction and the first CH_N return addresses into the
+// title found on the stack (a thread asleep in a futex is named by who called the wait, its caller, and theirs).
+// Words that only look like return addresses can appear (stale stack): read the chains with that in mind.
+#define CH_N 5
+#define CH_SLOTS 16384u
+#define CH_WORDS 384
+typedef struct { uint64_t key, rip, ra[CH_N], n, thr; } ChainSlot;
+static ChainSlot *chain_tab[2];
+static uint64_t chain_lost[2];
+
+static void chain_sample(int c, uint64_t t, const mcontext_t *m) {
+    uint64_t ra[CH_N] = {0}, rip = (uint64_t)m->mc_rip;
+    int n = 0;
+    const uint64_t *q = (const uint64_t *)(uintptr_t)(m->mc_rsp & ~7ull);
+    for (int i = 0; i < CH_WORDS && n < CH_N; i++) {
+        if (i && ((uintptr_t)(q + i) & 0x3fff) == 0 && !plat_mem_readable((uint64_t)(uintptr_t)(q + i), 8)) break;
+        uint64_t v = q[i];
+        if (v > text_lo + 0x1000 && v < text_hi && (!n || ra[n - 1] != v)) ra[n++] = v;
+    }
+    uint64_t site = rip >= text_lo && rip < text_hi ? rip >> 4 : rip >> 12;   // a library: its 4 KiB page
+    uint64_t key = t * 0x9e3779b97f4a7c15ull ^ site * 0xc2b2ae3d27d4eb4full;
+    for (int i = 0; i < n; i++) key = (key ^ ra[i]) * 0x100000001b3ull;
+    key |= 1;
+    ChainSlot *tab = chain_tab[c];
+    uint32_t h = (uint32_t)(key >> 40) & (CH_SLOTS - 1);
+    for (int i = 0; i < 64; i++, h = (h + 1) & (CH_SLOTS - 1)) {
+        uint64_t k = __atomic_load_n(&tab[h].key, __ATOMIC_RELAXED);
+        if (!k) {
+            uint64_t z = 0;
+            if (__atomic_compare_exchange_n(&tab[h].key, &z, key, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                tab[h].rip = rip, tab[h].thr = t;
+                for (int j = 0; j < CH_N; j++) tab[h].ra[j] = ra[j];
+                k = key;
+            } else k = z;
+        }
+        if (k == key) {
+            __atomic_fetch_add(&tab[h].n, 1, __ATOMIC_RELAXED);
+            return;
+        }
+    }
+    __atomic_fetch_add(&chain_lost[c], 1, __ATOMIC_RELAXED);
+}
 
 static void prof_handler(int sig, siginfo_t *si, void *uc) {
     (void)sig, (void)si;
@@ -328,6 +372,7 @@ static void prof_handler(int sig, siginfo_t *si, void *uc) {
         off = wlast && wall > wlast && w * 2000 < wall - wlast;
     }
     __atomic_fetch_add(&prof_thr[c][t * 2 + 1], 1, __ATOMIC_RELAXED);
+    if (chain_tab[c]) chain_sample(c, t, m);
     if (!w) goto out;
     __atomic_fetch_add(&prof_thr[c][t * 2], w, __ATOMIC_RELAXED);
     uint64_t rip = (uint64_t)m->mc_rip, key, aux = 0;
@@ -495,10 +540,44 @@ static unsigned prof_env(const char *name, unsigned def, unsigned lo, unsigned h
 // (comma-separated; "vk " by default in this mode: the replay, its chunk threads, submit, completion, present). So the
 // report says where those threads are during the replay's long frames, and nothing else.
 extern volatile uint64_t perf_stall_since __attribute__((weak));
-static uint64_t prof_stall_ns;
 static char prof_only[8][24];
 static int prof_nonly;
 static uint64_t st_ticks, st_runs, st_longest;   // this period: ticks that sampled, recordings sampled, longest one
+
+// The heaviest chains of the period, one a line: "prof: chain <samples> <thread> <where> < <return addresses>", title
+// offsets as t<hex>, a library instruction as s<hex>. tools/ps5/prof_chains.py resolves them.
+static void chain_report(int c, int ntop) {
+    static char names[REG_MAX][32];
+    plat_mutex_lock(&reg_lock);
+    for (int i = 0; i < REG_MAX; i++) memcpy(names[i], reg[i].name, sizeof names[i]);
+    plat_mutex_unlock(&reg_lock);
+    ChainSlot *tab = chain_tab[c];
+    uint64_t total = 0;
+    for (uint32_t i = 0; i < CH_SLOTS; i++) total += tab[i].key ? tab[i].n : 0;
+    char line[400];
+    snprintf(line, sizeof line, "prof: chains %llu samples, %llu lost", (unsigned long long)total,
+             (unsigned long long)chain_lost[c]);
+    ps5_log(line);
+    for (int top = 0; top < ntop; top++) {
+        int best = -1;
+        for (uint32_t i = 0; i < CH_SLOTS; i++)
+            if (tab[i].key && tab[i].n && (best < 0 || tab[i].n > tab[best].n)) best = (int)i;
+        if (best < 0) break;
+        ChainSlot *s = &tab[best];
+        char nm[32];
+        prof_name(nm, sizeof nm, s->thr, names);
+        int o = snprintf(line, sizeof line, "prof: chain %llu %s ", (unsigned long long)s->n, nm);
+        if (s->rip >= text_lo && s->rip < text_hi) o += snprintf(line + o, sizeof line - (size_t)o, "t%llx",
+                                                                 (unsigned long long)(s->rip - text_lo));
+        else o += snprintf(line + o, sizeof line - (size_t)o, "s%llx", (unsigned long long)s->rip);
+        for (int j = 0; j < CH_N && s->ra[j]; j++)
+            o += snprintf(line + o, sizeof line - (size_t)o, " < t%llx", (unsigned long long)(s->ra[j] - text_lo));
+        ps5_log(line);
+        s->n = 0;   // listed
+    }
+    memset(tab, 0, CH_SLOTS * sizeof *tab);
+    chain_lost[c] = 0;
+}
 
 static int prof_wanted(const char *name) {
     if (!prof_nonly) return 1;
@@ -553,6 +632,20 @@ static void prof_main(void *arg) {
             __atomic_store_n(&prof_cur, c ^ 1, __ATOMIC_RELEASE);
             plat_sleep_ns(20000000);   // the handlers still on the old table finish
             prof_report(c, period, ntop, nmore);
+            if (chain_tab[c]) chain_report(c, ntop);
+            if (prof_stall_ns) {   // with MKW_LOCK_PROF=1: the period's longest lock waits and the holders that caused them
+                static char lb[1600];
+                if (plat_lock_report(0, lb, sizeof lb)) {
+                    char l2[1700];
+                    snprintf(l2, sizeof l2, "prof: lock waits (MKW_LOCK_PROF):%s", lb);
+                    ps5_log(l2);
+                }
+                if (plat_lock_report(1, lb, sizeof lb)) {
+                    char l2[1700];
+                    snprintf(l2, sizeof l2, "prof: lock holds that made a thread sleep (MKW_LOCK_PROF):%s", lb);
+                    ps5_log(l2);
+                }
+            }
             report = plat_now_ns() + period * 1000000000ull;
             next = plat_now_ns() + tick;
         }
@@ -593,6 +686,14 @@ void ps5_prof_start(void) {
     memset(p, 0, sz);
     prof_tab[0] = (ProfSlot *)p, prof_tab[1] = (ProfSlot *)(p + tsz);
     prof_thr[0] = (uint64_t *)(p + 2 * tsz), prof_thr[1] = (uint64_t *)(p + 2 * tsz + rsz);
+    if (prof_stall_ns) {   // stall mode: call chains too
+        size_t csz = ((size_t)2 * CH_SLOTS * sizeof(ChainSlot) + 0xffff) & ~(size_t)0xffff;
+        char *q = ps5_stack_alloc_now(csz);
+        if (q) {
+            memset(q, 0, csz);
+            chain_tab[0] = (ChainSlot *)q, chain_tab[1] = (ChainSlot *)(q + (size_t)CH_SLOTS * sizeof(ChainSlot));
+        }
+    }
     struct sigaction sa = {.sa_sigaction = prof_handler, .sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK};
     sigemptyset(&sa.sa_mask);
     sigaddset(&sa.sa_mask, SIGUSR1);   // the interruption handler must never stop a thread inside this one
