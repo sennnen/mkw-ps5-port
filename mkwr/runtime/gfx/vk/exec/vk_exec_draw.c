@@ -477,7 +477,13 @@ static int pipe_memo_on(void) {
 static int dyn_diff_on(void) {
     static int mode = -1;
     if (mode < 0) {
+        // PS5 default 1 (D-101, rc2 against rc1, same build and scene): commands a frame 22 000 -> 12 000, pipeline bind
+        // and state 1.8-2.0 -> 1.0-1.1 us a draw on the chunk threads, the driver's share 3.9 -> 3.5 ms a frame.
+#ifdef __PROSPERO__
+        mode = rt_knob("DYN_DIFF", "1");
+#else
         mode = rt_knob("DYN_DIFF", "0");
+#endif
         if (mode) rt_log("vk_exec: dynamic state recorded only when its value changes%s (MKW_DYN_DIFF)",
                          mode == 2 ? " in the B blocks" : "");
     }

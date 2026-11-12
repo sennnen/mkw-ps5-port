@@ -644,6 +644,39 @@ in it (tens of thousands); then a run without it, with a 60 fps video counted fo
 **Runs asked (this build):** rc1 `MKW_REUSE_CENSUS=1` (the numbers above); rc2 `MKW_REUSE_CENSUS=1 MKW_DYN_DIFF=1` (the
 repeated dynamic state gone: commands a frame, the driver's time and the chunk CPU a draw against rc1).
 
+**Results, rc1 (`MKW_REUSE_CENSUS=1`) and rc2 (+ `MKW_DYN_DIFF=1`)**, same build and scene (ReadyRace 69.5/68.8 s,
+results 235/238 s), race windows of 5 s:
+- **Positions do not line up**: the big submission holds 1 600-2 650 draws from one window to the next, so the n-th draw
+  is rarely the n-th of two frames before (0-3 % equal at the same place). Repetition is as multisets ("anywhere").
+- **NVN runs** (loose): 71-79 % of draws find theirs in the frame before, **83-90 % in the frame two before**, 86-92 % in
+  either (strict, byte for byte: 64-77 % two before). Upstream's period 2 holds here.
+- **Vulkan state a draw is made with** (loose: uniform buffers left out): 40-56 % one before, **57-76 % two before**, 63-78
+  % in either; strict 0-1.7 % (every draw's uniform copies move). **Vulkan command runs** between draws: 5-13 %: what is
+  emitted depends on what the previous draw left bound, so the stream itself does not repeat. That settles (b).
+- **Whose time**: prepare_draw 9.6-13.4 us a draw summed over the recording threads (census included); the driver
+  3.7-6.1 ms a frame over 20 000-35 000 calls, 171-181 ns a call: DrawIndexed ~710 ns, BindPipeline ~700, BeginRendering ~800,
+  PipelineBarrier2 650-810, BindVertexBuffers2 ~450, PushTpl ~310, DrawIndexedIndirect ~1 100, VertexInput ~120, every
+  other dynamic-state command 24-50. **Our own work is 80-85 % of the chunk CPU.**
+- **Repeated commands**: 51-58 % of all commands set the value bound already, the dynamic-state commands 95-99 % each.
+  rc2 (`MKW_DYN_DIFF=1`): **12 000 commands a frame instead of 22 000-34 000**, 11 % repeats left (BindIndexBuffer,
+  viewport/scissor); pipeline bind and state **1.0-1.1 us a draw instead of 1.8-2.2**; the driver 3.4-3.7 ms a frame against
+  3.7-4.4 in rc1's comparable windows. Frame rate rc2 against rc1: +0.9 / +1.2 / +0.8 fps in the three race windows.
+  **`MKW_DYN_DIFF=1` is now the PS5 default** (one thread-local record per command buffer; no other path binds a graphics
+  pipeline into the replay's command buffers; native task/mesh pipelines go the old way).
+- **Textures** (a draw): 5.6-6.2 memo hits, 0.4-0.8 first bindings in the submission (these take the texture lock and the
+  storage check), 0.1-0.5 misses at 1.5-3.4 us; **the texture lock costs 0.3-1.5 us a draw**: the chunk threads queue on it.
+
+**The gate for per-draw reuse, read:** repetition 57-76 % (the 70 % bar is met in about half the windows); prediction by
+the NVN run is not measured (the census tested it at the same place, which the moving positions defeat; it needs a
+key-based test); own work 80-85 % (met). **Recomputed gain:** a hit skips shaders, the pipeline lookup, feedback, the
+pass checks, the signature, storage and vertex resolution and the state (~3.5-4 us of ~8.5 with DYN_DIFF); it keeps the
+textures' first-binding checks and lock, the uniform copies, c0 and support, the push and the draw, and adds the key and
+the validation (~1 us) to every draw. At ~70 % hits: **~3 ms of chunk CPU a frame, ~0.6-0.8 ms of span**, not ~10. For a
+mechanism whose failure mode is a one-frame flash that is the wrong trade now; **not built**. Better ratios first: the
+texture lock contention and first-binding checks (0.3-1.5 + ~0.5 us a draw), uniform blocks (0.9) and c0/support (0.7)
+in bind_resources. Reuse stays on file with its design above (local packets and the census's state hash are in place
+for it) if those are done and the replay is still the limit (two-player split screen).
+
 ## Ranked plan (expected ms a frame on the path, risk)
 
 1. **System-call cost** (section c; D-086 took ~6 fps of it in our code, section f; what is left: ~250 futex waits and
@@ -667,9 +700,9 @@ repeated dynamic state gone: commands a frame, the driver's time and the chunk C
    radv_ps5_cs_submit/radv_ps5_submit, the emulated timeline semaphores), the kick thread's ~0.3 ms suspend point
    before each submission starts: ~1.5 ms a frame on the replay thread, plus GPU start latency.
 7. **120 Hz / VRR output**: no work saved, the largest visible gain for frames of 17-25 ms.
-8. **Replay CPU per draw** (section n): `MKW_DYN_DIFF=1` (built) 1-2 ms of chunk CPU a frame, low risk; per-draw reuse on
-   the chunk threads (after the census: ~10 ms of chunk CPU a frame, ~2.5-3.5 ms of the big submission's span, the
-   lever for split screen), medium risk, with `MKW_REUSE_CHECK=1` proving every hit before any default.
+8. **Replay CPU per draw** (section n): `MKW_DYN_DIFF=1` now the PS5 default (rc2: ~1.7 ms of chunk CPU a frame, +1 fps);
+   next the texture lock contention and first-binding checks (0.3-1.5 us a draw), then bind_resources' uniform and c0
+   work; per-draw reuse measured at ~3 ms of chunk CPU a frame for a flash-prone mechanism: on file, not built.
 
 Ideas from other projects (GPL sources, ideas only, no code; docs/REFERENCES.md): Hookshot reached the same reading
 of the same architecture (not GPU-bound, no thread saturated, the frame paced by hand-offs) and recorded every blocking

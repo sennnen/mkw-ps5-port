@@ -2790,3 +2790,12 @@ do not change. Plan, numbers and format: `docs/TEXTURE_BAKE.md`. Built and check
   on the `Stage_FirstCircuit` course (if race-gp.txt reaches it; else the menus), the `gpu: ms a frame` astc group lower than tb0's at the loads, `checks skipped as
   baked-static` in the texture hash lines, the same pictures (shots) as tb0, no `does not fit` or `failed` lines. Then
   the full bake when the Mac has ~17 GiB free, and `MKW_TEX_BAKED=1` as the PS5 default after a run with it.
+- **rc1/rc2 read (same entry, later the same day; PERF_60.md (n) results):** draw positions move (1 600-2 650 draws a big
+  submission), so repetition is as multisets: NVN runs 83-90 % equal to the frame two before, the loose Vulkan state 57-76 %,
+  the emitted command runs 5-13 % (so (b) is out). Our own work is 80-85 % of the chunk CPU; the driver 171-181 ns a call.
+  51-58 % of the commands repeat the bound value. **`MKW_DYN_DIFF` PS5 default 1** (vk_exec_draw.c): rc2 made 12 000
+  commands a frame instead of 22 000-34 000, pipeline bind and state 1.0-1.1 us a draw instead of 1.8-2.2, +0.8-1.2 fps.
+  **Per-draw reuse not built**: the repetition gate is met in about half the windows, prediction was not measurable as
+  designed, and what a hit can skip, against the per-submission work it keeps and the key and validation it adds, comes to
+  ~3 ms of chunk CPU a frame (~0.7 ms of span): too little for a mechanism that flashes a mesh when a check misses. Next:
+  the texture lock contention (0.3-1.5 us a draw on the chunk threads) and the first-binding checks.
