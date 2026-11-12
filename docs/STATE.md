@@ -1,6 +1,6 @@
 # State
 
-Last updated: 2026-11-12 (D-075 to D-090). Read this and DECISIONS.md first.
+Last updated: 2026-11-12 (D-075 to D-114). Read this and DECISIONS.md first.
 
 ## Where it stands (2026-11-12, 14:30)
 
@@ -66,7 +66,21 @@ A of docs/PS5_PKG.md tonight (split PPSA99204, env.txt pointing at the folder ti
 the sandbox's /data, saves in /data/mkw/PPSA99204); (2) test B, the full package from an external drive; (3) then
 decide the release title id and move the saves.
 
-## Baked textures (D-103, 2026-11-12, built, NOT run on the console)
+## Offline bakes on the console (D-114, 2026-11-12)
+
+- **Pipeline seed works**: sd1 started on an empty cache dir with the uploaded seed (37 462 keys, 47.7 MiB merged in
+  220 ms): 2027 creations from the cache, 17 compiled, 0 frames over 50 ms from pipeline builds. Shots fine.
+- **Baked textures are slower, stay off**: tb1 (`MKW_TEX_BAKED=1`, 14.6 GB texbake.pak, kart driving) hit 100% (0
+  misses, 0 failed) and looks right, but 53.0-58.4 fps, 1% low 17-27, 87-264 frames a minute over 25 ms, against kz1's
+  58.4-59.8 / 34-44 / 23-77. Texture upload 0.24-0.41 ms a frame (GPU ASTC path 0.02-0.06); 100-620 MiB of BC7/RGBA8
+  every 5 s in a race, 0.1-1.1 s of pread + zstd work on the uploading thread per 5 s; frames over 50 ms with replay
+  their largest part 15-33 a minute (kz1 2-11). The race re-uploads streamed textures all the time, and the GPU decode
+  of the much smaller ASTC is nearly free. Next (only if wanted for the BC7 quality): do the read + decode on a worker
+  ahead of the replay (like texpre), keep decoded results in RAM, then measure again.
+- **Next three steps**: (1) eyes-on ground fighting with `MKW_SPARSE_SKIP=0`, then `MKW_ANISO=game`; (2) package test
+  A (PPSA99204, docs/PS5_PKG.md) with the seed in the package and no texbake.pak; (3) the 120 Hz/VRR plan.
+
+## Baked textures (D-103, 2026-11-12, built; run on the console in D-114: slower, off)
 
 `tools/ps5/bake-textures.sh scan|bake|verify` bakes the RomFS's 57 073 distinct ASTC textures (37.2 G texels) into the
 form the PS5 uploads (BC7 / BC1 / RGBA8, each block the better of bc7enc and the runtime's encoder: 0 textures worse,

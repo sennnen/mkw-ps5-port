@@ -3088,3 +3088,13 @@ it was paused etaHEN's `enable_kstuff_on_close` did not run: every later fake-si
   (`MKW_KSTUFF_AUTO_TITLES`, default PPSA99203; `MKW_KSTUFF_AUTO_SECS`, default 12), `=0` turns it off, unset leaves
   it. `status` shows `auto=`. Logic checked on the Mac with the kernel and launcher calls stubbed; auto mode
   UNVERIFIED on the console. etaHEN's `pause_kstuff_on_open` is no longer needed for our title.
+
+## D-114: the pipeline seed ships; baked textures stay off (2026-11-12)
+
+- sd1 (empty cache dir, the offline seed in game/): 17 pipelines compiled out of 2027 creations, no pipeline-build
+  frames over 50 ms. The seed goes into the package (`spirv.pak` + seed) as planned.
+- tb1 (`MKW_TEX_BAKED=1`): every lookup hit and the picture is right, but the race got worse (1% low 17-27 fps
+  against 34-44; frames over 25 ms 2-4x). Baked uploads are synchronous pread + zstd of BC7/RGBA8 (2-4x the bytes of
+  the ASTC) on the uploading thread, and a race re-uploads 100-600 MiB of streamed textures every 5 s; the GPU ASTC
+  decode costs 0.02-0.06 ms a frame. So `MKW_TEX_BAKED` stays 0 and the package builder keeps `--with-textures`
+  optional (off). Revisit only with the work moved off the replay path and decoded results cached in RAM.
