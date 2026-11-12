@@ -2646,3 +2646,30 @@ and a capped heap got as low as 6 MiB of room.
   (default in this mode: "vk ": replay, chunk threads, submit, completion, present; no guest thread is signalled: r5's
   crash was SIGPROF in guest code). Wall samples; `prof: stall mode:` per report (ticks, recordings sampled, longest);
   tools/ps5/prof.py resolves it against the build's llvm-pie.elf (RADV is linked in, so its functions resolve too).
+
+## D-101 (2026-11-12) Reusing a repeating frame's translated commands: measure first (MKW_REUSE_CENSUS), then per-draw reuse on the chunk threads
+
+- **Analysis** (docs/PERF_60.md (n)): the big submission's recording is 24-35 ms of chunk CPU a frame, ~12 us a draw, of
+  which ~8.6 us is our own per-draw work (m4) and ~3 us the driver and contention. Upstream's PC measurements: 87.5 % of a
+  race frame's draws repeat the frame *two* before at the NVN level without uniform addresses, 96-98 % of descriptor sets
+  repeat with uniform buffers dynamic, MKW_REUSE took -4.3 ms of a 19 ms serial replay. Of the options: (a) per-draw reuse
+  saves our part (~10 ms of chunk CPU a frame expected, ~2.5-3.5 ms of span) and is the one worth building; (b) reusing a
+  pass's command buffer is blocked by the pushed descriptors' per-submission uniform copy offsets and by whole-pass
+  repetition being rare, and saves only the driver's part beyond (a); (c) descriptor sets by contents measured slower
+  upstream (0.38 -> 0.8 us a draw); (d) the repeated dynamic state (~14 000 of ~30 000 commands a frame) is what
+  `MKW_DYN_DIFF=1` (built, chunk-safe by the code) leaves out: 1-2 ms of chunk CPU expected, a run decides.
+- **Built: `MKW_REUSE_CENSUS=1`** (default 0; gfx/vk/device/vk_rec_census.c, hooks in vk_exec.c, vk_exec_par.c,
+  vk_exec_bind.c, vk_exec_draw.c, vk_rec.c): per draw, its NVN run and the Vulkan state it is made with, strict and loose,
+  and its command run; every 16th large submission compared with the two before at the same place and anywhere; the
+  loose NVN run's prediction of the loose Vulkan state and the parts that differ; commands repeating the bound value per
+  command; the driver's ns per command (1 in 8 timed); prepare_draw's stages over every recording thread. `rcn:` lines
+  every 5 s; costs ~1 us a draw.
+- **Built: local packets** (vk_rec.c `rec_local_begin`/`rec_local_end`, `OWNED` in vk_rec_int.h): a thread records its
+  own command buffer through the recorder's packet encoding, each packet made at once on that thread. Used by the census
+  on the chunk threads, and the capture path per-draw reuse needs there (upstream's capture reads the ring, serial only).
+  Off: one thread-local load per vkCmd. MKW_REUSE's ring checks now use `OWNED_RING` (unchanged behaviour).
+- **Not built yet, by design:** the per-draw reuse itself. It waits for the census (gate: loose Vulkan state repeating for
+  >= 70 % of draws, the NVN run predicting it for >= 95 %, our stages >= 60 % of chunk CPU), then comes with
+  `MKW_REUSE_CHECK=1` (every hit also recorded normally and its strict Vulkan state hash compared) and a video before any
+  default. Design in PERF_60.md (n).
+- Runs asked: rc1 `MKW_REUSE_CENSUS=1`, rc2 `MKW_REUSE_CENSUS=1 MKW_DYN_DIFF=1`. UNVERIFIED on the console: all of it.

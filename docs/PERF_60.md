@@ -559,6 +559,91 @@ lg1's 66-144 frames a minute over 25 ms and 5-22 over 50 ms, with `log lines` 0.
   "vk " threads only while a recording has run 25 ms (the spikes); `=12` takes the long body frames as well. Runs st1
   and st2; tools/ps5/prof.py gives the functions (RADV included).
 
+## (n) Reusing the translated commands of a frame that repeats (D-101)
+
+From the code, tl1/m4/m2 (this race at `MKW_FPS=60 MKW_REPLAY_PAR=1`) and upstream's measurements on PC captures (mkw-recomp's
+own notes in vk_exec_reuse.c, vk_exec_dcache.c, docs/roadmap.md; not this console). The census that measures it here
+(`MKW_REUSE_CENSUS=1`) is built; the numbers marked "census" come from its run.
+
+**What the replay costs, and whose it is.** A race frame is ~2 200 draws and dispatches in the big submission (tl1's race
+windows: 9.5-12.5 chunks of 200-250, 2.3-2.8 ms of CPU each: **24-35 ms of chunk CPU a frame, 11-13 us a draw**), ~25 000-34 000
+vkCmd* a frame. Of the ~12 us, the serial split of m4 (MKW_TRACE=draw, the recorder thread making the driver calls) gives
+**~8.6 us of our own work a draw** (prepare_draw 7.7: resources 4.5 = textures 2.05, c0/support 0.6, uniform blocks 0.5,
+signature 0.33, storage 0.23, sets and pushes ~0.8; feedback 0.8-0.9, pipeline bind and dynamic state 0.7, vertex buffers 0.5,
+pass 0.4, shaders 0.3, pipeline 0.3; then the op itself). So the driver plus the threads' contention are ~3 us a draw
+(~25 %), our own work ~75 %. The census replaces this estimate with the chunk threads' own stage split and the driver's
+time per command (one call in eight timed, chunk threads recorded through local packets).
+
+**How much repeats** (upstream, PC captures of a race; the census measures it on the console):
+- NVN level: a race frame draws what the frame **two** before drew, 87.5 % of its draws in equal runs once the uniform
+  block addresses are left out (recruns.py; the game alternates two sets of buffers, so period 2, not 1).
+- Descriptors: 96-98 % of draws find their descriptor set made in an earlier frame once uniform buffers are dynamic
+  (MKW_DRAW_CACHE_PROBE); 10 % as they are (the uniform blocks come from a linear allocator and our snapshot copies
+  move every submission).
+- Key stability: after normalising the state objects' undefined bits and the targets' view padding (ru4-ru14), 95-97 % of a
+  draw's key repeats two submissions later; upstream's MKW_REUSE took **-4.3 ms of a 19 ms serial replay** on PC.
+- What changes every frame is data the GPU reads from memory (uniform blocks, bone palettes, instance data, GPU-written
+  indirect arguments), plus the per-submission copies' offsets. The commands around them do not.
+
+**The options, against this design:**
+- (a) **Per-draw reuse** (upstream's MKW_REUSE, serial only, needs MKW_DRAW_CACHE): a draw whose key and inputs equal an
+  earlier one's takes its captured Vulkan packets instead of prepare_draw. Validation it cannot skip: every memory range
+  resolved again to the same buffer and offset, every texture slot's token (a slot re-registered each frame with the same
+  texture is fine), samplers, destroyed handles, the slots its packets rely on, and the once-per-submission texture check;
+  the uniform blocks, c0, the support buffer and pushed constants are made again for this submission and patched in. Its
+  saving is our part only (the driver calls stay): at ~85 % hits and a hit at ~3 us instead of ~8.6, **~4.8 us a draw,
+  ~10 ms of chunk CPU a frame (~-40 %), ~2.5-3.5 ms off the big submission's span** (5 threads), and the same share off
+  two-player split screen's doubled recording. Cost: ~1 KiB an entry (~30 MiB for 12 frames), capture ~0.5-1 us on a miss.
+- (b) **A pass's command buffer reused** (secondary command buffers): the pushed descriptors carry the uniform copies'
+  buffer offsets, which move every submission (D-085's snapshot at the submit), and they are *in* the command stream;
+  making them stable needs per-draw fixed uniform slots (a frame-parity ring keyed by draw position) or shaders reading
+  the blocks through an index (the translator's, not ours). A pass is reusable only when every draw in it repeats: at 85 %
+  per draw and 100-700 draws a pass that is near 0 except perhaps the shadow passes; each draw would still need (a)'s
+  validation to know. The extra saving over (a) is the driver's ~3 us a draw. Not now: the census says which passes repeat
+  whole; RADV's secondary execution on the PS5 (IB chaining in its winsys) is UNVERIFIED.
+- (c) **Descriptor sets kept by contents** (MKW_DRAW_CACHE): upstream measured it slower than pushes (dcp1: sets and
+  pushes 0.38 -> 0.8 us a draw with 98 % found: hashing the descriptors costs more than the push it spares), and the PS5 path
+  pushes through templates (max push descriptors 32) with an equal-push skip already. No.
+- (d) **Cheaper recording.** The repeated dynamic state: ~740 dynamic-state sets a frame x ~19 commands (SetCullMode..
+  PolygonMode, VertexInput, two Bools, two StencilOps, three blend commands) are **~14 000 of the ~30 000 commands**, nearly
+  all with the value the command buffer holds already; `MKW_DYN_DIFF=1` (upstream, built, per thread, reset at each chunk's
+  new command buffer, so chunk-safe by the code) records only the changed ones and skips vertex_input()'s build. Expected
+  1-2 ms of chunk CPU a frame; risk low (every pipeline the replay binds lists the same dynamic states; native task/mesh
+  pipelines go the old way). Its D-066 "worse" was one run at 42-44 fps before chunks, the recorder ring then on the path.
+  The census counts the repeats by command and what the driver takes per call, with and without it.
+
+**Built now (D-101): the measurement, and the piece (a) needs on the chunk threads.**
+- `MKW_REUSE_CENSUS=1` (gfx/vk/device/vk_rec_census.c), on the serial replay and on the chunk threads. Per draw (or
+  dispatch): its NVN run (the ops since the previous draw) strict and loose (uniform addresses and inline data, indirect
+  arguments read at record time, render-condition addresses, the state objects' undefined bits, unused handle slots and
+  the targets' view padding left out); the Vulkan state it is made with (pipeline, vertex/index buffers, every dynamic
+  state, the pass, push constants, the descriptor contents of its sets) strict and loose (uniform buffers' buffer and offset
+  left out); the Vulkan command run since the previous draw. Every 16th large submission is compared with the two before,
+  at the same place and anywhere (multisets); of the draws whose loose NVN run equals the same place two frames before, the
+  share whose loose Vulkan state is equal too, and which part differs when not. Also: commands that set the value the
+  command buffer already holds, per command and frame; the driver's ns per command; prepare_draw's and bind_resources'
+  stages summed over every recording thread. `rcn:` lines every 5 s. It costs the recording ~1 us a draw (hashes, a copy per
+  command): compare shares, not frame rates.
+- **Local packets** (vk_rec.c `rec_local_begin`): a chunk thread's command buffer goes through the recorder's packet
+  encoding, made and run at once on that thread. The census uses it; (a) on the chunk threads needs exactly this to
+  capture a draw's commands (upstream captures from the ring, which only the serial replay uses).
+
+**Gate for (a), from the census run:** build it when the loose Vulkan state repeats anywhere for >= 70 % of draws, the
+loose NVN run predicts it for >= 95 % (else the key needs more), and our own stages are >= 60 % of the chunk CPU. Design for
+the chunk threads (on top of upstream's key, inputs and validation): entries stored in per-thread lists during the
+recording and published to the shared table at the next submission's start (the table read-only while chunks record: no
+lock); push descriptors kept (no MKW_DRAW_CACHE): the captured template data with its uniform-buffer descriptors made again
+through ubo_info/c0_info/support_info/push_info and patched, which also logs them in the chunk's snapshot log, so
+`wrong_hits` and the re-record after a snapshot drop work unchanged; deps on the bound state by the census's slot model per
+thread; `vk_exec_draw_forget` after a hit. **`MKW_REUSE_CHECK=1`**: a hit is recorded normally as well and the strict
+Vulkan state hash at its draw (the census's: every slot, the descriptors' contents with this submission's uniform copies)
+is compared with the one the cached packets would have made; any difference is logged with the part (pipeline, vertex,
+index, dynamic, pass, descriptors, draw) and the run fails the check. One race with it proves the equivalence of every hit
+in it (tens of thousands); then a run without it, with a 60 fps video counted for one-frame flashes, before any default.
+
+**Runs asked (this build):** rc1 `MKW_REUSE_CENSUS=1` (the numbers above); rc2 `MKW_REUSE_CENSUS=1 MKW_DYN_DIFF=1` (the
+repeated dynamic state gone: commands a frame, the driver's time and the chunk CPU a draw against rc1).
+
 ## Ranked plan (expected ms a frame on the path, risk)
 
 1. **System-call cost** (section c; D-086 took ~6 fps of it in our code, section f; what is left: ~250 futex waits and
@@ -582,6 +667,9 @@ lg1's 66-144 frames a minute over 25 ms and 5-22 over 50 ms, with `log lines` 0.
    radv_ps5_cs_submit/radv_ps5_submit, the emulated timeline semaphores), the kick thread's ~0.3 ms suspend point
    before each submission starts: ~1.5 ms a frame on the replay thread, plus GPU start latency.
 7. **120 Hz / VRR output**: no work saved, the largest visible gain for frames of 17-25 ms.
+8. **Replay CPU per draw** (section n): `MKW_DYN_DIFF=1` (built) 1-2 ms of chunk CPU a frame, low risk; per-draw reuse on
+   the chunk threads (after the census: ~10 ms of chunk CPU a frame, ~2.5-3.5 ms of the big submission's span, the
+   lever for split screen), medium risk, with `MKW_REUSE_CHECK=1` proving every hit before any default.
 
 Ideas from other projects (GPL sources, ideas only, no code; docs/REFERENCES.md): Hookshot reached the same reading
 of the same architecture (not GPU-bound, no thread saturated, the frame paced by hand-offs) and recorded every blocking

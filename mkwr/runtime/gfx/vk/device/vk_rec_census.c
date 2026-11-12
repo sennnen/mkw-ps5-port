@@ -1,4 +1,4 @@
-// MKW_REUSE_CENSUS=1 (a measurement, default 0; ours, PS5 port; docs/PERF_60.md section (m)): what of a race frame's
+// MKW_REUSE_CENSUS=1 (a measurement, default 0; ours, PS5 port; docs/PERF_60.md section (n)): what of a race frame's
 // replay repeats the frames before it, measured where reuse would act, on the serial replay and on MKW_REPLAY_PAR's
 // chunk threads alike.
 // - A "draw" here is a draw or dispatch op and what the replay does from the previous one to it. Per draw:

@@ -1,7 +1,7 @@
 // MKW_REUSE_CENSUS=1 (vk_rec_census.c; a measurement, default 0; ours, PS5 port): how much of a race frame's replay
 // repeats the frames before it, at the NVN op level and at the level of the Vulkan state each draw is made with; which
 // commands repeat what the command buffer holds already; what the driver takes per command; where prepare_draw's time
-// goes on the MKW_REPLAY_PAR chunk threads. docs/PERF_60.md section (m).
+// goes on the MKW_REPLAY_PAR chunk threads. docs/PERF_60.md section (n).
 #pragma once
 #include <stdint.h>
 

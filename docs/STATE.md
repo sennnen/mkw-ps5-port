@@ -28,6 +28,11 @@ and D-085's rendering fixes by eye (text, depth bias); the title screen's attrac
   paced to the vsync and the tail is the replay's. Defaults stay `prev`. Next: `MKW_RELEASE_DRAIN=blit` (built): the
   replay thread no longer waits for the present's vsync before queued texture releases (2-7 ms a frame now).
 
+- **Replay CPU per draw** (D-101, PERF_60.md (n)): ~12 us a draw on the chunk threads, ~75 % our own work. Per-draw
+  reuse of a repeating frame's commands is the lever (~10 ms of chunk CPU a frame expected); first the census
+  `MKW_REUSE_CENSUS=1` (built, runs rc1/rc2, rc2 with `MKW_DYN_DIFF=1`), then the reuse on the chunk threads with
+  `MKW_REUSE_CHECK=1`.
+
 Open: the last 4% of late frames (memory stalls; the submit catch-up, ~7 ms of a 23 ms traced frame: PERF_60.md);
 120 Hz / VRR output (the user's other TV, tonight: docs/OUTPUT_MODES.md has the reasoning and a 4-run plan; the
 D-089 switches `MKW_PS5_REFRESH=120|vrr`, `MKW_PS5_FLIP_RATE`, `MKW_PRESENT_PACE=content`, build option
