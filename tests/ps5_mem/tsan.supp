@@ -1,0 +1,14 @@
+# ThreadSanitizer suppressions for the ps5_mem host test (run.sh tsan). Each is a read without back_lock by design:
+# unit_bit and map_hint: the unit maps read as hints (the fault handler, touch, cold_open, the passes' scans), looked
+#   at again under back_lock before anything is done; every write of the maps is made under back_lock (allowed and
+#   pinned under vm_lock).
+# cram_log, swap_log, mem_line: the log lines' counters, read without the lock (a count off by one costs nothing).
+race:unit_bit
+race:map_hint
+race:cram_log
+race:swap_log
+race:mem_line
+# The test itself: main moves the reclaimer's mark (reclaim_below_mib) once, after the passes that only follow.
+race:reclaim_below_mib
+# A texture's stamp read without the lock (ps5_mem_cold_check, D-064): a stamp changing under it only costs a hash.
+race:ps5_mem_cold_check
