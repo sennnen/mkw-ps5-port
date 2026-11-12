@@ -2,24 +2,20 @@
 
 Last updated: 2026-11-12 (D-075 to D-090). Read this and DECISIONS.md first.
 
-## Where it stands (2026-11-12, 10:15)
+## Where it stands (2026-11-12, 14:30)
 
 Seen working on the console today:
-- **60 fps mode** (`MKW_FPS=60 MKW_REPLAY_PAR=1 MKW_FRAME_STEP=1`): 57-58 fps at 0.999x (sys1, pfin1), from 40-52 in
-  the night: the system-call diet (D-086: adaptive spin before a condition-variable sleep, guest yields without
-  sched_yield), the replay chunking (D-084), upstream PR #141's command-pool race fix. ~96% of race frames make one
-  vsync on the 59.94 Hz output; the rest take two. The generated code at -O2 gave nothing (o2a, o2b).
-- **Memory**: `MKW_PS5_CRAM=1` is the PS5 default (D-077; 356a27c fixed the entry). Soak runs on it: Grand Prix cup 0
-  with all four races and into the next cup (cr5, 0.968x), Knockout Tour 25 min (ko1, 0.977x), Free Roam 27 min
-  (fr1, 0.999x), no fatal error. Memory pressure still causes the big stalls (PERF_60.md (h), (i)). D-090 (built,
-  console runs pending): the reclaimer gives back_lock up to waiters, runs at the replay's priority and paced, gives zero
-  units back in runs, marks on the total free memory, packs ahead at 4 MiB/s below 2 GiB; the GPU heap is trimmed at
-  each present to its margin (released entries idle 16 submissions); new 5 s lines `platform: mem stalls` and
-  `vk: GPU memory`. Next: a Knockout Tour soak and a 60 fps race on it, compare the frames over 33 ms with ko1/pfin1.
-- **Local multiplayer** with a fake second pad (mp1); the controller guide's DualSense in the game's grey, approved
-  by the user, on the pause screen (pad2); video capture; RADV at PS5_Mesa 0f86253f674; the home-screen metadata.
-- Flicker: the defaults show no whole-frame flashes in 60 fps captures (fl0, fl2); `MKW_SUBMIT_CATCHUP=queued` is
-  what the user saw flashing at 07:00 and stays off.
+- **60 fps mode** (`MKW_FPS=60 MKW_REPLAY_PAR=1 MKW_FRAME_STEP=1`): 57-58 fps at 0.997x and full resolution in a
+  24-racer race; on the display 95-98% of frames stay one vblank (D-098). The system-call diet (D-086), the replay
+  chunking (D-084) and the game's dynamic resolution left at 1.0 (D-091) got it there. What is left is the tail of
+  late frames (being analysed: PERF_60.md).
+- **Rendering**: the title scene's garbage frames are fixed (D-094: trims keep GPU-rendered content); the purple
+  backdrops (D-069); depth bias in D24 steps and uniforms snapshotted at the submit (D-085), by eye still to do.
+- **Memory**: `MKW_PS5_CRAM=1` is the PS5 default (D-077). Grand Prix cup 0 with all four races (cr5), Knockout Tour
+  25 min (ko1, ms1), Free Roam 27 min (fr1), no fatal error; the reclaimer is paced and fair (D-090).
+- **Local multiplayer** with a fake second pad (mp1); the controller guide's grey DualSense on the pause screen
+  (pad2); video capture, also of the title scene (D-092); RADV at PS5_Mesa 0f86253f674 + `wsi_videoout_handle()`;
+  the display clock and `display:` lines (D-097).
 
 Not seen on the console yet: the real `.pkg` installed (`./build-ps5-pkg.sh`, D-081); a second DualSense joining and
 the DUALSHOCK 4 over USB (`MKW_PS5_DS4=1`); PS5 keyboard and save data (`MKW_PS5_IME`, `MKW_PS5_SAVEDATA`); D-078's

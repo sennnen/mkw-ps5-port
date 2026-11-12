@@ -2569,3 +2569,27 @@ and a capped heap got as low as 6 MiB of room.
 - Defaults unchanged: the 60 Hz grid. dv2 (grid) and dv3 (fifo) at 57-58 fps with the warm pipeline cache: no pacing
   mode changes the rate. Run asked: dv5 (default) for the first `display:` lines.
 
+
+## D-098 (2026-11-12) Console results of the afternoon
+
+- **The title scene's garbage frames** (the user's report from the title2 clip: single frames with a white sky, a
+  grid pattern in the sky, stretched polygons across the road) came from the present trims giving back released
+  textures whose image alone held GPU-rendered content. With the trims off the same scene had no such frame (title3);
+  with D-094's fix and the trims on, none either (title4: every flagged group opened at full size; the flags there
+  were repeated frames where the recorder dropped 136 frames to the network). The frame-differencing script alone is
+  not proof: flagged frames must be looked at.
+- **What the display shows** (D-095 to D-097, run dv5, default grid pacing, a 24-racer race in 60 fps mode at
+  57-58 fps): a frame is on screen for one vblank 94.8-98.2% of the time, two 1.5-4.7%, three 0.1-0.4%; held
+  longer than the game time it advanced 1.4-4.1%. That is near the floor for the frames made. `MKW_PRESENT_PACE=fifo`
+  (dv3) and `=vblank` (dv6, the first valid run of the lock) are no better: the grid stays the default at 59.94 Hz.
+  The lock and the display clock need RADV's `wsi_videoout_handle()` (PS5_Mesa branch mkw-videoout-handle,
+  cc0d2bd7994; `MKW_RT_DEFS` in build-mkwr.sh).
+- **Changes that measured no gain**: the submit catch-up dropped (lr2, D-093), `MKW_RELEASE_DRAIN=blit` (rd1), the
+  pool finalize without a wait (pfin1, D-088: kept, harmless), the generated code at -O2 (o2a, o2b).
+- **A false lead to remember**: runs dv0 and dv1 showed 59-59.9 fps. They were not the same scene: with the pipeline
+  cache rejected after the RADV rebuild the boot timing changed, the script's presses landed elsewhere, and the
+  "race" began at 39 s instead of ~70 s and never reached its results. Empty cache (pc1, pc3), invalid cache (pcb1,
+  pcb2) and no display thread (dv7, dv8) all give 57-58. Compare runs only after checking ReadyRace (~70 s) and
+  the results (~238 s).
+- `MKW_GPU_TIMESTAMPS` off (D-091) also removed the memory pressure of a race: 2.3 GiB free, no reclaim passes, no
+  reliefs (dr1).
