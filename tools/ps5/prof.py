@@ -47,8 +47,8 @@ def newest_log():
 
 RE_HEAD = re.compile(r"prof: report (\d+)s unit (\w+) total (\d+) .*? buckets (\d+) lost (\d+)")
 RE_THREAD = re.compile(r"prof: thread (\S+) x(\d+) (.*)$")
-RE_TOP = re.compile(r"prof: (\d+) [\d.]+% (\S+) (title\+0x[0-9a-f]+|sys@0x[0-9a-f]+(?: from title\+0x[0-9a-f]+)?|other@0x[0-9a-f]+)\s*$")
-RE_MORE = re.compile(r"(\d+)([tcso])([0-9a-f]*)")
+RE_TOP = re.compile(r"prof: (\d+) [\d.]+% (\S+) (title\+0x[0-9a-f]+|(?:sys|asleep)@0x[0-9a-f]+(?: from title\+0x[0-9a-f]+)?|other@0x[0-9a-f]+)\s*$")
+RE_MORE = re.compile(r"(\d+)([tcbso])([0-9a-f]*)")
 
 
 def parse(path):
@@ -79,19 +79,20 @@ def parse(path):
             n, thr, what = int(m.group(1)), m.group(2), m.group(3)
             if what.startswith("title+"):
                 cur["rows"].append((n, thr, "title", int(what[6:], 16), None))
-            elif what.startswith("sys@"):
-                aux, _, frm = what[4:].partition(" from title+")
-                cur["rows"].append((n, thr, "sys", int(frm, 16) if frm else None, int(aux, 16)))
+            elif what.startswith(("sys@", "asleep@")):   # asleep: CPU time of a thread found blocked there
+                kind, _, rest = what.partition("@")
+                aux, _, frm = rest.partition(" from title+")
+                cur["rows"].append((n, thr, kind, int(frm, 16) if frm else None, int(aux, 16)))
             else:
                 cur["rows"].append((n, thr, "other", None, int(what[6:], 16)))
             continue
         if line.startswith("prof+"):
             for m in RE_MORE.finditer(line[5:]):
                 n, k, hx = int(m.group(1)), m.group(2), m.group(3)
-                kind = {"t": "title", "c": "sys", "s": "sys", "o": "other"}[k]
-                if k in "tc" and not hx:
+                kind = {"t": "title", "c": "sys", "b": "asleep", "s": "sys", "o": "other"}[k]
+                if k in "tcb" and not hx:
                     continue   # cut short
-                off = int(hx, 16) if k in "tc" else None
+                off = int(hx, 16) if k in "tcb" else None
                 cur["rows"].append((n, None, kind, off, None))
     return blocks
 
@@ -180,7 +181,7 @@ def main():
     offs = {r[3] for r in rows if r[3] is not None}
     sym = symbolize(offs, a.elf, env.get("PS5_LLVM_BIN", "/opt/homebrew/opt/llvm/bin")) if offs else {}
 
-    by_fn, by_file, by_area, by_bucket, by_caller, by_thread_fn = (collections.Counter() for _ in range(6))
+    by_fn, by_file, by_area, by_bucket, by_caller, by_thread_fn, by_asleep = (collections.Counter() for _ in range(7))
     sys_nocaller = other = 0
     for n, thr, kind, off, aux in rows:
         if kind == "title":
@@ -194,6 +195,9 @@ def main():
         elif kind == "sys" and off is not None:
             fn, src, ar = sym.get(off, ("??", "??", "??"))
             by_caller[(fn, src)] += n
+        elif kind == "asleep" and off is not None:
+            fn, src, ar = sym.get(off, ("??", "??", "??"))
+            by_asleep[(fn, src)] += n
         elif kind == "sys":
             sys_nocaller += n
         else:
@@ -203,6 +207,8 @@ def main():
     table("title code by source file (generated chunks: main_NNNN.c)", by_file.most_common(), total, a.top, ["file"])
     table("system libraries by the title function that called in", by_caller.most_common(), total, a.top,
           ["caller", "file"])
+    table("CPU time of threads found asleep in a system call, by where they sleep (spent before they blocked)",
+          by_asleep.most_common(), total, a.top, ["caller", "file"])
     print("  system libraries with no title caller found: %d (%.1f%%); other: %d (%.1f%%)" %
           (sys_nocaller, sys_nocaller * 100.0 / total if total else 0, other, other * 100.0 / total if total else 0))
     table("title code by thread and function (top lines only)", by_thread_fn.most_common(), total, a.top,

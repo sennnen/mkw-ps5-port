@@ -28,3 +28,4 @@ void ps5_syscall_cost_log(const char *when);  // ps5.c: logs what a system call 
 // system's login order, as the pads' slots): 1 with its user id and, when name is given, its name (UTF-8 as the system
 // gives it; "" when the call fails); 0 when fewer users are logged in.
 int ps5_user(int player, int32_t *id, char *name, size_t cap);
+extern volatile uint64_t ps5_n_yield, ps5_n_sleep;   // ps5.c: plat_yield calls, runtime sleeps (stats)

@@ -167,19 +167,22 @@ void plat_sleep_ns(uint64_t ns) {
         uint64_t at = end - PLAT_SPIN_NS;
         for (uint64_t now = plat_now_ns(); now < at; now = plat_now_ns()) {   // relative sleeps (no clock_nanosleep)
             struct timespec ts = {(time_t)((at - now) / 1000000000u), (long)((at - now) % 1000000000u)};
+            __atomic_fetch_add(&ps5_n_sleep, 1, __ATOMIC_RELAXED);
             nanosleep(&ts, NULL);
         }
     }
-    while (plat_now_ns() < end) sched_yield();
+    while (plat_now_ns() < end) __atomic_fetch_add(&ps5_n_yield, 1, __ATOMIC_RELAXED), sched_yield();
 }
 
 void plat_wait_ns(uint64_t ns) {
     struct timespec ts = {(time_t)(ns / 1000000000u), (long)(ns % 1000000000u)};
+    __atomic_fetch_add(&ps5_n_sleep, 1, __ATOMIC_RELAXED);
     while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {}
 }
 
 void plat_sleep_ms(uint32_t ms) {
     struct timespec ts = {(time_t)(ms / 1000), (long)(ms % 1000) * 1000000};
+    __atomic_fetch_add(&ps5_n_sleep, 1, __ATOMIC_RELAXED);
     while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {}
 }
 

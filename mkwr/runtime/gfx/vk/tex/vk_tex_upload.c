@@ -444,6 +444,7 @@ int storage_rewritten(const Tex *e, uint32_t since, uint32_t *now) {
 // untracked check hashes the storage (XXH3) and uploads only when it differs from the hash taken before the last
 // upload. n > 1 hashes at every n-th check only (the others count as unchanged, so a CPU write can show n submits late;
 // WriteTexels still hashes at once). 0: upload at every untracked check, as before.
+static void hash_backoff_cfg(int n);
 static int hash_every(void) {
     static int n = -1;
     if (n < 0) {
@@ -455,11 +456,33 @@ static int hash_every(void) {
 #endif
         if (n < 0) n = 0;
         if (n) rt_log("vk: MKW_TEX_HASH=%d: untracked texture storage hashed at every %d. check, uploaded only when changed", n, n);
+        if (n) hash_backoff_cfg(n);
     }
     return n;
 }
 
-static struct { uint64_t checks, lazy, same, uploads, bytes, ns, log_ns, cold, paged; } H;   // texture lock
+// MKW_TEX_HASH_MAX (ours, PS5 port; default 64 on the PS5, elsewhere the MKW_TEX_HASH interval itself, i.e. off): a
+// texture whose hash came out unchanged k times in a row is hashed at every (n << k)-th check, at most every
+// MKW_TEX_HASH_MAX-th, but always once MKW_TEX_HASH_MS (250) have passed since its last hash and n checks were made.
+// A change puts it back to every n-th check. Why: in a 60 fps race the hash read 8.5-10 GiB per 5 s (~0.75 s of the
+// replay thread, before the first chunk: ~4 ms a frame, fs3) of storage that came out the same 99.9% of the time
+// (fs3: 30-250 uploads among ~35 000 hashes per 5 s). A CPU write to a long-unchanged texture shows at most
+// ~MKW_TEX_HASH_MS (or MAX checks) late instead of n checks; WriteTexels still uploads at once.
+static int hash_max, hash_ms;
+static void hash_backoff_cfg(int n) {
+    const char *s = cfg_get("MKW_TEX_HASH_MAX");
+#ifdef __PROSPERO__
+    hash_max = s && *s ? atoi(s) : 64;
+#else
+    hash_max = s && *s ? atoi(s) : n;
+#endif
+    if (hash_max < n) hash_max = n;
+    s = cfg_get("MKW_TEX_HASH_MS");
+    hash_ms = s && *s ? atoi(s) : 250;
+    if (hash_max > n) rt_log("vk: texture hash backoff: unchanged storage hashed at most every %d checks or %d ms (MKW_TEX_HASH_MAX, _MS)", hash_max, hash_ms);
+}
+
+static struct { uint64_t checks, lazy, same, uploads, bytes, ns, log_ns, cold, paged, backed; } H;   // texture lock
 
 // MKW_PS5_SWAP (ours, D-064; ps5_mem.c "cold memory"): the storage of an uploaded texture is cold. Its whole 64 KiB
 // units are write-protected before it is hashed (cold_begin) and stamped once the hash is the image's content
@@ -496,10 +519,11 @@ static void hash_log(void) {
     if (now - H.log_ns < 5000000000ull) return;
     if (H.log_ns)
         rt_log("vk: texture hash: %llu untracked checks, %llu unchanged (%llu not hashed), %llu uploaded; %.0f MiB "
-               "hashed in %.1f ms; %llu by their ends alone, %llu of them paged out (MKW_PS5_SWAP)",
+               "hashed in %.1f ms; %llu by their ends alone, %llu of them paged out (MKW_PS5_SWAP); %llu checks left to "
+               "the backoff (MKW_TEX_HASH_MAX)",
                (unsigned long long)H.checks, (unsigned long long)(H.same + H.lazy),
                (unsigned long long)H.lazy, (unsigned long long)H.uploads, H.bytes / 1048576.0, H.ns / 1e6,
-               (unsigned long long)H.cold, (unsigned long long)H.paged);
+               (unsigned long long)H.cold, (unsigned long long)H.paged, (unsigned long long)H.backed);
     uint64_t t = now;
     memset(&H, 0, sizeof H);
     H.log_ns = t;
@@ -517,20 +541,33 @@ static void refresh(Tex *e, int ch) {
     }
     int known = e->uploaded && e->hashed;
     H.checks++;
-    if (known && n > 1 && !e->wt_n && ++e->hash_n % (uint32_t)n) {
-        H.lazy++;
-        hash_log();
-        return;
+    uint64_t t0 = 0;
+    if (known && n > 1 && !e->wt_n) {
+        uint32_t c = ++e->hash_n, eff = (uint32_t)n << (e->hash_same < 6 ? e->hash_same : 6);
+        if (eff > (uint32_t)hash_max) eff = (uint32_t)hash_max;
+        int due = c >= eff;
+        if (!due && c >= (uint32_t)n) {   // past the base interval: the time limit decides
+            t0 = plat_now_ns();
+            due = t0 - e->hash_t >= (uint64_t)hash_ms * 1000000u;
+            if (!due) H.backed++;
+        }
+        if (!due) {
+            H.lazy++;
+            hash_log();
+            return;
+        }
     }
     // D-064: storage with whole 64 KiB units inside, when the platform pages cold memory out (MKW_PS5_SWAP)
-    uint64_t t0 = plat_now_ns(), en = 0, he = 0;
+    uint64_t en = 0, he = 0;
+    if (!t0) t0 = plat_now_ns();
     int cold = ps5_mem_swap_on() && e->t.L.size >= COLD_UNIT && !nvn_tex_is_linear(&e->t.d) &&
                edge_hash(e->t.mem, e->t.L.size, &he, &en);   // the ends first: see the commit below
     if (cold && known && e->cold_id) {
         int c = ps5_mem_cold_check(e->t.mem, e->t.L.size, e->cold_id);
         if (c && he == e->hash_edge) {   // no write reached its units since the last hash, and its ends are the same
             H.bytes += en, H.ns += plat_now_ns() - t0;
-            e->hash_n = 0;
+            e->hash_n = 0, e->hash_t = t0;
+            if (e->hash_same < 255) e->hash_same++;
             H.same++, H.cold++, H.paged += c > 1;
             hash_log();
             return;
@@ -539,11 +576,13 @@ static void refresh(Tex *e, int ch) {
     if (cold) ps5_mem_cold_begin(e->t.mem, e->t.L.size);   // before the hash: a write from here on opens them again
     uint64_t h = vk_texpre_hash(e->t.mem, e->t.L.size);   // before the upload reads the storage
     H.bytes += e->t.L.size + en, H.ns += plat_now_ns() - t0;
-    e->hash_n = 0;
+    e->hash_n = 0, e->hash_t = t0;
     if (known && h == e->hash) {
         H.same++;
+        if (e->hash_same < 255) e->hash_same++;
     } else {
         H.uploads++;
+        e->hash_same = 0;
         upload(e);
         e->hash = h, e->hashed = 1;
     }

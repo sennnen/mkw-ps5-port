@@ -276,9 +276,10 @@ void vk_mem_relieve(uint64_t bytes, const char *what) {
     // The PS5 gives back the guest's all-zero memory when its direct memory is short (D-063), on its own thread
     // (D-070): done here, each pass stopped this one for 410-746 ms (run gpe0).
     plat_mem_relief();
-    if (plat_inc32(&n_logged) <= 32)
-        rt_log("vk: out of memory for %s of %llu bytes: textures trimmed, %s, GPU waited for (%.1f ms)", what,
-               (unsigned long long)bytes, outside ? "open upload batch sent" : "inside an upload batch",
+    int32_t nl = plat_inc32(&n_logged);
+    if (nl <= 32 || !(nl & (nl - 1)))   // the first 32, then at 64, 128, ...: the count goes on
+        rt_log("vk: out of memory for %s of %llu bytes (%d so far): textures trimmed, %s, GPU waited for (%.1f ms)", what,
+               (unsigned long long)bytes, (int)nl, outside ? "open upload batch sent" : "inside an upload batch",
                (plat_now_ns() - t0) / 1e6);
 }
 

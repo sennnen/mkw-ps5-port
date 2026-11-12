@@ -1708,3 +1708,45 @@ mechanism (D-068) and the look (D-073) stay; the shape now comes from an existin
   icon and the stick), so their callouts leave the tag level and turn 45 degrees once.
 - **Previews** (game-derived, outside the repository): `$MKW_WORK_DIR/mkwr/padart/v4-compare.png`, `v4-ingame.png`,
   `v4-overlay.png`. `MKW_PS5_PAD_ART` stays off until the user approves them; UNVERIFIED on the console.
+
+## D-075 (2026-11-12) Performance pass: texture hash backoff, GPU completion polling, GPU-budget trims, honest counters
+
+Looked at from five angles (build flags, threads, the render path, memory, everything else) on logs fs0-fs3 (VS race,
+MKW_FPS=60), d72a (Grand Prix, 30 fps), p60 (profile) and the code. Ranked by measured or argued gain:
+- **Memory-pressure stalls on the replay thread (hitches at 30 fps)**: `vk_mem_relieve` (an image or staging buffer
+  that finds its GPU heap at MKW_GPU_MEM_LIMIT: trim, send the open uploads, wait for the whole GPU) took 60-123 ms
+  each, 17 times in fs3's race and at least 32 in d72a's Grand Prix (its log stopped at 32). Fix
+  `MKW_GPU_TRIM_MIB` (PS5 256, else 0; vk_tex_evict.c): each present checks the capped heaps' allocated bytes; within
+  256 MiB of the cap, released textures idle for 64 submissions go (32 MiB a present), within 64 MiB idle mirrored
+  ones too, on the present thread, so the replay thread seldom meets a full heap. The OOM line now carries a count.
+- **Texture hashing on the replay thread (~4 ms of a 60 fps frame)**: 8.5-10 GiB per 5 s hashed in 0.7-0.8 s, done
+  before the first chunk of MKW_REPLAY_PAR (serial), for storage that was unchanged in 99.9% of hashes (fs3).
+  Fix `MKW_TEX_HASH_MAX` (PS5 64, else = MKW_TEX_HASH, i.e. off) and `MKW_TEX_HASH_MS` (250): an unchanged texture
+  is hashed at every n, 2n, 4n ... up to every 64th check, but at least every 250 ms once n checks passed; a change
+  resets it. A CPU write to a long-unchanged texture can show ~250 ms late (WriteTexels still uploads at once).
+- **GPU completion latency**: RADV's PS5 winsys waits by spinning 1.5 ms and then sleeping 1 ms at a time
+  (radv_ps5_winsys.c `radv_ps5_queue_wait_seq`), and the fence waiter then sleeps on a condition variable (futex
+  wake ~22 us, blocking wait ~70 us here). With MKW_SUBMIT_CATCHUP=prev each of the ~8 submits a frame waits for the
+  GPU of the one before. Fix `MKW_GPU_POLL_US` (PS5 200, else 0 = vkWaitSemaphores): the completion thread polls the
+  timeline itself (vkGetSemaphoreCounterValue, no system call), spinning while a thread waits in fence_wait,
+  sleeping 200 us between polls otherwise; a 5 s stall goes back to vkWaitSemaphores (lost-device report). And
+  `MKW_GPU_SPIN_US` (PS5 2000, else 0): fence_wait spins on the done value before it sleeps (order unchanged: done
+  moves after the value's side effects). New line `vk: GPU fence waits a second` (count, mean wait, spun/slept).
+- **The profile misled**: p60's "guest threads 88% in system calls" came from the sampler's weighting: a sample weighs
+  the thread's CPU time since its previous sample, and a thread that ran and then blocked is sampled asleep in the
+  futex, so the CPU it used elsewhere was charged to the futex call. Samples in a system library of a thread that used
+  less than half the wall time since its previous sample are now keyed apart (`asleep@`, prof+ `b`; tools/ps5/prof.py
+  lists them separately). Re-profile before trusting "CPU in system calls"; the real split is unknown.
+- **Build flags: not the obvious miss.** The generated code is `-O1 -march=x86-64-v3` (AVX2, which Zen 2 has; the
+  memory ops are plain loads/stores, flags local, no per-access checks); runtime `-O2`. -O2 for the lifted code would
+  cost a ~25 min rebuild for an unknown share: the lifted code's share of the CPU is not known until the corrected
+  profile. Not changed. xxHash is built with AVX2; the hash runs at ~12 GiB/s (memory-bound).
+- **Not problems**: logging (~250 KB in 7 min, one sceKernelDebugOutText per line); clock reads (already the TSC);
+  the log of the 60 s stats. The kernel's wakes (16-17 k futex waits and wakes a second, 31 k voluntary switches a
+  second, now printed as rates) stay the main suspect for 60 fps, as a chain of hand-offs, not as CPU: no thread is
+  near a full core. Run crit1 (MKW_CRIT with tools/run/crit_path.py) is the measurement that names the chain.
+- Counters added: `frametime: mean per frame` (replay, pipeline, texture, astc, fence, drain, pacing per average
+  frame, not just the worst ones); `platform: runtime yields/sleeps a second`, nanosleep 100 us / 1 ms and
+  sched_yield real cost; voluntary/involuntary switches a second; `vk: texture hash ... checks left to the backoff`.
+- UNVERIFIED on the console: all of the above. A/B runs in the hand-over (pf0 baseline with the three switches off,
+  pf1 all on, at 60 and 30 fps).

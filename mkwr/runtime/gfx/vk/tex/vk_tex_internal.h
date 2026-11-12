@@ -33,7 +33,9 @@ typedef struct Tex {
     uint64_t hash;                // MKW_TEX_HASH (PS5, D-054): XXH3 of the storage at the last upload, when hashed
     uint32_t hash_n;              // untracked checks since the last hash (MKW_TEX_HASH=n > 1)
     uint8_t hashed;
-    uint64_t hash_edge;           // MKW_PS5_SWAP (D-064): hash of the storage's ends outside its whole 64 KiB units
+    uint8_t hash_same;            // MKW_TEX_HASH_MAX: hashes in a row that found the storage unchanged (saturates)
+    uint64_t hash_t;              // plat_now_ns of the last hash (MKW_TEX_HASH_MS)
+    uint64_t hash_edge;          // MKW_PS5_SWAP (D-064): hash of the storage's ends outside its whole 64 KiB units
     uint32_t cold_id;             // the platform's stamp of those units, write-protected since that hash (0: none)
     struct Tex *next_at;          // other entries at the same storage address
     uint8_t gpu_dirty;            // mirrored, and the GPU wrote the image after the last write-back to the storage

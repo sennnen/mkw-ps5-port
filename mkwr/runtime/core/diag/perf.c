@@ -116,6 +116,7 @@ static struct {
     uint64_t t0, frames, sum, over25, over50, over100;
     uint32_t cause[FT_C_N];    // frames over 50 ms by where most of the frame went (ours, PS5 port)
     uint64_t cause_ns[FT_C_N]; // and the time of those frames
+    uint64_t part_sum[PERF_N], rep_sum;   // every frame's waits and replay time, for the mean line
     uint32_t hist[FT_BINS];
     FtWorst worst[FT_WORST];   // slowest first
     int nworst;
@@ -140,6 +141,14 @@ static void ft_report(uint64_t now, const char *tag) {
                    ft.cause[FT_C_PIPE], ft.cause_ns[FT_C_PIPE] / 1e6, ft.cause[FT_C_ASTC], ft.cause_ns[FT_C_ASTC] / 1e6,
                    ft.cause[FT_C_TEX], ft.cause_ns[FT_C_TEX] / 1e6, ft.cause[FT_C_REPLAY], ft.cause_ns[FT_C_REPLAY] / 1e6,
                    ft.cause[FT_C_FENCE], ft.cause_ns[FT_C_FENCE] / 1e6, ft.cause[FT_C_OTHER], ft.cause_ns[FT_C_OTHER] / 1e6);
+        // Ours (PS5 port): where the average frame went, not only the slow ones (the replay and the waits of the
+        // render/replay threads, ms per frame; they overlap with each other and with the game's threads).
+        double nf = (double)ft.frames;
+        rt_log("frametime:   mean per frame %.2f ms: replay %.2f (pipeline build %.2f, texture upload %.2f, astc %.2f), "
+               "fence wait %.2f, drain %.2f, pacing %.2f",
+               ft.sum / 1e6 / nf, ft.rep_sum / 1e6 / nf, ft.part_sum[PERF_PIPE] / 1e6 / nf,
+               ft.part_sum[PERF_TEX] / 1e6 / nf, ft.part_sum[PERF_ASTC] / 1e6 / nf, ft.part_sum[PERF_FENCE] / 1e6 / nf,
+               ft.part_sum[PERF_DRAIN] / 1e6 / nf, ft.part_sum[PERF_PACE] / 1e6 / nf);
         for (int i = 0; i < ft.nworst; i++) {
             const FtWorst *w = &ft.worst[i];
             rt_log("frametime:   worst frame %llu: %.1f ms; pipeline build %.1f, texture upload %.1f (astc %.1f), replay %.1f, fence/present wait %.1f, pacing %.1f",
@@ -172,6 +181,8 @@ static uint64_t ft_frame(uint64_t frame, uint64_t now, uint64_t d) {
     }
     ft.frames++;
     ft.sum += d;
+    for (int k = 0; k < PERF_N; k++) ft.part_sum[k] += frame_ns[k];
+    ft.rep_sum += rep > 0 ? (uint64_t)rep : 0;
     uint64_t b = d / 250000ull;
     ft.hist[b < FT_BINS ? b : FT_BINS - 1]++;
     if (d > 25000000ull) ft.over25++;

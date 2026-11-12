@@ -70,12 +70,12 @@ static __thread int32_t my_reg;   // the calling thread's slot + 1 (0: none), fo
 // A signal or fault handler must never be that first access (malloc inside a handler that interrupted malloc
 // corrupts the heap: runs 20 and 23 crashed in a resource load with the profiler on). So each thread touches
 // every thread-local a handler reads here, before any handler can run on it.
-static __thread uint64_t prof_last_cpu;
+static __thread uint64_t prof_last_cpu, prof_last_wall;
 extern _Thread_local volatile int ps5_in_futex;
 static __thread PlatIntr *intr_me;
 __attribute__((weak)) void ps5_mem_tls_touch(void) {}   // ps5_mem.c gives the real one
 static void tls_touch(void) {
-    volatile uint64_t v = prof_last_cpu + (uint64_t)ps5_in_futex + (uint64_t)(uintptr_t)intr_me + (uint64_t)my_reg;
+    volatile uint64_t v = prof_last_cpu + prof_last_wall + (uint64_t)ps5_in_futex + (uint64_t)(uintptr_t)intr_me + (uint64_t)my_reg;
     (void)v;
     ps5_mem_tls_touch();
 }
@@ -185,19 +185,45 @@ void ps5_syscall_cost_log(const char *when) {
     snprintf(line, sizeof line, "platform: a system call costs %.2f us (%s)", (plat_now_ns() - t0) / 200.0 / 1000.0, when);
     ps5_log(line);
     // The process's CPU since the previous line, user and kernel apart (cores busy: CPU seconds a second).
-    static uint64_t last_u, last_s, last_t;
+    static uint64_t last_u, last_s, last_t, last_y, last_sl;
+    static long last_v, last_iv;
     struct rusage ru;
     if (getrusage(RUSAGE_SELF, &ru)) return;
     uint64_t u = (uint64_t)ru.ru_utime.tv_sec * 1000000u + (uint64_t)ru.ru_utime.tv_usec;
     uint64_t k = (uint64_t)ru.ru_stime.tv_sec * 1000000u + (uint64_t)ru.ru_stime.tv_usec, t = plat_now_ns() / 1000u;
     if (last_t && t > last_t) {
-        char l2[160];
+        char l2[256];
+        double sec = (t - last_t) / 1e6;
         snprintf(l2, sizeof l2, "platform: CPU over %.1f s: %.2f cores in user code, %.2f in the kernel; %ld voluntary, %ld "
-                 "involuntary switches", (t - last_t) / 1e6, (double)(u - last_u) / (t - last_t),
-                 (double)(k - last_s) / (t - last_t), ru.ru_nvcsw, ru.ru_nivcsw);
+                 "involuntary switches (%.0f and %.0f a second)", sec, (double)(u - last_u) / (t - last_t),
+                 (double)(k - last_s) / (t - last_t), ru.ru_nvcsw, ru.ru_nivcsw, (ru.ru_nvcsw - last_v) / sec,
+                 (ru.ru_nivcsw - last_iv) / sec);
         ps5_log(l2);
+        // Ours (perf, D-075): the sleeps and yields the runtime makes itself (each a system call, ~22 us here), and how
+        // long a short sleep really takes (the waits that sleep in steps: RADV's GPU wait sleeps 1 ms at a time).
+        uint64_t y = __atomic_load_n(&ps5_n_yield, __ATOMIC_RELAXED), sl = __atomic_load_n(&ps5_n_sleep, __ATOMIC_RELAXED);
+        uint64_t a0 = plat_now_ns();
+        for (int i = 0; i < 5; i++) {
+            struct timespec ts = {0, 100000};
+            nanosleep(&ts, NULL);
+        }
+        uint64_t a1 = plat_now_ns();
+        for (int i = 0; i < 3; i++) {
+            struct timespec ts = {0, 1000000};
+            nanosleep(&ts, NULL);
+        }
+        uint64_t a2 = plat_now_ns();
+        for (int i = 0; i < 20; i++) sched_yield();
+        uint64_t a3 = plat_now_ns();
+        snprintf(l2, sizeof l2, "platform: runtime yields %.0f a second, sleeps %.0f a second; nanosleep 100 us takes %.0f us, "
+                 "1 ms takes %.0f us, sched_yield %.1f us", (y - last_y) / sec, (sl - last_sl) / sec, (a1 - a0) / 5e3,
+                 (a2 - a1) / 3e3, (a3 - a2) / 20e3);
+        ps5_log(l2);
+        last_y = y, last_sl = sl;
+    } else {
+        last_y = __atomic_load_n(&ps5_n_yield, __ATOMIC_RELAXED), last_sl = __atomic_load_n(&ps5_n_sleep, __ATOMIC_RELAXED);
     }
-    last_u = u, last_s = k, last_t = t;
+    last_u = u, last_s = k, last_t = t, last_v = ru.ru_nvcsw, last_iv = ru.ru_nivcsw;
     struct ps5_heap_stats hs;
     ps5_heap_stats(&hs);
     char l3[200];
@@ -271,6 +297,7 @@ void ps5_stacks_start(void) {
 #define PROF_LIB 0x800000000ull
 enum { PK_TITLE = 1, PK_SYS = 2, PK_OTHER = 3 };   // never 0: a zero key is an empty slot
 #define PK_NOCALLER 0xfffffffull
+#define PK_BLOCKED (1ull << 50)   // PK_SYS: the thread was mostly off the CPU since its previous sample
 
 typedef struct { uint64_t key, aux, n; } ProfSlot;   // aux: the last instruction seen (sys, other)
 
@@ -286,14 +313,19 @@ static void prof_handler(int sig, siginfo_t *si, void *uc) {
     int saved = errno;
     const mcontext_t *m = &((const ucontext_t *)uc)->uc_mcontext;
     int c = __atomic_load_n(&prof_cur, __ATOMIC_ACQUIRE);
-    uint64_t t = my_reg ? (uint64_t)(my_reg - 1) : REG_MAX, w = 1;
+    uint64_t t = my_reg ? (uint64_t)(my_reg - 1) : REG_MAX, w = 1, off = 0;
     if (!prof_wall) {
         struct timespec ts;
         if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts)) goto out;
         uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec, last = prof_last_cpu;
-        prof_last_cpu = now;
+        uint64_t wall = plat_now_ns(), wlast = prof_last_wall;
+        prof_last_cpu = now, prof_last_wall = wall;
         w = last && now > last ? (now - last) / 1000 : 0;
         if (w > prof_cap_us) w = prof_cap_us;
+        // A thread that used less than half of the wall time since its previous sample spent the rest blocked, and a
+        // blocked thread is sampled where it sleeps (a futex in libkernel): its CPU time went elsewhere before it
+        // blocked. Such library samples are keyed apart (PK_BLOCKED), so "sys" means CPU time in system calls.
+        off = wlast && wall > wlast && w * 2000 < wall - wlast;
     }
     __atomic_fetch_add(&prof_thr[c][t * 2 + 1], 1, __ATOMIC_RELAXED);
     if (!w) goto out;
@@ -312,7 +344,7 @@ static void prof_handler(int sig, siginfo_t *si, void *uc) {
                 break;
             }
         }
-        key = (uint64_t)PK_SYS << 62 | t << 51 | (rip >> 20 & 0x7fffff) << 28 | caller, aux = rip;
+        key = (uint64_t)PK_SYS << 62 | t << 51 | off << 50 | (rip >> 20 & 0x3fffff) << 28 | caller, aux = rip;
     } else {
         key = (uint64_t)PK_OTHER << 62 | t << 51 | (rip >> 12 & 0x7ffffffffull), aux = rip;
     }
@@ -351,7 +383,7 @@ static void prof_report(int c, unsigned period, int ntop, int nmore) {
     plat_mutex_unlock(&reg_lock);
     ProfSlot *tab = prof_tab[c];
     uint64_t *thr = prof_thr[c];
-    uint64_t kind[4] = {0}, sys_called = 0, total = 0, used = 0;
+    uint64_t kind[4] = {0}, sys_called = 0, sys_blocked = 0, total = 0, used = 0;
     int keep = ntop + nmore, nk = 0;
     if (keep > PROF_KEEP) keep = PROF_KEEP;
     for (uint32_t i = 0; i < PROF_SLOTS; i++) {
@@ -359,6 +391,7 @@ static void prof_report(int c, unsigned period, int ntop, int nmore) {
         if (!s.key || !s.n) continue;
         used++, total += s.n, kind[s.key >> 62] += s.n;
         if (s.key >> 62 == PK_SYS && (s.key & PK_NOCALLER) != PK_NOCALLER) sys_called += s.n;
+        if (s.key >> 62 == PK_SYS && (s.key & PK_BLOCKED)) sys_blocked += s.n;
         if (nk == keep && s.n <= prof_top[nk - 1].n) continue;
         int j = nk < keep ? nk++ : nk - 1;
         while (j > 0 && prof_top[j - 1].n < s.n) prof_top[j] = prof_top[j - 1], j--;
@@ -367,10 +400,11 @@ static void prof_report(int c, unsigned period, int ntop, int nmore) {
     char line[256];
     double all = total ? (double)total : 1;
     snprintf(line, sizeof line,
-             "prof: report %us unit %s total %llu title %.1f%% sys %.1f%% (%.1f%% called from the title) other %.1f%%"
-             " buckets %llu lost %llu",
+             "prof: report %us unit %s total %llu title %.1f%% sys %.1f%% (%.1f%% called from the title; %.1f%% of a thread "
+             "found asleep there, its CPU time spent before it blocked) other %.1f%% buckets %llu lost %llu",
              period, prof_wall ? "samples" : "us", (unsigned long long)total, kind[PK_TITLE] * 100 / all,
-             kind[PK_SYS] * 100 / all, sys_called * 100 / all, kind[PK_OTHER] * 100 / all, (unsigned long long)used,
+             kind[PK_SYS] * 100 / all, sys_called * 100 / all, sys_blocked * 100 / all, kind[PK_OTHER] * 100 / all,
+             (unsigned long long)used,
              (unsigned long long)prof_lost[c]);
     ps5_log(line);
     // Per thread name (worker pools share one): CPU time and share of one core, samples taken.
@@ -419,8 +453,8 @@ static void prof_report(int c, unsigned period, int ntop, int nmore) {
         if (k == PK_TITLE)
             snprintf(line + n, sizeof line - (size_t)n, "title+%#llx", (unsigned long long)(low << 4));
         else if (k == PK_SYS && low != PK_NOCALLER)
-            snprintf(line + n, sizeof line - (size_t)n, "sys@%#llx from title+%#llx", (unsigned long long)s->aux,
-                     (unsigned long long)(low << 4));
+            snprintf(line + n, sizeof line - (size_t)n, "%s@%#llx from title+%#llx",
+                     s->key & PK_BLOCKED ? "asleep" : "sys", (unsigned long long)s->aux, (unsigned long long)(low << 4));
         else
             snprintf(line + n, sizeof line - (size_t)n, "%s@%#llx", k == PK_SYS ? "sys" : "other",
                      (unsigned long long)s->aux);
@@ -437,8 +471,8 @@ static void prof_report(int c, unsigned period, int ntop, int nmore) {
             n += snprintf(line + n, sizeof line - (size_t)n, " %llut%llx", (unsigned long long)s->n,
                           (unsigned long long)(low << 4));
         else if (k == PK_SYS && low != PK_NOCALLER)
-            n += snprintf(line + n, sizeof line - (size_t)n, " %lluc%llx", (unsigned long long)s->n,
-                          (unsigned long long)(low << 4));
+            n += snprintf(line + n, sizeof line - (size_t)n, " %llu%c%llx", (unsigned long long)s->n,
+                          s->key & PK_BLOCKED ? 'b' : 'c', (unsigned long long)(low << 4));
         else
             n += snprintf(line + n, sizeof line - (size_t)n, " %llu%c", (unsigned long long)s->n,
                           k == PK_SYS ? 's' : 'o');
@@ -866,4 +900,8 @@ int plat_thread_priority_get(void) {
          : PLAT_PRIO_TIME_CRITICAL;
 }
 
-void plat_yield(void) { sched_yield(); }
+volatile uint64_t ps5_n_yield, ps5_n_sleep;   // plat_yield and the runtime's own sleeps (ps5_sync.c), for the stats
+void plat_yield(void) {
+    __atomic_fetch_add(&ps5_n_yield, 1, __ATOMIC_RELAXED);
+    sched_yield();
+}

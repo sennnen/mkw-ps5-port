@@ -201,6 +201,94 @@ static void cb_log(uint64_t values) {
     memset(cb_cost, 0, sizeof cb_cost), cb_values = 0;
 }
 
+// ---- GPU completion latency (ours, PS5 port). RADV's PS5 winsys waits for a submission by spinning 1.5 ms on its
+// marker and then sleeping 1 ms at a time (radv_ps5_winsys.c radv_ps5_queue_wait_seq), so a submission that runs
+// longer than 1.5 ms is seen done up to ~1 ms (plus the timer's lateness) after the GPU finished it; then the waiter
+// sleeping on cv_done is woken through a futex (~22 us to signal, ~70 us to come back from a blocking wait here).
+// With MKW_SUBMIT_CATCHUP=prev every submit (~8 a race frame) waits for the GPU of the one before it.
+// - MKW_GPU_POLL_US (PS5 default 200, elsewhere 0 = vkWaitSemaphores as before): the completion thread polls the
+//   timeline itself (vkGetSemaphoreCounterValue: no system call), spinning while any thread waits in fence_wait and for
+//   the first 100 us of each submission, sleeping MKW_GPU_POLL_US between polls otherwise. A GPU that makes no
+//   progress for 5 s is handed to vkWaitSemaphores again, which reports a lost device.
+// - MKW_GPU_SPIN_US (PS5 default 2000, elsewhere 0): a fence_wait spins on the done value this long before it sleeps
+//   on cv_done (the order is unchanged: done moves only after the value's side effects ran).
+static int gpu_poll_us = -1, gpu_spin_us = -1;
+static volatile int fw_waiters;   // threads in fence_wait_impl whose value is not done yet
+static volatile uint64_t fw_n, fw_ns, fw_spun, fw_slept, cp_polls, cp_sleeps;   // counts for gpu_wait_log
+
+static void gpu_wait_cfg(void) {
+    static int claimed;
+    if (__atomic_load_n(&gpu_poll_us, __ATOMIC_ACQUIRE) >= 0) return;
+    if (__atomic_exchange_n(&claimed, 1, __ATOMIC_ACQ_REL)) {   // another thread reads the settings
+        while (__atomic_load_n(&gpu_poll_us, __ATOMIC_ACQUIRE) < 0) plat_pause();
+        return;
+    }
+    const char *p = cfg_get("MKW_GPU_POLL_US"), *s = cfg_get("MKW_GPU_SPIN_US");
+#ifdef __PROSPERO__
+    int dp = 200, ds = 2000;
+#else
+    int dp = 0, ds = 0;
+#endif
+    int sp = s && *s ? atoi(s) : ds;
+    gpu_spin_us = sp < 0 ? 0 : sp;
+    int pp = p && *p ? atoi(p) : dp;
+    __atomic_store_n(&gpu_poll_us, pp < 0 ? 0 : pp, __ATOMIC_RELEASE);
+    rt_log("vk: GPU completion: %s; fence waits spin %d us before they sleep (MKW_GPU_POLL_US, MKW_GPU_SPIN_US)",
+           gpu_poll_us ? "the completion thread polls the timeline" : "vkWaitSemaphores", gpu_spin_us);
+    if (gpu_poll_us) rt_log("vk: GPU completion: polls every %d us while no thread waits", gpu_poll_us);
+}
+
+// Every 5 s: how the fence waits went (any thread; racy reads of the counters are fine).
+static void gpu_wait_log(void) {
+    static uint64_t t_last;
+    uint64_t now = kern_now_ns(), t = __atomic_load_n(&t_last, __ATOMIC_RELAXED);
+    if (now - t < 5000000000ull || !__atomic_compare_exchange_n(&t_last, &t, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        return;
+    if (!t) return;
+    uint64_t n = __atomic_exchange_n(&fw_n, 0, __ATOMIC_RELAXED), ns = __atomic_exchange_n(&fw_ns, 0, __ATOMIC_RELAXED);
+    uint64_t sp = __atomic_exchange_n(&fw_spun, 0, __ATOMIC_RELAXED), sl = __atomic_exchange_n(&fw_slept, 0, __ATOMIC_RELAXED);
+    uint64_t po = __atomic_exchange_n(&cp_polls, 0, __ATOMIC_RELAXED), sz = __atomic_exchange_n(&cp_sleeps, 0, __ATOMIC_RELAXED);
+    double s = (now - t) / 1e9;
+    rt_log("vk: GPU fence waits a second: %.0f that had to wait, %.2f ms each on average (%.1f ms a second); %.0f ended "
+           "while spinning, %.0f slept; completion thread: %.0f polls, %.0f sleeps a second",
+           n / s, n ? ns / 1e6 / n : 0.0, ns / 1e6 / s, sp / s, sl / s, po / s, sz / s);
+}
+
+// The completion thread's wait for want (st_lock not held): the newest value reached (may be below want after 100 ms).
+static uint64_t gpu_poll_wait(VkCtx *c, uint64_t want) {
+    static uint64_t progress_ns, last_v;
+    static int last_ok = 1;   // the previous call reached its value: a stall is counted from this call on
+    uint64_t v = 0, t0 = kern_now_ns();
+    if (last_ok) progress_ns = t0;
+    for (;;) {
+        VkResult r = vkGetSemaphoreCounterValue(c->device, c->timeline, &v);
+        if (r == VK_ERROR_DEVICE_LOST) vk_exec_recent_log();
+        if (r != VK_SUCCESS) rt_fatal("vk: vkGetSemaphoreCounterValue failed (%d; device lost?)", (int)r);
+        __atomic_fetch_add(&cp_polls, 1, __ATOMIC_RELAXED);
+        uint64_t now = kern_now_ns();
+        if (v != last_v) last_v = v, progress_ns = now;
+        if (v >= want || __atomic_load_n(&stop, __ATOMIC_RELAXED) || now - t0 > 100000000ull) {
+            last_ok = v >= want;
+            return v;
+        }
+        if (now - progress_ns > 5000000000ull) {   // no progress for 5 s: RADV's own wait tells a lost device
+            VkSemaphoreWaitInfo wi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1,
+                                      .pSemaphores = &c->timeline, .pValues = &want};
+            r = vkWaitSemaphores(c->device, &wi, 100000000ull);
+            if (r == VK_ERROR_DEVICE_LOST) vk_exec_recent_log();
+            if (r != VK_SUCCESS && r != VK_TIMEOUT) rt_fatal("vk: vkWaitSemaphores failed (%d; device lost?)", (int)r);
+            progress_ns = kern_now_ns();
+            continue;
+        }
+        if (__atomic_load_n(&fw_waiters, __ATOMIC_RELAXED) > 0 || now - t0 < 100000u) {
+            for (int i = 0; i < 32; i++) plat_pause();
+            continue;
+        }
+        __atomic_fetch_add(&cp_sleeps, 1, __ATOMIC_RELAXED);
+        plat_wait_ns((uint64_t)gpu_poll_us * 1000u);
+    }
+}
+
 static void completion_main(void *arg) {
     VkCtx *c = arg;
     plat_mutex_lock(&st_lock);
@@ -212,12 +300,17 @@ static void completion_main(void *arg) {
         if (issued > done) {
             uint64_t want = done + 1;
             plat_mutex_unlock(&st_lock);
-            VkSemaphoreWaitInfo wi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1,
-                                      .pSemaphores = &c->timeline, .pValues = &want};
-            VkResult r = vkWaitSemaphores(c->device, &wi, 100000000ull);   // 100 ms: stop is checked between waits
-            if (r == VK_ERROR_DEVICE_LOST) vk_exec_recent_log();
-            if (r != VK_SUCCESS && r != VK_TIMEOUT) rt_fatal("vk: vkWaitSemaphores failed (%d; device lost?)", (int)r);
-            vkGetSemaphoreCounterValue(c->device, c->timeline, &reached);
+            gpu_wait_cfg();
+            if (gpu_poll_us > 0) {
+                reached = gpu_poll_wait(c, want);
+            } else {
+                VkSemaphoreWaitInfo wi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1,
+                                          .pSemaphores = &c->timeline, .pValues = &want};
+                VkResult r = vkWaitSemaphores(c->device, &wi, 100000000ull);   // 100 ms: stop is checked between waits
+                if (r == VK_ERROR_DEVICE_LOST) vk_exec_recent_log();
+                if (r != VK_SUCCESS && r != VK_TIMEOUT) rt_fatal("vk: vkWaitSemaphores failed (%d; device lost?)", (int)r);
+                vkGetSemaphoreCounterValue(c->device, c->timeline, &reached);
+            }
             plat_mutex_lock(&st_lock);
             if (reached > issued) reached = issued;
             if (reached > done) vk_tl_reached(done, reached, 0);
@@ -621,6 +714,20 @@ static int fence_wait_impl(uint64_t value, uint64_t timeout_ns) {
         ok = 0;   // never submitted nor queued: never reached (as in the null back end)
     } else {
         uint64_t t0 = kern_now_ns();
+        gpu_wait_cfg();
+        int waited = done < value;
+        if (waited) {
+            __atomic_fetch_add(&fw_waiters, 1, __ATOMIC_SEQ_CST);
+            if (gpu_spin_us && timeout_ns) {   // spin on done first: the completion thread polls while we wait
+                uint64_t lim = (uint64_t)gpu_spin_us * 1000u;
+                if (lim > timeout_ns) lim = timeout_ns;
+                plat_mutex_unlock(&st_lock);
+                while (__atomic_load_n(&done, __ATOMIC_ACQUIRE) < value && kern_now_ns() - t0 < lim)
+                    for (int i = 0; i < 16; i++) plat_pause();
+                plat_mutex_lock(&st_lock);
+            }
+            __atomic_fetch_add(done >= value ? &fw_spun : &fw_slept, 1, __ATOMIC_RELAXED);
+        }
         while (done < value) {
             if (timeout_ns < (1ull << 62)) {
                 uint64_t el = kern_now_ns() - t0;
@@ -631,8 +738,14 @@ static int fence_wait_impl(uint64_t value, uint64_t timeout_ns) {
             }
         }
         ok = done >= value;
+        if (waited) {
+            __atomic_fetch_sub(&fw_waiters, 1, __ATOMIC_SEQ_CST);
+            __atomic_fetch_add(&fw_n, 1, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&fw_ns, kern_now_ns() - t0, __ATOMIC_RELAXED);
+        }
     }
     plat_mutex_unlock(&st_lock);
+    gpu_wait_log();
     return ok;
 }
 

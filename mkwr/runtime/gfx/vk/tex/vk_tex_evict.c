@@ -87,14 +87,51 @@ int vk_texture_trim(uint64_t bytes) {
 // used lately go, oldest first, up to 32 MiB a present (they held 502 MiB when play1 ran the pool dry). Level 2, a thread of the game
 // waits for a page it could not get: idle mirrored textures too (vk_texture_trim, 128 MiB a present), and what the GPU
 // is done with is freed at once. Skipped when the texture lock is taken.
+// MKW_GPU_TRIM_MIB (ours, perf D-075; PS5 default 256, elsewhere 0 = off): the GPU's own budget too. When the bytes
+// allocated in a capped heap (MKW_GPU_MEM_LIMIT) come within this many MiB of its cap, a present counts as level 1
+// (released entries idle for EVICT_IDLE submissions go), within a quarter of it as level 2 (idle mirrored textures
+// too), so an image or staging allocation on the replay thread seldom finds the heap full: each such miss trims, sends
+// the open uploads and waits for the whole GPU there (vk_mem_relieve: 60-123 ms, 17 in a 7-minute race at 60 fps,
+// fs3; at least 32 in a Grand Prix at 30 fps, d72a, where its log stops counting).
+static int gpu_budget_level(VkCtx *c) {
+    static int trim_mib = -1;
+    if (trim_mib < 0) {
+        const char *e = cfg_get("MKW_GPU_TRIM_MIB");
+#ifdef __PROSPERO__
+        trim_mib = e && *e ? atoi(e) : 256;
+#else
+        trim_mib = e && *e ? atoi(e) : 0;
+#endif
+        if (trim_mib < 0) trim_mib = 0;
+        if (trim_mib) rt_log("vk: idle textures trimmed while a GPU heap has less than %d MiB left (MKW_GPU_TRIM_MIB)", trim_mib);
+    }
+    if (!trim_mib) return 0;
+    VmaBudget b[VK_MAX_MEMORY_HEAPS];
+    vmaGetHeapBudgets(c->vma, b);
+    uint64_t m = (uint64_t)trim_mib << 20;
+    int level = 0;
+    for (uint32_t h = 0; h < c->mem_props.memoryHeapCount; h++) {
+        uint64_t used = b[h].statistics.allocationBytes, cap = b[h].budget;
+        if (!cap || used + m <= cap) continue;
+        level = used + m / 4 > cap ? 2 : level > 1 ? level : 1;
+    }
+    return level;
+}
+
 void vk_texture_pressure(void) {
-    int level = plat_mem_short();
-    if (!level) return;
-    static uint64_t n_calls, n_dropped, bytes_dropped, n_trims;
     VkCtx *c = vk_ctx();
     if (!c) return;
+    int level = plat_mem_short();
+    static uint64_t n_gpu;
+    uint64_t trim = 128ull << 20;
+    if (level < 2) {
+        int g = gpu_budget_level(c);
+        if (g > level) level = g, n_gpu++, trim = 32ull << 20;   // the GPU's budget: a smaller step a present
+    }
+    if (!level) return;
+    static uint64_t n_calls, n_dropped, bytes_dropped, n_trims;
     if (level > 1) {
-        n_trims += vk_texture_trim(128ull << 20) != 0;
+        n_trims += vk_texture_trim(trim) != 0;
         vk_mem_collect();
     } else if (plat_rmutex_trylock(&tex_lock)) {
         uint64_t freed = 0;
@@ -112,9 +149,10 @@ void vk_texture_pressure(void) {
     }
     n_calls++;
     if (!(n_calls & (n_calls - 1)))   // at call 1, 2, 4, 8, ...
-        rt_log("vk: memory short (level %d) at %llu presents so far: %llu released textures given back (%.0f MiB), %llu "
-               "trims of idle ones for a waiting thread", level, (unsigned long long)n_calls,
-               (unsigned long long)n_dropped, bytes_dropped / 1048576.0, (unsigned long long)n_trims);
+        rt_log("vk: memory short (level %d) at %llu presents so far (%llu by the GPU budget, MKW_GPU_TRIM_MIB): %llu "
+               "released textures given back (%.0f MiB), %llu trims of idle ones", level, (unsigned long long)n_calls,
+               (unsigned long long)n_gpu, (unsigned long long)n_dropped, bytes_dropped / 1048576.0,
+               (unsigned long long)n_trims);
 }
 
 int owned_lower(uint64_t a) {
