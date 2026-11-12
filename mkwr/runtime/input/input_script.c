@@ -25,7 +25,8 @@
 // at, hold: ticks, or microseconds of the world clock when timed.
 // A line "<node>+<ticks> ..." waits for a phase of the game instead (MKW_SEQ_WATCH=1, seqwatch.c): it lands <ticks>
 // after the node's first start, so a press in a menu does not depend on how long the menus before it took (turbo, loads).
-// A line that starts with "p<N> " (N 1-8) presses for player N (input_poll_player); without it, for player 1.
+// A line that starts with "p<N> " or "P<N>:" (N 1-8) presses for player N (input_poll_player); without it, for player 1
+// (ours, D-076: or for player N when it comes from MKW_INPUT_SCRIPT<N>, N 2-4, a script of that player's own).
 typedef struct {
     uint64_t at, hold;
     int bit, stick, timed, player;
@@ -42,13 +43,19 @@ static int script_n, script_state;   // 0 not loaded, 1 loaded
 static PlatMutex script_lock = PLAT_MUTEX_INIT;   // script_ev: input thread and ctl.c
 static int script_mixed;             // the script has timed lines: its untimed ones end where the world clock starts
 
+static int script_player;   // the player of lines without a prefix: 0, or N - 1 while MKW_INPUT_SCRIPT<N> loads
+
 // One script line into *e: 1 when it is an event, 0 for a blank or comment line, -1 (logged) when malformed.
 static int script_parse(char *line, int ln, ScriptEv *out) {
     char *h = strchr(line, '#');
     if (h) *h = 0;
-    int player = 0;
-    if (line[0] == 'p' && line[1] >= '1' && line[1] <= '0' + INPUT_MAX_PLAYERS && line[2] == ' ')
+    int player = script_player;
+    while (*line == ' ' || *line == '\t') line++;
+    if ((line[0] == 'p' || line[0] == 'P') && line[1] >= '1' && line[1] <= '0' + INPUT_MAX_PLAYERS &&
+        (line[2] == ' ' || line[2] == ':')) {
         player = line[1] - '1', line += 3;
+        while (*line == ' ') line++;
+    }
     char name[32], node[40] = "";
     double at;
     int off = 0, timed = line[0] == '@', skip = timed;
@@ -125,26 +132,35 @@ static void script_load_quick(const char *mode) {
     rt_log("input: MKW_QUICK_RACE=%s, %d presses by phase", mode, script_n);
 }
 
-static void script_load(void) {
-    script_state = 1;
-    const char *path = cfg_get("MKW_INPUT_SCRIPT"), *quick = cfg_value("MKW_QUICK_RACE");
-    if ((!path || !*path) && strcmp(quick, "off")) {
-        script_load_quick(quick);
-        return;
-    }
+static void script_load_file(const char *var, int player) {
+    const char *path = cfg_get(var);
     if (!path || !*path) return;
     FILE *f = fopen(path, "r");
-    if (!f) { rt_log("input: cannot open MKW_INPUT_SCRIPT %s", path); return; }
+    if (!f) { rt_log("input: cannot open %s %s", var, path); return; }
     char line[256];
-    int ln = 0;
+    int ln = 0, before = script_n;
     ScriptEv e;
+    script_player = player;
     while (fgets(line, sizeof line, f)) {
         if (script_parse(line, ++ln, &e) <= 0) continue;
         script_add(&e);
         script_mixed |= e.timed;
     }
+    script_player = 0;
     fclose(f);
-    rt_log("input: script %s, %d events", path, script_n);
+    rt_log("input: script %s, %d events%s", path, script_n - before, player ? " (lines without a prefix: that player's)" : "");
+}
+
+static void script_load(void) {
+    script_state = 1;
+    const char *path = cfg_get("MKW_INPUT_SCRIPT"), *quick = cfg_value("MKW_QUICK_RACE");
+    if ((!path || !*path) && strcmp(quick, "off")) script_load_quick(quick);
+    else script_load_file("MKW_INPUT_SCRIPT", 0);
+    for (int p = 2; p <= 4; p++) {   // MKW_INPUT_SCRIPT2..4: one script per extra player (local multiplayer tests)
+        char var[24];
+        snprintf(var, sizeof var, "MKW_INPUT_SCRIPT%d", p);
+        script_load_file(var, p - 1);
+    }
 }
 
 static void script_apply_locked(uint64_t *b, int32_t sl[2], int32_t sr[2], int player);

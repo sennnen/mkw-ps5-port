@@ -19,6 +19,7 @@
 #include "input.h"
 #include "ov.h"
 #include "platform/platform.h"
+#include "ui/menu/menu.h"
 
 typedef struct { int64_t sampling; uint64_t buttons; int32_t lx, ly, rx, ry; uint32_t attributes, pad; } NpadState;
 
@@ -138,42 +139,92 @@ static void ov_disconnect(Cpu *c) {
     plat_mutex_unlock(&lock);
 }
 
-// Result ShowControllerSupport(ControllerSupportResultInfo *out, const ControllerSupportArg &arg): the controllers are
-// already connected, so the applet returns at once with as many players as have one, up to the arg's maximum. Fewer
-// than its minimum is what a player who closes the applet gets: no players (the game goes back). ControllerSupportArg
-// (libnx HidLaControllerSupportArg; MKW fills it at main+0x25da6c8): s8 minimum and maximum players at 0 and 1.
+// Result ShowControllerSupport(ControllerSupportResultInfo *out, const ControllerSupportArg &arg): on the Switch the
+// system's controller applet, which takes the screen until enough controllers are connected or the player backs out.
+// ControllerSupportArg (libnx HidLaControllerSupportArg; MKW fills it at main+0x25da6c8): s8 minimum and maximum players
+// at 0 and 1. MKW's Multiplayer asks for exactly the player count chosen (2-2 for two players, play session 1).
+// Enough controllers already connected: it returns at once with as many players as have one, up to the maximum.
+// Fewer (ours, D-076): it waits, as the Switch's applet does, MKW_PAD_WAIT seconds (PS5 default 300, elsewhere 0; the
+// old name MKW_PS5_PAD_WAIT is read too), with a banner over the game (menu_banner; drawn while the game presents) and,
+// on the PS5, a system notification: each more controller turned on there asks the console who is using it, and that
+// user's pad becomes the next player (platform/ps5_sdl.c, login order). Player 1's B ends the wait. Fewer than the
+// minimum at the end is what a player who closes the applet gets: no players (the game goes back). While it waits the
+// game reads no input, and after it none until everything is released (input_block).
+#ifdef __PROSPERO__
+void ps5_notify(const char *text);                                  // platform/ps5_sdl.c
+int ps5_user(int player, int32_t *id, char *name, size_t cap);     // platform/ps5_int.h
+#endif
+
+static int players_with_pad(int hi) {
+    uint32_t mask = input_player_mask();
+    int have = 0;
+    while (have < hi && (mask >> have & 1)) have++;   // players 1..have, without a gap
+    return have;
+}
+
+static void join_prompt(int have, int lo, int left_s) {
+    char text[400];
+    int k = snprintf(text, sizeof text, "Multiplayer: %d of %d controllers\n\n", have, lo);
+    for (int p = 0; p < lo && k < (int)sizeof text; p++) {
+        char name[80] = "";
+#ifdef __PROSPERO__
+        if (p < have) ps5_user(p, NULL, name, sizeof name);
+#endif
+        k += snprintf(text + k, sizeof text - (size_t)k, "Player %d: %s\n", p + 1,
+                      p < have ? (name[0] ? name : "ready") : "turn a controller on and press its PS button");
+    }
+    if (k < (int)sizeof text)
+        snprintf(text + k, sizeof text - (size_t)k, "\nBack on player 1 cancels (%d s left)", left_s);
+    menu_banner(text);
+}
+
 static void ov_controller_support(Cpu *c) {
     ControllerSupportResult *out = arg_p(c, 0);
     const int8_t *arg = arg_p(c, 1);
     if (!arg) rt_fatal("nn::hid::ShowControllerSupport: null arg");
     int lo = arg[0] < 1 ? 1 : arg[0], hi = arg[1] < 1 || arg[1] > INPUT_MAX_PLAYERS ? INPUT_MAX_PLAYERS : arg[1];
-    uint32_t mask = input_player_mask();
-    int have = 0;
-    while (have < hi && (mask >> have & 1)) have++;   // players 1..have, without a gap
+    if (lo > hi) lo = hi;
+    int have = players_with_pad(hi);
+    const char *wait = cfg_get("MKW_PAD_WAIT");
+    if (!wait || !*wait) wait = cfg_get("MKW_PS5_PAD_WAIT");
 #ifdef __PROSPERO__
-    // PS5 (ours, D-065): MKW_PS5_PAD_WAIT=<seconds> (default 0, off) keeps the applet open that long for the missing
-    // controllers: a DualSense turned on there asks the console who is using it, and its user's pad becomes the next
-    // player (platform/ps5_sdl.c, in login order). Player 1's B ends the wait. The game's picture holds meanwhile.
-    const char *wait = cfg_get("MKW_PS5_PAD_WAIT");
+    int wait_s = wait && *wait ? atoi(wait) : 300;
+#else
     int wait_s = wait && *wait ? atoi(wait) : 0;
+#endif
     if (have < lo && wait_s > 0) {
         rt_log("hid: controller applet waits up to %d s for %d more controllers (B on player 1 ends it)", wait_s, lo - have);
         int away = kern_core_away();
-        uint64_t end = plat_now_ns() + (uint64_t)wait_s * 1000000000ull;
-        while (have < lo && plat_now_ns() < end) {
-            plat_sleep_ms(200);
+        input_block(1);
+        uint64_t t0 = plat_now_ns(), end = t0 + (uint64_t)wait_s * 1000000000ull;
+        int shown = -1, left_shown = -1, armed = 0;
+#ifdef __PROSPERO__
+        char note[160];
+        snprintf(note, sizeof note, "Mario Kart World: %d players. Turn on another controller and press its PS button.", lo);
+        ps5_notify(note);
+#endif
+        while (have < lo) {
+            uint64_t now = plat_now_ns();
+            if (now >= end) break;
+            int left = (int)((end - now) / 1000000000ull);
+            if (have != shown || left / 10 != left_shown) {
+                if (have != shown && shown >= 0) rt_log("hid: controller applet: %d of %d controllers", have, lo);
+                join_prompt(have, lo, left);
+                shown = have, left_shown = left / 10;
+            }
+            plat_sleep_ms(100);
             uint64_t b = 0;
             int32_t x, y, z, w;
-            input_poll_player(1, &b, &x, &y, &z, &w);   // rescans the gamepads (input.c pads_update)
-            input_poll(&b, &x, &y, &z, &w);
-            if (b & (1ull << 1)) break;                 // B (input_map.h B_B)
-            mask = input_player_mask();
-            have = 0;
-            while (have < hi && (mask >> have & 1)) have++;
+            input_poll_ui(&b, &x, &y, &z, &w);   // rescans the gamepads (input.c pads_update) once a second
+            if (!(b & (1ull << 1))) armed = 1;   // B (input_map.h B_B), once it was seen up
+            else if (armed) { rt_log("hid: controller applet: B on player 1, cancelled"); break; }
+            have = players_with_pad(hi);
         }
+        menu_banner(NULL);
+        input_block(0);
         kern_core_back(&away);
+        rt_log("hid: controller applet waited %.1f s", (double)(plat_now_ns() - t0) / 1e9);
     }
-#endif
     int players = have >= lo ? have : 0;
     plat_mutex_lock(&lock);
     if (players) multi = players > 1, disconnected = 0;
@@ -181,6 +232,12 @@ static void ov_controller_support(Cpu *c) {
     plat_mutex_unlock(&lock);
     rt_log("hid: controller applet asks for %d-%d players, %d with a controller: %d players%s", arg[0], arg[1], have,
            players, players ? "" : " (connect more controllers: the game takes it as closed)");
+#ifdef __PROSPERO__
+    for (int p = 0; p < players; p++) {
+        char name[80] = "";
+        if (ps5_user(p, NULL, name, sizeof name)) rt_log("hid: player %d is the PS5 user \"%s\"", p + 1, name);
+    }
+#endif
     if (out) *out = (ControllerSupportResult){.players = (int8_t)players, .selected = selected};
     ret_x(c, 0);
 }

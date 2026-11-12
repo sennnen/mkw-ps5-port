@@ -11,8 +11,9 @@ void input_poll(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_
 void input_poll_ui(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry);
 void input_block(int on);
 // Local multiplayer, players 1-8 (player index 0-7). Player 1 is input_poll: the keyboard, the first gamepad and the
-// script. Each other player is one more gamepad, in connection order, plus the script's "p<N>" lines; MKW_VIRTUAL_PADS=N
-// attaches N virtual gamepads at start to try it without controllers. Any thread.
+// script. Each other player is one more gamepad, in connection order, plus the script's "p<N>" lines; MKW_PAD_FAKE=N
+// (or MKW_VIRTUAL_PADS) attaches N virtual gamepads at start, players 2.., to try it without controllers
+// (MKW_PAD_FAKE_MIRROR=1: they copy player 1). Any thread.
 enum { INPUT_MAX_PLAYERS = 8 };
 uint32_t input_player_mask(void);   // bit k: player k + 1 has a controller; bit 0 always (the keyboard)
 void input_poll_player(int player, uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry);

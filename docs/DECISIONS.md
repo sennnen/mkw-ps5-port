@@ -1750,3 +1750,39 @@ MKW_FPS=60), d72a (Grand Prix, 30 fps), p60 (profile) and the code. Ranked by me
   sched_yield real cost; voluntary/involuntary switches a second; `vk: texture hash ... checks left to the backoff`.
 - UNVERIFIED on the console: all of the above. A/B runs in the hand-over (pf0 baseline with the three switches off,
   pf1 all on, at 60 and 30 fps).
+
+## D-076 (2026-11-12) Local multiplayer on the PS5: the controller applet waits, fake pads, DUALSHOCK 4 routes
+
+- **What blocked co-op** (play session 1, `logs/play1/mkw.log`): Multiplayer works through
+  `nn::hid::ShowControllerSupport` with exactly the player count chosen ("asks for 2-2 players"). Our applet answered
+  at once with the players that already had a pad; with one DualSense that was "0 players", which the game takes as the
+  applet closed: back to the title menu, so Multiplayer looked disabled. The wait for more pads existed
+  (`MKW_PS5_PAD_WAIT`, D-064) but was off by default. On the PS5 a second controller is a second user's pad: the
+  system asks "who is using this controller" when it is turned on (a user or a guest), and ps5_sdl.c opens that user's
+  pad within a second (login order = player order). Nothing else was missing: npad ids 0-7, style sets, states and
+  vibration per player were already there (ov_input.c, input.c players 2-8).
+- **The applet now waits like the Switch's** (ov_input.c): `MKW_PAD_WAIT` seconds (PS5 default 300, elsewhere 0;
+  `MKW_PS5_PAD_WAIT` is still read), until enough controllers are there or player 1 presses B (back). Meanwhile the
+  game reads no input (input_block), a banner shows who has joined (menu_banner: a centred ImGui panel drawn on each
+  present; UNVERIFIED whether the game keeps presenting while its thread waits in the applet) and the PS5 shows a
+  system notification (`sceKernelSendNotificationRequest`, as payloads send it; UNVERIFIED that a title may;
+  `MKW_PS5_NOTIFY=0` off). The players' PS5 user names are logged ("hid: player N is the PS5 user ...") and shown in
+  the banner.
+- **Fake pads** (input.c, ps5_sdl.c): `MKW_PAD_FAKE=N` (the old `MKW_VIRTUAL_PADS` too) adds N virtual pads, players
+  2.. (never player 1, so they add players even with no DualSense on). The PS5's SDL shim had no virtual pads (and
+  input.c stopped the game when one could not be attached): now slots 4-7 after the four users' slots. Script lines
+  `p2 ...` or `P2: ...` press for player 2; `MKW_INPUT_SCRIPT2..4` are whole scripts for players 2-4;
+  `MKW_PAD_FAKE_MIRROR=1` copies player 1's pad and script presses to the virtual pads. `tools/ps5/race-mp2.txt`:
+  Multiplayer, 2 players, Grand Prix, from a fresh profile (the screens after the applet are guessed: UNVERIFIED).
+- **DUALSHOCK 4** (`MKW_PS5_DS4`, off by default, everything UNVERIFIED; ps5_ds4.c): Sony's line is that the DS4
+  works with PS4 games only; no param.json bit or pad call that lifts this is documented (psdevwiki's param.json page
+  lists none for controllers; web searches found no homebrew that does it). Two routes: `usb` reads a DS4 on a USB
+  cable as a raw HID device through libSceUsbd (loaded at run time, libusb-like calls as OpenOrbis gives them; report
+  1 converted to the ScePadData layout the rest already reads; rumble and light bar through output report 5); whether
+  the system lets a title claim the pad's HID interface is the open question, the `ds4:` lines say. `pad` logs what
+  scePad says about a user's pad that never reads connected (controller information, scePadOpenExt types 0 and 2) and
+  takes a handle from scePadOpenExt that reads connected. `MKW_PS5_DS4=1` both. Bluetooth DS4 through a payload
+  (etaHEN plugin feeding scePadVirtualDevice*) is a later option if both fail.
+- Not done: the other players' names in the game (the game asks the account service for one user only; local
+  players 2-4 are not accounts in our account service), account icons (follow-up: sceUserService has no icon call in
+  the stubs; the avatar would come from the profile cache files).

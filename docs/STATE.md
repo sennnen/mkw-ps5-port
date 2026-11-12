@@ -68,6 +68,13 @@ PS5-native features (D-064 to D-066; each has a switch, see DECISIONS):
   game's own controller fed the whole frame's time. `MKW_MINIMAP_3D=0` (Graphics tab) keeps the mini-map flat. A/B
   runs fs0-fs3 in D-071; if they hold, `MKW_FPS=60` + `MKW_FRAME_STEP=1` can become the PS5 default.
 
+Local multiplayer (D-076, built, NOT run on the console yet): Multiplayer looked disabled because the controller applet
+(asked for exactly 2 players) answered "0 players" with one DualSense. It now waits up to 300 s (`MKW_PAD_WAIT`) for
+more pads: turn a second controller on, press its PS button, pick a user or guest; Back on player 1 cancels. Banner +
+system notification while it waits (both UNVERIFIED). Fake pads: `MKW_PAD_FAKE=N` (players 2..; `p2 ...` script lines,
+`MKW_INPUT_SCRIPT2`, `MKW_PAD_FAKE_MIRROR=1`). Run: `tools/ps5/harness.sh mp1 tools/ps5/race-mp2.txt 600
+MKW_PAD_FAKE=1 MKW_SHOTS=1200-30000:600`. DUALSHOCK 4: `MKW_PS5_DS4=1` (USB cable route + scePad diagnostics), UNVERIFIED.
+
 Play session 1 (the user, 2026-11-11 evening, D-070; fixes built, NOT yet run on the console):
 - The crash after 11 min (Grand Prix, after its first race) was the direct pool run dry, reported as an access violation in our own
   fault path. A fault that finds no memory now waits up to 3 s while zero units and released/idle textures are given

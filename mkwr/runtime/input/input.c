@@ -100,6 +100,13 @@ static int32_t axis(int16_t v) {
 // 1's is `pad`. A player keeps the slot while the gamepad stays connected. Under lock.
 static SDL_Gamepad *extra[INPUT_MAX_PLAYERS];   // [0] unused
 static int extra_rumble[INPUT_MAX_PLAYERS], extra_east_a[INPUT_MAX_PLAYERS];
+static int extra_virtual[INPUT_MAX_PLAYERS];   // a virtual gamepad (MKW_PAD_FAKE): MKW_PAD_FAKE_MIRROR may copy player 1
+static int fake_mirror;                        // MKW_PAD_FAKE_MIRROR set (not "0"), read at start
+
+static int is_virtual(SDL_Gamepad *g) {
+    const char *n = SDL_GetGamepadName(g);
+    return n && !strcmp(n, "MKW virtual gamepad");
+}
 
 static int pad_is_open(SDL_JoystickID id) {
     if (pad && SDL_GetGamepadID(pad) == id) return 1;
@@ -110,7 +117,8 @@ static int pad_is_open(SDL_JoystickID id) {
 
 static void pad_adopt(void);
 
-// Close the gamepads that went away and open the new ones (player 1 first, then the first free player); logs each change.
+// Close the gamepads that went away and open the new ones (player 1 first, then the first free player; a virtual gamepad
+// is never player 1, so MKW_PAD_FAKE=N always adds N players); logs each change.
 static void scan_pads(void) {
     if (pad && !SDL_GamepadConnected(pad)) {
         SDL_CloseGamepad(pad); pad = NULL; sensor_pad = 0; sensor_ok = 0;
@@ -120,20 +128,21 @@ static void scan_pads(void) {
     }
     for (int p = 1; p < INPUT_MAX_PLAYERS; p++)
         if (extra[p] && !SDL_GamepadConnected(extra[p])) {
-            SDL_CloseGamepad(extra[p]); extra[p] = NULL;
+            SDL_CloseGamepad(extra[p]); extra[p] = NULL; extra_virtual[p] = 0;
             rt_log("input: gamepad of player %d disconnected", p + 1);
         }
     int n = 0;
     SDL_JoystickID *ids = SDL_GetGamepads(&n);
     for (int i = 0; ids && i < n; i++) {
         if (pad_is_open(ids[i])) continue;
-        int p = 0;
-        while (p < INPUT_MAX_PLAYERS && (p ? extra[p] != NULL : pad != NULL)) p++;
-        if (p == INPUT_MAX_PLAYERS) break;
         SDL_Gamepad *g = SDL_OpenGamepad(ids[i]);
         if (!g) continue;
+        int virt = is_virtual(g), p = virt ? 1 : 0;
+        while (p < INPUT_MAX_PLAYERS && (p ? extra[p] != NULL : pad != NULL)) p++;
+        if (p == INPUT_MAX_PLAYERS) break;
         if (!p) { pad = g; pad_adopt(); continue; }
         extra[p] = g;
+        extra_virtual[p] = virt;
         extra_rumble[p] = SDL_GetBooleanProperty(SDL_GetGamepadProperties(g), SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, false);
         extra_east_a[p] = SDL_GetGamepadButtonLabel(g, SDL_GAMEPAD_BUTTON_EAST) == SDL_GAMEPAD_BUTTON_LABEL_A;
         rt_log("input: gamepad \"%s\" for player %d (%s)", SDL_GetGamepadName(g), p + 1,
@@ -200,10 +209,15 @@ static void binds_refresh(void) {
     input_map_configure();
 }
 
-// MKW_VIRTUAL_PADS=N (1-8): N virtual SDL gamepads, opened like real ones after them, to try local multiplayer without
-// controllers. They have no input of their own: the script's "p<N>" lines press for their players.
+// MKW_PAD_FAKE=N (or MKW_VIRTUAL_PADS=N; 1-7): N virtual gamepads, players 2.. after the real ones (never player 1),
+// to try local multiplayer without controllers. They have no input of their own: the script's "p<N>" lines (or a
+// second script, MKW_INPUT_SCRIPT2..4) press for their players, and MKW_PAD_FAKE_MIRROR=1 copies player 1's gamepad and
+// script presses to them as well.
 static void attach_virtual_pads(void) {
-    const char *e = cfg_get("MKW_VIRTUAL_PADS");
+    const char *m = cfg_get("MKW_PAD_FAKE_MIRROR");
+    fake_mirror = m && *m && strcmp(m, "0");
+    const char *e = cfg_get("MKW_PAD_FAKE");
+    if (!e || !*e) e = cfg_get("MKW_VIRTUAL_PADS");
     int n = e ? atoi(e) : 0;
     if (n <= 0) return;
     if (n > INPUT_MAX_PLAYERS) n = INPUT_MAX_PLAYERS;
@@ -214,9 +228,9 @@ static void attach_virtual_pads(void) {
         d.naxes = SDL_GAMEPAD_AXIS_COUNT;
         d.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
         d.name = "MKW virtual gamepad";
-        if (!SDL_AttachVirtualJoystick(&d)) rt_fatal("input: MKW_VIRTUAL_PADS: cannot attach gamepad %d (%s)", i + 1, SDL_GetError());
+        if (!SDL_AttachVirtualJoystick(&d)) { rt_log("input: MKW_PAD_FAKE: cannot attach gamepad %d (%s)", i + 1, SDL_GetError()); n = i; break; }
     }
-    rt_log("input: %d virtual gamepads (MKW_VIRTUAL_PADS)", n);
+    rt_log("input: %d virtual gamepads (MKW_PAD_FAKE)%s", n, fake_mirror ? ", mirroring player 1" : "");
 }
 
 static void start(void) {
@@ -408,17 +422,22 @@ void input_poll_player(int player, uint64_t *buttons, int32_t *lx, int32_t *ly, 
     if (player <= 0) { input_poll(buttons, lx, ly, rx, ry); return; }
     uint64_t b = 0;
     int32_t sl[2] = {0, 0}, sr[2] = {0, 0};
+    int mirror = 0;
     plat_mutex_lock(&lock);
     if (!state) start();
     if (state == 1 && player < INPUT_MAX_PLAYERS) {
         binds_refresh();
         pads_update();
         SDL_Gamepad *g = extra[player];
-        if (g && SDL_GamepadConnected(g))
+        if (g && SDL_GamepadConnected(g)) {
             gamepad_read(g, input_pad_layout_pick(cfg_value("MKW_PAD_LAYOUT"), extra_east_a[player]), &b, sl, sr);
+            mirror = extra_virtual[player] && fake_mirror;
+            if (mirror && pad && SDL_GamepadConnected(pad)) gamepad_read(pad, pad_layout_get(), &b, sl, sr);
+        }
     }
     plat_mutex_unlock(&lock);
     script_apply(&b, sl, sr, player);
+    if (mirror) script_apply(&b, sl, sr, 0);
     stick_bits(&b, sl[0], sl[1], B_SL_LEFT);
     stick_bits(&b, sr[0], sr[1], B_SR_LEFT);
     if (g_block || g_menu) b = 0, sl[0] = sl[1] = sr[0] = sr[1] = 0;

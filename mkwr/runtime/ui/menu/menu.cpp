@@ -712,6 +712,37 @@ static void pad_lightbar_tick(uint64_t now) {
 }
 #endif
 
+// ---- the banner (menu_banner, ours, D-076): a centred panel of text over the game, e.g. the controller applet's join
+// prompt while the game waits for more controllers. Drawn on every present while set.
+static PlatMutex banner_lock = PLAT_MUTEX_INIT;
+static char g_banner[512];
+static std::atomic<int> g_banner_on;
+
+extern "C" void menu_banner(const char *text) {
+    plat_mutex_lock(&banner_lock);
+    snprintf(g_banner, sizeof g_banner, "%s", text ? text : "");
+    g_banner_on.store(g_banner[0] != 0);
+    plat_mutex_unlock(&banner_lock);
+}
+
+static void banner_draw(const MenuTarget *t, float scale) {
+    if (!g_banner_on.load(std::memory_order_relaxed)) return;
+    char text[sizeof g_banner];
+    plat_mutex_lock(&banner_lock);
+    memcpy(text, g_banner, sizeof text);
+    plat_mutex_unlock(&banner_lock);
+    if (!text[0]) return;
+    ImGui::SetNextWindowPos(ImVec2(t->width * 0.5f, t->height * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowBgAlpha(0.88f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(28 * scale, 22 * scale));
+    ImGui::Begin("##banner", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                 ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoSavedSettings |
+                 ImGuiWindowFlags_NoFocusOnAppearing);
+    ImGui::TextUnformatted(text);
+    ImGui::End();
+    ImGui::PopStyleVar();
+}
+
 extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const char **shot) {
     *shot = NULL;
 #ifdef __PROSPERO__
@@ -730,7 +761,7 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
             settings_select(0);
             set_open(1);
             open = true;
-        } else if (!g_perf_mode) {
+        } else if (!g_perf_mode && !g_banner_on.load(std::memory_order_relaxed)) {
             return 0;
         }
     }
@@ -779,6 +810,7 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
     ImGui::NewFrame();
     if (open) layout_menu(t->width, t->height, scale);
     perf_draw(t, scale);
+    banner_draw(t, scale);
     ImGui::Render();
     if (open) g_save_pending = opt_save_tick(0);
     g_cost_ns += plat_now_ns() - t0;

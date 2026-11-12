@@ -26,6 +26,7 @@ extern "C" {
 int menu_is_open(void);
 void menu_toggle(void);                   // F1 / Esc on the keyboard, Minus+Plus on the pad
 void menu_perf_cycle(void);               // F10: the performance overlay off, fps, full
+void menu_banner(const char *text);       // a centred panel of text over the game until menu_banner(NULL); any thread
 // Holding Minus (the touchpad's click on the PS5) for MKW_MENU_HOLD_MS (PS5 default 1000, elsewhere 0 = off) opens or
 // closes the menu too (ours, D-054). Called by input.c's poll after input_menu_gate, on the polling thread only: raw is
 // the poll's buttons before that gate, *buttons what goes on to the game, combo_held the gate's latch. Minus is held

@@ -505,3 +505,19 @@ copied with their notice (D-054 rules); GPL ones are ideas only.
   gamepad-viewer itself and is under the repository's MIT licence there.
 - Looked at, not used: Wikimedia Commons photos of the DualSense (CC BY-SA / CC0; perspective and skins make them
   poor references for a flat front view), in `$MKW_WORK_DIR/padart-src/commons-*` and `flickr-dualsense-by`.
+
+## Local multiplayer and the DUALSHOCK 4 (2026-11-12, D-076)
+
+- System notifications: `sceKernelSendNotificationRequest(0, &req, sizeof req, 0)` with a 45-byte header and the text,
+  as the samples of John Törnblom's ps5-payload-sdk call it (`samples/notify_debug/main.c`, GPL-3.0; read, not copied:
+  only the call's ABI is used, written anew in `mkwr/runtime/platform/ps5_sdl.c`).
+- libScePad exports on the PS5 (scePadOpenExt, scePadGetControllerInformation, scePadVirtualDevice*): the stub list
+  `ps5-framegen/vendor/PS5_PayloadSDK/sce_stubs/libScePad.c` (names only).
+- libSceUsbd: the PS4 library's libusb-1.0-like calls (sceUsbdGetDeviceList, sceUsbdOpen, sceUsbdClaimInterface,
+  sceUsbdInterruptTransfer, ...) as public PS4 homebrew SDKs (OpenOrbis) name them; signatures follow libusb-1.0
+  (LGPL-2.1; only the API shape, no code). UNVERIFIED on the PS5.
+- The DS4's USB input report 1 and output report 5: the controller's public documentation (psdevwiki "DS4-USB";
+  also the Linux kernel's hid-playstation.c, GPL-2.0, read only). Our parser is written from the byte table.
+- PS5 param.json attributes: psdevwiki's Param.json page (via the Internet Archive): no controller or DS4 bit.
+- Sony's statement that the DS4 works with PS4 games only on the PS5 (2020 press coverage, e.g. gamesradar.com,
+  tomsguide.com).

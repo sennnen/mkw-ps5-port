@@ -5,7 +5,8 @@
 // that changed hands (one user signed out, another in) is a new gamepad to input.c. The pad library's prototypes,
 // constants and the ScePadData layout are the public PS4/PS5 homebrew ones (D-044, docs/REFERENCES.md); the first reads
 // of each pad are logged raw. The face buttons report their PlayStation labels, so the button icons and input.c's layout
-// follow (Cross is south, as SDL maps a DualSense).
+// follow (Cross is south, as SDL maps a DualSense). After the users' four slots come the virtual pads (MKW_PAD_FAKE,
+// SDL_AttachVirtualJoystick) and the DUALSHOCK 4s read over USB (MKW_PS5_DS4=usb, ps5_ds4.c); D-076.
 //
 // The DualSense's own features, each behind an MKW_PS5_* switch in game/env.txt (read once):
 //   MKW_PS5_LIGHTBAR        light bar: "player" (default: blue, red, green, pink by slot), RRGGBB, "0"/"off" (system's)
@@ -36,6 +37,7 @@
 #include "cfg.h"
 #include "input/input.h"
 #include "platform.h"
+#include "ps5_ds4.h"
 #include "ps5_int.h"
 #include "ps5_system.h"
 
@@ -92,11 +94,6 @@ static void set_err(const char *s) { snprintf(err, sizeof err, "%s", s); }
 const char *SDL_GetError(void) { return err; }
 void SDL_free(void *mem) { free(mem); }
 void SDL_SetEventEnabled(Uint32 type, bool enabled) { (void)type, (void)enabled; }
-SDL_JoystickID SDL_AttachVirtualJoystick(const SDL_VirtualJoystickDesc *desc) {
-    (void)desc;
-    set_err("no virtual joysticks on the console");
-    return 0;
-}
 
 static void user_service(void) {
     static PlatOnce once = PLAT_ONCE_INIT;
@@ -138,8 +135,33 @@ int ps5_user(int player, int32_t *id, char *name, size_t cap) {
     return 1;
 }
 
+// A system notification (the toast in the corner the system draws itself, whatever the title shows), for the controller
+// applet's join prompt (ours, D-076). sceKernelSendNotificationRequest as public PS5 payload samples call it: a 45-byte
+// header of zeros, then the UTF-8 text (3075 bytes). UNVERIFIED that a title (not a payload) may send one: the result is
+// logged. MKW_PS5_NOTIFY=0 turns it off.
+int sceKernelSendNotificationRequest(int device, void *req, size_t size, int blocking);
+void ps5_notify(const char *text) {
+    const char *e = cfg_get("MKW_PS5_NOTIFY");
+    if (e && !strcmp(e, "0")) return;
+    static struct { char header[45]; char message[3075]; } req;
+    memset(&req, 0, sizeof req);
+    snprintf(req.message, sizeof req.message, "%s", text);
+    int r = sceKernelSendNotificationRequest(0, &req, sizeof req, 0);
+    static int logged;
+    if (logged++ < 4) {
+        char line[64];
+        snprintf(line, sizeof line, "sdl: notification -> %#x", r);
+        ps5_log(line);
+    }
+}
+
 // ---- gamepads
-#define MAX_PADS 4
+// Slots 0..MAX_USERS-1 hold the logged-in users' pads (login order); the others the virtual pads (MKW_PAD_FAKE, ours,
+// D-076: connected, no input of their own, input.c's script lines and MKW_PAD_FAKE_MIRROR press for them) and the
+// DUALSHOCK 4s read over USB (MKW_PS5_DS4, ps5_ds4.c).
+#define MAX_PADS 8
+#define MAX_USERS 4
+enum { KIND_USER, KIND_VIRTUAL, KIND_DS4_USB };
 enum { BTN_L3 = 0x2, BTN_R3 = 0x4, BTN_OPTIONS = 0x8, BTN_UP = 0x10, BTN_RIGHT = 0x20, BTN_DOWN = 0x40,
        BTN_LEFT = 0x80, BTN_L2 = 0x100, BTN_R2 = 0x200, BTN_L1 = 0x400, BTN_R1 = 0x800, BTN_TRIANGLE = 0x1000,
        BTN_CIRCLE = 0x2000, BTN_CROSS = 0x4000, BTN_SQUARE = 0x8000, BTN_TOUCHPAD = 0x100000 };
@@ -160,6 +182,8 @@ struct SDL_Gamepad {
 
 static struct {
     int32_t user, handle;
+    int kind, ds4;           // KIND_*; the DS4's index in ps5_ds4.c (KIND_DS4_USB)
+    int diagnosed;           // MKW_PS5_DS4 pad diagnostics ran for this open
     SDL_JoystickID id;       // slot + 1 + MAX_PADS * opens: see the top
     unsigned opens;
     int reads, connected, seen_connected, intercepted;
@@ -212,7 +236,7 @@ static int env_int(const char *name, int def, int lo, int hi) {
 // MKW_PS5_LIGHTBAR: 0xRRGGBB for slot s, -1 to leave it to the system (SDL_SetGamepadLED is ignored then too). The
 // PlayStation player colours by default.
 static int lightbar_rgb(int slot) {
-    static const int player[MAX_PADS] = {0x0000ff, 0xff0000, 0x00ff00, 0xff00c0};
+    static const int player[MAX_PADS] = {0x0000ff, 0xff0000, 0x00ff00, 0xff00c0, 0x0000ff, 0xff0000, 0x00ff00, 0xff00c0};
     const char *e = cfg_get("MKW_PS5_LIGHTBAR");   // env.txt, then mkw.ini (the settings menu)
     if (!e || !*e || !strcmp(e, "player")) return player[slot];
     if (!strcmp(e, "0") || !strcmp(e, "off")) return -1;
@@ -263,6 +287,7 @@ static int gyro_invert(void) {   // bit i: negate gyro axis i (MKW_PS5_GYRO_INVE
 
 // ---- the DualSense's own features
 static void lightbar_set(int s, int rgb) {
+    if (rgb >= 0 && pads[s].kind == KIND_DS4_USB) ps5_ds4_usb_output(pads[s].ds4, pads[s].vib[0], pads[s].vib[1], rgb);
     if (rgb < 0 || pads[s].handle < 0) return;
     ScePadLightBarParam p = {(uint8_t)(rgb >> 16), (uint8_t)(rgb >> 8), (uint8_t)rgb, 0};
     int r = scePadSetLightBar(pads[s].handle, &p);
@@ -316,6 +341,11 @@ static void triggers_set(int s, int amp) {   // amp 0: the resistance; 1..8: vib
 // At open and again after a reconnect (a controller that comes back may have lost them; UNVERIFIED whether it does).
 static void pad_features(int s, const char *why) {
     int32_t h = pads[s].handle;
+    if (h < 0) {   // a DS4 on USB: only its light bar
+        pads[s].vib_known = 0;
+        lightbar_set(s, lightbar_rgb(s));
+        return;
+    }
     int vm = vibration_mode();
     int rv = vm ? scePadSetVibrationMode(h, vm) : 0;
     int rm = scePadSetMotionSensorState(h, true);
@@ -344,7 +374,7 @@ static void pad_open(int s, int32_t user) {
                              : "sdl: Cross confirms: Cross is A, Circle is B");
     }
     pads[s].user = user, pads[s].handle = h2, pads[s].reads = 0, pads[s].connected = pads[s].seen_connected = 0;
-    pads[s].opens++;
+    pads[s].opens++, pads[s].kind = KIND_USER, pads[s].diagnosed = 0;
     pads[s].id = (SDL_JoystickID)(s + 1 + MAX_PADS * pads[s].opens);
     pads[s].intercepted = 0, pads[s].btn = 0, pads[s].touch_n = 0, pads[s].menu_until = 0, pads[s].rumble_until = 0;
     pads[s].chk_have = pads[s].chk_done = 0, pads[s].ts = 0;
@@ -353,12 +383,48 @@ static void pad_open(int s, int32_t user) {
     pad_features(s, "opened");
 }
 
+// A slot of its own for each DS4 ps5_ds4.c found on USB (after the users' slots and the virtual pads). pad_lock held.
+static void scan_ds4(void) {
+    int n = ps5_ds4_usb_count();
+    for (int i = 0; i < n; i++) {
+        int have = 0, s = MAX_USERS;
+        for (int k = MAX_USERS; k < MAX_PADS; k++) have |= pads[k].kind == KIND_DS4_USB && pads[k].ds4 == i;
+        if (have) continue;
+        while (s < MAX_PADS && pads[s].kind) s++;
+        if (s == MAX_PADS) return;
+        pads[s].kind = KIND_DS4_USB, pads[s].ds4 = i, pads[s].handle = pads[s].user = -1, pads[s].opens++;
+        pads[s].id = (SDL_JoystickID)(s + 1 + MAX_PADS * pads[s].opens);
+        pads[s].connected = pads[s].seen_connected = 0, pads[s].reads = 0, pads[s].btn = 0;
+        memset(pads[s].stick, 0x80, sizeof pads[s].stick), memset(pads[s].trig, 0, sizeof pads[s].trig);
+        char line[96];
+        snprintf(line, sizeof line, "sdl: DUALSHOCK 4 %d (USB, MKW_PS5_DS4) in slot %d", i, s);
+        ps5_log(line);
+    }
+}
+
+// MKW_PS5_DS4=pad: a user's pad that has not read connected in its first 120 reads (a DS4, or a pad that is off) is
+// looked at once (ps5_ds4_pad_diagnose); a handle it opens that reads connected is taken instead. pad_lock held.
+static void diagnose(int s) {
+    if (pads[s].kind != KIND_USER || pads[s].handle < 0 || pads[s].diagnosed || pads[s].seen_connected || pads[s].reads < 120)
+        return;
+    pads[s].diagnosed = 1;
+    int32_t h = ps5_ds4_pad_diagnose(pads[s].user, pads[s].handle);
+    if (h < 0) return;
+    char line[96];
+    snprintf(line, sizeof line, "sdl: pad %d: the handle %#x from scePadOpenExt reads connected: taken", s, h);
+    ps5_log(line);
+    pads[s].handle = h;
+    pad_features(s, "opened (scePadOpenExt)");
+}
+
 static void scan(void) {   // pad_lock held: each logged-in user's pad keeps its slot; the first user gets slot 0
     int32_t initial = -1;
     sceUserServiceGetInitialUser(&initial);
-    int32_t users[MAX_PADS];
-    int n = login_order(users, MAX_PADS);
-    for (int s = 0; s < MAX_PADS; s++) {
+    int32_t users[MAX_USERS];
+    int n = login_order(users, MAX_USERS);
+    scan_ds4();
+    for (int s = 0; s < MAX_USERS; s++) {
+        diagnose(s);
         if (pads[s].handle < 0) continue;
         int found = 0;
         for (int k = 0; k < n; k++) found |= users[k] == pads[s].user;
@@ -371,24 +437,26 @@ static void scan(void) {   // pad_lock held: each logged-in user's pad keeps its
     }
     for (int k = 0; k < n; k++) {
         int have = 0;
-        for (int s = 0; s < MAX_PADS; s++) have |= pads[s].handle >= 0 && pads[s].user == users[k];
+        for (int s = 0; s < MAX_USERS; s++) have |= pads[s].handle >= 0 && pads[s].user == users[k];
         if (have) continue;
         int s = users[k] == initial ? 0 : 1;
         if (s == 0 && pads[0].handle >= 0) continue;
-        while (s > 0 && s < MAX_PADS && pads[s].handle >= 0) s++;
-        if (s < MAX_PADS) pad_open(s, users[k]);
+        while (s > 0 && s < MAX_USERS && pads[s].handle >= 0) s++;
+        if (s < MAX_USERS) pad_open(s, users[k]);
     }
 }
 
 static void pads_init(void) {   // pad_lock held
     if (pads_ready) return;
     pads_ready = 1;
-    for (int s = 0; s < MAX_PADS; s++) pads[s].user = pads[s].handle = -1;
+    for (int s = 0; s < MAX_PADS; s++) pads[s].user = pads[s].handle = -1, pads[s].kind = KIND_USER;
     user_service();
     char line[64];
     snprintf(line, sizeof line, "sdl: scePadInit -> %#x", scePadInit());
     ps5_log(line);
 }
+
+static int present(int s) { return pads[s].handle >= 0 || pads[s].kind != KIND_USER; }   // pad_lock held
 
 // The lowest connected slot: input.c makes its gamepad player 1 (SDL_GetGamepads lists slots in order), the one whose
 // Minus+Plus opens the menu.
@@ -509,6 +577,8 @@ static void pad_derive(int s, uint64_t now) {
 }
 
 static void vib_send(int s, uint8_t large, uint8_t small) {
+    if (pads[s].kind == KIND_DS4_USB) ps5_ds4_usb_output(pads[s].ds4, large, small, -1);
+    if (pads[s].handle < 0) { pads[s].vib[0] = large, pads[s].vib[1] = small, pads[s].vib_known = pads[s].kind == KIND_DS4_USB; return; }
     if (pads[s].vib_known && pads[s].vib[0] == large && pads[s].vib[1] == small) return;   // a system call saved
     uint8_t v[2] = {large, small};
     int r = scePadSetVibration(pads[s].handle, v);
@@ -521,10 +591,11 @@ static void read_all(void) {   // pad_lock held
     uint64_t now = plat_now_ns();
     if (!scan_ns || now - scan_ns > 1000000000ull) scan_ns = now, scan();
     for (int s = 0; s < MAX_PADS; s++) {
-        if (pads[s].handle < 0) continue;
+        if (pads[s].kind == KIND_VIRTUAL || (pads[s].handle < 0 && pads[s].kind != KIND_DS4_USB)) continue;
         uint8_t d[512] = {0};
-        int r = scePadReadState(pads[s].handle, d);
-        int conn = r == 0 && d[PD_CONNECTED];
+        int ds4 = pads[s].kind == KIND_DS4_USB;
+        int r = ds4 ? 0 : scePadReadState(pads[s].handle, d);
+        int conn = ds4 ? ps5_ds4_usb_read(pads[s].ds4, d) : r == 0 && d[PD_CONNECTED];
         if (pads[s].reads < 3) {
             char hex[3 * 80 + 96];
             int k = snprintf(hex, sizeof hex, "sdl: pad %d read %d -> %#x, connected %d:", s, pads[s].reads, r, conn);
@@ -536,7 +607,7 @@ static void read_all(void) {   // pad_lock held
             static int logged;
             logf_limited(&logged, 16, "sdl: pad %d %s (read -> %#x)", s, conn ? "reconnected" : "disconnected", r);
         }
-        if (conn && !pads[s].connected && pads[s].seen_connected) pad_features(s, "reconnected");
+        if (conn && !pads[s].connected && (pads[s].seen_connected || ds4)) pad_features(s, "reconnected");
         pads[s].connected = conn;
         pads[s].seen_connected |= conn;
         if (conn) {
@@ -578,7 +649,7 @@ SDL_JoystickID *SDL_GetGamepads(int *count) {
     plat_mutex_lock(&pad_lock);
     pads_init();
     for (int s = 0; s < MAX_PADS; s++)
-        if (pads[s].handle >= 0 && pads[s].connected && ids) ids[n++] = pads[s].id;
+        if (present(s) && pads[s].connected && ids) ids[n++] = pads[s].id;
     plat_mutex_unlock(&pad_lock);
     if (count) *count = n;
     return ids;
@@ -589,14 +660,14 @@ SDL_Gamepad *SDL_OpenGamepad(SDL_JoystickID id) {
     int s = (int)((id - 1) % MAX_PADS);
     SDL_Gamepad *g = NULL;
     plat_mutex_lock(&pad_lock);
-    if (pads[s].handle >= 0 && pads[s].id == id) g = &pads[s].g[pads[s].opens & 1], g->slot = s, g->id = id;
+    if (present(s) && pads[s].id == id) g = &pads[s].g[pads[s].opens & 1], g->slot = s, g->id = id;
     plat_mutex_unlock(&pad_lock);
     return g;
 }
 void SDL_CloseGamepad(SDL_Gamepad *g) { (void)g; }
 
 // pad_lock held: g is the gamepad its slot holds now (not one of a user who signed out).
-static int live(SDL_Gamepad *g) { return g && pads[g->slot].handle >= 0 && pads[g->slot].id == g->id; }
+static int live(SDL_Gamepad *g) { return g && present(g->slot) && pads[g->slot].id == g->id; }
 
 bool SDL_GamepadConnected(SDL_Gamepad *g) {
     if (!g) return false;
@@ -607,7 +678,34 @@ bool SDL_GamepadConnected(SDL_Gamepad *g) {
 }
 
 SDL_JoystickID SDL_GetGamepadID(SDL_Gamepad *g) { return g ? g->id : 0; }
-const char *SDL_GetGamepadName(SDL_Gamepad *g) { (void)g; return "DualSense Wireless Controller"; }
+const char *SDL_GetGamepadName(SDL_Gamepad *g) {
+    int k = g ? pads[g->slot].kind : KIND_USER;
+    return k == KIND_VIRTUAL ? "MKW virtual gamepad" : k == KIND_DS4_USB ? "DUALSHOCK 4 (USB)" : "DualSense Wireless Controller";
+}
+
+// MKW_PAD_FAKE / MKW_VIRTUAL_PADS (input.c): a pad in the first free slot after the users', connected from now on, with
+// no input of its own (input.c's script lines for its player, or MKW_PAD_FAKE_MIRROR, press for it).
+SDL_JoystickID SDL_AttachVirtualJoystick(const SDL_VirtualJoystickDesc *desc) {
+    (void)desc;
+    SDL_JoystickID id = 0;
+    plat_mutex_lock(&pad_lock);
+    pads_init();
+    int s = MAX_USERS;
+    while (s < MAX_PADS && pads[s].kind) s++;
+    if (s < MAX_PADS) {
+        pads[s].kind = KIND_VIRTUAL, pads[s].handle = pads[s].user = -1, pads[s].opens++;
+        pads[s].id = id = (SDL_JoystickID)(s + 1 + MAX_PADS * pads[s].opens);
+        pads[s].connected = pads[s].seen_connected = 1, pads[s].btn = 0;
+        memset(pads[s].stick, 0x80, sizeof pads[s].stick), memset(pads[s].trig, 0, sizeof pads[s].trig);
+        char line[64];
+        snprintf(line, sizeof line, "sdl: virtual pad in slot %d", s);
+        ps5_log(line);
+    } else {
+        set_err("no free pad slot for a virtual pad");
+    }
+    plat_mutex_unlock(&pad_lock);
+    return id;
+}
 SDL_PropertiesID SDL_GetGamepadProperties(SDL_Gamepad *g) { return g ? 1 : 0; }
 
 bool SDL_GetBooleanProperty(SDL_PropertiesID props, const char *name, bool def) {
