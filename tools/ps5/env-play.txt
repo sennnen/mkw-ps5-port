@@ -1,0 +1,7 @@
+# Play settings for game/env.txt: the built-in defaults (ps5_sys.c) plus the lines below. No input script, no screenshots.
+MKW_PS5_STATS=60
+# Quiet console (2026-11-12, the user's request: the PS5 runs unattended at night): no vibration of any kind.
+MKW_RUMBLE=0
+MKW_RUMBLE_STRENGTH=0
+MKW_RUMBLE_TRIGGERS=0
+MKW_PS5_TRIGGERS=0
