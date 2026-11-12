@@ -535,6 +535,7 @@ int vk_astc_record(VkCommandBuffer cb, VkBuffer src, VkDeviceSize src_size, cons
     VkQueryPool tpool = t_pool;
     plat_mutex_unlock(&t_lock);
     if (whole >= 0) vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, tpool, 2 * (uint32_t)whole);
+    uint32_t gp = vk_gp_on() > 0 ? vk_gp_begin(cb) : 0;   // MKW_GPU_PROFILE (diag/vk_gpuprof.c)
     VkDescriptorBufferInfo dbi[3] = {{sb, 0, cap_in}, {sb, cap_in, cap_out}, {tab, 0, TAB_SIZE}};
     VkWriteDescriptorSet w[3];
     for (int i = 0; i < 3; i++)
@@ -633,6 +634,7 @@ int vk_astc_record(VkCommandBuffer cb, VkBuffer src, VkDeviceSize src_size, cons
         mem_barrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
                     VK_ACCESS_2_HOST_READ_BIT);
     if (whole >= 0) vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, tpool, 2 * (uint32_t)whole + 1);
+    if (gp) vk_gp_end(cb, gp, VK_GP_ASTC, 0);
     if (timed) {
         plat_mutex_lock(&t_lock);
         t_call[id % TA].chunks = (uint32_t)chunks;

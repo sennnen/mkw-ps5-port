@@ -45,6 +45,7 @@
 #include "tex.h"
 #include "vk.h"
 #include "vk_exec.h"
+#include "hacks.h"
 #include "platform/platform.h"
 
 enum { W_FORMAT, W_REGION, W_BUFFER, W_OVERLAP, W_COPY, W_CLEAR, W_QUERY, W_COUNT };
@@ -106,9 +107,141 @@ static void write_counter(uint64_t addr, uint64_t counter) {
 // (main+0x13e174) to pick the present interval; with the submit's time it saw ~17 of 34 ms, stayed at interval 1 and
 // ran the race at half speed (vel3, 10/11/2026). 0: the submit's time only.
 typedef struct { uint64_t fence, last; uint32_t refs; } ReportGroup;   // the timestamp reports of one fence
-typedef struct { uint64_t addr, ts; ReportGroup *g; } ReportCb;
+typedef struct { uint64_t addr, ts; ReportGroup *g; int32_t q; } ReportCb;   // q: MKW_GPU_TIMESTAMPS slot, -1 none
 static ReportGroup *group_cur;   // under pending_lock
 static PlatMutex pending_lock;
+static int gpu_end_mode(void);
+
+// MKW_GPU_TIMESTAMPS (PS5 default 1, else 0; "ab"): each timestamp report also writes a Vulkan timestamp query at its
+// place in the replay (TIMESTAMP_TOP at the top of the pipe, the others when the work before is done), and at the fence
+// the report takes the GPU's time for it, in the game's clock, instead of the submit's time moved to the GPU's end.
+// The game measures its GPU frame with two such reports (main+0x773c: the time between them in us and in percent of
+// 16.67 ms, read by its resolution controller main+0x36390 and its level of detail main+0x4a13c0); with the submit's
+// times they were nearly equal (a whole frame's reports go out in one or two submits), so the game saw an idle GPU.
+// The GPU clock is put on the host's by the reports themselves: a report read at its fence's completion was written
+// before that moment, so host - GPU over every report is at least the clocks' offset, and the least of it over the
+// last 0.5-1 s is the offset (plus the completion thread's latency at best, ~0.1-0.2 ms). The gaps between reports are
+// the GPU's own; the absolute times are those of the fence within the latency. MKW_REPLAY_PAR: a chunk recorded again
+// writes the queries the first recording took (ts_again), whose callbacks are already queued.
+#define TS_N 4096
+#define TS_AGAIN 1024
+static int ts_state = -1;                // -1 not set up, 0 off, 1 on (under pending_lock)
+static VkQueryPool ts_pool;
+static double ts_period;                 // ns a GPU tick
+static uint64_t ts_mask;
+static uint32_t ts_next;                 // pending_lock
+static volatile uint8_t ts_busy[TS_N];   // from the write until the callback read the slot
+static struct { uint64_t fence; const void *op; int32_t q; } ts_again[TS_AGAIN];   // pending_lock
+static unsigned ts_again_head;
+// completion thread
+static int64_t ts_off_cur = INT64_MAX, ts_off_prev = INT64_MAX, ts_off_logged;
+static uint64_t ts_win_t0, ts_log_t0, ts_n_gpu, ts_n_old;
+static uint64_t ts_n_noslot;             // pending_lock
+
+static int ts_on(void) {   // pending_lock held
+    if (ts_state >= 0) return ts_state;
+    ts_state = 0;
+#ifdef __PROSPERO__
+    int mode = rt_knob("GPU_TIMESTAMPS", "1");
+#else
+    int mode = rt_knob("GPU_TIMESTAMPS", "0");
+#endif
+    if (!mode || !nvn_report_at_submit() || !gpu_end_mode()) {
+        rt_log("vk: counter reports: GPU timestamps off (MKW_GPU_TIMESTAMPS=%d; at submit %d, GPU end %d)", mode,
+               nvn_report_at_submit(), gpu_end_mode());
+        return 0;
+    }
+    VkCtx *v = vk_ctx();
+    VkPhysicalDeviceVulkan12Features f12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceFeatures2 f2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f12};
+    vkGetPhysicalDeviceFeatures2(v->phys, &f2);
+    uint32_t nf = 0;
+    VkQueueFamilyProperties qf[16];
+    vkGetPhysicalDeviceQueueFamilyProperties(v->phys, &nf, NULL);
+    if (nf > 16) nf = 16;
+    vkGetPhysicalDeviceQueueFamilyProperties(v->phys, &nf, qf);
+    uint32_t bits = v->gfx_family < nf ? qf[v->gfx_family].timestampValidBits : 0;
+    VkQueryPoolCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP,
+                                .queryCount = TS_N};
+    if (!f12.hostQueryReset || bits < 32 || v->props.limits.timestampPeriod <= 0 ||
+        vkCreateQueryPool(v->device, &qi, NULL, &ts_pool) != VK_SUCCESS) {
+        rt_log("vk: counter reports: no GPU timestamps (hostQueryReset %u, valid bits %u, period %.3f): submit times",
+               f12.hostQueryReset, bits, v->props.limits.timestampPeriod);
+        return 0;
+    }
+    vkResetQueryPool(v->device, ts_pool, 0, TS_N);
+    ts_period = v->props.limits.timestampPeriod;
+    ts_mask = bits >= 64 ? ~0ull : (1ull << bits) - 1;
+    rt_log("vk: counter reports: GPU timestamps (MKW_GPU_TIMESTAMPS%s; period %.3f ns, %u valid bits)",
+           mode == 2 ? "=ab: in the B blocks" : "", ts_period, bits);
+    return ts_state = mode;
+}
+
+// pending_lock held. The query of a timestamp report at its place in ex->cb; -1 when off or no slot is free.
+static int32_t ts_write(VkExec *ex, const p_report_counter *p) {
+    int mode = ts_on();
+    if (!mode || !RT_KNOB_ON(mode)) return -1;
+    uint32_t q = ts_next % TS_N;
+    if (ts_busy[q]) return ts_n_noslot++, -1;
+    ts_busy[q] = 1, ts_next++;
+    vkCmdWriteTimestamp2(ex->cb, p->type == NVN_COUNTER_TYPE_TIMESTAMP_TOP ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT
+                                                                          : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                         ts_pool, q);
+    ex->recorded++;
+    ts_again[ts_again_head++ % TS_AGAIN] = (typeof(ts_again[0])){ex->fence, p, (int32_t)q};
+    return (int32_t)q;
+}
+
+// A chunk recorded again (MKW_REPLAY_PAR): the first recording's command buffer is not submitted, so this one writes
+// the query its callback will read.
+static void ts_rewrite(VkExec *ex, const p_report_counter *p) {
+    if (p->type == NVN_COUNTER_TYPE_SAMPLES_PASSED || nvn_gpu_only(p->addr)) return;
+    plat_mutex_lock(&pending_lock);
+    if (ts_state > 0)
+        for (unsigned k = 1; k <= TS_AGAIN && k <= ts_again_head; k++) {
+            unsigned i = (ts_again_head - k) % TS_AGAIN;
+            if (ts_again[i].fence != ex->fence || ts_again[i].op != p || ts_again[i].q < 0) continue;
+            vkCmdWriteTimestamp2(ex->cb, p->type == NVN_COUNTER_TYPE_TIMESTAMP_TOP ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT
+                                                                                  : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                                 ts_pool, (uint32_t)ts_again[i].q);
+            ex->recorded++;
+            ts_again[i].q = -1;
+            break;
+        }
+    plat_mutex_unlock(&pending_lock);
+}
+
+// Completion thread: slot q's GPU time in host ticks (rt_ticks_real), and the slot freed. 0: not written (the old way).
+static int ts_read(int32_t q, uint64_t *real) {
+    VkDevice dev = vk_ctx()->device;
+    uint64_t v[2] = {0, 0};
+    VkResult res = vkGetQueryPoolResults(dev, ts_pool, (uint32_t)q, 1, sizeof v, v, sizeof v,
+                                         VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+    vkResetQueryPool(dev, ts_pool, (uint32_t)q, 1);
+    __atomic_store_n(&ts_busy[q], 0, __ATOMIC_RELEASE);
+    if ((res != VK_SUCCESS && res != VK_NOT_READY) || !v[1]) return ts_n_old++, 0;
+    uint64_t now = rt_ticks_real();
+    int64_t gns = (int64_t)((double)(v[0] & ts_mask) * ts_period), cand = (int64_t)(now * RT_TICK_NS) - gns;
+    if (!ts_win_t0 || now - ts_win_t0 > 500000000ull / RT_TICK_NS)   // windows of 0.5 s: follows a drift
+        ts_off_prev = ts_off_cur, ts_off_cur = INT64_MAX, ts_win_t0 = now;
+    if (cand < ts_off_cur) ts_off_cur = cand;
+    int64_t off = ts_off_cur < ts_off_prev ? ts_off_cur : ts_off_prev, t = (gns + off) / (int64_t)RT_TICK_NS;
+    *real = t <= 0 ? 0 : (uint64_t)t > now ? now : (uint64_t)t;
+    ts_n_gpu++;
+    if (!ts_log_t0) ts_log_t0 = now, ts_off_logged = off;
+    if (now - ts_log_t0 > 30000000000ull / RT_TICK_NS) {
+        plat_mutex_lock(&pending_lock);
+        uint64_t noslot = ts_n_noslot;
+        ts_n_noslot = 0;
+        plat_mutex_unlock(&pending_lock);
+        rt_log("vk: counter reports in 30 s: %llu with the GPU's time, %llu without (not written: submit time), %llu "
+               "without a free query; GPU clock against the host's moved %+.1f us",
+               (unsigned long long)ts_n_gpu, (unsigned long long)ts_n_old, (unsigned long long)noslot,
+               (double)(off - ts_off_logged) / 1e3);
+        ts_log_t0 = now, ts_off_logged = off, ts_n_gpu = ts_n_old = 0;
+    }
+    return 1;
+}
 
 static int gpu_end_mode(void) {
     static int mode = -1;
@@ -122,6 +255,8 @@ static int gpu_end_mode(void) {
 
 static void counter_cb(void *arg) {
     ReportCb *r = arg;
+    uint64_t real = 0;
+    int gpu = r->q >= 0 && ts_read(r->q, &real);   // MKW_GPU_TIMESTAMPS; frees the slot either way
     if (!nvn_report_at_submit()) write_counter(r->addr, 0);   // written at the submit instead (nvn_api_cmd.c)
     else if (r->g) {
         uint64_t now = rt_ticks(), *ts = (uint64_t *)(uintptr_t)(r->addr + 8);
@@ -131,8 +266,11 @@ static void counter_cb(void *arg) {
         if (done && group_cur == r->g) group_cur = NULL;
         plat_mutex_unlock(&pending_lock);
         // Only the value this report wrote: a later submit may have reported to the same address since.
-        if (now > last && __atomic_load_n(ts, __ATOMIC_RELAXED) == r->ts && RT_KNOB_ON(gpu_end_mode()))
-            __atomic_store_n(ts, r->ts + (now - last), __ATOMIC_RELAXED);
+        if (__atomic_load_n(ts, __ATOMIC_RELAXED) == r->ts) {
+            uint64_t v = gpu ? turbo_clock(real) : now;
+            if (gpu) __atomic_store_n(ts, v < now ? v : now, __ATOMIC_RELAXED);
+            else if (now > last && RT_KNOB_ON(gpu_end_mode())) __atomic_store_n(ts, r->ts + (now - last), __ATOMIC_RELAXED);
+        }
         if (done) free(r->g);
     }
     free(r);
@@ -236,6 +374,9 @@ int vk_exec_oq_state(void) { return (oq_counting != 0) | (oq_open >= 0) << 1; }
 
 void vk_exec_xfer_shutdown(void) {
     if (oq_state > 0) vkDestroyQueryPool(vk_ctx()->device, oq_pool, NULL);
+    if (ts_state > 0) vkDestroyQueryPool(vk_ctx()->device, ts_pool, NULL);
+    ts_pool = VK_NULL_HANDLE, ts_state = -1, ts_next = 0, ts_again_head = 0;
+    memset((void *)ts_busy, 0, sizeof ts_busy);
     oq_pool = VK_NULL_HANDLE, oq_state = 0, oq_next = 0, oq_counting = oq_reported = oq_keep = 0, oq_open = -1;
     oq_nseg = 0, oq_lost = 0, oq_count = 0;
     memset((void *)oq_busy, 0, sizeof oq_busy);
@@ -316,7 +457,7 @@ static void signal_event(VkExec *ex, const p_signal_event *p) {
 }
 
 static void report_counter(VkExec *ex, const p_report_counter *p) {
-    if (again) return;
+    if (again) return ts_rewrite(ex, p);
     int samples = p->type == NVN_COUNTER_TYPE_SAMPLES_PASSED && oq_ready();
     if (nvn_gpu_only(p->addr)) {   // CPU-invisible pool: no host memory behind it
         if (samples) oq_report(ex, 0);
@@ -331,7 +472,7 @@ static void report_counter(VkExec *ex, const p_report_counter *p) {
     if (!samples) {
         ReportCb *r = malloc(sizeof *r);
         if (!r) rt_fatal("vk: out of memory");
-        *r = (ReportCb){p->addr, 0, NULL};
+        *r = (ReportCb){p->addr, 0, NULL, -1};
         if (nvn_report_at_submit() && gpu_end_mode()) {   // the value the submit wrote (nvn_api_cmd.c)
             r->ts = __atomic_load_n((const uint64_t *)(uintptr_t)(p->addr + 8), __ATOMIC_RELAXED);
             if (!group_cur || group_cur->fence != ex->fence) {
@@ -342,6 +483,7 @@ static void report_counter(VkExec *ex, const p_report_counter *p) {
             r->g = group_cur;
             r->g->refs++;
             if (r->ts > r->g->last) r->g->last = r->ts;
+            r->q = ts_write(ex, p);
         }
         vk_completion_add(ex->fence, counter_cb, r);
     }

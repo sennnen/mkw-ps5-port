@@ -68,6 +68,7 @@ typedef struct {
     int res_valid;                       // the graphics sets bound hold what the inputs in RS give (bind_resources)
 } DrawB;
 extern _Thread_local DrawB *dtl_b DRAW_SHARED;   // vk_exec_draw.c
+extern int gp_on DRAW_SHARED;                     // MKW_GPU_PROFILE (vk_exec.c, diag/vk_gpuprof.c)
 #define B (*dtl_b)
 
 // The draw or dispatch being bound (vk_exec_bind.c), set by the ops: its dispatch size and base instance, its compute

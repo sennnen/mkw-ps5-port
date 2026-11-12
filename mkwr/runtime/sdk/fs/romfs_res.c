@@ -26,6 +26,18 @@
 #define ARCHIVE "System/GymlArchive/general_format.Product_100.sarc.zs"
 #define MEMBER "Gyml/GamePerformanceGraphicsConfigGParam/30_Extendted.game__GamePerformanceGraphicsConfigGParam.bgyml"
 #define SCENE_SCALE 0.65
+// The 65 % above is the game's dynamic resolution at its floor: it was measured when the counter reports carried the
+// fence's host time, so the game's GPU meter read a GPU always over budget (D-082). With MKW_GPU_TIMESTAMPS the meter
+// reads the GPU's real time and the scale moves between that floor and 1.0, so For3D is the requested lines (the top of
+// the range) instead of lines / 0.65, which would let the 3D scene grow to 1.54 times the setting.
+static double scene_scale(void) {
+#ifdef __PROSPERO__
+    int gts = rt_knob("GPU_TIMESTAMPS", "1");
+#else
+    int gts = rt_knob("GPU_TIMESTAMPS", "0");
+#endif
+    return gts == 1 ? 1.0 : SCENE_SCALE;
+}
 
 static uint16_t u16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
 static uint32_t u32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
@@ -101,8 +113,9 @@ static const char *write_overlay(int lines, float lod) {
     char ohex[65];
     sha256(z, zn, osha);
     hex(osha, ohex);
-    if (lod > 0) snprintf(dir, sizeof dir, "%s/cache/graphics-r%d-lod%g", exe, lines, (double)lod);
-    else snprintf(dir, sizeof dir, "%s/cache/resolution-%d", exe, lines);
+    const char *gt = scene_scale() == 1.0 ? "-gt" : "";   // For3D = lines (MKW_GPU_TIMESTAMPS)
+    if (lod > 0) snprintf(dir, sizeof dir, "%s/cache/graphics-r%d-lod%g%s", exe, lines, (double)lod, gt);
+    else snprintf(dir, sizeof dir, "%s/cache/resolution-%d%s", exe, lines, gt);
     snprintf(man, sizeof man, "%s/manifest.tsv", dir);
     uint64_t mn = 0;
     char *old = (char *)plat_file_read(man, &mn);
@@ -118,7 +131,7 @@ static const char *write_overlay(int lines, float lod) {
     int changed = 0;
     if (at && mlen > 16 && !memcmp(s + at, "YB", 2)) {
         uint32_t keys_off = u32(s + at + 4), root = u32(s + at + 12);
-        uint32_t r3d = lines > 0 ? (uint32_t)ceil(lines / SCENE_SCALE) : 0;
+        uint32_t r3d = lines > 0 ? (uint32_t)ceil(lines / scene_scale()) : 0;
         changed = patch_dict(s + at, mlen, keys_off, root, "", r3d, (uint32_t)(lines > 0 ? lines : 0), lod, 0);
     }
     if (!changed) { free(s); rt_log("resolution: no resolution fields in %s", MEMBER); return NULL; }
@@ -139,7 +152,7 @@ static const char *write_overlay(int lines, float lod) {
     free(out);
     if (!ok) { rt_log("resolution: cannot write %s", dir); return NULL; }
     rt_log("resolution: %d lines (3D %u, screen %d), detail distance %g: %d fields in %s", lines,
-           (unsigned)ceil(lines / SCENE_SCALE), lines, (double)lod, changed, dir);
+           (unsigned)ceil(lines / scene_scale()), lines, (double)lod, changed, dir);
     return dir;
 }
 

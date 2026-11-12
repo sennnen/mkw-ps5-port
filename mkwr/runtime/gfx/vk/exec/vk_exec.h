@@ -50,6 +50,7 @@ typedef struct VkExec {
     int recorded;                        // Vulkan commands recorded so far; every handler adds the ones it records
     int in_pass;                         // inside vkCmdBeginRendering
     uint32_t pass_crumb;                 // the open pass's start mark (diag/vk_crumbs.c), 0 none
+    uint32_t gp_tok, gp_cat;             // MKW_GPU_PROFILE: the open pass's interval (diag/vk_gpuprof.c), 0 none
     uint32_t dirty;                      // VK_EXEC_DIRTY_*
 
     // ---- render targets (OP_SET_RT) and the current pass

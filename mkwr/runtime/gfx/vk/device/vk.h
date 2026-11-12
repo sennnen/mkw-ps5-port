@@ -525,6 +525,14 @@ VkCommandBuffer vk_sync_split(void);
 #define VK_SPLIT_EXTRA 64
 VkCommandBuffer vk_sync_split_with(const VkCommandBuffer *extra, int nextra);
 // MKW_PASS_TIMING (vk_passtime.c): GPU timestamps around render passes, summed by pass size.
+// MKW_GPU_PROFILE (diag/vk_gpuprof.c): GPU ms a frame by group, a line every 5 s, with MKW_REPLAY_PAR too
+enum { VK_GP_SHADOW, VK_GP_DEPTH, VK_GP_FULL, VK_GP_HALF, VK_GP_SMALL, VK_GP_COMPUTE, VK_GP_MESH, VK_GP_COPY,
+       VK_GP_ASTC, VK_GP_PRESENT, VK_GP_N };
+int vk_gp_on(void);
+uint32_t vk_gp_begin(VkCommandBuffer cb);   // a timestamp before the work; 0 when off or no slot is free
+void vk_gp_end(VkCommandBuffer cb, uint32_t tok, int cat, uint64_t fence);   // after it; fence 0: not known
+int vk_gp_pass_cat(uint32_t w, uint32_t h, uint32_t layers, int ncolor);    // VK_GP_SHADOW .. VK_GP_SMALL
+void vk_gp_frame(void);                     // at a present: reads the finished intervals, the line every 5 s
 int vk_pt_on(void);
 void vk_pt_mark(VkCommandBuffer cb, uint32_t key);   // outside a pass; key: w << 16 | h of the pass beginning, else 0
 void vk_pt_submit_begin(VkCommandBuffer cb);

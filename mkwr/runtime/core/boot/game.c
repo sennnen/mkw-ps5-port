@@ -224,6 +224,81 @@ static void frame_trace(uint64_t obj, uint64_t t0) {
     prev = now;
 }
 
+// ---- The game's GPU meter and resolution controller (MKW_DYNRES_LOG, default 1: a "dynres:" line every 5 s)
+// Read on our main.img (MKW 1.0.0) with tools/analisis/disasm.py, 2026-11-12:
+// - The meter, *[*GOT main+0x32f83b8]: once a frame (main+0x773c, from the scene loops main+0x18fc80, 0x1cd220,
+//   0xe32ba0, when bit 4 of their flags byte is set) it reads two timestamp reports of a query set (+0x58/+0x60/+0x68,
+//   a ring of three; reports at [set+0x28] and [set+0x40], both written when [set+0xc0] == 3) with
+//   nvnDeviceGetTimestampInNanoseconds (proc slot main+0x3304430) and stores in entry [meter+0x50] (of [meter+0x4c],
+//   entries at +8, 0x20 bytes): f32 GPU us (end - begin times 0.001) and f32 percent of 16666.67 us (main+0x297410c, a
+//   60 Hz frame in every mode), and a history (averages of 3 and 5, slopes). Its readers: the controller below,
+//   main+0x4a13c0 (percent - 20 ...: a detail level) and main+0x25ea98c (the largest percent).
+// - The controller, *[*GOT main+0x32f83b0] + 0x58 (main+0x36390, called by main+0x4520 once a frame): [+8] instances
+//   (0x588 bytes at [+0x10]), each reading meter entry i: [+0] the percent, [+0x28] a scale, moved by
+//   (target [ctl+0x24] - percent) x 0.01 x a gain ([+0x30..+0x3c]) and held within [[+0x2c], 1.0] (0.999 written at
+//   +0x2c in one state), a state at [+0x74]/[+0x78]; its listeners ([+0x18], virtual slots 0x18/0x20) take it.
+//   [ctl+0x1c] bit 0 off: the scale is not moved. That the scale is the 3D resolution is UNVERIFIED (the listeners'
+//   types are not followed); the GPU profile's full-size passes shrinking with it would say so.
+#define GOT_GPU_METER 0x70032f83b8ull
+#define GOT_RENDER_SYS 0x70032f83b0ull
+
+static int guest_rd(uint64_t a, uint64_t n) {   // a readable guest object (heap, alias or module data)
+    RtMemoryInfo mi;
+    if (!a || (a & 3) || mem_query(a, &mi) || (mi.state != 5 && mi.state != 4) || !(mi.perm & 1)) return 0;
+    return a + n <= mi.base + mi.size;
+}
+
+static void dynres_note(void) {
+    static int on = -1;
+    static uint64_t t0, n, meter_p, rs_p, last_check;
+    static double sum_us, max_us, sum_scale, min_scale = 9, max_scale;
+    static uint32_t idx_changes, last_idx = ~0u;
+    if (on < 0) on = rt_knob("DYNRES_LOG", "1");
+    if (!on) return;
+    uint64_t now = kern_now_ns();
+    if (now - last_check > 1000000000ull) {   // the objects, checked once a second
+        last_check = now;
+        uint64_t mv = guest_rd(GOT_GPU_METER, 8) ? *(const uint64_t *)(uintptr_t)GOT_GPU_METER : 0;
+        uint64_t rv = guest_rd(GOT_RENDER_SYS, 8) ? *(const uint64_t *)(uintptr_t)GOT_RENDER_SYS : 0;
+        meter_p = mv && guest_rd(mv, 8) ? *(const uint64_t *)(uintptr_t)mv : 0;
+        rs_p = rv && guest_rd(rv, 8) ? *(const uint64_t *)(uintptr_t)rv : 0;
+        if (meter_p && !guest_rd(meter_p, 0x70)) meter_p = 0;
+        if (rs_p && !guest_rd(rs_p + 0x58, 0x30)) rs_p = 0;
+    }
+    if (!t0) t0 = now;
+    const uint8_t *m = (const uint8_t *)(uintptr_t)meter_p, *ctl = rs_p ? (const uint8_t *)(uintptr_t)(rs_p + 0x58) : NULL;
+    uint64_t inst = ctl ? *(const uint64_t *)(ctl + 0x10) : 0;
+    int ninst = ctl ? *(const int32_t *)(ctl + 8) : 0;
+    if (ninst <= 0 || ninst > 8 || !guest_rd(inst, 0x588)) inst = 0;
+    if (m) {
+        uint32_t idx = *(const uint32_t *)(m + 0x50);
+        idx_changes += idx != last_idx, last_idx = idx;
+        float us = *(const float *)(m + 8 + 0x20 * (idx < 2 ? idx : 0));
+        sum_us += us, max_us = us > max_us ? us : max_us;
+    }
+    if (inst) {
+        float sc = *(const float *)(uintptr_t)(inst + 0x28);
+        sum_scale += sc, min_scale = sc < min_scale ? sc : min_scale, max_scale = sc > max_scale ? sc : max_scale;
+    }
+    n++;
+    if (now - t0 < 5000000000ull) return;
+    if (!m && !ctl) rt_log("dynres: the game's GPU meter and resolution controller are not found");
+    else {
+        const uint8_t *i0 = (const uint8_t *)(uintptr_t)inst;
+        rt_log("dynres: scale %.3f (%.3f-%.3f, floor %.3f), GPU ms a frame %.2f (max %.2f; last %.0f%% of 16.7 ms), target "
+               "%.0f%%; controller %s (flags %#x %#x, mask %#x, %d instances, state %d/%d), meter %s (%u entries, "
+               "index moved %u times) over %llu frames",
+               inst ? sum_scale / (double)n : 0.0, inst ? min_scale : 0.0, inst ? max_scale : 0.0,
+               i0 ? *(const float *)(i0 + 0x2c) : 0.0f, m ? sum_us / 1e3 / (double)n : 0.0, max_us / 1e3,
+               i0 ? *(const float *)i0 : (m ? *(const float *)(m + 0xc) : 0.0f), ctl ? *(const float *)(ctl + 0x24) : 0.0f,
+               ctl && (ctl[0x1c] & 1) ? "on" : ctl ? "off" : "not found", ctl ? ctl[0x1c] : 0, ctl ? ctl[0x1d] : 0,
+               ctl ? *(const uint32_t *)(ctl + 0x20) : 0, ninst, i0 ? *(const int32_t *)(i0 + 0x74) : -1,
+               i0 ? *(const int32_t *)(i0 + 0x78) : -1, m && (m[0x48] & 1) ? "active" : m ? "idle" : "not found",
+               m ? *(const uint32_t *)(m + 0x4c) : 0, idx_changes, (unsigned long long)n);
+    }
+    t0 = now, n = 0, sum_us = max_us = sum_scale = max_scale = 0, min_scale = 9, idx_changes = 0;
+}
+
 // The game thread, once per frame: MKW_FPS into the fixed interval, then the game's own function. saved: the game's
 // value before the first forced frame, put back when the setting returns to auto.
 static void host_frame_update(Cpu *c) {
@@ -261,6 +336,7 @@ static void host_frame_update(Cpu *c) {
     rt_call(c, GUEST_FRAME_UPDATE, 1, obj);
     if (stepping) frame_step_done((const uint8_t *)(uintptr_t)obj, fstep);
     frame_trace(obj, t0);
+    dynres_note();
     rt_patches_live();   // patches.c: the sets a live setting switches (MKW_MINIMAP_3D)
 }
 

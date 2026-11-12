@@ -162,6 +162,7 @@ static VkImageMemoryBarrier2 layout_barrier(VkImage img, VkImageAspectFlags aspe
 // that barrier costs the GPU (~137 passes a race frame, rt-y2); without it passes may read stale results.
 static int pass_nobarrier = -1;
 int pt_on = -1;   // MKW_PASS_TIMING (vk_passtime.c)
+int gp_on;        // MKW_GPU_PROFILE (diag/vk_gpuprof.c), read at each submission
 _Thread_local ExecDC DC;   // MKW_DEPTH_CLEAR_ALL (vk_exec_clear.c dc_layered); per recording thread
 uint64_t dc_cnt[4];
 
@@ -202,6 +203,12 @@ void vk_exec_barrier(VkExec *ex) { barrier_to(ex, NULL, NULL, 0, 0); }
 void vk_exec_pass_begin(VkExec *ex) {
     if (ex->in_pass) return;
     resolve_rt(ex);
+    if (gp_on) {   // MKW_GPU_PROFILE: the pass with the barrier in front of it
+        int nc = 0;
+        for (uint32_t i = 0; i < ex->pass_ncolor && i < 8; i++) nc += ex->color[i].image != VK_NULL_HANDLE;
+        ex->gp_cat = (uint32_t)vk_gp_pass_cat(ex->pass_w, ex->pass_h, ex->pass_layers, nc);
+        ex->gp_tok = vk_gp_begin(ex->cb);
+    }
     // Learned targets (VkTexImage.fb_learned) are attached in the feedback layout
     VkImage want[9];
     VkImageAspectFlags wasp[9];
@@ -258,6 +265,7 @@ void vk_exec_pass_end(VkExec *ex) {
     vkCmdEndRendering(ex->cb);
     vk_crumb_end(ex->cb, VK_CRUMB_PASS, ex->pass_crumb);
     ex->pass_crumb = 0;
+    if (ex->gp_tok) vk_gp_end(ex->cb, ex->gp_tok, (int)ex->gp_cat, ex->fence), ex->gp_tok = 0;
     if (pt_on > 0) vk_pt_mark(ex->cb, 0);
     ex->recorded++;
     ex->in_pass = 0;
@@ -537,8 +545,13 @@ int vk_exec_op(VkExec *ex, const op_hdr *h) {
     int drew = 0;
     switch (h->op) {
     case OP_SET_RT: set_rt(ex, a); break;
-    case OP_CLEAR_COLOR: clear_color(ex, a); break;
-    case OP_CLEAR_DS: clear_ds(ex, a); break;
+    case OP_CLEAR_COLOR: case OP_CLEAR_DS: {
+        uint32_t gp = gp_on ? vk_gp_begin(ex->cb) : 0;   // MKW_GPU_PROFILE
+        if (h->op == OP_CLEAR_COLOR) clear_color(ex, a);
+        else clear_ds(ex, a);
+        if (gp) vk_gp_end(ex->cb, gp, VK_GP_COPY, ex->fence);
+        break;
+    }
     case OP_BARRIER: vk_exec_barrier(ex); break;
     case OP_DRAW_MESH:   // task/mesh pipelines (VK_EXT_mesh_shader) with MKW_MESH=1; else counted, not drawn
         vk_exec_frame.draws_seen++;
@@ -560,13 +573,17 @@ int vk_exec_op(VkExec *ex, const op_hdr *h) {
         vk_exec_op_draw(ex, h->op, a);
         break;
     case OP_QUEUE: queue_switch(ex, ((const p_queue *)a)->id); break;
-    case OP_COPY_B2B: case OP_COPY_B2T: case OP_COPY_T2B: case OP_COPY_T2T: case OP_CLEAR_TEX:
-        if (h->op != OP_CLEAR_TEX) vk_exec_frame.copies++;
-        if (vk_dump_armed) vk_dump_copy(ex, h->op, a);
-        // fall through
-    case OP_SIGNAL_EVENT: case OP_REPORT_COUNTER: case OP_RESET_COUNTER: case OP_RENDER_ENABLE: case OP_RENDER_COND:
-    case OP_CLEAR_BUF:
+    case OP_COPY_B2B: case OP_COPY_B2T: case OP_COPY_T2B: case OP_COPY_T2T: case OP_CLEAR_TEX: case OP_CLEAR_BUF: {
+        if (h->op != OP_CLEAR_TEX && h->op != OP_CLEAR_BUF) vk_exec_frame.copies++;
+        if (vk_dump_armed && h->op != OP_CLEAR_BUF) vk_dump_copy(ex, h->op, a);
         dc_drop(nvn_op_name(h->op));   // a copy or fill may write a layer cleared ahead
+        uint32_t gp = gp_on ? vk_gp_begin(ex->cb) : 0;   // MKW_GPU_PROFILE
+        vk_exec_op_xfer(ex, h->op, a);
+        if (gp) vk_gp_end(ex->cb, gp, VK_GP_COPY, ex->fence);
+        break;
+    }
+    case OP_SIGNAL_EVENT: case OP_REPORT_COUNTER: case OP_RESET_COUNTER: case OP_RENDER_ENABLE: case OP_RENDER_COND:
+        dc_drop(nvn_op_name(h->op));
         vk_exec_op_xfer(ex, h->op, a);
         break;
     default:
@@ -626,7 +643,7 @@ static void walk(VkExec *ex, const op_hdr *h, int depth) {
 // command buffer starts with nothing bound, as after a split; its views are its own; feedback layouts and layers cleared
 // ahead do not carry over from the chunk before (each chunk ends with a full barrier, every image back in GENERAL).
 void vk_exec_chunk_begin(VkExec *ex, const VkImage *seen_depth, int nseen) {
-    ex->recorded = 0, ex->in_pass = 0, ex->dirty = VK_EXEC_DIRTY_ALL, ex->rt_resolved = 0;
+    ex->recorded = 0, ex->in_pass = 0, ex->dirty = VK_EXEC_DIRTY_ALL, ex->rt_resolved = 0, ex->gp_tok = 0;
     ex->views = NULL, ex->nviews = ex->cap_views = 0;
     ex->barrier_at = ex->last_dispatch = ex->clear_run_at = -1;
     ex->nfbl = 0, ex->fbl_mask = 0, ex->fb_dirty = 0, ex->fb_fs = NULL;
@@ -698,6 +715,7 @@ int vk_exec_record(VkCommandBuffer cb, const uint64_t *handles, int n, uint64_t 
     if (n) ru_submission(ex);
     if (n) vk_mem_mirror_begin(), vk_usnap_begin(handles, n, fence);
     if (pt_on < 0) pt_on = vk_pt_on();
+    gp_on = vk_gp_on() > 0;
     if (pt_on > 0 && n) vk_pt_submit_begin(ex->cb);
     if (op_timing > 0) op_tsc[OPX_BEGIN] += __rdtsc() - b0, op_cnt[OPX_BEGIN]++;
     for (int i = 0; i < n; i++)

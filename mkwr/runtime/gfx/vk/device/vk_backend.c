@@ -101,6 +101,7 @@ static void present_image(const tex_t *t, const int crop[4], uint64_t at_ns, uin
                           uint64_t value) {
     static volatile int32_t n_skipped;
     if (vk_pt_on()) vk_pt_frame(frame);
+    vk_gp_frame();   // MKW_GPU_PROFILE
     vk_spec_frame(frame);
     vk_exec_present_note(frame);   // before vk_exec_frame_log, which resets the frame's draw counts
     vk_exec_frame_log(t, frame);

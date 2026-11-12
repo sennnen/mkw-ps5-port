@@ -1,6 +1,6 @@
 # State
 
-Last updated: 2026-11-11 afternoon (PS5-native features, memory fixes, 60 fps work; D-054 to D-066). Read this and DECISIONS.md first.
+Last updated: 2026-11-12 (D-082: GPU timestamps, dynamic resolution, GPU profile). Read this and DECISIONS.md first.
 
 ## Package builder (D-081, 2026-11-12)
 
@@ -10,6 +10,17 @@ the user's dump to `<MKW_WORK_DIR>/pkgbuilder/out/*.pkg`, skipping up-to-date st
 long stages, `--with-data` and NSP/XCI/NCA decryption (user's hactool + keys, UNVERIFIED for Switch 2) not yet run.
 Before a push: `tools/pkgbuilder/check-clean.sh`. Next: a first full run from a clean work dir when the Mac is free;
 try `--with-data`; install the builder's .pkg on the console.
+
+## GPU timestamps, the game's dynamic resolution, GPU profile (D-082, 2026-11-12, built, NOT run on the console)
+
+The game measures its GPU frame from two timestamp reports (meter main+0x773c) and a controller (main+0x36390) moves a
+scale from it; our submit-time reports made the meter read ~0, so the scale sat at its top. `MKW_GPU_TIMESTAMPS`
+(PS5 default 1) writes a Vulkan timestamp query at each report and gives the game the GPU's time. New lines:
+`dynres:` every 5 s (scale, floor, the game's GPU ms a frame, target), `vk: counter reports in 30 s`, and with
+`MKW_GPU_PROFILE=1` `gpu: ms a frame` by group (shadow, depth, full, half, small, compute, mesh, copy, astc, present).
+Next: runs gt0/gt1 (D-082) at 60 and 30 fps; check the scale moves and whether the 3D passes shrink with it (the
+scale being the resolution is UNVERIFIED); then act on the profile (barriers before every pass, mesh as compute,
+`MKW_ANISO=game`, FSR's RCAS). The pf runs were at `MKW_RESOLUTION 2160` (mkw.ini on the console).
 
 ## Now: mkw-recomp on the PS5 (2026-11-10, D-054, D-055)
 

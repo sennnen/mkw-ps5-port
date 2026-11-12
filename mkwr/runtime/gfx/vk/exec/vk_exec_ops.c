@@ -409,6 +409,7 @@ static void op_draw_mesh_cs(VkExec *ex, const p_draw_mesh *d) {
     }
     cb_res(ex);
     dummies_init();
+    uint32_t gp = gp_on ? vk_gp_begin(ex->cb) : 0;   // MKW_GPU_PROFILE: the compute part, barriers included
     dispatch_barrier(ex);   // ends the pass; earlier writes are visible to the passes
     if (task) {
         bind_pipeline(ex, VK_PIPELINE_BIND_POINT_COMPUTE, tp);
@@ -432,6 +433,7 @@ static void op_draw_mesh_cs(VkExec *ex, const p_draw_mesh *d) {
     ex->recorded += 2;
     ex->last_dispatch = ex->recorded;
     vk_exec_barrier(ex);   // the vertices and triangles are read as vertex and index buffers
+    if (gp) vk_gp_end(ex->cb, gp, VK_GP_MESH, ex->fence);
     if (nidx > UINT32_MAX || !prepare_draw_ex(ex, NVN_DRAW_PRIMITIVE_TRIANGLES, (int32_t)nidx, 0, 2)) return;
     vk_exec_frame.draws++;
     VkDeviceSize stride = MESH_CS_VWORDS * 4, size = (VkDeviceSize)groups * 32 * stride;
@@ -550,9 +552,14 @@ void vk_exec_op_draw(VkExec *ex, uint32_t op, const void *payload) {
     case OP_UPDATE_UB: op_update_ub(ex, payload); break;
     case OP_DRAW: op_draw(ex, payload); break;
     case OP_DRAW_IDX: op_draw_idx(ex, payload); break;
-    case OP_DISPATCH: op_dispatch(ex, payload); break;
     case OP_DRAW_IDX_IND: op_draw_idx_ind(ex, payload); break;
-    case OP_DISPATCH_IND: op_dispatch_ind(ex, payload); break;
+    case OP_DISPATCH: case OP_DISPATCH_IND: {   // MKW_GPU_PROFILE: the dispatch with its barrier
+        uint32_t gp = gp_on ? vk_gp_begin(ex->cb) : 0;
+        if (op == OP_DISPATCH) op_dispatch(ex, payload);
+        else op_dispatch_ind(ex, payload);
+        if (gp) vk_gp_end(ex->cb, gp, VK_GP_COMPUTE, ex->fence);
+        break;
+    }
     default: rt_fatal("vk: op %s is not a draw op", nvn_op_name(op));
     }
 }

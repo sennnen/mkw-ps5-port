@@ -1980,3 +1980,76 @@ package out. Decided:
 - First full run, estimated from the earlier runs: ~3.5-4 h (container/RADV ~1-1.5 h, compile ~75 min, shaders ~1 h,
   the rest ~30 min); ~5 GB in the work dir (+0.7 GB of objects in `mkwr/build`, ignored) and ~8 GB in Colima's VM,
   +23 GB for `--with-data` or an image/container dump.
+
+## D-082 (2026-11-12) The game's GPU meter gets real GPU times (`MKW_GPU_TIMESTAMPS`), its resolution controller logged, a cheap GPU profile (`MKW_GPU_PROFILE`) (not console-tested)
+
+What the game measures (read on our 1.0.0 `main.img` with `tools/analisis/disasm.py`; addresses in `game.c`):
+- **A GPU meter** (object `*[*GOT main+0x32f83b8]`, update `main+0x773c`, once a frame from the scene loops
+  `main+0x18fc80`/`0x1cd220`/`0xe32ba0`): reads two counter reports of a query set (a ring of three, so results two
+  frames old) with `nvnDeviceGetTimestampInNanoseconds` (its proc slot `main+0x3304430`; the only other readers are the
+  helper `main+0x7a84` and the frame object's `main+0x13e174`) and stores GPU us = (end - begin) x 0.001 and the percent
+  of 16666.67 us (`main+0x297410c`, a 60 Hz frame whatever the mode), with averages and slopes. Readers: the controller
+  below, `main+0x4a13c0` (percent - 20 ...: a level of detail) and `main+0x25ea98c` (the largest percent).
+- **A controller** (`*[*GOT main+0x32f83b0] + 0x58`, `main+0x36390`, called by `main+0x4520` once a frame): per
+  instance (0x588 bytes) a scale `[+0x28]` moved by (target `[ctl+0x24]` - percent) x 0.01 x a gain, held in
+  [floor `[+0x2c]`, 1.0]; `[ctl+0x1c]` bit 0 enables it; listeners take the scale. That the scale is the 3D resolution
+  is UNVERIFIED (the listeners were not followed); the RomFS config (`GamePerformanceGraphicsConfigGParam`) has
+  `ResolutionLowFor3D` 1080, `ResolutionMiddleFor3D` 1440, `...Screen` 1080/1440 (+ ForDiv/ForDiv4 for split screen),
+  and `romfs_res.c` measured the scene at 65 % of For3D in races of 31/10 (then the reports carried the fence's time).
+- **What we returned**: reports are written at the submit with the CPU time (`MKW_REPORT_AT_SUBMIT`) and every report
+  of a fence is moved by the same amount to its completion (`MKW_REPORT_GPU_END`), so two reports in one submit differ
+  by microseconds and in two submits by the CPU gap between the submit calls: the meter read a nearly idle GPU, the
+  scale sat at its top, and the game never lowered the resolution (before 06/11 the fence's time made it read a GPU
+  always over budget: the 65 %).
+- **Now** (`MKW_GPU_TIMESTAMPS`, PS5 default 1, else 0, "ab"; `vk_exec_xfer.c`): each timestamp report also writes a
+  Vulkan timestamp query at its place in the replay (TIMESTAMP_TOP 0x10 at the top of the pipe, others ALL_COMMANDS),
+  and its fence's callback writes the GPU time in the game's clock. Clock alignment without an extension: a query read
+  at its fence's completion was written before that moment, so (host now - GPU time) bounds the offset from above; the
+  least over the last 0.5-1 s is the offset (+ the completion thread's latency, ~0.1-0.2 ms at best); differences
+  between reports are the GPU's own. `MKW_REPLAY_PAR`: a chunk recorded again writes the query slots the first
+  recording took (its callbacks are already queued). An unwritten query falls back to the old move. Line every 30 s:
+  `vk: counter reports in 30 s: N with the GPU's time, ...; GPU clock against the host's moved X us`.
+  Chosen over CPU-side completion times (cheaper, no queries) because those cannot separate reports within one submit,
+  which is where the meter's two reports sit; over VK_EXT_calibrated_timestamps because its support in the PS5 RADV
+  winsys is UNVERIFIED and it would still need the host clock mapped to the game's.
+- **Semantics to keep in mind**: on our GPU a frame's work is spread over several submissions with idle gaps while the
+  replay records (CPU), and the meter measures span, not busy time, as the console does. If the replay is the limit,
+  the meter still reads a long frame and the game lowers the resolution without gaining fps. The GPU profile's sum
+  (busy) against the dynres line's GPU ms (span) tells which; a "busy clock" variant is the follow-up if needed.
+- **The resolution overlay**: `romfs_res.c` set every *For3D* field to lines / 0.65 (the floor above taken as fixed);
+  with real timestamps the scale moves up to 1.0, so For3D is now the requested lines when `MKW_GPU_TIMESTAMPS` is 1
+  (cache folder suffix `-gt`). On the PS5 the overlay is never written ("romfs.img/... missing: the game's own
+  resolution": the RomFS is an image), so there the game's own 1080/1440 apply and `MKW_RESOLUTION` only sizes the
+  output (patch set `output`); `MKW_DETAIL_DISTANCE` has no effect on the PS5 either. The output patch does not touch
+  the controller. FSR (`vk_fsr.c`) reads the window's crop rectangle each present, so it follows a crop the game sets;
+  MKW (UNVERIFIED) upscales the 3D itself before the UI, so FSR's input stays the output size. Note: runs pf0-pf2 had
+  `MKW_RESOLUTION 2160` (the console's mkw.ini): the output and the screen-space passes were 3840x2160, FSR unused.
+- **`dynres:` line** (`MKW_DYNRES_LOG`, default 1; `game.c`, read from guest memory on the game thread, pointers
+  checked with `mem_query` once a second): scale mean/min/max and floor, the meter's GPU ms a frame (mean, max), the
+  percent and the target, controller and meter flags/states, every 5 s.
+
+GPU profile (`MKW_GPU_PROFILE=1`, `diag/vk_gpuprof.c`): two ALL_COMMANDS timestamps around each render pass (barrier
+in front included), dispatch, task/mesh-as-compute step, copy/clear, ASTC decode and the present's scaling; works with
+`MKW_REPLAY_PAR` (atomic slot pairs, records read at the present once their fence is done; a first recording that was
+never submitted is dropped). Groups: shadow (no colour, layered or square >= 1024), depth, full (>= 3/4 of the largest
+coloured pass, named in the line), half (>= 1/5), small, compute, mesh, copy, astc, present. Line every 5 s:
+`gpu: ms a frame (count a frame): shadow x (n), ...; sum S`. `MKW_PASS_TIMING` stays (serial, by pass size).
+
+From the code alone (UNVERIFIED until the profile runs):
+- **Mesh as compute** (`op_draw_mesh_cs`): each DrawMeshTasks ends the render pass, then a full barrier, the task
+  dispatch, a barrier, the compaction dispatch, a barrier, the mesh dispatch (indirect), a barrier, and the pass is
+  begun again (attachments loaded); a mesh draw without a task program draws all 192 indices of every workgroup,
+  degenerate ones included. Scratch stays in VRAM (no CPU round trip; ~75 MB a race frame upper bound, meshn1). So
+  ~4 GPU drains and a pass break per mesh draw: at ~20-50 us each, 30 mesh draws a frame would be 2-6 ms. The profile's
+  `mesh` count and ms give the real number.
+- **Every pass, dispatch and copy starts with an ALL_COMMANDS -> ALL_COMMANDS memory barrier** (`barrier_to`): the GPU
+  drains at each of ~137 passes a race frame (rt-y2) and nothing overlaps; the largest structural cost candidate.
+- **FSR**: EASU + RCAS at 3840x2160 into RGBA16F/A2B10G10R10 intermediates, then a blit: three 4K passes a present
+  (only when the output is smaller than the swapchain). RCAS could write the swapchain directly; `MKW_SHARPNESS=0`
+  drops RCAS. SMAA is the game's own pass (not ours), so SMAA + FSR is not doubled AA.
+- **`MKW_ANISO` 16 on the PS5** (at least 16x on every sampler, the game's own lower settings overridden): an A/B
+  candidate (`MKW_ANISO=game`). Depth write-outs after clears: 0 in pf1 ("0 written out"). MSAA: none seen.
+- **ASTC**: ~50-70 M texels/s decoded on the GPU through a race (pf1), plus BC1/BC7 re-encoding: `astc` in the profile.
+
+Runs (the user's): gt0/gt1 = `MKW_GPU_TIMESTAMPS=0/1` with `MKW_GPU_PROFILE=1` at MKW_FPS=60 (+ REPLAY_PAR, FRAME_STEP)
+and one at the PS5 default 30 fps; read `dynres:`, `gpu:`, `vk: counter reports`, `game: speed`, fps.
