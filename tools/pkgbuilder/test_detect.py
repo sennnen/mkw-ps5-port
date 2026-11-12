@@ -87,12 +87,12 @@ def main() -> int:
         case("folder exefs/ + romfs/", rc == 0 and (root / "base/exefs/main").is_file()
              and (root / "base/romfs").is_symlink(), out)
 
-        # 2. OunceCake-like: <dump>/base/{exefs,romfs} plus an update -> used in place, base chosen
-        d = t / "ounce"
+        # 2. <dump>/base/{exefs,romfs} plus an update -> used in place, base chosen
+        d = t / "baseupd"
         make_exefs(d / "base/exefs"), make_romfs(d / "base/romfs")
         make_exefs(d / "update/exefs", BAD_ID), make_romfs(d / "update/romfs", 1)
         rc, out = run(t / "w2", d)
-        case("OunceCake base/ + update/ used in place", rc == 0 and field(out, "DUMP_ROOT") == str(d.resolve()), out)
+        case("base/ + update/ used in place", rc == 0 and field(out, "DUMP_ROOT") == str(d.resolve()), out)
 
         # 3. the same again: answered from the cache
         rc, out = run(t / "w2", d)
@@ -148,29 +148,19 @@ def main() -> int:
         else:
             print("skip  romfs.img case (no build/tools/romfstest: ninja -C build)")
 
-        # 9. encrypted containers without a tool: a clear message
+        # 9. containers (NSP, XCI, NCA, NSZ): refused with a clear message, nothing run, no keys read (D-104)
         nsp = t / "game.nsp"
         nsp.write_bytes(pfs0([("0123456789abcdef0123456789abcdef.nca", bytes(0x400)), ("x.tik", bytes(0x2C0))]))
         xci = t / "game.xci"
         xci.write_bytes(bytes(0x100) + b"HEAD" + bytes(0x200))
         nca = t / "program.nca"
         nca.write_bytes(os.urandom(0x400))
-        for p in (nsp, xci, nca):
-            rc, out = run(t / f"w10{p.suffix}", p, env={"MKW_HACTOOL": "", "MKW_KEYS": ""})
-            case(f"{p.suffix} without a tool asks for MKW_HACTOOL + MKW_KEYS", rc == 1 and "MKW_HACTOOL" in out, out)
-
-        # 10. NSP through a stand-in for hactool (writes a fake program): the plumbing, not real decryption
-        fake = t / "fakehactool"
-        fake.write_text(f"""#!/bin/sh
-ex="" rf=""
-while [ $# -gt 1 ]; do case "$1" in --exefsdir) ex=$2; shift ;; --romfsdir) rf=$2; shift ;; esac; shift; done
-mkdir -p "$ex" "$rf" && cp -R "{t}/plain/exefs/." "$ex/" && cp -R "{t}/plain/romfs/." "$rf/"
-""")
-        fake.chmod(0o755)
-        keys = t / "dummy.keys"
-        keys.write_text("not_a_real_key = 00\n")
-        rc, out = run(t / "w11", nsp, env={"MKW_HACTOOL": str(fake), "MKW_KEYS": str(keys)})
-        case("NSP through MKW_HACTOOL (stand-in tool)", rc == 0 and "--exefsdir" in out, out)
+        nsz = t / "game.nsz"
+        nsz.write_bytes(os.urandom(0x400))
+        for p in (nsp, xci, nca, nsz):
+            rc, out = run(t / f"w10{p.suffix}", p)
+            case(f"{p.suffix} is refused: decrypted dumps only", rc == 1 and "decrypted dumps only" in out
+                 and not (t / f"w10{p.suffix}" / "unpack").exists(), out)
 
         # 11. something else
         junk = t / "junk.bin"

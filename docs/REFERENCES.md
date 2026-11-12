@@ -24,12 +24,8 @@ against the binary or hardware.
   (`memory_layout_mode=4`); kernel version 9.1, SVCs 0x01–0x36 and 0x80; several `svcGetInfo` ids
   stubbed with guesses because real values are undocumented. **Treat all of it as claims.** The
   same page says no Switch 2 console keys are public.
-- ns2jb jailbreak, released 2026-10-22 for Switch 2 system software 23.0.1, userland, entry
-  through SmileBASIC 4 (news reports: tech-insider.org, shattered.io, twistedvoxel.com).
-- OunceCake, https://github.com/misshexa66/OunceCake (GPL-2.0): dumps decrypted ExeFS and RomFS of
-  Switch 2 games, updates and DLC from your own console through an RPC session of kurumuz's ns2jb
-  fork, served over FTP on port 2121. Needs no keys: the system loads the files normally and they
-  are copied out. Output layout and how updates are stored: not documented on its README.
+- How the owner's dump was made, and the Switch 2 tools around it: the owner's private notes
+  (`docs/private/`, not in the repository, D-104). The builder takes a decrypted dump only.
 - EglantinePS5, https://github.com/heydemoura/EglantinePS5 (GPL-3.0): an Eden-lineage Switch 2
   emulator on PS5 over the same RADV driver; Mario Kart World title screen at about 24 fps with its
   Switch 2 defaults. Expects `prod.keys`, firmware NCAs and NSP/XCI. Not used here; noted as the

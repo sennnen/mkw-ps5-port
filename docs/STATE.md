@@ -80,8 +80,9 @@ still sleep (crit trace with the diet on: which are on the path), kstuff pause (
 `./build-ps5-pkg.sh [DUMP] [--format pkg|ffpkg|exfat] [--layout split|full] [--with-data]` runs the whole pipeline from
 the user's dump to `<MKW_WORK_DIR>/pkgbuilder/out/*.pkg`, skipping up-to-date stages (`--doctor`, `--dry-run`, `--clean`,
 `--force/--skip STAGE`); guide in `docs/BUILD.md`. Works with everything cached (18 s to the .pkg); fresh runs of the
-long stages, `--with-data` and NSP/XCI/NCA decryption (user's hactool + keys, UNVERIFIED for Switch 2) not yet run.
-Before a push: `tools/pkgbuilder/check-clean.sh`. Next: a first full run from a clean work dir when the Mac is free;
+long stages and `--with-data` not yet run. Decrypted dumps only: NSP/XCI/NCA are refused, no decryption, no keys (D-104).
+Before a push: `tools/ci-clean.sh` (tree, history, builder tests; `tools/install-hooks.sh` once for the pre-commit check;
+`docs/CLEAN_REPO.md`). Next: a first full run from a clean work dir when the Mac is free;
 try `--with-data`; install the builder's .pkg on the console.
 
 ## GPU timestamps, the game's dynamic resolution, GPU profile (D-082, 2026-11-12, built, NOT run on the console)

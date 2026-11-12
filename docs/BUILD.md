@@ -36,21 +36,16 @@ and a RomFS image: `./build-ps5-pkg.sh dump/exefs romfs.img`.
 
 | Form | How it is detected | What happens |
 |---|---|---|
-| Decrypted folder: `exefs/` + `romfs/` (OunceCake's FTP dump `<label>/exefs`, `<label>/romfs`; any depth up to 3) | `exefs/main` starts `NSO0`, `main.npdm` starts `META` | Used in place (`base/` preferred over `update/`); no copy |
+| Decrypted folder: `exefs/` + `romfs/` (also `<label>/exefs`, `<label>/romfs`; any depth up to 3) | `exefs/main` starts `NSO0`, `main.npdm` starts `META` | Used in place (`base/` preferred over `update/`); no copy |
 | An ExeFS folder of loose NSOs + a RomFS | as above, any folder name | Linked into `<work>/pkgbuilder/dump/base` |
 | RomFS image (`romfs.img`, `romfs.bin`) | Switch RomFS header (0x50) | Extracted into the work dir (pure Python, ~23 GB) |
 | ExeFS as a PFS0 (`exefs.nsp` / `.pfs0`, decrypted) | `PFS0` holding `main` + `main.npdm` | Unpacked |
 | `.zip`, `.tar(.gz/.bz2/.xz/.zst)` of any of these | archive magic | Unpacked into the work dir; `.7z` needs `7zz`/`7z` |
-| NSP | `PFS0` holding `.nca` | **Needs your tool and keys** (below). UNVERIFIED for Switch 2 |
-| XCI | `HEAD` at 0x100 | **Needs your tool and keys**. UNVERIFIED for Switch 2 game cards |
-| NCA | `.nca` (encrypted) or `NCA3` at 0x200 | **Needs your tool and keys**. UNVERIFIED for Switch 2 |
-| NSZ / XCZ | name | Decompress with `nsz` first |
+| NSP, XCI, NCA, NSZ, XCZ | `PFS0` of `.nca`, `HEAD` at 0x100, `NCA3` at 0x200 or the name | **Refused**: "provide a decrypted dump" |
 
-Encrypted containers: the repository has no decryptor and never holds keys. Set `MKW_HACTOOL` to a `hactool` or
-`hactoolnet` you installed and `MKW_KEYS` to the `prod.keys` you dumped from **your own** console; the builder unpacks the
-NSP itself, runs the tool on each NCA (largest first, a `.tik` beside it gives `--titlekey`) and keeps the one that
-yields an ExeFS and a RomFS. Whether these tools and Switch 1 key names read Switch 2 containers is **UNVERIFIED**; the
-tested route is OunceCake's decrypted dump (`docs/REFERENCES.md`), which needs no keys.
+The builder takes **decrypted dumps only**. It does not decrypt, does not call any tool that decrypts, reads no keys
+and downloads no game content (D-104, `docs/CLEAN_REPO.md`). A container is recognised only so that the builder can say
+what it is and stop.
 
 Version check (as mkw-recomp's `tools/prepare/prepare.py`): `exefs/main`'s NSO build id must start with
 `9e244438c3d8ef1c` (1.0.0) and the RomFS must have at least 95 % of 1.0.0's 205,660 files; anything else stops the
@@ -134,13 +129,16 @@ seed each of those builds is a cache lookup. Off: `MKW_PIPE_WARM=0`, `MKW_PIPE_S
 
 ## On the console (UNVERIFIED on a fresh console; `docs/PS5_PKG.md` has the details)
 
-1. Jailbreak, then etaHEN with kstuff (fPKG support).
-2. Split layout: put `romfs.img` and `spirv/` in `/data/mkw/game` (FTP or a USB drive; from `--with-data`, or move an
+Preparing the console to run homebrew is not covered here (the owner's private notes, `docs/private/`, not in the
+repository: D-104). With a console that installs fake packages:
+
+1. Split layout: put `romfs.img` and `spirv/` in `/data/mkw/game` (FTP or a USB drive; from `--with-data`, or move an
    existing `/data/homebrew/PPSA99203/game` there).
-3. `.pkg`: copy it to the console (`/data/pkg/` or a USB drive), check its sha256, install it with etaHEN's package
+2. `.pkg`: copy it to the console (`/data/pkg/` or a USB drive), check its sha256, install it with etaHEN's package
    installer or Settings > Debug Settings > Game > Package Installer. `.ffpkg`/`.exfat`: copy it to `/data/homebrew/`.
    Take an older folder install of PPSA99203 out of ShadowMountPlus's paths first (same title id).
-4. Start "Mario Kart World" from the home screen.
+3. Start the title from the home screen. Its name: `MKW_TITLE_NAME` in `config/local.env`, else the dump's control data
+   when it has any, else the neutral default of `titles/mkw/param.json` (`tools/pkgbuilder/title_name.py`, D-104).
 
 Saves and settings live in the data folder: `/data/mkw/game/profile` (the game's save) and `/data/mkw/game/mkw.ini`;
 reinstalling or updating the package keeps them. (`MKW_PS5_SAVEDATA=1` uses PS5 system save data instead: off by
@@ -148,7 +146,8 @@ default, UNVERIFIED.)
 
 ## Keeping the repository clean
 
-`tools/pkgbuilder/check-clean.sh` checks every file git would take (tracked and untracked-not-ignored): size over
-2 MiB, dump containers, keys and tickets, RomFS/ExeFS/spirv/generated folders, game asset formats, packages, logs,
-`config/local.env`, NSO/PFS0/NPDM/NCA/XCI/RomFS/SELF/ELF magic, lifted C (mkw-recomp's marker) and key lines. Run it
-before every push. `tools/pkgbuilder/test_detect.py` tests the dump detection on small synthetic inputs.
+`docs/CLEAN_REPO.md` says what the repository holds and why. `tools/pkgbuilder/check-clean.sh` (tree, `staged`,
+`history`) refuses game containers and formats, compiled shaders, textures, executables, key material and lifted C
+everywhere, and binaries, large files, pictures, fonts and media outside `tools/pkgbuilder/clean-allow.txt`.
+`tools/install-hooks.sh` installs it as the pre-commit hook; `tools/ci-clean.sh` runs the tree, the whole history and
+`tools/pkgbuilder/test_detect.py` (the dump detection on small synthetic inputs).

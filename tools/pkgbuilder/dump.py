@@ -7,18 +7,13 @@
                                                 KEY=VALUE lines (DUMP_ROOT, DUMP_ID, ...) for the shell
 
 Forms (decided by magic bytes; names only pick between candidates):
-  folder        exefs/ (main = NSO0, main.npdm = META) and romfs/, at the top or up to three levels below (OunceCake's
-                FTP dump: <label>/exefs + <label>/romfs, "base" preferred); exefs may be any folder of loose NSOs
+  folder        exefs/ (main = NSO0, main.npdm = META) and romfs/, at the top or up to three levels below
+                (<label>/exefs + <label>/romfs, "base" preferred); exefs may be any folder of loose NSOs
   RomFS image   romfs.img / romfs.bin (Switch RomFS, header 0x50): extracted into the work dir (pure Python)
   ExeFS PFS0    a decrypted exefs.pfs0 / exefs.nsp (PFS0 holding main, main.npdm): unpacked (pure Python)
   archive       .zip, .tar(.gz/.bz2/.xz/.zst) of any of the above: unpacked into the work dir; .7z with 7zz/7z on PATH
-  NSP           PFS0 holding .nca files: unpacked here, each NCA then decrypted by an external tool (below)
-  XCI           "HEAD" at 0x100: external tool only
-  NCA           encrypted (or decrypted, "NCA3" at 0x200): external tool only
-External tool (NSP, XCI, NCA): MKW_HACTOOL (hactool or hactoolnet, same options used: -k, -t, --exefsdir, --romfsdir,
---securedir, --titlekey) and MKW_KEYS (the user's own prod.keys dumped from their own console). Never bundled.
-UNVERIFIED for Switch 2 containers: their key set and NCA layout may differ from the Switch 1's; only decrypted folders
-(OunceCake) were tried with this port.
+  NSP, XCI, NCA, NSZ, XCZ   recognised and refused: the builder takes decrypted dumps only. It neither decrypts nor
+                calls anything that does, and it reads no keys (docs/CLEAN_REPO.md, D-104).
 
 The game version check is mkw-recomp's (mkwr/tools/prepare/prepare.py): exefs/main's NSO build id starts with
 9e244438c3d8ef1c (1.0.0) and the RomFS has at least 95 % of 1.0.0's 205 660 files.
@@ -118,7 +113,7 @@ def kind(p: Path) -> str:
     if romfs_header(p):
         return "romfs-image"
     if p.suffix.lower() in (".nca", ".ncz"):
-        return "nca"  # encrypted: nothing readable in the header without keys
+        return "nca"  # an NCA whose header is not plain
     if p.suffix.lower() in (".nsz", ".xcz"):
         return "compressed-container"
     return "unknown"
@@ -131,16 +126,16 @@ def describe(p: Path) -> str:
         "nso": "NSO module (one ExeFS file)",
         "npdm": "NPDM (main.npdm)",
         "exefs-pfs0": "ExeFS as a PFS0 image (decrypted)",
-        "nsp": "NSP (PFS0 of NCAs: encrypted, needs MKW_HACTOOL + MKW_KEYS)",
+        "nsp": "NSP (a package of NCA containers: not taken, a decrypted dump is needed)",
         "pfs0": "PFS0 without ExeFS or NCAs",
-        "xci": "XCI game-card image (encrypted, needs MKW_HACTOOL + MKW_KEYS)",
-        "nca-decrypted": "NCA with a plain header (needs MKW_HACTOOL)",
-        "nca": "NCA (encrypted, needs MKW_HACTOOL + MKW_KEYS)",
+        "xci": "XCI game-card image (not taken, a decrypted dump is needed)",
+        "nca-decrypted": "NCA container (not taken, a decrypted dump is needed)",
+        "nca": "NCA container (not taken, a decrypted dump is needed)",
         "zip": "zip archive",
         "tar": "tar archive",
         "7z": "7z archive (needs 7zz or 7z on PATH)",
         "romfs-image": "RomFS image (romfs.img / romfs.bin)",
-        "compressed-container": "NSZ/XCZ (compressed: decompress with nsz first, then give the NSP/XCI)",
+        "compressed-container": "NSZ/XCZ container (not taken, a decrypted dump is needed)",
         "unknown": "not a known dump form",
     }[k]
 
@@ -341,43 +336,9 @@ def unpack_archive(p: Path, out: Path) -> Path:
     return out
 
 
-def hactool() -> tuple[str, str]:
-    tool, keys = os.environ.get("MKW_HACTOOL", ""), os.environ.get("MKW_KEYS", "")
-    if not tool or not (shutil.which(tool) or Path(tool).is_file()):
-        raise Failed("this dump is encrypted (NSP/XCI/NCA): set MKW_HACTOOL to hactool or hactoolnet and MKW_KEYS to "
-                     "your own prod.keys from your own console (never shared, never in this repository), or dump "
-                     "the decrypted ExeFS and RomFS with OunceCake instead (docs/BUILD.md). UNVERIFIED for Switch 2 "
-                     "containers.")
-    if not keys or not Path(keys).is_file():
-        raise Failed(f"MKW_KEYS ({keys or 'unset'}) is not a file: the user's own prod.keys is needed")
-    return tool, keys
-
-
-def tik_titlekey(folder: Path) -> str | None:
-    """The common ticket's title key (hex) from a .tik beside the NCAs (signature type 0x10004 layout), or None."""
-    for t in folder.glob("*.tik"):
-        b = t.read_bytes()
-        if len(b) >= 0x2B0 and struct.unpack_from("<I", b, 0)[0] == 0x10004:
-            return b[0x180:0x190].hex()
-    return None
-
-
-def decrypt_ncas(ncas: list[Path], out: Path, log) -> Path:
-    tool, keys = hactool()
-    tk = tik_titlekey(ncas[0].parent) if ncas else None
-    for nca in sorted(ncas, key=lambda p: -p.stat().st_size):  # the program NCA is the largest
-        dst = out / nca.stem
-        shutil.rmtree(dst, ignore_errors=True)
-        cmd = [tool, "-k", keys, "-t", "nca", "--exefsdir", str(dst / "exefs"), "--romfsdir", str(dst / "romfs")]
-        if tk:
-            cmd += ["--titlekey", tk]
-        log(f"dump: {' '.join(cmd)} {nca}")
-        r = subprocess.run([*cmd, str(nca)], capture_output=True, text=True, check=False)
-        if is_exefs(dst / "exefs") and (dst / "romfs").is_dir():
-            return dst
-        log(f"dump: {nca.name}: no program content ({(r.stderr or r.stdout).strip()[-200:]})")
-    raise Failed("no NCA gave an ExeFS and a RomFS: wrong keys, a missing ticket, an update-only package (the port "
-                 "needs the base game 1.0.0), or a Switch 2 container the tool cannot read (UNVERIFIED)")
+ENCRYPTED = ("is a container this builder does not open (NSP, XCI, NCA, NSZ, XCZ). The builder takes decrypted dumps "
+             "only: an exefs/ and a romfs/ folder, a RomFS image, a decrypted ExeFS PFS0, or an archive of these "
+             "(docs/BUILD.md). It does not decrypt and reads no keys.")
 
 
 # ---- resolve the inputs
@@ -423,31 +384,13 @@ def resolve(inputs: list[Path], work: Path, log) -> tuple[Path, Path]:
                 unpack_archive(p, done)
                 (done / ".complete").write_text(str(p))
             queue.insert(0, done)
-        elif k == "nsp":
-            raw = unpack / f"nsp-{tag}"
-            shutil.rmtree(raw, ignore_errors=True)
-            unpack_pfs0(p, raw)
-            got = decrypt_ncas(sorted(raw.glob("*.nca")), unpack / f"nca-{tag}", log)
-            queue.insert(0, got)
-        elif k == "xci":
-            tool, keys = hactool()
-            sec = unpack / f"xci-{tag}"
-            shutil.rmtree(sec, ignore_errors=True)
-            subprocess.run([tool, "-k", keys, "-t", "xci", "--securedir", str(sec), str(p)], check=False,
-                           stdout=subprocess.DEVNULL)
-            ncas = sorted(sec.glob("*.nca"))
-            if not ncas:
-                raise Failed(f"{p}: the XCI's secure partition gave no NCAs (keys? UNVERIFIED for Switch 2 cards)")
-            queue.insert(0, decrypt_ncas(ncas, unpack / f"nca-{tag}", log))
-        elif k in ("nca", "nca-decrypted"):
-            queue.insert(0, decrypt_ncas([p], unpack / f"nca-{tag}", log))
-        elif k == "compressed-container":
-            raise Failed(f"{p}: NSZ/XCZ are compressed NSP/XCI: decompress them (nsz -D) and give the result")
+        elif k in ("nsp", "xci", "nca", "nca-decrypted", "compressed-container"):
+            raise Failed(f"{p} {ENCRYPTED}")
         else:
             raise Failed(f"{p}: not a dump form this builder knows ({describe(p)}); see docs/BUILD.md")
     if not exefs:
-        raise Failed("no ExeFS found (a folder with main = NSO0 and main.npdm = META). Give the folder OunceCake "
-                     "wrote, an exefs/ folder, or a container with your keys (docs/BUILD.md)")
+        raise Failed("no ExeFS found (a folder with main = NSO0 and main.npdm = META). Give a decrypted dump's folder, "
+                     "an exefs/ folder or a decrypted ExeFS PFS0 (docs/BUILD.md)")
     if not romfs:
         raise Failed("no RomFS found (a romfs/ folder or a romfs.img / romfs.bin image)")
     return exefs, romfs

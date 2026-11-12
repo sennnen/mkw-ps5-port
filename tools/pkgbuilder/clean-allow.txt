@@ -1,0 +1,11 @@
+# Paths allowed to carry the "soft" findings of tools/pkgbuilder/check_clean.py (a binary file, a file over 2 MiB, a
+# picture over 32 KiB, a font, audio or video, SPIR-V embedded as text, a dense hex table). Never a way around the hard
+# findings (game containers and formats, executables, keys, lifted C). One glob per line; say why it is ours or licensed.
+# docs/CLEAN_REPO.md lists what is in the repository and why.
+
+mkwr/runtime/ui/fonts/Roboto-Medium.ttf    # Google's Roboto, Apache-2.0 (LICENSE-Roboto.txt beside it); mkw-recomp's menu font
+mkwr/runtime/gfx/vk/spv/*_spv.h            # SPIR-V compiled from mkw-recomp's own shaders in mkwr/runtime/shaders (FSR 1: AMD, MIT); not the game's
+mkwr/runtime/gfx/vk/spv/README.md          # names the embedded words
+mkwr/runtime/cpu/simd.h                    # mkw-recomp's NEON helpers: constants of the instruction set, not of the game
+mkwr/runtime/third_party/imgui/backends/imgui_impl_vulkan.cpp   # Dear ImGui's own SPIR-V for its two shaders, MIT
+runtime/nvn_vk.c                           # our own debug fragment shaders (GLSL source in the comments above each), compiled by glslang

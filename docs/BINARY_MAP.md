@@ -8,7 +8,7 @@ No game data is in this repository: only identifiers, sizes and counts.
 
 | | |
 |---|---|
-| Content | **base game only** (`MKW_DUMP_DIR/base`), dumped with OunceCake. The user's console has no update installed, so this is the version targeted. No DLC |
+| Content | **base game only** (`MKW_DUMP_DIR/base`), a decrypted dump of the owner's copy. The user's console has no update installed, so this is the version targeted. No DLC |
 | Program ID | `0400c3f00006e000` (from `main.npdm`, name "Application") |
 | ExeFS | `main`, `sdk`, `subsdk0`, `rtld`, `main.npdm` |
 | RomFS | 205,781 files, 23.28 GB |

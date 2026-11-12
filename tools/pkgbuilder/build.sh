@@ -2,7 +2,7 @@
 # The PS5 package builder: the user's own Mario Kart World 1.0.0 dump in, a PS5 package out (docs/BUILD.md).
 # Runs every stage of the port's pipeline in order, each skipped when it is up to date:
 #
-#   dump      find the dump (folder, RomFS image, ExeFS PFS0, archive; NSP/XCI/NCA with the user's own tool and keys),
+#   dump      find the dump (decrypted only: folder, RomFS image, ExeFS PFS0, archive; containers are refused),
 #             check it is 1.0.0, normalise it to <root>/base/{exefs,romfs}           tools/pkgbuilder/dump.py
 #   pydeps    mkw-recomp's Python environment (uv)                                     mkwr/.venv
 #   generate  the game's code lifted to C                                              mkwr/recomp/gen.py
@@ -383,9 +383,6 @@ doctor() {
             esac
         fi
     done
-    say "user-supplied decryption (only for NSP/XCI/NCA dumps):"
-    printf '  MKW_HACTOOL  %s\n' "${MKW_HACTOOL:-unset (not needed for a decrypted folder dump)}"
-    printf '  MKW_KEYS     %s\n' "$([ -n "${MKW_KEYS:-}" ] && { [ -f "$MKW_KEYS" ] && echo "set, file present" || echo "set, NO FILE"; } || echo unset)"
     say "configuration (config/local.env):"
     for v in PS5_PAYLOAD_SDK PS5_LLVM_BIN PS5_VULKAN_DIR PS5_MESA_DIR PS5_SDK_FORK_DIR MKW_DUMP_DIR MKW_WORK_DIR; do
         eval "t=\${$v:-}"
@@ -532,5 +529,6 @@ pkg) say "  2. Copy the .pkg to the console (/data/pkg/ or a USB drive), check i
      say "     package installer (or Debug Settings > Game > Package Installer); kstuff must be running." ;;
 *)   say "  2. Copy $(basename "$img") to /data/homebrew/ (or a USB drive's homebrew/); ShadowMountPlus registers it." ;;
 esac
-say "  3. Start \"$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["localizedParameters"]["en-US"]["titleName"])' "$ROOT/titles/mkw/param.json")\" from the home screen."
+tp="$TITLE_DIR/$title_id/sce_sys/param.json"; [ -f "$tp" ] || tp="$ROOT/titles/mkw/param.json"
+say "  3. Start \"$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["localizedParameters"]["en-US"]["titleName"])' "$tp")\" from the home screen."
 say "  Saves and settings: /data/mkw/game/profile and /data/mkw/game/mkw.ini on the console (kept across reinstalls)."

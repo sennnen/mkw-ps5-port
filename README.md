@@ -13,14 +13,15 @@ Status: Phase 0 done. See [docs/STATE.md](docs/STATE.md).
 
 ## Building the PS5 package
 
-From your own Mario Kart World 1.0.0 dump (a decrypted folder, a RomFS image, an archive; encrypted NSP/XCI/NCA only
-with your own tool and keys), on a Mac with the prerequisites of [docs/BUILD.md](docs/BUILD.md):
+From your own decrypted Mario Kart World 1.0.0 dump (an `exefs/` + `romfs/` folder, a RomFS image, an archive of
+them; the builder does not decrypt and reads no keys), on a Mac with the prerequisites of [docs/BUILD.md](docs/BUILD.md):
 
 ```bash
 ./build-ps5-pkg.sh --doctor                 # what is installed, what is missing
 ./build-ps5-pkg.sh /path/to/dump --dry-run  # the plan
 ./build-ps5-pkg.sh /path/to/dump            # -> <MKW_WORK_DIR>/pkgbuilder/out/UP9000-PPSA99203_00-MKWPORT000000001.pkg
-tools/pkgbuilder/check-clean.sh             # before every push: nothing game-derived or secret in the tree
+tools/install-hooks.sh                      # once: the pre-commit check (docs/CLEAN_REPO.md)
+tools/ci-clean.sh                           # before every push: tree, history, builder tests
 ```
 
 A first build takes ~3.5-4 h; re-runs skip what is up to date. Installing on the console, where saves live, the dump
@@ -46,7 +47,7 @@ docs/      STATE, DECISIONS, EMULATION_LEDGER, REFERENCES, DEPENDENCIES, HARDWAR
 ```bash
 cmake -S . -B build -G Ninja && ninja -C build && ctest --test-dir build --output-on-failure
 make -C payloads && make -C payloads liftcheck
-tools/ps5/up.sh                                   # after the jailbreak
+tools/ps5/up.sh                                   # console services (docs/HARDWARE.md)
 tools/ps5/run-payload.sh build/ps5/hello.elf
 tools/ps5/run-payload.sh build/ps5/liftcheck.elf
 tools/ps5/container-setup.sh                      # once: Linux image + RADV build

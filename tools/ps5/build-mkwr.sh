@@ -38,8 +38,10 @@ mkdir -p "$OUT"
 colima status >/dev/null 2>&1 || colima start --memory 4
 art=()   # home-screen art from tools/ps5/make-art.sh (game-derived, in $MKW_WORK_DIR), when it has been made
 [ -d "$MKW_WORK_DIR/mkwr/art" ] && art=(-v "$MKW_WORK_DIR/mkwr/art:/art:ro")
+# The home screen's name: MKW_TITLE_NAME, else the dump's control data, else param.json's neutral default (D-104)
+title_name=$(python3 -I "$MKW_ROOT/tools/pkgbuilder/title_name.py" "${MKW_DUMP_DIR:-}")
 docker run --rm -v "$MKW_VOLUME:/work" -v "$MKW_ROOT:/mkw:ro" -v "$OBJ:$OBJ:ro" -v "$DEPS:/deps:ro" -v "$OUT:/out" ${art[@]+"${art[@]}"} \
-    -e OBJ="$OBJ" -e MKW_PARAM_120HZ="${MKW_PARAM_120HZ:-0}" -w /work/PS5_Vulkan "$MKW_IMAGE" bash -euo pipefail -c '
+    -e OBJ="$OBJ" -e MKW_PARAM_120HZ="${MKW_PARAM_120HZ:-0}" -e MKW_TITLE_NAME="$title_name" -w /work/PS5_Vulkan "$MKW_IMAGE" bash -euo pipefail -c '
 root=$PWD
 sdk_root=$root/.deps/native/ps5-payload-sdk
 native=$root/tooling/native
@@ -75,6 +77,8 @@ app=/out/$title_id
 rm -rf "$app"; mkdir -p "$app/sce_sys" "$app/sce_module"
 "$tool" self --sign --in "$work/eboot.elf" --out "$app/eboot.bin" --magic 0x1D3D154F
 cp "$param" "$app/sce_sys/param.json"
+python3 -c "import json,sys; p=sys.argv[1]; d=json.load(open(p)); d[\"localizedParameters\"][\"en-US\"][\"titleName\"]=sys.argv[2]; json.dump(d,open(p,\"w\"),indent=2)" "$app/sce_sys/param.json" "$MKW_TITLE_NAME"
+echo "param.json titleName = $MKW_TITLE_NAME"
 case "$MKW_PARAM_120HZ" in 0|"") a3= ;; 1) a3=0x40 ;; vrr) a3=0x40040 ;; *) a3=$MKW_PARAM_120HZ ;; esac
 if [ -n "$a3" ]; then
     python3 -c "import json,sys; p=sys.argv[1]; d=json.load(open(p)); d[\"attribute3\"]=int(sys.argv[2],0); json.dump(d,open(p,\"w\"),indent=2)" "$app/sce_sys/param.json" "$a3"

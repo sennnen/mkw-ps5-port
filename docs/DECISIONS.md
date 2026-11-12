@@ -2799,3 +2799,37 @@ do not change. Plan, numbers and format: `docs/TEXTURE_BAKE.md`. Built and check
   designed, and what a hit can skip, against the per-submission work it keeps and the key and validation it adds, comes to
   ~3 ms of chunk CPU a frame (~0.7 ms of span): too little for a mechanism that flashes a mesh when a check misses. Next:
   the texture lock contention (0.3-1.5 us a draw on the chunk threads) and the first-binding checks.
+
+## D-104 (2026-11-12) A clean repository: decrypted dumps only, a stronger guard, the title name from the owner's side
+
+The user asked for a build pipeline that holds nothing a rights holder could claim ("not that I'm releasing it but it's a
+good practice"): our code and licensed code only, everything from the game made on the owner's machine from the owner's
+copy. Audit and record: `docs/CLEAN_REPO.md` (an engineering record, not legal advice).
+
+- **The builder takes decrypted dumps only.** `tools/pkgbuilder/dump.py` no longer unpacks NSP/XCI/NCA through a
+  user-supplied hactool (`MKW_HACTOOL`) with the user's keys (`MKW_KEYS`): it recognises those containers (and NSZ/XCZ)
+  and stops with "provide a decrypted dump", nothing run, no keys read. The doctor no longer lists the two variables;
+  BUILD.md, README.md, DEPENDENCIES.md follow. Why: decrypting (or orchestrating it) is the sensitive part of the
+  pipeline, and the owner's tested route never needed it. Tests: `test_detect.py` 16/16 (the four containers refused).
+- **Guard**: `tools/pkgbuilder/check-clean.sh [tree|staged|history]` (logic in `check_clean.py`): hard findings (game
+  containers and asset formats by extension and magic, SPIR-V, ASTC/KTX/DDS, ELF/Mach-O/PE/SELF, SQLite, packages,
+  lifted C, key lines, private keys, certificates, tokens, forbidden names and folders) and soft ones (any binary,
+  > 2 MiB, pictures > 32 KiB, fonts and media, SPIR-V embedded as text) that only `tools/pkgbuilder/clean-allow.txt`
+  can allow; a warning on dense hex tables. `tools/install-hooks.sh` (pre-commit on staged content; not installed in
+  this clone yet: other work was being committed), `tools/ci-clean.sh` (tree + history + dump tests). Checked on planted
+  files (NSO magic, a key line, a 40 KB PNG, a KTX header: all refused) in a scratch clone.
+- **History**: all refs, 2 182 blob/path pairs: nothing game-derived or sensitive ever committed; the only binary is the
+  Roboto font. No rewrite needed.
+- **Title name**: `titles/mkw/param.json` holds a neutral default ("Native Port"); `tools/pkgbuilder/title_name.py`
+  gives `MKW_TITLE_NAME` (config/local.env, set on this Mac to the game's name so the package is unchanged), else the
+  first title of a `*.nacp` in the dump (layout UNVERIFIED for Switch 2), else the default; `build-mkwr.sh` writes it
+  into the title's copy. A change of the name rebuilds nothing by itself: `--force title`.
+- **Docs**: the jailbreak entry and the dumping route (REFERENCES.md, a line of BUILD.md and of BINARY_MAP.md) moved to
+  `docs/private/CONSOLE_AND_DUMP.md` (gitignored; not versioned: keep a backup). DEPENDENCIES.md gains the vendored
+  pieces it lacked (h1k421's nvn.h, deko3d, FSR 1, Roboto, DocumentSASS/nvsass, the save editor's item ids,
+  gamepad-viewer). GPL check: our tree against the local clones of EglantinePS5, Hookshot, echora and eden-nx2 notes:
+  no copied code (the overlaps are MIT/zlib sources both took from the same origin).
+- **Left to the user** (CLEAN_REPO.md, "Judgement calls"): patch-site instruction words, the 1 370 item ids of
+  `unlock_ids.c`, the NVN2 driver answers of `nvn2_devinfo.inc`, import name lists, internal node and texture names and
+  hashes, the game's name in documents and identifiers, console operational notes still in tracked docs, the fPKG and
+  fake-signing tools the scripts fetch and run, tag-only pins of some library downloads.

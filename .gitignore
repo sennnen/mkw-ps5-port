@@ -77,3 +77,15 @@ config/local.env
 .vscode/
 .idea/
 __pycache__/
+
+# The owner's private notes (console preparation, homebrew loaders): never committed (docs/CLEAN_REPO.md, D-104)
+docs/private/
+# Reference clones, dumps and baked data copied here by mistake
+refs/
+*.nacp
+*.ktx
+*.ktx2
+*.dds
+*.astc
+*.pak
+*.sqlite
