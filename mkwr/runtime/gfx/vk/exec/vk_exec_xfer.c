@@ -112,7 +112,7 @@ static ReportGroup *group_cur;   // under pending_lock
 static PlatMutex pending_lock;
 static int gpu_end_mode(void);
 
-// MKW_GPU_TIMESTAMPS (PS5 default 1, else 0; "ab"): each timestamp report also writes a Vulkan timestamp query at its
+// MKW_GPU_TIMESTAMPS (default 0 since D-091; "ab"): each timestamp report also writes a Vulkan timestamp query at its
 // place in the replay (TIMESTAMP_TOP at the top of the pipe, the others when the work before is done), and at the fence
 // the report takes the GPU's time for it, in the game's clock, instead of the submit's time moved to the GPU's end.
 // The game measures its GPU frame with two such reports (main+0x773c: the time between them in us and in percent of
@@ -141,11 +141,11 @@ static uint64_t ts_n_noslot;             // pending_lock
 static int ts_on(void) {   // pending_lock held
     if (ts_state >= 0) return ts_state;
     ts_state = 0;
-#ifdef __PROSPERO__
-    int mode = rt_knob("GPU_TIMESTAMPS", "1");
-#else
+    // Off everywhere since D-091: with the real times the game's meter reads the frame's span (9-10 ms, peaks of 50 ms
+    // behind a slow replay) although the GPU works 3-4 ms a frame, so its dynamic resolution dropped the 3D picture to
+    // 0.65-0.8 (runs pfin1, cr5) for no gain in frame rate, and each new size made render targets that ran the
+    // device-local heap into its cap (D-090). "1" turns them on again.
     int mode = rt_knob("GPU_TIMESTAMPS", "0");
-#endif
     if (!mode || !nvn_report_at_submit() || !gpu_end_mode()) {
         rt_log("vk: counter reports: GPU timestamps off (MKW_GPU_TIMESTAMPS=%d; at submit %d, GPU end %d)", mode,
                nvn_report_at_submit(), gpu_end_mode());

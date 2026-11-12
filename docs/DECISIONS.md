@@ -2421,3 +2421,14 @@ From perf-s1, sys1, pfin1, ko1, cr5, fr1 and the code (PERF_60.md section i).
   packs memory earlier (more page-ins if the idle choice is wrong; the quota still halves when a quarter comes back);
   at 16-submission idleness a released render target the game takes back after 3+ frames is made again (its content
   from storage), as the failing image path already did. Built; console runs pending.
+
+## D-091 (2026-11-12) GPU timestamps off by default: the game's dynamic resolution was lowering the picture
+
+- Since D-082 (`MKW_GPU_TIMESTAMPS=1` on the PS5) the game's GPU meter read real times, but they are the frame's
+  span, not the GPU's busy time: 9-10 ms a frame with peaks of 33-52 ms whenever the replay was behind, while the GPU
+  itself works 3-4 ms a frame (D-083). The game's controller answered by lowering its scale: `dynres: scale 0.715
+  (0.650-0.856)`, `0.786`, `0.769` in a 60 fps race (pfin1), 0.9 in a Grand Prix (cr5). That is a softer 3D picture
+  for nothing (the frame rate does not depend on the output size: pr1, pr2), and every change of scale creates render
+  targets of a new size, which is what ran the device-local heap into its cap (D-090: reliefs of 22-44 MB images).
+- The user's rule is that settings must not cost quality. Default 0 everywhere: the meter reads an idle GPU as before
+  D-082 and the scale stays at 1.0. `MKW_GPU_TIMESTAMPS=1` remains for a console where the GPU is the limit.
