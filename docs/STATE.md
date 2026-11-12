@@ -25,10 +25,10 @@ Not seen on the console yet: the real `.pkg` installed (`./build-ps5-pkg.sh`, D-
 the DUALSHOCK 4 over USB (`MKW_PS5_DS4=1`); PS5 keyboard and save data (`MKW_PS5_IME`, `MKW_PS5_SAVEDATA`); D-078's
 and D-085's rendering fixes by eye (text, depth bias); the title screen's attract scene.
 
-- **Catch-up off, measured** (D-093, PERF_60.md (j)): `MKW_SUBMIT_CATCHUP=0 MKW_EARLY_READ=3 MKW_REG_QUEUED=1` reads
-  nothing early and no input changes (detector `MKW_LATE_READ_CMP=1`), but gains only ~1-2 fps (lr0-lr2): the CPU is
-  the limit once the game overlaps the replay. Not the default; pending the lr2 video's flash count. An 8 MiB CPU-written
-  texture changes between submit and recording 4 times a race under `prev` too (a submit-time copy would fix it).
+- **Catch-up off, measured** (D-093, PERF_60.md (j)): `MKW_SUBMIT_CATCHUP=0 MKW_EARLY_READ=3 MKW_REG_QUEUED=1` is clean
+  (no early reads, no input changes by `MKW_LATE_READ_CMP=1`, no flashes on video) but not faster (lr2 = dr1): frames are
+  paced to the vsync and the tail is the replay's. Defaults stay `prev`. Next: `MKW_RELEASE_DRAIN=blit` (built): the
+  replay thread no longer waits for the present's vsync before queued texture releases (2-7 ms a frame now).
 
 Open: the last 4% of late frames (memory stalls; the submit catch-up, ~7 ms of a 23 ms traced frame: PERF_60.md);
 120 Hz / VRR output (the user's other TV, tonight: docs/OUTPUT_MODES.md has the reasoning and a 4-run plan; the

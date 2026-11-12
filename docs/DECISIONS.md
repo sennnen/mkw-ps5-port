@@ -2518,9 +2518,15 @@ and a capped heap got as low as 6 MiB of room.
   5 s; pipeline waits all satisfied.
 - UNVERIFIED on the console. Memory: the kept entries stay counted against MKW_GPU_MEM_LIMIT until the image path
   needs them (then they go last), so more vk_mem_relieve waits are possible (the 5 s line's "reliefs").
-- **Runs lr0-lr2** (PERF_60.md (j), results): catch-up off with `MKW_EARLY_READ=3` and `MKW_REG_QUEUED=1`: 0 early
-  reads and 0 waits (only event words were ever watched), 0 input chunks changed between the submit and the fence
-  (vertex ~13 MiB, storage ~23.5 MiB a submission; the same under `prev`), the CPU-rewritten texture changes identical
-  to `prev`'s (an 8 MiB R8 linear texture 4 times a race: existing). Frame rate +1-2 fps only: the replay slows when it
-  overlaps the game (7 -> 9 ms a frame) and ~7.5 cores stay busy in both modes. Defaults stay `prev`; the relaxed
-  combination is the candidate once the lr2 video shows no flashes, and after the CPU is freed (kstuff, system calls).
+- **Runs lr0-lr2** (PERF_60.md (j), results and analysis): catch-up off with `MKW_EARLY_READ=3` and
+  `MKW_REG_QUEUED=1`: 0 early reads and 0 waits (only event words were ever watched), 0 input chunks changed between the
+  submit and the fence (vertex ~13 MiB, storage ~23.5 MiB a submission; the same under `prev`), 0 one-frame flashes on
+  lr2's video; the late-read lines are CPU-rewritten textures changing between the submit and the recording identically
+  under `prev` (an 8 MiB R8 linear texture 4 times a race: an existing, small hazard). Frame rate unchanged (lr2
+  54.9/58.4/56.9 against dr1 52.5/57.8/56.9): the guests' fence waits fell from ~500 to 21 ms a second, but the frames
+  are held to the vsync by the frame step and the tail (frames over 25/50 ms) is the replay's, in both modes. Defaults
+  stay `prev`; the relaxed combination is proven clean and kept as a switch set.
+- The replay thread waits in `vk_present_drain` before each queued texture release (~15 a frame), through the present
+  thread's pacing wait and flip: 2.3-6.6 ms a frame of "drain" in the frame split. `MKW_RELEASE_DRAIN=blit` (default
+  "flip", as before; vk_backend.c): it waits until the pending blit is submitted only; the release marks the entry and
+  its image goes through deferred destruction after the blit's fence. Built, not run.

@@ -379,15 +379,50 @@ split by kind and reader) or keep `queued` for the submits whose destinations th
   (lr1): a pair of 16x16 linear textures alternating at boot (8 times) and a 1024x8192 R8 linear texture (8 MiB,
   0x3ccc4f000) 4 times a race. An existing late read, not one the relaxation adds; a copy at the submit would fix it
   for both (its change check costs ~0.65 ms a submission if hashed: the detector's own cost was mostly this texture).
-- *Frame rate*: same build and detector overhead, `prev` (lr0) 42.8/42.8/46.7 fps in the race windows, relaxed (lr1)
-  44.6/42.8/48.1; without the detector, relaxed with video recording (lr2) 51.9/54.9 against dr1 (`prev`, no video)
-  51.7/52.5. **~1-2 fps, not 5-8 ms.** The game's frame did not shorten: the replay got slower when it overlaps the
-  game (7 -> 9 ms a frame on the replay thread), the frame bound never waited, and both modes keep ~7.3-7.8 cores busy
-  (`CPU ... cores user, ... kernel`). The 7 ms the crit trace put in `nvnQueueSubmitCommands` were time the replay's
-  threads used the cores the game now competes for: the catch-up was ordering CPU work more than idling it.
-- **So:** relaxing the catch-up is safe as far as both detectors see (pending the video's flash count of lr2) and worth
-  ~1-2 fps now. It becomes worth more when CPU time is freed (kstuff paused, fewer system calls; the replay's own
-  cost). Not made the default in this step.
+- *Frame rate*: same build and detector overhead, `prev` (lr0) 42.8/46.7/48.4 fps in the race windows, relaxed (lr1)
+  42.8/48.1/49.4; without the detector, relaxed with a 60 fps video (lr2) 54.9/58.4/56.9 against today's default dr1
+  (`prev`, no video) 52.5/57.8/56.9: equal within noise (lr2 ~15% fewer frames over 25 ms). The video (frame
+  differencing over 60 s of race): **0 one-frame flashes**.
+
+**Where the catch-up's 7 ms went (lr2 against dr1, the same race windows).**
+- The guests' fence waits fell from ~500 ms a second (169 waits of ~3 ms: the catch-up) to 21 ms a second; no
+  early-read wait; the frame bound at the present never waited (`frame bound 1800 calls, 0 waited`) in either run. So
+  the game's threads stopped waiting, and the displayed frame did not get shorter.
+- The displayed frames are paced: in both runs the 16-17 ms bin holds ~1 700 of ~3 400 frames a minute, 58-66% within
+  16.75 ms, and the frame step holds a frame that is ready early to its vsync. The 7 ms of crit-s1 were measured under
+  `MKW_TRACE=sched` (23-29 ms frames, nothing held to a vsync); at full speed most of that wait sat in a frame's slack
+  before its vsync. Removing it moves the game's work earlier, not the present.
+- The fps lost to 60 is the tail, and it is the same in both modes: ~100-150 frames a minute over 25 ms and 9-12 over
+  50 ms, the latter all "replay" by the worst-frame split (spikes of 30-120 ms in the replay's own work, not periodic:
+  frames 6392, 6775, 7717, 8003, 9454, 10473, 11578, a cluster 12728-12941 at the finish). The catch-up never caused
+  these: a submission the replay takes 50 ms over delays its present whatever the game does.
+- Is the replay the pure bottleneck? Not on average: its work is 7-9 ms a frame. But the replay thread also stops in
+  `vk_present_drain` before every queued texture release (~15 a frame: 26 000-36 000 releases per 1 800 frames), and
+  that drain waits until the present thread is idle, i.e. through its pacing wait to the vsync target and the flip, not
+  only until the blit is submitted. The frame split shows 2.3-6.6 ms a frame of "drain" in lr2 with every replay-queue
+  drain cause at 0 waits, so it is this. A replay thread that waits for the vsync in the middle of the next frame's
+  submissions starts them late, and a frame with a longer submission then misses its vsync: the 18-30 ms frames.
+  The release only needs the blit submitted (the release marks the entry; images go later through the sweep's deferred
+  destruction, whose fence follows the blit). `MKW_RELEASE_DRAIN=blit` (built, default off) makes it wait for that only.
+- Not the early-read watches: 330 faults a second in lr2 against 0 in dr1 (37 ms a second, ~110 us each) are the
+  completion thread writing the watched event words (~1 a frame) and lr2's video encoder's memory; on the completion
+  thread, off the game's path. Not REG_QUEUED's queue (no queue-full waits); it adds ~290 condition signals a frame
+  (874 against 583), cheap.
+
+**Late-read lines (12 in lr1, 10 in lr0).** All are textures of the CPU-rewritten set, none are input chunks: a pair of
+16x16 linear textures (0x3955c7100/7900, 2 KiB, alternating) at boot, 6-8 times, and the 1024x8192 R8 linear texture at
+0x3ccc4f000 (8 MiB) 4 times a race at the same frames in both modes (around fences 13 800, 17 000, 55 000, 61 000).
+"GPU at fence-1": the replay was recording right behind the GPU, so it is not the relaxation; the game rewrote these
+between its submit and the replay's check, under `prev` as much as without it. A real hazard under `prev` too, small:
+the texture shows the next frame's content one frame early (an R8 data texture rewritten 4 times a race; what it holds
+is UNVERIFIED). The fix is a copy at the submit for that set; its change check is the cost (hashing 8 MiB at each
+submit ~0.65 ms of the game's thread); worth it only if the content turns out visible.
+
+**So:** relaxing the catch-up is clean (both detectors, the video) and buys nothing measurable now, because the frame
+was paced and the tail is the replay's. Defaults stay `prev`; `MKW_SUBMIT_CATCHUP=0 MKW_EARLY_READ=3 MKW_REG_QUEUED=1`
+is a proven candidate for when the replay stops being the tail. The next lever is the replay thread's own stalls:
+`MKW_RELEASE_DRAIN=blit` (one run decides: the frame split's "drain" should fall to ~0 and the share within 16.75 ms
+rise), then the replay spikes (`MKW_TRACE=perf` on one of the spike frames).
 
 ## Ranked plan (expected ms a frame on the path, risk)
 
@@ -398,8 +433,9 @@ split by kind and reader) or keep `queued` for the submits whose destinations th
    user's call. In our code, without kstuff changes: cut the 18 000 yields a second (kernel spin hand-off yields, the
    present thread's yield loop) and the futex calls of the replay's own hand-offs (chunk workers' condition variables,
    the recorder, the submit and completion threads); 1-3 ms, low-medium risk.
-2. **Catch-up off** (sections b, j): built and measured (lr0-lr2): no early reads, no input changes, ~1-2 fps; the
-   CPU is the limit once the frame overlaps the replay. A default after the video check, worth more after item 1.
+2. **Catch-up off** (sections b, j): built and measured (lr0-lr2): no early reads, no input changes, no flashes on
+   video, and no gain: the frame is paced and the tail is the replay's. The replay thread's vsync drains before queued
+   releases (`MKW_RELEASE_DRAIN=blit`, built) and its spikes come first.
 3. **Queue-ordered state** (`MKW_REG_QUEUED=1`, `MKW_USNAP_AT_SUBMIT=1`): prerequisites for any catch-up relaxation and
    removes RegisterTexture's tex_lock waits from the guest threads; ~0.5-1 ms; low risk, needs a visual check.
 4. **Balance the big submit by time, not draws** (`MKW_REPLAY_PAR_COST=1`, implemented, off): the longest chunk is
