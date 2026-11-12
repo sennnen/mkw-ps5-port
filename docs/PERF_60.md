@@ -1,0 +1,144 @@
+# 60 fps in a race: where the frame goes, by design (D-084)
+
+Written 2026-11-12 from runs m0-m4, n0-n3, p0-p4, q0b-q3, r0-r4 (VS race, `MKW_FPS=60 MKW_REPLAY_PAR=1
+MKW_FRAME_STEP=1`, 2160p output) and the code. Numbers are means over race windows unless noted; "the path" is the
+frame's critical path from `mkwr/tools/run/crit_path.py --sites` on crit-q1/q2 (frames 5000-5300, under
+`MKW_TRACE=sched`, which slows the frame to ~25-29 ms). Everything about the Switch 2 below is UNVERIFIED.
+
+## 0. Correctness first: what can make meshes flash
+
+The user saw meshes flashing on the TV at ~07:00, during r2 (`MKW_SUBMIT_CATCHUP=queued`), with r1
+(`MKW_REPLAY_PAR_DEPTH=0`) before and r3 (the build-4 defaults, `MKW_REPLAY_PRIO=normal`) after.
+
+- **`MKW_SUBMIT_CATCHUP=queued` is the prime suspect, and it must not become a default as things stand.** It lets
+  the game run while the GPU still has the previous submit to do and the replay records later than before. Two things
+  in our design are applied in game order, not queue order, and go wrong when the replay falls further behind:
+  - *Texture and sampler registrations are applied at once* (`MKW_REG_QUEUED` is 0): a replay behind the game
+    resolves a slot to what the game registered there for a *later* frame (vk_backend.c's own comment: "a target not
+    rendered yet has no image and binds a stand-in"). That is a texture or a whole draw changing for one frame.
+  - *Vertex, index, storage and indirect data are read by the GPU when it runs the part*, from the game's memory,
+    never snapshotted (only uniform blocks are, by vk_usnap.c, at the start of the recording). The game's rings are
+    guarded by its own syncs, which we honour; but anything it rewrites assuming "the GPU is done with N-1 by the time
+    I submit N" is what prev was there to protect (D-066).
+- **The build-4 defaults, checked against the code:** a chunk starts with nothing bound and dirty state (as after
+  any split), ends its pass, ends with a full barrier and reopens the next pass with LOAD, so a cut inside a pass
+  (`MKW_REPLAY_PAR_INPASS_X=1`, 256-draw chunks) is the same mechanism the 2x cut used before, only more often;
+  per-chunk replay state comes from the walk's copy (viewport, scissor, stencil, blend constants, bound handles,
+  push constants); the mesh-as-compute scratch is per recording thread and per submission (vk_mesh_cs.c `cur`,
+  given back at the fence), so two chunks never share a region; uniform-snapshot drops carry positions and the join
+  records again any chunk that bound a copy after a drop (`wrong_hits`). What grows with more and smaller chunks is
+  how often these paths run, not a new path: the cut where colour targets change over a one-layer depth image
+  (`MKW_REPLAY_PAR_SAMEDEPTH`) is the one new kind of cut, and it is the same as a cut at any target change.
+  `MKW_TEX_HASH_UNLOCK` (hash outside tex_lock) can only make a texture show a write one check later or upload twice;
+  `MKW_TEX_WRITTEN_MEMO` skips a GPU-written mark only within one submission for the same entry (gpu_owned is never
+  cleared, wr_fence already holds the fence); `MKW_CB_LATE` moves only timestamp reports (read two frames later),
+  arena returns and profiling reads. None of these makes a mesh flash by itself, as far as the code shows.
+- The coordinator's two videos (defaults against queued, frame differencing) decide it. If the defaults flicker too,
+  bisect by switch, `MKW_REPLAY_PAR_INPASS_X=2` and `MKW_REPLAY_PAR_SAMEDEPTH=0` first (they change what each chunk holds).
+
+## (a) Every place a guest thread waits for the replay or the GPU within a frame
+
+| Wait | Where | Per frame | Why it exists | Ours or the game's |
+|---|---|---|---|---|
+| Submit catch-up | nvn_api_core.c, `MKW_SUBMIT_CATCHUP=prev` | ~2.5 waits, 15-19 ms summed over the threads (build 3), 1.3+1.4 ms each at build 4 | the game reads GPU results right after its next submit; the replay is later than the Switch's GPU | **ours**: on the Switch a submit never blocks |
+| nvnSyncWait | the game's own fences | ~2 calls, ~0.5 ms/frame (r4: 24-28 ms/s) | the game waits for GPU work it needs | the game's; it costs more here because a fence means replay + GPU |
+| nvnQueuePresentTexture | vk_backend.c frame bound (replay one frame behind at most) | 1.5 ms on the path | bounds the queue | ours |
+| nvnWindowAcquireTexture | window texture pacing | 0 in the race; 160-480 ms/s in menus | vsync pacing | the game's (here host pacing) |
+| Pool finalize / MapVirtual / ReadTexels / WriteTexels / queue finish | replay_drain causes | rare in a race (pool_fini 14-31 a minute at ~17 ms each: hitches, not the mean) | the GPU state they free or read must be done | ours: the Switch has no replay queue to drain |
+| Texture/sampler registration | vk_texture_register takes tex_lock | r4: 9-40 ms/s on guest threads (~90 calls a frame waiting behind chunk threads) | the replay's texture state is shared | ours |
+| Small GPU-to-CPU write-backs | vk_texture_write_back_small inside syncs, mirror write-backs at fences (cb_done) | small | VRAM mirrors and shadows | ours (unified memory on the Switch) |
+
+The submit catch-up is the one that shapes the frame: with prev, each submit after the big one waits for the big one's
+recording and GPU tail, so the guest's next work cannot start until the replay has caught up. It is an artefact of
+the replay running after the game, not of the game.
+
+## (b) What the game reads back, and what the replay still reads from guest memory at replay time
+
+GPU to CPU each frame (what the game can see): counter reports (~5 a submit: timestamps for its GPU meter, D-082; no
+samples-passed in a race), event signals (~3.75 a submit), the buffers the GPU writes in guest-visible pools (compute
+and transform output, copies, clears; MKW_EARLY_READ on Linux lists them by page), and with VRAM mirrors their
+write-back. D-066's flicker (trees and cacti dark for a frame with the replay ~3 submits behind) is the game reading
+one of these before the replay produced it.
+
+What the replay reads from the game's memory *at replay time* rather than at the submit (each one is a reason the game
+must not run ahead):
+1. Uniform blocks: snapshotted at the start of the submission's recording (vk_usnap.c), not at the submit;
+   `MKW_USNAP_AT_SUBMIT=1` moves that to the submit (0.3-1 ms of the game's thread a submit).
+2. Texture storage: hashed and uploaded when a draw first binds the slot in the submission (vk_tex_upload.c).
+3. Texture and sampler *registrations*: applied at once unless `MKW_REG_QUEUED=1` (section 0).
+4. Vertex, index, storage and indirect buffers: read by the GPU when it runs the part, from imported memory or the
+   shadow copy made just before the part is queued (vk_mem_shadow_sync), never versioned per submit.
+5. Memory pool contents behind mirrors and shadows: copied at each part's submit.
+6. Ops and their payloads: copied at record time (safe).
+
+To make submits never wait, every item 1-5 must be taken as of the submit (or kept in queue order) and the reads of
+GPU output must be made precise. 1 and 3 have switches already; 2 needs the storage check at the submit (hash on the
+game's thread: expensive, ~3 ms a frame) or a write watch (read/write traps); 4 is the expensive one: per-frame dynamic
+vertex data cannot be copied wholesale (tens of MB). The precise alternative is Linux's: read traps on the pages the
+GPU writes (MKW_EARLY_READ=3: a CPU read of a page an unfinished submit writes waits for that submit only). On the PS5
+they are missing because `plat_mem_poke` (writing through the protection) is not implemented; ps5_mem.c already maps
+units through windows to clear them, so a poke through a second mapping of the unit's direct memory is the way.
+With traps, the catch-up becomes a wait only where the game really reads GPU output early, and the game's frame can
+overlap the replay of the previous one.
+
+## (c) The guest side: ~15 ms of the path
+
+- Six virtual cores (kernel_int.h NCORE 6, the Switch 2's application cores 0-5), a guest thread holds one while it
+  runs guest code. On the path (crit-q2, 24.9 ms): guest code running 14.9 ms spread over ~17 threads (main 2.1;
+  0x105c-0x1066 10.6, among them the four render workers that submit; 0x1012-0x1016 2.2), waiting for a virtual core
+  1.7, wake latency 1.0, host calls 7.1 (submits 5.0, present 1.6). The path hops thread to thread at 0.6-1.7 ms a hop:
+  the game's job system handing work along.
+- **System calls are the hidden cost.** In a race: 27 000 kernel wakes a second (r0), 18 000 futex waits and 18 000
+  futex wakes a second, 18 000-19 000 sched_yield a second at 25-29 us each, nanosleep 100 us taking 230 us. A
+  system call costs ~22 us on this console with kstuff (D-075), against ~1 us without. That is ~0.8 s of CPU a second
+  in futex calls and ~0.5 s in yields, ~27 ms of CPU a frame at 48 fps, and every hand-off in the guest's chain pays
+  at least one (the waker's wake call) plus the wakee's return: the 1.0 ms of wake latency on the path is 10-20 such
+  hand-offs, and the "run" time includes the wake calls the running threads make. On the Switch 2 these are cheap
+  kernel operations. This is the deep, ingrained cost: our emulated kernel and our replay both hand work between
+  threads through the host kernel, and on this console with kstuff each hand-off costs 20-30x what it does elsewhere.
+- The host side of the nvn* recording calls (r4, `MKW_HOST_TIME=1`, race window): ~175 ms/s over the guest threads,
+  ~3.7 ms a frame (nvnCommandBufferCallCommands 56 ms/s for 94 000 calls/s, nvnTexturePoolRegisterTexture 40 ms/s,
+  EndRecording 22, BindTexture 12, AddControlMemory 10, GetTextureHandle 9, memcpy 23). A real share but not the
+  bulk of the 15 ms; RegisterTexture's cost is tex_lock (ours).
+- r5 (`MKW_PS5_PROF=500 MKW_PS5_PROF_WALL=1`) died at boot (`rt_dispatch: no function at guest pc 0x25f52cd30`,
+  SIGPROF at 500 Hz in a bad place): no game-code/runtime split from it; 200 Hz CPU mode worked in m2.
+
+## (d) Lifted code at -O1
+
+GEN_FLAGS in mkwr/tools/build/build.py are -O1 (-march=x86-64-v3); the guest code is ~15 ms of the path, of which an
+unknown part is lifted code proper (the rest: our host calls, system calls, dispatch). -O2 typically gives 5-20% on
+such code (register allocation across the lifted basic blocks, inlining of small helpers); 10% of ~10 ms of lifted
+code would be ~1 ms a frame, at a 30-50 minute rebuild and a correctness risk on 8 GB of RAM. Worth it only after the
+system-call cost is known (it may dominate "run"); measure first with a CPU-weighted profile at 200 Hz of the guest
+threads (game code vs runtime, m2's mode, which works).
+
+## (e) 59.94 Hz FIFO quantisation
+
+r0's histograms of the game's present intervals (race, 1 ms bins): most frames are 16-19 ms (window 4: 613 at 16-17,
+787 at 17-18, 367 at 18-19 ms, a second hump at 22-25 ms); only 18-44% are within 16.75 ms. The game is not paced
+by the vsync in a race (no acquire waits there): it produces at ~17-21 ms and FIFO shows each frame for one or two
+refreshes. A 120 Hz output turns a 17-19 ms frame into 25 ms on screen instead of 33.3; VRR shows it at its own
+length: at the r0 distribution the shown rate would be ~48-55 fps with even pacing, with no work saved. Cutting
+1-2 ms of work would move ~40% of frames under 16.7 ms on a 60 Hz output.
+
+## Ranked plan (expected ms a frame on the path, risk)
+
+1. **System-call cost** (section c): with kstuff paused after boot (the user's decision, etaHEN), each call drops
+   from ~22 us to ~1 us: the wake latency and the hand-off calls on the path (estimated 2-5 ms) and ~25 ms of CPU a
+   frame across threads. One run answers it; risk: kstuff may be needed later (fself page-ins: UNVERIFIED): the
+   user's call. In our code, without kstuff changes: cut the 18 000 yields a second (kernel spin hand-off yields, the
+   present thread's yield loop) and the futex calls of the replay's own hand-offs (chunk workers' condition variables,
+   the recorder, the submit and completion threads); 1-3 ms, low-medium risk.
+2. **Read traps on the PS5** (section b): plat_mem_poke through a second mapping, then MKW_EARLY_READ=3 and the
+   catch-up off: the guest's frame overlaps the replay; 5-8 ms; medium-high risk, days of work.
+3. **Queue-ordered state** (`MKW_REG_QUEUED=1`, `MKW_USNAP_AT_SUBMIT=1`): prerequisites for any catch-up relaxation and
+   removes RegisterTexture's tex_lock waits from the guest threads; ~0.5-1 ms; low risk, needs a visual check.
+4. **Balance the big submit by time, not draws** (`MKW_REPLAY_PAR_COST=1`, implemented, off): the longest chunk is
+   still ~2x the average (6.4 ms, 221 counted draws plus mesh-as-compute draws, which the count misses); ~1-2 ms when
+   the recording is on the path; low risk.
+5. **-O2 lifted code**: ~1 ms (guess); after 1.
+6. **RADV** (report upstream to PS5_Mesa): ~23 us per vkGetQueryPoolResults (an os_time clock read per query: 1 ms a
+   frame on the completion thread, now after the release), ~0.29 ms per vkQueueSubmit2 (~7 clock reads per submit in
+   radv_ps5_cs_submit/radv_ps5_submit, the emulated timeline semaphores), the kick thread's ~0.3 ms suspend point
+   before each submission starts: ~1.5 ms a frame on the replay thread, plus GPU start latency.
+7. **120 Hz / VRR output**: no work saved, the largest visible gain for frames of 17-25 ms.

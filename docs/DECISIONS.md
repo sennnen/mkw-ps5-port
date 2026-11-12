@@ -2188,3 +2188,12 @@ m1 with `MKW_SUBMIT_CATCHUP=0`; m4 `MKW_TRACE=perf,draw` (serial: time per op cl
   read os_time_get_nano ~7 times a submit; the timeline semaphores are vk_sync_timeline emulation over binary syncs in
   DEFERRED submit mode); every submit waits for the kick thread's sceAgcSuspendPoint (~0.3 ms) before the GPU starts it;
   the winsys's submission statistics go to stderr, which reaches no log on the console.
+- Build-5 runs r0-r4 and the design write-up `docs/PERF_60.md`: the game's present intervals in a race are mostly
+  16-19 ms with a hump at 22-25 (only 18-44% within 16.75 ms); `MKW_REPLAY_PAR_DEPTH=0` (r1), `CATCHUP=queued` (r2),
+  `PRIO=normal` (r3) within noise. The user saw meshes flashing on the TV during r2 (queued): with registrations
+  applied at once (`MKW_REG_QUEUED` 0) and vertex data never versioned, queued must not become a default. r4
+  (`MKW_HOST_TIME=1`): the nvn* recording front end ~3.7 ms a frame over the guest threads. The deep cost named there:
+  ~27 000 kernel wakes, 36 000 futex calls and 18 000 sched_yield a second at ~22-29 us each with kstuff. r5
+  (`MKW_PS5_PROF=500 MKW_PS5_PROF_WALL=1`) died at boot (rt_dispatch at a bad pc under SIGPROF).
+- `MKW_REPLAY_PAR_COST=1` (off; vk_exec_par.c cost_learn): the walk weighs draws by what the draws at that place of
+  the big submission cost the last times (buckets of 64 draws), so chunks are cut by expected time. Not run yet.

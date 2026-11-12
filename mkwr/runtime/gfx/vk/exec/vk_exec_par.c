@@ -57,6 +57,7 @@ typedef struct {
     VkUsnapLog ulog;       // the uniform snapshot regions it bound from the copy and those it dropped
     uint64_t t0, t1, cpu;  // MKW_REPLAY_CENSUS: when its recording began and ended, its thread's CPU time meanwhile
     int thread, draws;
+    int d0;                // the submission's draws before it (the walk's count: MKW_REPLAY_PAR_COST)
 } Chunk;
 
 typedef struct { VkCommandBuffer cb; uint64_t fence; } CbSlot;
@@ -119,7 +120,13 @@ static struct {
     // (the critical chunk: the longest).
     uint64_t cs_n, cs_wall, cs_cpu, cs_draws, cs_pick, cs_wait, cs_span, cs_maxch, cs_jobs, cs_rt_chunks;
     uint64_t cs_maxdraws, cs_maxk, cs_maxdraws_cur, cs_maxk_cur;   // the longest chunk's draws and index, summed
+    // MKW_REPLAY_PAR_COST (D-084): the walk weighs each draw by what the draws at that place of the submission cost the
+    // last times (est, by buckets of COST_BD draws, 1 = the submission's mean), so chunks are cut by expected time.
+    int cost_on, walk_draws;
+    float est[64];
 } P;
+#define COST_NB 64
+#define COST_BD 64
 
 
 static void dimg_note(VkImage img) {
@@ -166,6 +173,7 @@ static void chunk_add(const Pos *p, const VkExec *st) {
     c->ex0 = P.exbuf0[P.nch], c->op0 = P.plan_ops;
     c->pos = *p, c->ex = P.exbuf[P.nch], c->upd0 = P.nupd, c->cond0 = P.ncond, c->cb = VK_NULL_HANDLE, c->drops = 0;
     c->dimg0 = P.dimg_over || (P.depth_off && P.nch) ? -1 : P.ndimg;
+    c->d0 = P.walk_draws;
     c->done.n = 0, c->ulog.nhit = c->ulog.nhpos = 0;
     memset(&c->counters, 0, sizeof c->counters);
     *c->ex = *st;
@@ -195,8 +203,10 @@ static int plan(const VkExec *ex0, const uint64_t *handles, int n, int C) {
     P.plan_ops = 0;
     P.ndimg = P.dimg_over = 0, P.wdimg = P.dc_img = VK_NULL_HANDLE, P.wdlayers = P.dc_left = 0;
     Pos p = {0, 0, nvn_op_first(handles[0]), {0}};
+    P.walk_draws = 0;
     chunk_add(&p, w);
-    int draws = 0, in_chunk = 0;
+    int draws = 0;
+    float in_chunk = 0;   // draws since the last cut, weighed by est with MKW_REPLAY_PAR_COST
     while (settle(&p, handles, n)) {
         const op_hdr *h = p.h;
         const void *a = nvn_op_payload(h);
@@ -262,9 +272,10 @@ static int plan(const VkExec *ex0, const uint64_t *handles, int n, int C) {
             break;
         default:
             if (is_draw(h->op)) {
-                draws++;
+                float wgt = P.cost_on ? P.est[draws / COST_BD < COST_NB ? draws / COST_BD : COST_NB - 1] : 1.0f;
+                P.walk_draws = ++draws;
                 if (P.cut_op ? 0 : P.cut ? draws == P.cut
-                             : ++in_chunk >= P.inpass_x * chunk_size(P.nch - 1, C) && P.inpass && P.nch < MAX_CHUNKS && !P.dc_img)
+                             : (in_chunk += wgt) >= P.inpass_x * chunk_size(P.nch - 1, C) && P.inpass && P.nch < MAX_CHUNKS && !P.dc_img)
                     P.plan_ops++, in_chunk = 0, chunk_add(&p, w), P.plan_ops--, P.n_inpass += !P.cut;
             } else if (!vk_exec_state_op(w, h->op, a) && !vk_exec_bind_state(w, h->op, a)) {
                 vk_exec_xfer_state(w, h->op, a);
@@ -319,6 +330,7 @@ static VkCommandBuffer chunk_cb(int t, uint64_t fence) {
 static void chunk_record(int k, int t, int again) {
     Chunk *c = &P.ch[k];
     if (vk_census_on) c->t0 = kern_now_ns(), c->cpu = plat_self_cpu_ns(), c->thread = t;
+    else if (P.cost_on) c->t0 = kern_now_ns();
     VkExec *ex = c->ex;
     if (again) *ex = *c->ex0, memset(&c->counters, 0, sizeof c->counters);   // the first recording is not submitted
     else *c->ex0 = *ex;
@@ -353,9 +365,31 @@ static void chunk_record(int k, int t, int again) {
     vk_mem_recording(t == 0 ? P.fence : 0);   // the replay thread goes on recording the submission
     c->drops = vk_usnap_thread_drops() - d0;
     if (vk_census_on) c->t1 = kern_now_ns(), c->cpu = plat_self_cpu_ns() - c->cpu;
+    else if (P.cost_on) c->t1 = kern_now_ns();
 }
 
 static void send_ready(int wait);
+
+// MKW_REPLAY_PAR_COST: each chunk's time a draw, against the submission's mean, into the buckets its draws cover (half
+// the old estimate kept). Only the big submissions (the race's one of ~2 000 draws) teach it.
+static void cost_learn(void) {
+    uint64_t wall = 0;
+    for (int k = 0; k < P.nch; k++) wall += P.ch[k].t1 - P.ch[k].t0;
+    if (!wall || !P.plan_draws) return;
+    double mean = (double)wall / P.plan_draws;
+    for (int k = 0; k < P.nch; k++) {
+        int d0 = P.ch[k].d0, d1 = k + 1 < P.nch ? P.ch[k + 1].d0 : P.plan_draws;
+        if (d1 <= d0) continue;
+        double r = (double)(P.ch[k].t1 - P.ch[k].t0) / (d1 - d0) / mean;
+        if (r < 0.1) r = 0.1;
+        if (r > 10) r = 10;
+        for (int b = d0 / COST_BD; b <= (d1 - 1) / COST_BD && b < COST_NB; b++) {
+            int lo = b * COST_BD > d0 ? b * COST_BD : d0, hi = (b + 1) * COST_BD < d1 ? (b + 1) * COST_BD : d1;
+            float f = (float)(hi - lo) / COST_BD * 0.5f;   // the share of the bucket this chunk covers, halved
+            P.est[b] = P.est[b] * (1 - f) + (float)r * f;
+        }
+    }
+}
 
 // A thread late from the previous job takes nothing of the next one: its generation no longer matches.
 static void take_chunks(int t, uint32_t gen) {
@@ -408,6 +442,11 @@ static void setup(void) {
     // and load the pass's targets again behind a full barrier (pab3); with them the GPU went +1.6-1.9 ms a frame on the
     // 660M (cut2) and +3 on the GTX 1050 Ti (wpar1).
     P.inpass = rt_knob("REPLAY_PAR_INPASS", "1") != 0;
+    // MKW_REPLAY_PAR_COST=1 (D-084, default 0 until a console A/B): cuts by expected time (cost_learn), not by draws.
+    // Run q0b: the longest chunk (221 draws, ~29 us a draw) took twice the average one (195 draws, 14.8 us a draw).
+    P.cost_on = cfg_get("MKW_REPLAY_PAR_COST") && atoi(cfg_get("MKW_REPLAY_PAR_COST")) > 0;
+    for (int b = 0; b < COST_NB; b++) P.est[b] = 1.0f;
+    if (P.cost_on) rt_log("vk: replay chunks cut by the expected time of their draws (MKW_REPLAY_PAR_COST)");
     // MKW_REPLAY_PAR_INPASS_X (D-084; PS5 default 1, elsewhere 2): a cut inside a pass at that many times the chunk's
     // draws. Run p0: with the target-change cuts the longest chunk still held 640-680 draws of one pass (10.4-10.8 ms
     // of a 10.5-11 ms span; the others ~4 ms); the PS5's GPU is busy ~5 ms of a 24 ms frame, so the pass that a cut
@@ -551,6 +590,7 @@ int vk_exec_par(VkExec *ex, const uint64_t *handles, int n, int diag) {
     if (!P.sender) take_chunks(0, gen);
     send_ready(1);
     uint64_t t2 = kern_now_ns();
+    if (P.cost_on && P.plan_draws >= 512) cost_learn();
     if (vk_census_on) {
         uint64_t end = t1, maxch = 0;
         for (int k = 0; k < P.nch; k++) {
