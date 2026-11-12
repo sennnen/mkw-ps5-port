@@ -20,7 +20,6 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
-#include <pthread_np.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,7 +30,23 @@
 #include <ucontext.h>
 #include <unistd.h>
 
+#ifdef MKW_PS5_HOSTTEST   // tests/ps5_mem: this file built for the Mac over a model of the console's memory calls
+#include "ps5_hosttest.h"
+#else
+#include <pthread_np.h>
+#include <ps5platform/heap.h>
 #include <ps5platform/kernel.h>
+// The faulting access, as the console's (FreeBSD, x86-64) signal context gives it.
+#define UC_ERR(u) ((long)(u)->uc_mcontext.mc_err)
+#define UC_PC(u) ((uintptr_t)(u)->uc_mcontext.mc_rip)
+#define UC_SP(u) ((uint64_t)(u)->uc_mcontext.mc_rsp)
+#define UC_FP(u) ((uint64_t)(u)->uc_mcontext.mc_rbp)
+#endif
+
+#define XXH_INLINE_ALL
+#include <xxhash.h>
+#define ZSTD_STATIC_LINKING_ONLY
+#include <zstd.h>
 
 #include "platform.h"
 #include "ps5_int.h"
@@ -40,7 +55,9 @@
 #define HPG 0x4000ull                 // a host page
 #define UNIT 0x10000ull               // direct memory's granularity
 #define CHUNK 0x200000ull             // what one fault backs at most: the 2 MiB block around it
+#ifndef PS_LIMIT   // the host test (tests/ps5_mem) moves the guest's ranges where the Mac and its sanitizers allow them
 #define PS_LIMIT (1ull << 39)
+#endif
 #define VA_LIMIT (1ull << 47)
 #define GIB_SHIFT 30
 #define UNITS_PER_GIB (1u << (GIB_SHIFT - 16))
@@ -61,11 +78,22 @@ typedef struct {
     uint8_t swapped[UNITS_PER_GIB / 8]; // not backed: its content is in the swap file, slot phys[]
     uint8_t recent[UNITS_PER_GIB / 8];  // paged in since the last pass: left alone for one pass
     uint8_t loading[UNITS_PER_GIB / 8]; // paged out, and a thread is reading it back with no lock held (page_in)
+    uint8_t nopack[UNITS_PER_GIB / 8];  // MKW_PS5_CRAM: cold, but it did not pack small enough; until it is opened
+    uint8_t mine[UNITS_PER_GIB / 8];    // MKW_PS5_CRAM: made cold by the reclaimer (idle memory), not by the texture cache
+    struct GibIdle *idle;               // MKW_PS5_CRAM: what the reclaimer knows of each unit (made at a pass); back_lock
     uint32_t stamp[UNITS_PER_GIB];      // of a cold unit: the commit that made it so
     uint32_t phys[UNITS_PER_GIB];       // the backing's direct memory offset >> 16, for giving it back
     uint8_t hprot[HPS_PER_GIB];         // per host page, the protection we last gave it (the protection cache below)
     uint8_t tracked;                    // a guest reservation (below PS_LIMIT, pstate applies)
 } GibMap;
+// MKW_PS5_CRAM (D-077): per unit, the low half of its content's hash at the reclaimer's last pass, the passes in a row
+// that found it unchanged (ticks of at least 5 s; for a write-protected unit, the ticks since it was last paged in),
+// and how often it came back after it was packed: each time doubles the quiet time it needs before it is packed again.
+typedef struct GibIdle {
+    uint32_t hash[UNITS_PER_GIB];
+    uint8_t same[UNITS_PER_GIB];
+    uint8_t heat[UNITS_PER_GIB];
+} GibIdle;
 static GibMap *gib[VA_LIMIT >> GIB_SHIFT];
 static uint8_t *pstate;                // PS_LIMIT / PG bytes, itself lazily backed
 static PlatMutex vm_lock = PLAT_MUTEX_INIT;   // reservations, commits and protections
@@ -75,6 +103,8 @@ static volatile int64_t backed_bytes;
 static uint64_t released_bytes;    // back_lock
 
 static GibMap *gm(uint64_t a) { return a < VA_LIMIT ? gib[a >> GIB_SHIFT] : NULL; }
+// A byte of a map read without back_lock (a hint, looked at again under the lock): the maps change under the lock only.
+static uint8_t map_hint(const uint8_t *m, uint64_t i) { return __atomic_load_n(&m[i], __ATOMIC_RELAXED); }
 static int unit_bit(const uint8_t *m, uint64_t a) { uint64_t u = (a >> 16) & (UNITS_PER_GIB - 1); return m[u >> 3] >> (u & 7) & 1; }
 static void unit_set(uint8_t *m, uint64_t a) { uint64_t u = (a >> 16) & (UNITS_PER_GIB - 1); m[u >> 3] |= (uint8_t)(1u << (u & 7)); }
 static void unit_clear(uint8_t *m, uint64_t a) { uint64_t u = (a >> 16) & (UNITS_PER_GIB - 1); m[u >> 3] &= (uint8_t)~(1u << (u & 7)); }
@@ -144,6 +174,132 @@ static uint32_t swap_batch;   // units a file holds, and a write carries (below)
 static int slot_fd(uint32_t slot) { return swap_fds[slot / swap_batch]; }
 static uint64_t slot_off(uint32_t slot) { return (uint64_t)(slot % swap_batch) * UNIT; }
 
+// ---- the packed store (ours, D-077; MKW_PS5_CRAM=1, off by default): the swap with memory in place of the files.
+// The console's storage took ~1.5 MiB/s under load (runs sw1, sw2: a Grand Prix survived, at 0.42-0.65x); the same
+// units packed with zstd and kept in direct memory come back in a fraction of a millisecond. Everything above and
+// below stays as the swap has it (the cold units, their stamps, the faults, page_in's windows): only where a unit's
+// content goes differs. A unit is stored when it packs into CRAM_MAX_SLOTS 4 KiB slots (48 KiB) or fewer, in a row
+// inside one 64 KiB chunk of the store; a unit that does not is marked (nopack) and left alone until it is written.
+// Measured on the dump's files in 64 KiB units (LZ4 level 1, which zstd level 1 betters a little): textures 0.52 of
+// their size (a third of the units under 0.2, another third hardly at all), models 0.51.
+// The chunks are direct memory of the store's own, mapped into one reservation; CRAM_SPARE empty ones are kept backed
+// so that packing can start with nothing free in the pool (each unit packed frees 64 KiB for the next chunk).
+// phys[] of a paged-out unit is its first slot. Everything here is called with back_lock held, the loads apart:
+// page_in loads a unit whose `loading` bit keeps its slots in place.
+#define CRAM_SLOT 4096u
+#define CRAM_CHUNK_SLOTS 16u
+#define CRAM_MAX_SLOTS 12u
+#define CRAM_SPARE 16u
+#define CRAM_NOPHYS 0xffffffffu
+typedef struct { uint32_t csize, check; } CramHdr;   // before the packed bytes: their count, the unit's hash (low half)
+static volatile int cram_on;
+static uint8_t *cram_base;
+// The search for room is bounded (it runs under back_lock, and a 2 GiB store has 32768 chunks): the chunk filled
+// last, then CRAM_SCAN chunks from a cursor that moves on when they had none, then an empty chunk (a short list: at
+// most CRAM_SPARE are kept), then a new one at the lowest free place (cram_hole).
+#define CRAM_SCAN 128u
+#define CRAM_ELIST (2 * CRAM_SPARE)
+static uint32_t cram_chunks, cram_hi, cram_backed, cram_empty, cram_scan, cram_last = 0xffffffffu, cram_hole;
+static uint32_t cram_elist[CRAM_ELIST], cram_nelist;   // empty chunks (an entry may be in use again: looked at when taken)
+static uint16_t *cram_bits;                       // per chunk: its slots in use
+static uint32_t *cram_phys;                       // per chunk: its direct memory offset >> 16, CRAM_NOPHYS not backed
+static uint64_t cram_units, cram_bytes, cram_slots;   // units stored, their packed bytes with headers, slots in use
+static uint64_t cram_bad;                         // loads that did not give the unit back (the store damaged)
+static volatile int64_t cram_nopack_units, cram_mine_units;
+static ZSTD_DCtx *cram_dctx[PIN_WINDOWS + 1];     // one per page_in window, the last for loads under back_lock
+static ZSTD_CCtx *cram_cctx;                      // the pass's
+static int cram_level = 1;
+
+static void cram_elist_push(uint32_t c) {
+    if (cram_nelist < CRAM_ELIST) cram_elist[cram_nelist++] = c;
+}
+
+static int cram_chunk_back(uint32_t c) {
+    int64_t phys = 0;
+    if (sceKernelAllocateDirectMemory(0, dmem_end, UNIT, UNIT, PS5_KERNEL_DIRECT_TYPE_CPU, &phys)) return 0;
+    void *want = cram_base + (uint64_t)c * UNIT, *at = want;
+    if (sceKernelMapDirectMemory(&at, UNIT, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE, PS5_KERNEL_MAP_FIXED, phys,
+                                 UNIT) || at != want) {
+        sceKernelReleaseDirectMemory(phys, UNIT);
+        return 0;
+    }
+    cram_phys[c] = (uint32_t)(phys >> 16), cram_bits[c] = 0;
+    cram_backed++, cram_empty++;
+    if (c >= cram_hi) cram_hi = c + 1;
+    while (cram_hole < cram_chunks && cram_phys[cram_hole] != CRAM_NOPHYS) cram_hole++;
+    cram_elist_push(c);
+    return 1;
+}
+
+static int cram_chunk_drop(uint32_t c) {   // an empty chunk's memory back to the pool; 0: kept (empty)
+    void *want = cram_base + (uint64_t)c * UNIT, *at = want;
+    if (sceKernelReserveVirtualRange(&at, UNIT, PS5_KERNEL_MAP_FIXED, UNIT) || at != want) return 0;
+    sceKernelReleaseDirectMemory((int64_t)cram_phys[c] << 16, UNIT);
+    cram_phys[c] = CRAM_NOPHYS;
+    cram_backed--, cram_empty--;
+    if (c < cram_hole) cram_hole = c;
+    while (cram_hi && cram_phys[cram_hi - 1] == CRAM_NOPHYS) cram_hi--;
+    return 1;
+}
+
+// Where k slots in a row are free in chunk x, a chunk in use; -1 none.
+static int cram_fit(uint32_t x, uint32_t mask, uint32_t k) {
+    if (x >= cram_hi || cram_phys[x] == CRAM_NOPHYS || !cram_bits[x]) return -1;
+    for (uint32_t q = 0; q + k <= CRAM_CHUNK_SLOTS; q++)
+        if (!((cram_bits[x] >> q) & mask)) return (int)q;
+    return -1;
+}
+
+// k slots in a row in one chunk: the first slot, -1 none (the store is full, or the pool gave no chunk). back_lock.
+static int64_t cram_alloc(uint32_t k) {
+    if (!k || k > CRAM_MAX_SLOTS) return -1;
+    const uint32_t mask = (1u << k) - 1;
+    int64_t c = -1;
+    int p = cram_fit(cram_last, mask, k);
+    if (p >= 0) c = cram_last;
+    for (uint32_t i = 0, n = cram_hi < CRAM_SCAN ? cram_hi : CRAM_SCAN; c < 0 && i < n; i++) {
+        uint32_t x = (cram_scan + i) % cram_hi;
+        if ((p = cram_fit(x, mask, k)) >= 0) c = x, cram_scan = x;
+    }
+    if (c < 0 && cram_hi) cram_scan = (cram_scan + CRAM_SCAN) % cram_hi;   // none there: the next search looks on
+    while (c < 0 && cram_nelist) {
+        uint32_t x = cram_elist[--cram_nelist];
+        if (x < cram_hi && cram_phys[x] != CRAM_NOPHYS && !cram_bits[x]) c = x, p = 0;
+    }
+    if (c < 0) {
+        uint32_t x = cram_hole;
+        if (x >= cram_chunks || !cram_chunk_back(x)) return -1;
+        c = x, p = 0;
+    }
+    if (!cram_bits[c]) cram_empty--;
+    cram_bits[c] |= (uint16_t)(mask << p);
+    cram_slots += k;
+    cram_last = (uint32_t)c;
+    return c * CRAM_CHUNK_SLOTS + p;
+}
+
+static uint32_t cram_slots_of(uint32_t csize) { return (csize + (uint32_t)sizeof(CramHdr) + CRAM_SLOT - 1) / CRAM_SLOT; }
+
+static void cram_free(uint32_t slot) {
+    uint32_t c = slot / CRAM_CHUNK_SLOTS, p = slot % CRAM_CHUNK_SLOTS;
+    if (c >= cram_chunks || cram_phys[c] == CRAM_NOPHYS) return;
+    const CramHdr *h = (const CramHdr *)(cram_base + (uint64_t)slot * CRAM_SLOT);
+    uint32_t k = cram_slots_of(h->csize);
+    if (!k || k > CRAM_MAX_SLOTS || p + k > CRAM_CHUNK_SLOTS) return;   // not a header of ours: nothing is freed
+    cram_bits[c] &= (uint16_t)~(((1u << k) - 1) << p);
+    cram_slots -= k, cram_units--, cram_bytes -= h->csize + sizeof *h;
+    if (!cram_bits[c] && (++cram_empty <= CRAM_SPARE || !cram_chunk_drop(c))) cram_elist_push(c);
+}
+
+// The unit stored at slot, unpacked into dst (64 KiB): 1 when it is the unit that was packed. No lock needed while
+// the slots cannot be freed (back_lock, or the unit's `loading` bit); d is the caller's own context.
+static int cram_load(uint32_t slot, void *dst, ZSTD_DCtx *d) {
+    const CramHdr *h = (const CramHdr *)(cram_base + (uint64_t)slot * CRAM_SLOT);
+    if (!d || slot / CRAM_CHUNK_SLOTS >= cram_chunks || !h->csize || cram_slots_of(h->csize) > CRAM_MAX_SLOTS) return 0;
+    size_t n = ZSTD_decompressDCtx(d, dst, UNIT, h + 1, h->csize);
+    return !ZSTD_isError(n) && n == UNIT && (uint32_t)XXH3_64bits(dst, UNIT) == h->check;
+}
+
 // k slots in a row in one file, -1: none. First a file that holds nothing (no reader can be in it), from the one
 // after the last used; else, when every file holds something, the first run of k free slots in any (a reader of that
 // file may then wait behind the write). back_lock held.
@@ -168,6 +324,10 @@ static int slot_alloc(uint32_t k) {
 }
 
 static void slot_free(uint32_t i) {
+    if (__atomic_load_n(&cram_on, __ATOMIC_RELAXED)) {
+        cram_free(i);
+        return;
+    }
     if (i >= swap_cap || !(swap_map[i >> 6] >> (i & 63) & 1)) return;
     swap_map[i >> 6] &= ~(1ull << (i & 63));
     swap_used--, swap_live[i / swap_batch]--;
@@ -177,6 +337,23 @@ static void slot_free(uint32_t i) {
 // (zero_phys), or the units themselves when there is no window. back_lock held; runs in the fault handler: system
 // calls and the maps only.
 static void swap_fill(uint64_t dst, uint64_t va, uint64_t n) {
+    if (__atomic_load_n(&cram_on, __ATOMIC_RELAXED)) {   // D-077: unpacked from the store
+        for (uint64_t u = va; u < va + n; u += UNIT) {
+            if (!is_swapped(u)) continue;
+            void *p = (void *)(uintptr_t)(dst + (u - va));
+            uint64_t t0 = plat_now_ns();
+            if (!cram_load(*unit_phys(u), p, cram_dctx[PIN_WINDOWS])) {
+                char line[160];
+                snprintf(line, sizeof line, "platform: cram: unit %#llx did not unpack from slot %u: zeroes instead",
+                         (unsigned long long)u, *unit_phys(u));
+                ps5_log(line);
+                memset(p, 0, UNIT);
+                swap_errors++, cram_bad++;
+            }
+            swap_in_ns += plat_now_ns() - t0;
+        }
+        return;
+    }
     if (!swap_batch) return;
     for (uint64_t u = va; u < va + n;) {
         if (!is_swapped(u)) { u += UNIT; continue; }
@@ -498,6 +675,19 @@ static int zero_phys(int64_t phys, uint64_t n, uint64_t va) {   // va: where it 
     return 1;
 }
 
+// MKW_PS5_CRAM: a packed unit came back (a fault, the kernel or the GPU touched it). It needs twice the quiet time
+// before it is packed again, and counts against the reclaimer's next quota when the reclaimer chose it. back_lock held.
+static volatile int64_t cram_mine_back;
+static void came_back(GibMap *g, uint64_t u) {
+    GibIdle *ix = __atomic_load_n(&g->idle, __ATOMIC_ACQUIRE);
+    uint64_t i = (u >> 16) & (UNITS_PER_GIB - 1);
+    if (ix) {
+        if (ix->heat[i] < 255) ix->heat[i]++;
+        ix->same[i] = 0;
+    }
+    if (unit_bit(g->mine, u)) __atomic_add_fetch(&cram_mine_back, 1, __ATOMIC_RELAXED);
+}
+
 // Backs the allowed, unbacked units of [a, a + n) (64 KiB aligned): one direct allocation per run. 0 when direct
 // memory ran out. Safe in the fault handler: no allocation, no lock but back_lock, no touch of lazy memory except
 // pstate, which is backed wherever a page is committed.
@@ -514,7 +704,8 @@ static int zero_phys(int64_t phys, uint64_t n, uint64_t va) {   // va: where it 
 // the read failed): the caller's way, under the lock.
 static int page_in(uint64_t u) {
     GibMap *g = gm(u);
-    if (!pin_win || !swap_batch) return -1;
+    const int cram = __atomic_load_n(&cram_on, __ATOMIC_RELAXED);
+    if (!pin_win || (!swap_batch && !cram)) return -1;
     int s0 = back_saved;
     if (unit_bit(g->loading, u)) {
         back_saved = 1;
@@ -525,7 +716,7 @@ static int page_in(uint64_t u) {
         return 1;
     }
     uint32_t slot = *unit_phys(u);
-    int fd = slot_fd(slot);
+    int fd = cram ? -1 : slot_fd(slot);
     int64_t phys = 0;
     if (sceKernelAllocateDirectMemory(0, dmem_end, UNIT, UNIT, PS5_KERNEL_DIRECT_TYPE_CPU, &phys)) return 0;
     unit_set(g->loading, u);
@@ -542,7 +733,8 @@ static int page_in(uint64_t u) {
     int rm = sceKernelMapDirectMemory(&at, UNIT, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE, PS5_KERNEL_MAP_FIXED,
                                       phys, UNIT);
     if (!rm && at == win) {
-        while (done < UNIT) {
+        if (cram) done = cram_load(slot, win, cram_dctx[w]) ? UNIT : 0;   // D-077: its slots stay while it is `loading`
+        while (!cram && done < UNIT) {
             ssize_t k = pread(fd, (char *)win + done, (size_t)(UNIT - done), (off_t)(slot_off(slot) + done));
             if (k < 0 && errno == EINTR) continue;
             if (k <= 0) break;
@@ -577,6 +769,7 @@ static int page_in(uint64_t u) {
     slot_free(slot);
     unit_clear(g->swapped, u), unit_set(g->recent, u), unit_set(g->backed, u);
     *unit_phys(u) = (uint32_t)(phys >> 16);
+    came_back(g, u);
     __atomic_sub_fetch(&swapped_units, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&backed_bytes, (int64_t)UNIT, __ATOMIC_RELAXED);
     swap_in_bytes += UNIT;
@@ -681,6 +874,7 @@ static int back_ex(uint64_t a, uint64_t n, int skip_paged) {
             if (paged && unit_bit(g->swapped, w)) {   // its slot (phys[] until now) is free again
                 slot_free(*unit_phys(w));
                 unit_clear(g->swapped, w), unit_set(g->recent, w);
+                came_back(g, w);
                 __atomic_sub_fetch(&swapped_units, 1, __ATOMIC_RELAXED);
                 swap_in_bytes += UNIT;
             }
@@ -770,6 +964,8 @@ static int cold_forget(uint64_t u, int drop) {
     int was = 0;
     if (unit_bit(g->ro, u)) unit_clear(g->ro, u), __atomic_sub_fetch(&ro_units, 1, __ATOMIC_RELAXED), was = 1;
     if (unit_bit(g->cold, u)) unit_clear(g->cold, u), __atomic_sub_fetch(&cold_units, 1, __ATOMIC_RELAXED);
+    if (unit_bit(g->nopack, u)) unit_clear(g->nopack, u), __atomic_sub_fetch(&cram_nopack_units, 1, __ATOMIC_RELAXED);
+    if (unit_bit(g->mine, u)) unit_clear(g->mine, u), __atomic_sub_fetch(&cram_mine_units, 1, __ATOMIC_RELAXED);
     unit_clear(g->recent, u);
     if (drop && unit_bit(g->swapped, u)) {
         slot_free(*unit_phys(u));
@@ -1185,8 +1381,14 @@ int plat_mem_decommit(uint64_t addr, uint64_t n) {
         for (int i = 0; i < 2; i++) {
             uint64_t u = i ? e1 : e0;
             if ((i && e1 == e0) || (u >= addr && u + UNIT <= addr + n)) continue;
-            if (is_swapped(u)) back(u, UNIT);
-            lock_back();
+            // Paged in and opened under one hold: a pass between the two could pack it again (D-077), and the clear
+            // below, which only reaches backed pages, would then miss it.
+            for (int tries = 0;; tries++) {
+                if (is_swapped(u)) back(u, UNIT);
+                lock_back();
+                if (!is_swapped(u) || tries == 8) break;
+                unlock_back();
+            }
             if (cold_forget(u, 0)) apply_prot(u, UNIT);
             unlock_back();
         }
@@ -1406,9 +1608,9 @@ static int access_ok(uint64_t a, int write) {
 static void fault_handler_in(int sig, siginfo_t *si, void *uc) {
     ucontext_t *u = uc;
     uint64_t a = (uint64_t)(uintptr_t)si->si_addr;
-    long err = (long)u->uc_mcontext.mc_err;
+    long err = UC_ERR(u);
     int write = (err & 2) != 0;
-    uintptr_t rip = (uintptr_t)u->uc_mcontext.mc_rip;
+    uintptr_t rip = UC_PC(u);
     int own_lock = __atomic_load_n(&back_owner, __ATOMIC_RELAXED) == (int32_t)pthread_getthreadid_np(), oom = 0;
     if (own_lock) ps5_log("platform: a fault while this thread holds the backing lock: reported, not retried");
     if ((sig == SIGSEGV || sig == SIGBUS) && !own_lock) {
@@ -1444,7 +1646,7 @@ static void fault_handler_in(int sig, siginfo_t *si, void *uc) {
     }
     if (!oom && sig == SIGSEGV && watch_fn && write && watch_fn(a, (uint64_t)rip)) return;
     plat_fault_write = write, plat_fault_pc = (uint64_t)rip;
-    plat_fault_ret = *(const uint64_t *)(uintptr_t)u->uc_mcontext.mc_rsp;
+    plat_fault_ret = *(const uint64_t *)(uintptr_t)UC_SP(u);
     if (!oom && (sig == SIGSEGV || sig == SIGBUS) && fault_hook && fault_hook(a)) return;
     Dl_info at = {0}, self = {0};
     int in_module = dladdr((void *)rip, &at) != 0, ours = 0;
@@ -1455,13 +1657,13 @@ static void fault_handler_in(int sig, siginfo_t *si, void *uc) {
                        : sig == SIGILL ? "illegal instruction" : "arithmetic exception",
                        (uint32_t)sig, rip, in_module ? rip - (uintptr_t)at.dli_fbase : rip, -1, 0,
                        !in_module ? "no module" : "mkw", 0};
-        uintptr_t sp = (uintptr_t)u->uc_mcontext.mc_rsp;
+        uintptr_t sp = (uintptr_t)UC_SP(u);
         if (!in_module && sp && !(sp & 7) && plat_mem_readable(sp, 8)) c.ret = *(const uintptr_t *)sp;
         if (sig == SIGSEGV || sig == SIGBUS) c.access = (err & 16) ? 8 : write ? 1 : 0, c.addr = a;
         crash_fn(&c);
     } else {
         char line[512];
-        uint64_t sp = (uint64_t)u->uc_mcontext.mc_rsp, bp = (uint64_t)u->uc_mcontext.mc_rbp, r[6] = {0};
+        uint64_t sp = UC_SP(u), bp = UC_FP(u), r[6] = {0};
         for (int i = 0; i < 6 && bp > sp && bp < sp + (1u << 20) && !(bp & 7); i++) {
             r[i] = ((const uint64_t *)(uintptr_t)bp)[1];
             bp = ((const uint64_t *)(uintptr_t)bp)[0];
@@ -1642,10 +1844,9 @@ void ps5_mem_zero_census_log(void) {
 // fresh zeroes, which is what it held. Kernel writes into it get EFAULT once and retry (plat_file_pread).
 static int unit_zero(uint64_t a) {
     const volatile uint64_t *w = (const volatile uint64_t *)(uintptr_t)a;
-    uint64_t acc = 0;
-    for (int i = 0; i < (int)(UNIT / 8); i += 8)
-        acc |= w[i] | w[i + 1] | w[i + 2] | w[i + 3] | w[i + 4] | w[i + 5] | w[i + 6] | w[i + 7];
-    return acc == 0;
+    for (int i = 0; i < (int)(UNIT / 8); i += 8)   // most units that are not zero say so in their first words
+        if (w[i] | w[i + 1] | w[i + 2] | w[i + 3] | w[i + 4] | w[i + 5] | w[i + 6] | w[i + 7]) return 0;
+    return 1;
 }
 
 static uint64_t reclaimed_total;
@@ -1677,7 +1878,7 @@ static void dmem_census(uint64_t *total, uint32_t *blocks, int *more) {
 // handler (reclaim_addr, reclaim_end) and then finds it unbacked: its fault pages it in again.
 static int swap_candidate(const GibMap *m, uint64_t a) {
     if (!unit_bit(m->cold, a) || !unit_bit(m->ro, a) || !unit_bit(m->backed, a) || unit_bit(m->pinned, a) ||
-        unit_bit(m->watched, a) || unit_bit(m->swapped, a) || unit_bit(m->recent, a))
+        unit_bit(m->watched, a) || unit_bit(m->swapped, a) || unit_bit(m->recent, a) || unit_bit(m->nopack, a))
         return 0;
     for (uint64_t h = a; h < a + UNIT; h += HPG) {
         uint8_t p = __atomic_load_n(hp_at(h), __ATOMIC_RELAXED);
@@ -1696,7 +1897,9 @@ static int swap_candidate(const GibMap *m, uint64_t a) {
 //      runs of neighbours together. Any other unit's page-out is cancelled and its slot freed.
 // The scan starts where the last pass stopped. One pass at a time: an emergency (another thread) finds it busy and
 // leaves.
+static uint64_t cram_pass(uint64_t want);
 static uint64_t swap_pass(uint64_t want) {
+    if (__atomic_load_n(&cram_on, __ATOMIC_RELAXED)) return cram_pass(want);
     if (!__atomic_load_n(&swap_on, __ATOMIC_RELAXED) || !want || !swap_buf) return 0;
     if (__atomic_exchange_n(&swap_busy, 1, __ATOMIC_ACQUIRE)) return 0;
     const uint64_t N = PS_LIMIT >> 16;   // units below PS_LIMIT
@@ -1839,11 +2042,135 @@ static uint64_t swap_pass(uint64_t want) {
     return out;
 }
 
+// ---- the packed store's pass (D-077): swap_pass with the store in place of the file. Up to SWAP_RUN candidates are
+// copied under one lock hold (a write-protected unit cannot change while it is held), packed with no lock held, and
+// committed one by one: a unit that is still cold under the stamp it was copied with was not written since, so its
+// packed copy goes into the store, its mapping becomes a reservation and its direct memory is released. A unit that
+// does not pack into CRAM_MAX_SLOTS slots is marked and stays as it is. want: unit bytes to release at most.
+static uint8_t *cram_gather, *cram_stage;   // SWAP_RUN units; SWAP_RUN packed units of cram_stage1 bytes each
+static size_t cram_stage1;
+static uint64_t cram_pack_ns, cram_packed_units, cram_kept_units, cram_cancelled, cram_full;   // the pass's thread
+static uint64_t cram_mine_out;   // units the reclaimer chose that were packed (back_lock)
+static uint32_t cram_idle_ticks = 6;   // MKW_PS5_CRAM_IDLE_S / 10: quiet ticks before an idle unit is chosen (0: never)
+static uint64_t cram_tick_ns = 5000000000ull;   // a tick: passes at least this far apart (MKW_PS5_CRAM_TICK_MS: tests)
+
+// Quiet long enough to be packed (again): at once the first time, then idle_ticks << heat ticks since it came back,
+// never after five returns. back_lock held.
+static int cram_quiet(const GibMap *m, uint64_t a) {
+    const GibIdle *ix = m->idle;
+    uint64_t i = (a >> 16) & (UNITS_PER_GIB - 1);
+    if (!ix || !ix->heat[i]) return 1;
+    if (ix->heat[i] > 5) return 0;
+    uint32_t need = (cram_idle_ticks ? cram_idle_ticks : 6) << (ix->heat[i] - 1);
+    return ix->same[i] >= (need > 255 ? 255 : need);
+}
+
+static uint64_t cram_pass(uint64_t want) {
+    if (!want || !cram_gather) return 0;
+    if (__atomic_exchange_n(&swap_busy, 1, __ATOMIC_ACQUIRE)) return 0;
+    const uint64_t N = PS_LIMIT >> 16;
+    uint64_t out = 0, p = 0, start = swap_cur % N;
+    int full = 0;
+    while (p < N && out < want && !full) {
+        uint32_t n = 0;
+        struct { uint64_t a; uint32_t stamp, csize; } it[SWAP_RUN];
+        while (p < N && !n) {   // 1. gather a run
+            uint64_t idx = (start + p) % N, g = idx >> (GIB_SHIFT - 16), u = idx & (UNITS_PER_GIB - 1);
+            GibMap *m = gib[g];
+            if (!m || !m->tracked) { p += UNITS_PER_GIB - u; continue; }
+            uint8_t cb = map_hint(m->cold, u >> 3);
+            if (!cb) { p += 8 - (u & 7); continue; }
+            if (!(cb >> (u & 7) & 1) || !(map_hint(m->backed, u >> 3) >> (u & 7) & 1)) { p++; continue; }
+            uint64_t a = idx << 16;
+            uint32_t k = 0, skip = 0;
+            lock_back();
+            while (k < SWAP_RUN && u + k < UNITS_PER_GIB && out + ((uint64_t)k << 16) < want) {
+                uint64_t x = a + ((uint64_t)k << 16);
+                if (unit_bit(m->recent, x)) {   // came back since the last pass: once more around
+                    unit_clear(m->recent, x), skip = 1;
+                    break;
+                }
+                if (!swap_candidate(m, x) || !cram_quiet(m, x)) { skip = 1; break; }
+                memcpy(cram_gather + (uint64_t)k * UNIT, (const void *)(uintptr_t)x, UNIT);
+                it[k].a = x, it[k].stamp = *unit_stamp(x);
+                k++;
+            }
+            unlock_back();
+            n = k;
+            p += k + skip;
+        }
+        if (!n) break;
+        uint64_t t0 = plat_now_ns();   // 2. pack, no lock held
+        for (uint32_t i = 0; i < n; i++) {
+            uint8_t *dst = cram_stage + (size_t)i * cram_stage1;
+            const uint8_t *src = cram_gather + (uint64_t)i * UNIT;
+            size_t c = ZSTD_compressCCtx(cram_cctx, dst + sizeof(CramHdr), cram_stage1 - sizeof(CramHdr), src, UNIT, cram_level);
+            if (ZSTD_isError(c) || cram_slots_of((uint32_t)c) > CRAM_MAX_SLOTS) c = 0;
+            it[i].csize = (uint32_t)c;
+            if (c) *(CramHdr *)(void *)dst = (CramHdr){(uint32_t)c, (uint32_t)XXH3_64bits(src, UNIT)};
+        }
+        cram_pack_ns += plat_now_ns() - t0;
+        for (uint32_t i = 0; i < n && !full; i++) {   // 3. commit
+            uint64_t a = it[i].a;
+            GibMap *m = gm(a);
+            lock_back();
+            if (!swap_candidate(m, a) || *unit_stamp(a) != it[i].stamp) {   // written, opened, pinned or decommitted since
+                cram_cancelled++;
+                unlock_back();
+                continue;
+            }
+            if (!it[i].csize) {   // not worth its slots: left as it is until a write opens it
+                unit_set(m->nopack, a);
+                __atomic_add_fetch(&cram_nopack_units, 1, __ATOMIC_RELAXED);
+                cram_kept_units++;
+                unlock_back();
+                continue;
+            }
+            int64_t slot = cram_alloc(cram_slots_of(it[i].csize));
+            if (slot < 0) {
+                full = 1, cram_full++;
+                unlock_back();
+                break;
+            }
+            memcpy(cram_base + (uint64_t)slot * CRAM_SLOT, cram_stage + (size_t)i * cram_stage1, it[i].csize + sizeof(CramHdr));
+            cram_units++, cram_bytes += it[i].csize + sizeof(CramHdr);
+            __atomic_store_n(&reclaim_end, a + UNIT, __ATOMIC_RELEASE);
+            __atomic_store_n(&reclaim_addr, a, __ATOMIC_RELEASE);
+            void *at = (void *)(uintptr_t)a;
+            if (sceKernelReserveVirtualRange(&at, UNIT, PS5_KERNEL_MAP_FIXED, UNIT) || at != (void *)(uintptr_t)a) {
+                static int said;   // as release(): left backed in the maps
+                if (!said++) ps5_log("platform: cram: a packed unit could not be reserved again (left backed)");
+                cram_free((uint32_t)slot);
+            } else {
+                sceKernelReleaseDirectMemory((int64_t)*unit_phys(a) << 16, UNIT);
+                unit_clear(m->backed, a), unit_set(m->swapped, a);
+                *unit_phys(a) = (uint32_t)slot;
+                hp_set(a, a + UNIT, -1);
+                __atomic_sub_fetch(&backed_bytes, (int64_t)UNIT, __ATOMIC_RELAXED);
+                __atomic_add_fetch(&swapped_units, 1, __ATOMIC_RELAXED);
+                released_bytes += UNIT, swap_out_bytes += UNIT, out += UNIT;
+                cram_packed_units++;
+                if (unit_bit(m->mine, a)) cram_mine_out++;
+            }
+            __atomic_store_n(&reclaim_addr, 0, __ATOMIC_RELEASE);
+            unlock_back();
+        }
+    }
+    swap_cur = (start + p) % N;
+    __atomic_store_n(&swap_busy, 0, __ATOMIC_RELEASE);
+    return out;
+}
+
 // The swap's line, when something changed since the last one (the reclaim thread, every period).
+static void cram_log(void);
 static void swap_log(void) {
     static uint64_t last_out, last_in, last_opens;
     static int64_t last_cold;
     if (!__atomic_load_n(&swap_on, __ATOMIC_RELAXED)) return;
+    if (__atomic_load_n(&cram_on, __ATOMIC_RELAXED)) {
+        cram_log();
+        return;
+    }
     lock_back();
     uint64_t o = swap_out_bytes, i = swap_in_bytes, op = cold_opens, on = swap_out_ns, in = swap_in_ns, er = swap_errors;
     uint64_t calls = swap_out_calls, skipped = swap_skipped, rcalls = swap_in_calls, omax = swap_out_max_ns, imax = swap_in_max_ns;
@@ -1913,11 +2240,13 @@ static void swap_probe(const char *base, int oflags, double *wr, double *rd) {
 //   MKW_PS5_SWAP_MIB        the most the swap holds (3072, at most 8192 and 512 files).
 //   MKW_PS5_SWAP_BELOW_MIB  paging only while less direct memory than this is free in all (1024; dmem_census).
 //   MKW_PS5_SWAP_PASS_MIB   the most one pass (every reclaim period) writes (128).
+static int cram_start(void);
 static void swap_start(void) {
     const char *e = getenv("MKW_PS5_SWAP"), *f = getenv("MKW_PS5_SWAP_FILE"), *c = getenv("MKW_PS5_SWAP_MIB"),
                *q = getenv("MKW_PS5_SWAP_PASS_MIB"), *bl = getenv("MKW_PS5_SWAP_BELOW_MIB"),
                *bt = getenv("MKW_PS5_SWAP_BATCH_MIB"), *dr = getenv("MKW_PS5_SWAP_DIRECT"),
                *wk = getenv("MKW_PS5_SWAP_WRITE_KB");
+    if (cram_start()) return;   // D-077: the packed store takes the swap's place
     if (!e || atoi(e) <= 0) return;
     if (!__atomic_load_n(&zero_win, __ATOMIC_RELAXED)) {
         ps5_log("platform: swap: no clearing window to page memory in through: off");
@@ -1995,40 +2324,111 @@ static uint64_t reclaim_below_mib = 1024;   // MKW_PS5_ZERO_RECLAIM_MIB: passes 
 static volatile int32_t pass_busy;         // one pass at a time (the reclaimer's thread, plat_mem_emergency's callers)
 static volatile uint64_t pass_end_ns;     // when the last one ended
 
+// The unit's four host pages are read-write for the CPU and nothing else (as far as we last set them).
+static int unit_rw(uint64_t a) {
+    for (uint64_t h = a; h < a + UNIT; h += HPG) {
+        uint8_t p = __atomic_load_n(hp_at(h), __ATOMIC_RELAXED);
+        if (!(p & HP_KNOWN) || (p & 0x7f) != (PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE)) return 0;
+    }
+    return 1;
+}
+
+// MKW_PS5_CRAM (D-077): idle memory. The pass reads every backed read-write unit anyway (the zero check), so it
+// also keeps a hash of each: a unit whose hash did not change over cram_idle_ticks ticks (60 s) is made cold by the
+// reclaimer itself, as the texture cache makes a texture's storage cold (write-protected, a stamp), and the packing
+// pass takes it from there. The hash only chooses: the unit is copied while it is write-protected and any write
+// since cancels its packing, so a hash that missed a change costs nothing but a unit packed early. What no hash
+// tells is whether the unit is read: a unit that comes back needs twice as long the next time (came_back), and the
+// memory chosen in a pass (the quota) halves when more than a quarter of what the last pass packed came back within
+// the period and doubles when under a sixteenth did, between 4 MiB and MKW_PS5_SWAP_PASS_MIB.
+static uint64_t cram_quota = 32ull << 20, cram_chosen_bytes, cram_hashed_bytes;
+static uint32_t cram_last_back, cram_last_out;   // of the last period: chosen units that came back, that were packed
+
 // force (D-063, D-070): an allocation just failed or a fault waits for memory: the pass runs whatever is free.
 static void reclaim_pass(int force) {
     int64_t st = 0;
     size_t avail = 0;
     sceKernelAvailableDirectMemorySize(0, dmem_end, UNIT, &st, &avail);
+    const int cram = __atomic_load_n(&cram_on, __ATOMIC_RELAXED);
+    int track = 0;
     if (!force && (uint64_t)avail >> 20 >= reclaim_below_mib) {   // not short of memory: the game would only touch it again
         __atomic_store_n(&short_flag, 0, __ATOMIC_RELAXED);
-        return;
+        // D-077: from twice the mark down the pass only follows what is idle (hashes, no release, no packing), so
+        // that idle memory can be chosen as soon as memory is short instead of a minute later.
+        if (!cram || !cram_idle_ticks || (uint64_t)avail >> 20 >= 2 * reclaim_below_mib) return;
+        track = 1;
     }
     while (__atomic_exchange_n(&pass_busy, 1, __ATOMIC_ACQUIRE)) plat_sleep_ms(1);
     uint64_t freed = 0, kept = 0, t0 = plat_now_ns();
+    uint64_t paged = 0, total = 0;
+    uint32_t blocks = 0;
+    int more = 0;
+    static uint64_t tick_ns, choose_from, out_before;   // the pass's (pass_busy)
+    uint64_t choose_left = 0, chosen_last = 0;
+    int tick = 0;
+    if (cram) {
+        if (!tick_ns || t0 - tick_ns >= cram_tick_ns) tick = 1, tick_ns = t0;
+        if (tick) {   // the quota follows what came back of the last period's packing
+            uint32_t back = (uint32_t)__atomic_exchange_n(&cram_mine_back, 0, __ATOMIC_RELAXED);
+            uint32_t outp = (uint32_t)(cram_mine_out - out_before);
+            out_before = cram_mine_out;
+            if (outp && back * 4 > outp) cram_quota = cram_quota / 2 > (4ull << 20) ? cram_quota / 2 : 4ull << 20;
+            else if (outp && back * 16 < outp) cram_quota = cram_quota * 2 < swap_pass_bytes ? cram_quota * 2 : swap_pass_bytes;
+            cram_last_back = back, cram_last_out = outp;
+        }
+        if (!track) {
+            dmem_census(&total, &blocks, &more);
+            uint64_t below = swap_below_mib << 20, want = force ? 64ull << 20 : total < below ? below - total : 0;
+            if (cram_idle_ticks) choose_left = want * 2 < cram_quota ? want * 2 : cram_quota;   // a packed unit frees a part of itself
+        }
+    }
     for (uint64_t g = 0; g < (PS_LIMIT >> GIB_SHIFT); g++) {
         GibMap *m = gib[g];
         if (!m) continue;
+        GibIdle *ix = m->idle;
+        if (cram && !ix && m->tracked && (ix = calloc(1, sizeof *ix))) __atomic_store_n(&m->idle, ix, __ATOMIC_RELEASE);
         for (uint64_t u = 0; u < UNITS_PER_GIB; u++) {
             uint8_t bit = (uint8_t)(1u << (u & 7));
-            if (!(m->backed[u >> 3] & bit) || (m->pinned[u >> 3] & bit) || (m->watched[u >> 3] & bit)) {
+            if (!(map_hint(m->backed, u >> 3) & bit) || (map_hint(m->pinned, u >> 3) & bit) || (m->watched[u >> 3] & bit)) {
                 m->zseen[u >> 3] &= (uint8_t)~bit;
                 continue;
             }
             uint64_t a = (g << GIB_SHIFT) | (u << 16);
-            int rw = 1;
-            for (uint64_t h = a; h < a + UNIT; h += HPG) {
-                uint8_t p = __atomic_load_n(hp_at(h), __ATOMIC_RELAXED);
-                if (!(p & HP_KNOWN) || (p & 0x7f) != (PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE)) rw = 0;
+            if (cram && ix && (map_hint(m->ro, u >> 3) & bit)) {   // write-protected: unchanged for another tick
+                if (tick) {
+                    lock_back();
+                    if (unit_bit(m->ro, a) && ix->same[u] < 255) ix->same[u]++;
+                    unlock_back();
+                }
+                m->zseen[u >> 3] &= (uint8_t)~bit;
+                continue;
             }
-            if (!rw) { m->zseen[u >> 3] &= (uint8_t)~bit; continue; }
-            lock_back();   // the unit stays backed and mapped while it is read
-            int z = unit_bit(m->backed, a) && unit_zero(a);
+            if (!unit_rw(a)) { m->zseen[u >> 3] &= (uint8_t)~bit; continue; }
+            lock_back();   // the unit stays backed, mapped and readable while it is read
+            int ok = unit_bit(m->backed, a) && !unit_bit(m->pinned, a) && unit_rw(a);
+            int z = ok && unit_zero(a);
+            if (ok && !z && cram && ix) {
+                uint32_t h = (uint32_t)XXH3_64bits((const void *)(uintptr_t)a, UNIT), heat = ix->heat[u];
+                if (ix->hash[u] != h) ix->hash[u] = h, ix->same[u] = 0;
+                else if (tick && ix->same[u] < 255) ix->same[u]++;
+                cram_hashed_bytes += UNIT;
+                uint32_t need = cram_idle_ticks << (heat > 5 ? 5 : heat);
+                if (choose_left && a >= choose_from && heat <= 5 && m->tracked && ix->same[u] >= (need > 255 ? 255 : need)) {
+                    unit_set(m->ro, a), __atomic_add_fetch(&ro_units, 1, __ATOMIC_RELAXED);
+                    unit_set(m->cold, a), __atomic_add_fetch(&cold_units, 1, __ATOMIC_RELAXED);
+                    unit_set(m->mine, a), __atomic_add_fetch(&cram_mine_units, 1, __ATOMIC_RELAXED);
+                    if (!++cold_seq) cold_seq = 1;
+                    *unit_stamp(a) = cold_seq;
+                    apply_prot(a, UNIT);
+                    choose_left = choose_left > UNIT ? choose_left - UNIT : 0;
+                    cram_chosen_bytes += UNIT, chosen_last = a + UNIT;
+                }
+            }
             unlock_back();
-            if (!z) { m->zseen[u >> 3] &= (uint8_t)~bit; continue; }
+            if (!z || track) { m->zseen[u >> 3] &= (uint8_t)~bit; continue; }
             if (!(m->zseen[u >> 3] & bit)) { m->zseen[u >> 3] |= bit; continue; }   // zero twice in a row first
             lock_back();
-            if (!unit_bit(m->backed, a) || unit_bit(m->pinned, a)) { unlock_back(); continue; }
+            if (!unit_bit(m->backed, a) || unit_bit(m->pinned, a) || !unit_rw(a)) { unlock_back(); continue; }
             __atomic_store_n(&reclaim_end, a + UNIT, __ATOMIC_RELEASE);
             __atomic_store_n(&reclaim_addr, a, __ATOMIC_RELEASE);
             int done = 0;
@@ -2053,28 +2453,33 @@ static void reclaim_pass(int force) {
             if (done) freed += UNIT; else kept += UNIT;
         }
     }
+    if (cram && !track) choose_from = choose_left ? 0 : chosen_last;   // the quota ran out: the next pass goes on from there
+    if (track) {
+        __atomic_store_n(&pass_busy, 0, __ATOMIC_RELEASE);
+        return;
+    }
     reclaimed_total += freed;
     // D-064, D-067: then cold units to the swap file, only while less than MKW_PS5_SWAP_BELOW_MIB is free in all
     // (every free block: the largest alone stayed under the reclaimer's mark with 1.3 GiB free in pieces, so run sw0
     // paged at every pass), as much as is missing and at most MKW_PS5_SWAP_PASS_MIB; an emergency (an allocation just
-    // failed, on the caller's thread): 64 MiB whatever is free.
-    uint64_t paged = 0, total = 0;
-    uint32_t blocks = 0;
-    int more = 0;
+    // failed, on the caller's thread): 64 MiB whatever is free. The packed store (D-077) takes twice the units: each
+    // frees a part of itself.
     dmem_census(&total, &blocks, &more);
     if (__atomic_load_n(&swap_on, __ATOMIC_RELAXED)) {
         uint64_t below = swap_below_mib << 20;
         uint64_t want = force ? 64ull << 20 : total < below ? below - total : 0;
+        if (cram) want *= 2;
         paged = swap_pass(want < swap_pass_bytes ? want : swap_pass_bytes);
         reclaimed_total += paged;
     }
     if (freed || paged) __atomic_store_n(&holes_exist, 1, __ATOMIC_RELAXED);   // MKW_PS5_HOLE_FILL: back() fills them
     char line[260];
     snprintf(line, sizeof line, "platform: zero reclaim: %llu MiB given back this pass (%llu MiB in all), %llu MiB changed "
-             "meanwhile, %lld MiB backed now (largest free block %zu MiB before), %.0f ms; %llu MiB paged out (MKW_PS5_SWAP)",
+             "meanwhile, %lld MiB backed now (largest free block %zu MiB before), %.0f ms; %llu MiB %s",
              (unsigned long long)(freed >> 20), (unsigned long long)(reclaimed_total >> 20),
              (unsigned long long)(kept >> 20), (long long)(__atomic_load_n(&backed_bytes, __ATOMIC_RELAXED) >> 20),
-             avail >> 20, (plat_now_ns() - t0) / 1e6, (unsigned long long)(paged >> 20));
+             avail >> 20, (plat_now_ns() - t0) / 1e6, (unsigned long long)(paged >> 20),
+             cram ? "packed (MKW_PS5_CRAM)" : "paged out (MKW_PS5_SWAP)");
     ps5_log(line);
     if (paged) dmem_census(&total, &blocks, &more);
     snprintf(line, sizeof line, "platform: direct memory free now: %s%llu MiB in %u blocks%s (hole filling %s; MKW_PS5_HOLE_FILL)",
@@ -2087,16 +2492,208 @@ static void reclaim_pass(int force) {
     __atomic_store_n(&pass_busy, 0, __ATOMIC_RELEASE);
 }
 
+// MKW_PS5_CRAM=1 (D-077, off by default): the packed store set up; 1 when it is on (the swap files are then not used).
+//   MKW_PS5_CRAM_MIB        the most the store holds, packed (2048; 64 to 8192)
+//   MKW_PS5_CRAM_LEVEL      zstd's level (1; negative levels are faster and pack less)
+//   MKW_PS5_CRAM_IDLE_S     seconds a unit must stay unchanged before the reclaimer chooses it (60; 0: only what the
+//                           texture cache names, the storage of uploaded textures)
+//   MKW_PS5_SWAP_BELOW_MIB  packing only while less direct memory than this is free in all (1024)
+//   MKW_PS5_SWAP_PASS_MIB   the most one pass packs, in unit bytes (128)
+static int cram_start(void) {
+    const char *e = getenv("MKW_PS5_CRAM"), *c = getenv("MKW_PS5_CRAM_MIB"), *lv = getenv("MKW_PS5_CRAM_LEVEL"),
+               *id = getenv("MKW_PS5_CRAM_IDLE_S"), *q = getenv("MKW_PS5_SWAP_PASS_MIB"), *bl = getenv("MKW_PS5_SWAP_BELOW_MIB");
+    if (!e || atoi(e) <= 0) return 0;
+    if (!__atomic_load_n(&zero_win, __ATOMIC_RELAXED)) {
+        ps5_log("platform: cram: no clearing window to bring memory back through: off");
+        return 0;
+    }
+    uint64_t mib = c && *c ? (uint64_t)atoll(c) : 2048;
+    mib = mib < 64 ? 64 : mib > 8192 ? 8192 : mib;
+    if (lv && *lv) cram_level = atoi(lv) < -7 ? -7 : atoi(lv) > 9 ? 9 : atoi(lv);
+    if (id && *id) cram_idle_ticks = (uint32_t)((atoll(id) < 0 ? 0 : atoll(id) > 2400 ? 2400 : atoll(id)) + 9) / 10;
+    if (q && *q && atoll(q) > 0) swap_pass_bytes = (uint64_t)atoll(q) << 20;
+    if (bl && *bl && atoll(bl) > 0) swap_below_mib = (uint64_t)atoll(bl);
+    const char *tk = getenv("MKW_PS5_CRAM_TICK_MS");   // the host test's short ticks
+    if (tk && atoll(tk) > 0) cram_tick_ns = (uint64_t)atoll(tk) * 1000000ull;
+    // Its tables, buffers and zstd's contexts in one piece of direct memory, backed now: the fault handler unpacks
+    // with them, and a pass runs when nothing is free.
+    const uint32_t chunks = (uint32_t)(mib << 4);
+    const size_t al = 64, dsz = (ZSTD_estimateDCtxSize() + al - 1) & ~(al - 1);
+    const size_t csz = (ZSTD_estimateCCtxSize_usingCParams(ZSTD_getCParams(cram_level, UNIT, 0)) * 3 / 2 + al - 1) & ~(al - 1);
+    const size_t stage1 = (ZSTD_compressBound(UNIT) + sizeof(CramHdr) + al - 1) & ~(al - 1);
+    const size_t tables = ((size_t)chunks * (sizeof *cram_bits + sizeof *cram_phys) + al - 1) & ~(al - 1);
+    const size_t need = tables + (size_t)SWAP_RUN * UNIT + (size_t)SWAP_RUN * stage1 + (PIN_WINDOWS + 1) * dsz + csz;
+    uint8_t *mem = alloc_lazy(need, 1), *at = mem;
+    if (!mem) {
+        ps5_log("platform: cram: no memory for its tables and buffers: off");
+        return 0;
+    }
+    cram_phys = (uint32_t *)(void *)at, at += (size_t)chunks * sizeof *cram_phys;
+    cram_bits = (uint16_t *)(void *)at, at = mem + tables;
+    memset(cram_phys, 0xff, (size_t)chunks * sizeof *cram_phys);
+    cram_gather = at, at += (size_t)SWAP_RUN * UNIT;
+    cram_stage = at, at += (size_t)SWAP_RUN * stage1;
+    cram_stage1 = stage1;
+    int ok = 1;
+    for (int i = 0; i <= PIN_WINDOWS; i++, at += dsz) ok &= (cram_dctx[i] = ZSTD_initStaticDCtx(at, dsz)) != NULL;
+    ok &= (cram_cctx = ZSTD_initStaticCCtx(at, csz)) != NULL;
+    plat_mutex_lock(&vm_lock);
+    uint64_t base = 0, w = 0;
+    if (reserve(&base, (uint64_t)chunks * UNIT, 0)) cram_base = (uint8_t *)(uintptr_t)base;   // no lazy units: backed by chunk
+    if (reserve(&w, (uint64_t)PIN_WINDOWS * UNIT, 0)) pin_win = w;   // page_in's windows
+    plat_mutex_unlock(&vm_lock);
+    if (ok && cram_base) {   // a unit packed and unpacked before anything depends on it
+        for (size_t i = 0; i < UNIT; i++) cram_gather[i] = (uint8_t)(i * 7 >> 3);
+        size_t k = ZSTD_compressCCtx(cram_cctx, cram_stage, stage1, cram_gather, UNIT, cram_level);
+        ok = !ZSTD_isError(k) && ZSTD_decompressDCtx(cram_dctx[0], cram_gather + UNIT, UNIT, cram_stage, k) == UNIT &&
+             !memcmp(cram_gather, cram_gather + UNIT, UNIT);
+    }
+    if (!ok || !cram_base || !pin_win) {
+        ps5_log("platform: cram: its store, windows or zstd contexts could not be set up: off");
+        return 0;
+    }
+    cram_chunks = chunks;
+    lock_back();
+    for (uint32_t i = 0; i < CRAM_SPARE; i++) cram_chunk_back(i);
+    unlock_back();
+    __atomic_store_n(&cram_on, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&swap_on, 1, __ATOMIC_RELEASE);
+    char line[300];
+    snprintf(line, sizeof line, "platform: cram on (MKW_PS5_CRAM): cold guest memory is packed (zstd level %d) into a store of "
+             "up to %llu MiB while less than %llu MiB of direct memory is free, %llu MiB of units a pass at most; idle "
+             "memory after %u s unchanged%s; %zu KiB of tables and buffers", cram_level, (unsigned long long)mib,
+             (unsigned long long)swap_below_mib, (unsigned long long)(swap_pass_bytes >> 20), cram_idle_ticks * 10,
+             cram_idle_ticks ? "" : " (off: texture storage only)", need >> 10);
+    ps5_log(line);
+    return 1;
+}
+
+// The packed store's lines, when something changed since the last ones (the reclaim thread, every period).
+static void cram_log(void) {
+    static uint64_t last_out, last_in, last_kept;
+    lock_back();
+    uint64_t o = swap_out_bytes, i = swap_in_bytes, in = swap_in_ns, rcalls = swap_in_calls, imax = swap_in_max_ns;
+    uint64_t units = cram_units, bytes = cram_bytes, op = cold_opens, bad = cram_bad;
+    uint32_t backed = cram_backed;
+    unlock_back();
+    if (o == last_out && i == last_in && cram_kept_units == last_kept) return;
+    last_out = o, last_in = i, last_kept = cram_kept_units;
+    char line[300];
+    snprintf(line, sizeof line, "platform: cram: %llu MiB of guest memory packed into %llu MiB now (store %u MiB); packed "
+             "%llu MiB in %.0f ms so far, %llu MiB did not pack, %llu units cancelled by a write; back %llu MiB in %.0f ms "
+             "of %llu loads (longest %.2f ms), %lld read and %lld write faults",
+             (unsigned long long)(units >> 4), (unsigned long long)(bytes >> 20), backed >> 4, (unsigned long long)(o >> 20),
+             cram_pack_ns / 1e6, (unsigned long long)(cram_kept_units >> 4), (unsigned long long)cram_cancelled,
+             (unsigned long long)(i >> 20), in / 1e6, (unsigned long long)rcalls, imax / 1e6,
+             (long long)__atomic_load_n(&swap_rfaults, __ATOMIC_RELAXED),
+             (long long)__atomic_load_n(&swap_wfaults, __ATOMIC_RELAXED));
+    ps5_log(line);
+    snprintf(line, sizeof line, "platform: cram, more: %lld MiB cold (%lld chosen as idle, %lld that do not pack), %llu MiB "
+             "chosen so far of %llu hashed, quota %llu MiB a pass (last period: %u units packed, %u back), %llu write "
+             "opens, %llu stops for a full store, %llu bad loads",
+             (long long)(__atomic_load_n(&cold_units, __ATOMIC_RELAXED) >> 4),
+             (long long)(__atomic_load_n(&cram_mine_units, __ATOMIC_RELAXED) >> 4),
+             (long long)(__atomic_load_n(&cram_nopack_units, __ATOMIC_RELAXED) >> 4),
+             (unsigned long long)(cram_chosen_bytes >> 20), (unsigned long long)(cram_hashed_bytes >> 20),
+             (unsigned long long)(cram_quota >> 20), cram_last_out, cram_last_back, (unsigned long long)op,
+             (unsigned long long)cram_full, (unsigned long long)bad);
+    ps5_log(line);
+}
+
+// ---- the memory line (ours, D-077; MKW_PS5_MEM_LINE=<seconds>, default 30, "0" off): where the 12 GiB direct pool
+// is, in one line, so that a run's log tells what grew. From the reclaimer's thread, whatever is free:
+//   free       every free block added up (dmem_census), and the largest
+//   guest      the guest memory we back, by the regions the runtime named (ps5_mem_region: the game's heap, the alias
+//              region its virtual-address heaps map, its stacks), the rest as "other" (modules, the kernel region);
+//              GPU: the part imported by the GPU (ps5_mem_pin), which is never given back
+//   packed     MKW_PS5_CRAM / MKW_PS5_SWAP: guest memory that is not backed now, and what the store holds for it
+//   lazy       our own lazy memory above the guest (page states, hook tables, thread stacks)
+//   title heap malloc (ps5platform/heap.h), GPU driver: RADV's live buffers (radv_ps5_allocated_bytes: VMA's blocks,
+//              RADV's own descriptor, command and shader memory, the swapchain)
+//   other      what is left of the pool: libraries, the kernel's share, anything not counted above
+#define MEM_REGIONS 6
+static struct { char name[12]; uint64_t lo, hi; } mem_region[MEM_REGIONS];
+static int mem_regions;
+
+void ps5_mem_region(const char *name, uint64_t base, uint64_t size) {
+    if (mem_regions == MEM_REGIONS || !size) return;
+    snprintf(mem_region[mem_regions].name, sizeof mem_region[0].name, "%s", name);
+    mem_region[mem_regions].lo = base, mem_region[mem_regions].hi = base + size;
+    mem_regions++;
+}
+
+// PS5_Mesa, radv_ps5_bo.c: the bytes of the driver's live buffers. Weak: a driver without it reads 0.
+extern uint64_t radv_ps5_allocated_bytes __attribute__((weak));
+
+static void mem_line(void) {
+    uint64_t total = 0, reg[MEM_REGIONS + 1] = {0}, guest = 0, pinned = 0, lazy = 0;
+    uint32_t blocks = 0;
+    int more = 0;
+    int64_t st = 0;
+    size_t avail = 0;
+    dmem_census(&total, &blocks, &more);
+    sceKernelAvailableDirectMemorySize(0, dmem_end, UNIT, &st, &avail);
+    for (uint64_t g = 0; g < (VA_LIMIT >> GIB_SHIFT); g++) {   // read without the lock: a count, a unit either way
+        const GibMap *m = gib[g];
+        if (!m) continue;
+        for (uint32_t b = 0; b < UNITS_PER_GIB / 8; b++) {
+            uint8_t v = map_hint(m->backed, b);
+            if (!v) continue;
+            uint64_t n = (uint64_t)__builtin_popcount(v), a = (g << GIB_SHIFT) | ((uint64_t)b << 19);
+            if (g >= (PS_LIMIT >> GIB_SHIFT)) { lazy += n; continue; }
+            guest += n, pinned += (uint64_t)__builtin_popcount(v & map_hint(m->pinned, b));
+            int r = 0;
+            while (r < mem_regions && (a < mem_region[r].lo || a >= mem_region[r].hi)) r++;
+            reg[r] += n;
+        }
+    }
+    struct ps5_heap_stats hs = {0};
+    ps5_heap_stats(&hs);
+    static uint64_t last_in, last_ns;
+    lock_back();
+    uint64_t store = __atomic_load_n(&cram_on, __ATOMIC_RELAXED) ? (uint64_t)cram_backed * UNIT : 0;
+    uint64_t packed_to = __atomic_load_n(&cram_on, __ATOMIC_RELAXED) ? cram_bytes : (uint64_t)swap_used * UNIT;
+    uint64_t in = swap_in_bytes;
+    unlock_back();
+    uint64_t now = plat_now_ns();
+    double ins = last_ns && now > last_ns ? (double)((in - last_in) / UNIT) * 1e9 / (double)(now - last_ns) : 0;
+    last_in = in, last_ns = now;
+    uint64_t out = (uint64_t)__atomic_load_n(&swapped_units, __ATOMIC_RELAXED) * UNIT;
+    uint64_t driver = &radv_ps5_allocated_bytes ? __atomic_load_n(&radv_ps5_allocated_bytes, __ATOMIC_RELAXED) : 0;
+    uint64_t counted = total + (guest + lazy) * UNIT + store + hs.mapped_bytes + driver;
+    char line[480];
+    int k = snprintf(line, sizeof line, "platform: mem: pool %lld MiB, free %s%llu (largest %zu); guest %llu (",
+                     (long long)(dmem_end >> 20), more ? ">" : "", (unsigned long long)(total >> 20), avail >> 20,
+                     (unsigned long long)(guest >> 4));
+    for (int r = 0; r <= mem_regions; r++)
+        k += snprintf(line + k, sizeof line - (size_t)k, "%s %llu, ", r < mem_regions ? mem_region[r].name : "other",
+                      (unsigned long long)(reg[r] >> 4));
+    k += snprintf(line + k, sizeof line - (size_t)k, "GPU %llu); packed %llu into %llu (ratio %.2f, store %llu, %.1f page-ins/s); "
+                  "lazy %llu; title heap %zu; GPU driver %llu; other %lld", (unsigned long long)(pinned >> 4),
+                  (unsigned long long)(out >> 20), (unsigned long long)(packed_to >> 20),
+                  out ? (double)packed_to / (double)out : 0.0, (unsigned long long)(store >> 20), ins,
+                  (unsigned long long)(lazy >> 4),
+                  hs.mapped_bytes >> 20, (unsigned long long)(driver >> 20),
+                  ((long long)dmem_end - (long long)counted) / (1 << 20));
+    ps5_log(line);
+}
+
 // Every `period` seconds, and at once when a pass is asked for (reclaim_now: plat_mem_relief, a fault waiting for
-// memory), looked at every 20 ms.
+// memory), looked at every 20 ms. The memory line every MKW_PS5_MEM_LINE seconds beside it.
 static volatile int32_t reclaim_thread_on;
+static unsigned mem_line_s = 30;
 static void reclaim_main(void *arg) {
     unsigned period = (unsigned)(uintptr_t)arg;
-    uint64_t next = plat_now_ns() + (uint64_t)period * 1000000000ull;
+    uint64_t next = plat_now_ns() + (uint64_t)period * 1000000000ull, line_at = plat_now_ns() + 10000000000ull;
     for (;;) {
         plat_sleep_ns(20000000ull);
+        uint64_t t = plat_now_ns();
+        if (mem_line_s && t >= line_at) {
+            mem_line();
+            line_at = t + (uint64_t)mem_line_s * 1000000000ull;
+        }
         int now = __atomic_exchange_n(&reclaim_now, 0, __ATOMIC_RELAXED);
-        if (!now && plat_now_ns() < next) continue;
+        if (!now && (!period || t < next)) continue;
         reclaim_pass(now);
         swap_log();
         next = plat_now_ns() + (uint64_t)period * 1000000000ull;
@@ -2114,8 +2711,12 @@ void ps5_mem_reclaim_start(void) {
     if (!period && swap_on) period = 10;   // the swap's passes are the reclaimer's
     const char *ow = getenv("MKW_PS5_OOM_WAIT_MS");
     if (ow && *ow) oom_wait_ms = (uint32_t)atoi(ow);
-    if (period && plat_thread_spawn(reclaim_main, (void *)(uintptr_t)period, "ps5 reclaim", 0))
-        __atomic_store_n(&reclaim_thread_on, 1, __ATOMIC_RELAXED);
+    const char *ml = getenv("MKW_PS5_MEM_LINE");
+    if (ml && *ml) mem_line_s = (unsigned)atoi(ml);
+    if (!dmem_end) dmem_end = sceKernelGetDirectMemorySize();
+    // The thread also writes the memory line: it runs with the reclaimer off too (period 0: no passes of its own).
+    if ((period || mem_line_s) && plat_thread_spawn(reclaim_main, (void *)(uintptr_t)period, "ps5 reclaim", 0))
+        __atomic_store_n(&reclaim_thread_on, period != 0, __ATOMIC_RELAXED);
 }
 
 // An allocation failed (vk_mem_upload.c): a reclaim pass now, whatever the free memory (D-063). 1 when it gave some back.
