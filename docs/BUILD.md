@@ -64,7 +64,7 @@ build at once with the reason. Only 1.0.0 is supported (an update's ExeFS is a d
 | 7 | deps | zstd/xxHash/Opus/libvpx for the PS5, VMA, Vulkan headers | ~5 min | 0.1 GB |
 | 8 | art | home-screen art from the dump (`make-art.sh`) | seconds | - |
 | 9 | title | compile on the Mac, link and sign (`build-mkwr.sh`) | ~75 min + ~5 min | 1.4 GB |
-| 10 | pipelines | the pipeline cache seed: shipped when made by the RADV linked here (`pipeline-seed.sh check`) | seconds | - |
+| 10 | pipelines | the pipeline cache seed, baked offline from the recorded keys (`bake-pipelines.sh`), or a harvested one | ~30 min first (host RADV) + the bake; seconds when cached | ~0.1 GB + ~2 GB in Colima |
 | 11 | pkgtools | ps5upload's fpkg crates (pkg) or UFS2Tool (ffpkg) | ~5-10 min | 0.9 GB |
 | 12 | package | `make-pkg.sh`: build, verify, extract again and compare | ~1 min (full: ~15 min) | 0.1-0.4 GB (full: 25 GB) |
 | 13 | data | `--with-data`: `romfs.img` + `spirv/` for the console | ~10 min | ~23 GB |
@@ -97,20 +97,35 @@ the console the file goes beside `romfs.img` with `MKW_TEX_BAKED=1` in `env.txt`
 The SPIR-V is made at build time (stage 5), but RADV compiles each GPU pipeline on the console at its first use
 (30-60 ms, some seconds) and keeps it in `pipeline-cache.bin`. That file is thrown away whenever the driver build
 changes, and a new console starts with none: the first session then hitches while ~2 000+ pipelines compile. The
-seed is a console's cache, shipped in the title's `game/` folder, which the title takes when its own cache is missing
-or was made by another driver, and only if the seed was made by the same RADV (every PS5 has the same GPU; the
-cache's UUID is RADV's build id, which our RADV build sets to its Mesa revision). It is game-derived (compiled game
+seed is that cache made ahead of time and shipped in the title's `game/` folder; the title takes it when its own
+cache is missing or another driver's, and only if the seed was made by the same RADV (every PS5 has the same GPU; the
+cache's UUID is RADV's build id, which our RADV build sets to its Mesa revision). Game-derived (compiled game
 shaders): it lives in `<work>/mkwr/pipelines`, never in the repository.
 
-1. Play (or let `tools/ps5/harvest-tour.sh` drive every cup and mode overnight) on a console running a title built
-   with the RADV you will ship.
-2. `tools/ps5/harvest-pipelines.sh` pulls `pipeline-cache.bin` and its pieces, `pipeline-keys.bin` (what to build),
-   `pipeline-keys.use` (which runs used what) and `pipeline-vsouts.bin` (vertex output unions) over FTP and writes
-   `pipeline-cache.seed.{bin,keys,use,vsouts,txt}`; it refuses a cache made by another RADV than the one this build
-   links (`--force` takes it anyway; it is still not shipped).
-3. `tools/ps5/build-mkwr.sh` copies a current seed into the title folder's `game/`; `make-pkg.sh` and this builder's
-   `pipelines` stage put it in the package. `tools/ps5/pipeline-seed.sh check` says whether the seed matches; a stale
-   one (after a RADV update) is left out with a warning until it is harvested again.
+**Baked offline (the `pipelines` stage, no console; D-107):** `tools/ps5/bake-pipelines.sh` runs the title's own pipeline
+code (`tools/ps5/pipebake`: `gfx/vk/pipe`, `gfx_shader.c`, `vk_device.c`, compiled with the console's defaults) in the
+build container against RADV's PS5 host model (`tools/ps5/build-radv-host.sh`: the console's GPU description, the
+same source and build id; ~30 min the first time), over the recorded pipeline keys and `spirv/`, and packs the seed.
+Cached on the RADV revision, the shader set, the keys and the pipeline code. `--test N` tries the chain on N made-up
+pipelines (into `pipelines.test`, never shipped).
+
+**The keys are the one input that needs a console, once per game version.** Which pipelines the game makes (each
+material's shaders with the render state and targets of the passes that draw it) is only known by running it; they
+cannot be listed from the game's files. They are game-derived (names of game shaders and their state), so they are
+never in the repository either: `<work>/mkwr/pipeline-keys/pipeline-cache.seed.{keys,use,vsouts}`, made by one
+harvest:
+
+1. Play, or let `tools/ps5/harvest-tour.sh` drive every cup and mode overnight, on a console running this title.
+2. `tools/ps5/harvest-pipelines.sh` pulls the console's cache (`pipeline-cache.bin` and its pieces), its keys
+   (`pipeline-keys.bin`), their use history (`pipeline-keys.use`) and vertex output unions (`pipeline-vsouts.bin`)
+   over FTP. It keeps the keys in `<work>/mkwr/pipeline-keys` (and the console's cache beside them, whose records the
+   bake appends when they are the same RADV's: compute variants and anything the keys miss), and makes a seed of the
+   console's cache itself (refused when another RADV made it).
+
+From then on every build bakes its own seed: a RADV update or a new shader translator needs no console, and a package
+built from those keys starts on any PS5 with its pipelines already compiled. Without keys the stage falls back to a
+harvested seed, if it is the linked RADV's, else none. `tools/ps5/pipeline-seed.sh check` says what would ship;
+`tools/ps5/build-mkwr.sh` copies a current seed into the title folder's `game/`, `make-pkg.sh` into the package.
 
 On the console the title logs `vk_pipeline: driver pipeline cache UUID ...` and `... the seed /app0/game/pipeline-cache.seed.bin
 taken: N records`, and builds the recorded pipelines in the background at low priority (`MKW_PIPE_WARM`, PS5 default 1:

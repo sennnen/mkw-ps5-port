@@ -12,8 +12,8 @@
 #   deps      zstd, xxHash, Opus, libvpx for the PS5; VMA and Vulkan headers         tools/ps5/deps-mkwr.sh
 #   art       home-screen art from the dump                                            tools/ps5/make-art.sh
 #   title     compile on the Mac, link and sign in the container                      tools/ps5/build-mkwr.sh
-#   pipelines the pipeline cache seed, shipped only when made by the RADV linked here   tools/ps5/pipeline-seed.sh
-#             (tools/ps5/harvest-pipelines.sh makes it from a console; a stale one is left out, D-102)
+#   pipelines the pipeline cache seed: baked offline from the recorded keys (no console) tools/ps5/bake-pipelines.sh
+#             or harvested; shipped only when made by the RADV linked here (a stale one is left out, D-102)
 #   pkgtools  the package tools (ps5upload's fpkg crates, or UFS2Tool)                tools/ps5/setup-pkgtool.sh
 #   package   the .pkg (or .ffpkg / .exfat image)                                      tools/ps5/make-pkg.sh
 #   data      (--with-data) romfs.img and spirv/ for the console's data folder
@@ -219,8 +219,10 @@ seed_key() {   # the seed the package would ship (none when missing or stale)
         echo none
     fi
 }
-pipelines_status() {   # informational: the package stage ships the seed or leaves it out
+pipelines_status() {   # the offline bake when there are keys (D-102), else what a harvested seed gives
     local msg st=0
+    msg=$("$ROOT/tools/ps5/bake-pipelines.sh" --status 2>/dev/null) || msg="run bake status unknown"
+    case "$msg" in ok*|run*) echo "$msg"; return ;; esac
     msg=$("$ROOT/tools/ps5/pipeline-seed.sh" check "$W/mkwr/pipelines" 2>&1) || st=$?
     case $st in
     0) echo "ok shipped: $msg" ;;
@@ -339,7 +341,8 @@ run_stage() {
         fi ;;
     art) "$ROOT/tools/ps5/make-art.sh" ;;
     title) "$ROOT/tools/ps5/build-mkwr.sh" --jobs "$jobs" ;;
-    pipelines) "$ROOT/tools/ps5/pipeline-seed.sh" check "$W/mkwr/pipelines" || true ;;
+    pipelines)   # a failed bake leaves the seed there was (shipped only if current): the package does not wait on it
+        "$ROOT/tools/ps5/bake-pipelines.sh" || echo "build-ps5-pkg: pipeline bake failed; $("$ROOT/tools/ps5/pipeline-seed.sh" check "$W/mkwr/pipelines" || true)" ;;
     pkgtools) "$ROOT/tools/ps5/setup-pkgtool.sh" "$format" ;;
     package)
         local tex; tex=$(texbake_file)

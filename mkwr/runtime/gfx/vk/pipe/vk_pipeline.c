@@ -123,6 +123,8 @@ int pipe_seed_path(const char *ext, char *out, size_t cap) {
     return 0;
 }
 
+int pipe_cache_seeded;
+
 // Cache data whose header names another device or driver is dropped before Vulkan sees it. When the cache's own file
 // is missing or dropped, the shipped seed is taken if it was made by this driver (pipe_records_load checks it).
 static void cache_load(VkCtx *c) {
@@ -160,6 +162,7 @@ static void cache_load(VkCtx *c) {
         uint32_t n = 0;
         uint64_t t0 = plat_now_ns();
         seeded = pipe_records_load(seed, &P.cache, &c->props, &n, why, sizeof why);
+        pipe_cache_seeded = seeded != 0;
         if (seeded)
             rt_log("vk_pipeline: cache %s; the seed %s taken: %u records, %.1f MiB merged in %.0f ms", own, seed, n,
                    seeded / 1048576.0, (plat_now_ns() - t0) / 1e6);

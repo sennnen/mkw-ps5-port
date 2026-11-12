@@ -2902,3 +2902,63 @@ The user: load it on any PS5 and it just works. Decided (built and tested on the
 - Console test plan (docs/PS5_PKG.md, "the safe console test"): A, the 95 MiB split package as PPSA99204 with an
   `env.txt` that points it read-only at the folder title's romfs.img and spirv/; B, the full package from an external
   drive. Back: delete the PPSA99204 title; PPSA99203 is never touched.
+
+## D-107 (2026-11-12) The pipeline cache seed baked offline: the title's pipeline code against RADV's PS5 host model
+
+The user's decision on D-102's step 3: "load it on any PS5 and it instantly works", so the seed comes out of the build
+with no console in the loop. Done; baked and checked here on made-up pipelines, NOT yet on the console.
+
+- **No null winsys needed: PS5_Mesa already has a host model.** `winsys/ps5/radv_ps5_platform.c` without
+  `__PROSPERO__` is PS5_Vulkan's host model (its host CTS runs on it): the same `radv_ps5_describe_gpu` (pure data:
+  NAVI21's identity, GFX1013's traits, no flat scratch, emulated strict vertex order, no legacy GS), anonymous memory
+  for buffers, nothing executed, every pipeline compiled. Nothing in the description is read from the console at run
+  time except the memory pool's size (the model says 12 GiB), which sizes heaps and is not in any cache key; no probe
+  run is needed. `tools/ps5/build-radv-host.sh` builds it in the build container (Linux aarch64) from the volume's
+  source tree at the title's revision, with the release options of PS5_Vulkan's `build-radv.sh` and the same
+  `-Dradv-build-id`, into `/work/mkw-build/radv-host-<arch>` (~30 min once; Meson wants libdrm's headers on Linux, put
+  into that throwaway container only).
+- **The patch** (`tools/ps5/patches/ps5_mesa-host-model-portable.patch`): three x86 instructions in code the host model
+  shares with the console (CLFLUSHOPT/MFENCE in `radv_ps5_cpu_flush`, PAUSE in two spin loops) become a fence and a
+  compiler barrier on a non-x86 host. The x86-64 code is unchanged, so the build id stays the revision: the host build
+  applies it to its own copy of the tree, and the console's RADV does not need it (apply it to mkw-videoout-handle only
+  if that branch should build on such a host).
+- **pipebake** (`tools/ps5/pipebake`, built and run by `tools/ps5/bake-pipelines.sh`): the title's own files, compiled
+  as they are with `-D__PROSPERO__` (the console's defaults in cfg.c, vk_device.c and the pipeline code):
+  `gfx/vk/pipe/*`, `vk_device.c`, `vk_caps.c`, `gfx_shader.c` (and the spirv.pak reader), `gfx_spirv_io/img.c`,
+  `vk_formats.c`, `cfg.c`, volk, the Linux platform's files and fs/sync/sys; `vk_format_numeric`, `rt_knob` and
+  `rt_sha256` taken from their files by name at build time, ps5_sys.c's `ps5_defaults` read from it. Stand-ins only
+  for what a headless bake does not run (window, texture pool, VMA, diagnostics; `pipebake_stubs.c`) and the threads
+  of `platform/linux.c` (x86-64 crash handlers beside them; `pipebake_platform.c`). It creates the device as the title
+  does (the log's `vk:`/`vk caps:` lines are the console's, line for line), takes the keys as a seed, and runs
+  `MKW_PIPE_WARM=bake`: first the vertex output unions over every record (saved and shipped as `.vsouts`, so the
+  console's vertex modules are the bake's), then every record's stage libraries and optimised pipeline, and the
+  compute records; the cache is written whole and packed.
+- **Compute pipelines** are recorded now too (`KeyRec.pad` 1, the program in `vs`; same file format and version: an
+  older reader drops such a record as a stage mismatch) and baked; integer-image variants and mesh-as-compute forms are
+  not (their record could not make them again): the harvested console cache's records, when the same RADV made them,
+  follow the baked ones in the seed.
+- **When the seed's cache is taken, its unions replace the console's own** (`pipe_cache_seeded`): the console's own
+  unions grew with its play and would give other modules than the bake's.
+- **Keys: decided, they are a build input made once per game version by playing.** Which pipelines exist is the
+  game's run-time combination of material shaders with pass targets and render state; it cannot be listed from the
+  game's files. The keys name game shaders and their state, so they are game-derived and stay out of the repository:
+  `<work>/mkwr/pipeline-keys/pipeline-cache.seed.{keys,use,vsouts}`, kept by `harvest-pipelines.sh` (with the console's
+  cache as `pipeline-cache.harvest.bin`). With them every build bakes its seed without a console (a RADV update, a new
+  translator), and a package built from them starts on any PS5 with its pipelines compiled. A first-ever build needs
+  one harvest (a play session or `harvest-tour.sh`); without keys the stage ships a current harvested seed or none.
+- **Builder**: the `pipelines` stage runs `bake-pipelines.sh` (cached on RADV revision, shader set, keys and the
+  pipeline code: `bake_key` in the seed's .txt; `--status` for the plan); a failed bake leaves the seed there was.
+  `--test N` bakes N made-up pipelines (first N vertex and fragment programs, one RGBA8 target) into `pipelines.test`.
+- **Measured here** (`--test 200`): 200 pipelines baked in 9 s on the container's 2 cores (46 ms each: libraries
+  13 + 10 ms, the optimised pipeline the rest), 1 359 cache objects, 3.1 MiB, UUID `0f98d10307665cda6711b0f22de4bcb9`
+  as computed; two bakes identical object for object (`pipeline-seed-tool compare`: no address or time in any key).
+  A console's ~30 000 records: ~25 min.
+- **What only the console can say (UNVERIFIED):** that its keys are the bake's (a fresh cache path with the baked seed:
+  `cache piece` lines with "compiled so far" near 0), and whether the code inside is the console's own bit for bit:
+  `pipeline-seed-tool compare <harvested seed> <baked seed>` counts the keys in both and how many hold the same bytes.
+  The keys hash inputs only, so the console uses every baked entry either way; the code could differ where Mesa folds
+  constants with the host's floating point (aarch64 clang here, prospero-clang x86-64 there: contraction). If
+  compare shows differences, `MKW_BAKE_PLATFORM=linux/amd64` builds and bakes on x86-64 (emulated; Colima's Rosetta
+  would make it fast; that is the user's VM setting).
+- **Build-time tools in the throwaway container**: libdrm, libzstd headers (apt, per run); libelf and SPIRV-Tools from the
+  image (RADV's ELF loader; SPIR-V disassembly for debug prints only). Nothing of them ships.

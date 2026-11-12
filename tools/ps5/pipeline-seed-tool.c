@@ -5,9 +5,13 @@
 //   pipeline-seed-tool uuid REV            RADV's pipelineCacheUUID for a Mesa revision: our RADV is built with
 //                                          -Dradv-build-id=<revision> (PS5_Vulkan tools/build-radv.sh), and
 //                                          radv_device_get_cache_uuid hashes those bytes with BLAKE3 (no LLVM)
-//   pipeline-seed-tool pack OUT MAIN [DELTA]  the seed: MAIN (a VkPipelineCache file) as the first record, then DELTA's
-//                                          whole records (MKW_PIPE_DELTA's <cache>.delta, vk_pipe_delta.c); every
-//                                          record must carry MAIN's header (vendor, device, UUID)
+//   pipeline-seed-tool pack OUT MAIN [RECORDS...]  the seed: MAIN (a VkPipelineCache file) as the first record, then
+//                                          the whole records of each RECORDS file (MKW_PIPE_DELTA's <cache>.delta,
+//                                          vk_pipe_delta.c, or another seed); every record must carry MAIN's header
+//                                          (vendor, device, UUID)
+//   pipeline-seed-tool compare A B         the cache entries of two seeds (Mesa's vk_pipeline_cache format inside each
+//                                          record): keys in both, and how many of those hold the same bytes (an offline
+//                                          bake against the console's own compile, D-107)
 //   pipeline-seed-tool info SEED           checks a seed's records; prints "records N bytes B vendor V device D uuid U"
 #include <stdint.h>
 #include <stdio.h>
@@ -70,6 +74,72 @@ static int walk(const uint8_t *d, size_t n, const CacheHdr *ref, size_t *end, in
     return k;
 }
 
+// ---- compare: the objects inside each record (vk_pipeline_cache.c vk_pipeline_cache_get_data: header, count, then
+// per object {type, key size, data size, key, align 8, data})
+typedef struct { uint64_t kh, dh; uint32_t ks, ds; int32_t type; } Obj;
+static Obj *objs;
+static size_t nobj, capobj;
+
+static void objs_of(const uint8_t *c, size_t n) {
+    size_t at = 32;
+    if (n < at + 4) return;
+    uint32_t count;
+    memcpy(&count, c + at, 4), at += 4;
+    for (uint32_t i = 0; i < count && at + 12 <= n; i++) {
+        uint32_t t, ks, ds;
+        memcpy(&t, c + at, 4), memcpy(&ks, c + at + 4, 4), memcpy(&ds, c + at + 8, 4);
+        at += 12;
+        if (ks > n - at) return;
+        const uint8_t *k = c + at;
+        at = (at + ks + 7) & ~(size_t)7;
+        if (ds > n - at) return;
+        if (nobj == capobj) objs = realloc(objs, (capobj = capobj ? capobj * 2 : 4096) * sizeof *objs);
+        objs[nobj++] = (Obj){fnv64(k, ks), fnv64(c + at, ds), ks, ds, (int32_t)t};
+        at += ds;
+    }
+}
+
+static int obj_cmp(const void *a, const void *b) {
+    const Obj *x = a, *y = b;
+    return x->kh < y->kh ? -1 : x->kh > y->kh;
+}
+
+static Obj *load_objs(const char *path, size_t *n) {
+    size_t sz = 0, at = 0;
+    uint8_t *d = slurp(path, &sz);
+    objs = NULL, nobj = capobj = 0;
+    while (d && at + sizeof(RecHdr) <= sz) {
+        RecHdr r;
+        memcpy(&r, d + at, sizeof r);
+        if (r.magic != REC_MAGIC || r.size > sz - at - sizeof r) break;
+        objs_of(d + at + sizeof r, r.size);
+        at += sizeof r + r.size;
+    }
+    free(d);
+    qsort(objs, nobj, sizeof *objs, obj_cmp);
+    size_t u = 0;   // one per key (records repeat objects)
+    for (size_t i = 0; i < nobj; i++)
+        if (!u || objs[u - 1].kh != objs[i].kh) objs[u++] = objs[i];
+    *n = u;
+    return objs;
+}
+
+static int compare(const char *a, const char *b) {
+    size_t na, nb, both = 0, same = 0, same_size = 0;
+    Obj *A = load_objs(a, &na), *B = load_objs(b, &nb);
+    for (size_t i = 0, j = 0; i < na && j < nb;) {
+        if (A[i].kh < B[j].kh) i++;
+        else if (A[i].kh > B[j].kh) j++;
+        else {
+            both++, same += A[i].dh == B[j].dh && A[i].ds == B[j].ds, same_size += A[i].ds == B[j].ds;
+            i++, j++;
+        }
+    }
+    printf("objects: %zu in %s, %zu in %s; %zu keys in both: %zu with the same bytes, %zu of the same size\n", na, a, nb,
+           b, both, same, same_size);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc >= 3 && !strcmp(argv[1], "uuid")) {
         const char *h = argv[2];
@@ -89,20 +159,27 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (argc >= 4 && !strcmp(argv[1], "pack")) {
-        size_t mn = 0, dn = 0, end;
-        int bad;
-        uint8_t *m = slurp(argv[3], &mn), *d = argc >= 5 ? slurp(argv[4], &dn) : NULL;
+        size_t mn = 0;
+        uint8_t *m = slurp(argv[3], &mn);
         CacheHdr h;
         if (!m || !cache_hdr(m, mn, &h)) {
             fprintf(stderr, "pipeline-seed-tool: %s is not a pipeline cache\n", argv[3]);
             return 1;
         }
-        int nd = d ? walk(d, dn, &h, &end, &bad) : 0;
-        if (d && bad) fprintf(stderr, "pipeline-seed-tool: %s: record %d is another driver's: it and the rest left out\n", argv[4], nd);
-        else if (d && end < dn) fprintf(stderr, "pipeline-seed-tool: %s: a torn record at %zu left out\n", argv[4], end);
         FILE *f = fopen(argv[2], "wb");
         RecHdr r = {REC_MAGIC, (uint32_t)mn, fnv64(m, mn)};
-        int ok = f && fwrite(&r, sizeof r, 1, f) == 1 && fwrite(m, 1, mn, f) == mn && (!nd || fwrite(d, 1, end, f) == end);
+        int ok = f && fwrite(&r, sizeof r, 1, f) == 1 && fwrite(m, 1, mn, f) == mn, total = 1;
+        size_t bytes = sizeof r + mn;
+        for (int a = 4; ok && a < argc; a++) {
+            size_t dn = 0, end;
+            int bad;
+            uint8_t *d = slurp(argv[a], &dn);
+            int nd = d ? walk(d, dn, &h, &end, &bad) : 0;
+            if (d && bad) fprintf(stderr, "pipeline-seed-tool: %s: record %d is another driver's: it and the rest left out\n", argv[a], nd);
+            else if (d && end < dn) fprintf(stderr, "pipeline-seed-tool: %s: a torn record at %zu left out\n", argv[a], end);
+            if (nd) ok = fwrite(d, 1, end, f) == end, total += nd, bytes += end;
+            free(d);
+        }
         if (f) ok = !fclose(f) && ok;
         if (!ok) {
             fprintf(stderr, "pipeline-seed-tool: cannot write %s\n", argv[2]);
@@ -110,8 +187,7 @@ int main(int argc, char **argv) {
         }
         char s[33];
         hex(h.uuid, s);
-        printf("records %d bytes %zu vendor 0x%x device 0x%x uuid %s\n", 1 + nd, sizeof r + mn + (nd ? end : 0), h.vendor,
-               h.device, s);
+        printf("records %d bytes %zu vendor 0x%x device 0x%x uuid %s\n", total, bytes, h.vendor, h.device, s);
         return 0;
     }
     if (argc >= 3 && !strcmp(argv[1], "info")) {
@@ -133,6 +209,7 @@ int main(int argc, char **argv) {
         printf("records %d bytes %zu vendor 0x%x device 0x%x uuid %s\n", k, n, h.vendor, h.device, s);
         return 0;
     }
-    fprintf(stderr, "usage: pipeline-seed-tool uuid REV | pack OUT MAIN [DELTA] | info SEED\n");
+    if (argc >= 4 && !strcmp(argv[1], "compare")) return compare(argv[2], argv[3]);
+    fprintf(stderr, "usage: pipeline-seed-tool uuid REV | pack OUT MAIN [RECORDS...] | info SEED | compare A B\n");
     return 2;
 }

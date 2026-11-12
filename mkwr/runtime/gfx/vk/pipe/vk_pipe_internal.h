@@ -181,10 +181,11 @@ typedef struct {
 } AsyncBuilds;
 extern AsyncBuilds A;
 
+#define KEYS_VERSION 5                 // 3: shaders named by input id (gfx_shader.c); 4: prepared shaders by program key; 5: VkPipeState.mesh
 typedef struct { char magic[8]; uint32_t version, rec_size; } KeysHeader;
 typedef struct {
     uint8_t vs[32], fs[32];            // gfx_shader_input_id of each stage; fs all zero with has_fs 0
-    uint32_t has_fs, pad;
+    uint32_t has_fs, pad;              // pad: 1 a compute pipeline (vs names the compute program; ours, D-107)
     VkPipeState s;                     // vs, fs zero
 } KeyRec;
 
@@ -283,7 +284,8 @@ uint64_t pipe_records_load(const char *path, VkPipelineCache *out, const VkPhysi
 void pipe_delta_counts(int64_t *hits, int64_t *misses);
 // vk_pipe_layout.c: vertex output unions kept across runs (pipeline-vsouts.bin), so a vertex shader's module, and the
 // cache entries made from it, do not depend on which fragment shaders a run met first
-void vsouts_open(const char *path, const char *seed);
+void vsouts_open(const char *path, const char *seed, int prefer_seed);
+extern int pipe_cache_seeded;                     // cache_load took the seed's cache (vk_pipeline.c)
 int vsouts_save(void);
 // vk_pipe_keys.c: MKW_PIPE_WARM
 void warm_start(void);

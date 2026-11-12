@@ -1,0 +1,63 @@
+From: MKW port (D-107)
+Subject: [PATCH] radv/ps5: the host model builds on a non-x86 host
+
+The PS5 winsys's host model (radv_ps5_platform.c without __PROSPERO__) and the
+threaded layer used x86 instructions (CLFLUSHOPT, MFENCE, PAUSE) in code the
+host model shares with the console. On another host CPU (an aarch64 Linux build
+container, where the MKW port bakes its pipeline cache offline against the host
+model) they become a plain fence and a compiler barrier. Nothing changes on
+x86-64: the console's build is the same code. tools/ps5/build-radv-host.sh
+applies this to its own copy of the source tree; the console's RADV needs it
+only if it should build on such a host too.
+
+diff -ru a/src/amd/vulkan/layers/radv_threaded_layer.c b/src/amd/vulkan/layers/radv_threaded_layer.c
+--- a/src/amd/vulkan/layers/radv_threaded_layer.c	2026-11-12 15:26:16
++++ b/src/amd/vulkan/layers/radv_threaded_layer.c	2026-11-12 15:26:16
+@@ -101,7 +101,11 @@
+          mtx_unlock(&rec->lock);
+          const uint64_t until = radv_threaded_now_ns() + RADV_THREADED_SPIN_NS;
+          while (!p_atomic_read(&rec->queued) && radv_threaded_now_ns() < until)
++#if defined(__x86_64__)
+             __builtin_ia32_pause();
++#else
++            __asm__ volatile("" ::: "memory");
++#endif
+          mtx_lock(&rec->lock);
+ 
+          if (list_is_empty(&rec->batches) && !rec->stop) {
+diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c	2026-11-12 15:26:16
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c	2026-11-12 15:26:16
+@@ -184,10 +184,17 @@
+     * CLFLUSH does, but not one after another; the closing MFENCE orders them
+     * before every later store and load (a submission, or a read of what the
+     * GPU wrote). A submission's words took one serialising CLFLUSH a line. */
++#if defined(__x86_64__)
+    __builtin_ia32_mfence();
+    for (; at < end; at += line)
+       __asm__ volatile("clflushopt %0" : "+m"(*(volatile char *)at));
+    __builtin_ia32_mfence();
++#else
++   /* The host model on another CPU (an aarch64 build container compiling
++    * pipelines offline): no GPU reads this memory. */
++   (void)at, (void)end, (void)line;
++   __atomic_thread_fence(__ATOMIC_SEQ_CST);
++#endif
+ }
+ 
+ static bool
+diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c	2026-11-12 15:26:16
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c	2026-11-12 15:26:16
+@@ -114,7 +114,11 @@
+          return false;
+       }
+       if (now < spin_until)
++#if defined(__x86_64__)
+          __builtin_ia32_pause();
++#else
++         __asm__ volatile("" ::: "memory");
++#endif
+       else
+          radv_ps5_sleep_us(1000);
+    }

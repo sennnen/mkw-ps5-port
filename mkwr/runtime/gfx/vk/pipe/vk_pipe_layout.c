@@ -298,12 +298,14 @@ static struct { VoutEnt *e; uint32_t n; char path[PLAT_PATH_MAX * 2]; int dirty;
 
 static int vout_cmp(const void *a, const void *b) { return memcmp(a, b, 32); }
 
-// Reads the file (or, when it is missing, the seed's). Before any pipeline is made (keys_open, under P.lock).
-void vsouts_open(const char *path, const char *seed) {
+// Reads the file (or, when it is missing, the seed's). prefer_seed: the seed's cache was taken (the console's own cache
+// is gone or another driver's), so the seed's unions replace this console's: its cache entries were made with them.
+// Before any pipeline is made (keys_open, under P.lock).
+void vsouts_open(const char *path, const char *seed, int prefer_seed) {
     snprintf(VT.path, sizeof VT.path, "%s", path);
     const char *from = path;
     uint64_t size = 0;
-    uint8_t *f = plat_file_read(path, &size);
+    uint8_t *f = prefer_seed && seed ? NULL : plat_file_read(path, &size);
     if (!f && seed) f = plat_file_read(seed, &size), from = seed, VT.dirty = f != NULL;
     const size_t hdr = 16, ent = 32 + 4 + 32 * sizeof(GfxShaderIo);
     uint32_t n = 0;

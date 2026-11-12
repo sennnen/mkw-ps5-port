@@ -16,7 +16,9 @@
 #   pipeline-cache.seed.bin     the cache as records (the main file, then the pieces), vk_pipe_delta.c's format
 #   pipeline-cache.seed.keys    the pipeline keys (what to build), .use their use history, .vsouts the vertex output unions
 #   pipeline-cache.seed.txt     RADV revision, cache UUID, sizes, where and when
-# The previous seed is kept in pipelines.prev. Take it while the title is not running (a save may be half written;
+# The keys, use history and unions are also kept in $MKW_WORK_DIR/mkwr/pipeline-keys, the input of the offline bake
+# (tools/ps5/bake-pipelines.sh), which makes the seed for any RADV from then on. The previous seed is kept in
+# pipelines.prev. Take it while the title is not running (a save may be half written;
 # torn records are dropped anyway).
 set -euo pipefail
 . "$(dirname "$0")/env.sh"
@@ -75,6 +77,15 @@ keys=$(( ($(stat -f %z "$inc/pipeline-cache.seed.keys") - 16) ))
     echo "harvested: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 } > "$inc/pipeline-cache.seed.txt"
 echo "harvest-pipelines: seed $info"
+# The build input of the offline bake (tools/ps5/bake-pipelines.sh): the keys, their use history and unions do not
+# depend on the driver and are kept whatever RADV made the cache; the console's cache goes beside them as records.
+kin="$MKW_WORK_DIR/mkwr/pipeline-keys"
+mkdir -p "$kin"
+for e in keys use vsouts txt; do
+    if [ -f "$inc/pipeline-cache.seed.$e" ]; then cp -X "$inc/pipeline-cache.seed.$e" "$kin/"; else rm -f "$kin/pipeline-cache.seed.$e"; fi
+done
+cp -X "$inc/pipeline-cache.seed.bin" "$kin/pipeline-cache.harvest.bin"
+echo "harvest-pipelines: keys kept for the offline bake in $kin"
 if [ "$have" != "$want" ]; then
     msg="the console's cache was made by another RADV (UUID $have) than the one this build links (${rev:0:12}, UUID $want)"
     [ "$force" = 1 ] || die "$msg: not taken (run the title built with this RADV, or --force; a stale seed is never shipped)"

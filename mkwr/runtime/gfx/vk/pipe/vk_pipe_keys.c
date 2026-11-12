@@ -23,7 +23,6 @@
 // built the pipeline and appended by the present thread (vk_pipeline_autosave) or at exit (vk_pipeline_save). A file
 // with another magic, version or record size is ignored and rewritten. Bump KEYS_VERSION when VkPipeState or the
 // record changes meaning without changing size.
-#define KEYS_VERSION 5                 // 3: shaders named by input id (gfx_shader.c); 4: prepared shaders by program key; 5: VkPipeState.mesh
 KeyFile K = {.io = PLAT_MUTEX_INIT};
 static uint64_t keys_first;   // the hash of record 0 (keys_open, or keys_note for a new file): the use file names it
 
@@ -105,6 +104,30 @@ static void keys_note(const VkPipeState *s) {
     if (!A.on || !K.path[0] || mesh_pipe(s) || gfx_shader_variant_of(s->vs) || (s->fs && gfx_shader_variant_of(s->fs))) return;
     KeyRec r;
     rec_fill(&r, s);
+    int fresh;
+    uint32_t idx = seen_put(rec_hash(&r), K.total, &fresh);
+    use_note(idx);
+    if (!fresh) return;
+    if (!K.total) keys_first = rec_hash(&r);
+    K.total++;
+    if (K.pend_n == K.pend_cap) {
+        uint32_t cap = K.pend_cap ? K.pend_cap * 2 : 64;
+        KeyRec *t = realloc(K.pend, cap * sizeof *t);
+        if (!t) return;
+        K.pend = t, K.pend_cap = cap;
+    }
+    K.pend[K.pend_n++] = r;
+}
+
+// A compute pipeline was built: its record (KeyRec.pad 1, the program in vs) for the offline bake (D-107). Not for
+// variants (vk_spec.c, and the integer-image ones, which share their program's id): the record could not make them
+// again. Caller holds P.lock.
+static void keys_note_compute(const GfxShader *cs) {
+    if (!A.on || !K.path[0] || gfx_shader_variant_of(cs) || memcmp(gfx_shader_key(cs), gfx_shader_input_id(cs), 32)) return;
+    KeyRec r;
+    memset(&r, 0, sizeof r);
+    memcpy(r.vs, gfx_shader_input_id(cs), 32);
+    r.pad = 1;
     int fresh;
     uint32_t idx = seen_put(rec_hash(&r), K.total, &fresh);
     use_note(idx);
@@ -269,7 +292,7 @@ void keys_open(void) {
     if (!from_seed && plat_file_exists(use_path)) use_read(use_path);
     else if (from_seed && pipe_seed_path("use", seed, sizeof seed)) use_read(seed);   // indices of the seed's records
     char vseed[PLAT_PATH_MAX * 2 + 64];
-    vsouts_open(vout_path, pipe_seed_path("vsouts", vseed, sizeof vseed) ? vseed : NULL);
+    vsouts_open(vout_path, pipe_seed_path("vsouts", vseed, sizeof vseed) ? vseed : NULL, pipe_cache_seeded);
     if (K.file_n)
         rt_log("vk_pipeline: %zu pipeline keys%s, use history of %u earlier runs", K.file_n,
                from_seed ? " from the seed" : "", K.use_old_runs);
@@ -868,8 +891,9 @@ static int warm_plan(void) {
         at += 1 + len;
     }
     uint32_t m = 0;
-    for (uint32_t i = 0; i < n; i++)
-        if (score[i] > 0 || W.mode != WARM_RECENT || !W.n_runs) W.order[m++] = i;
+    const KeyRec *rec = (const KeyRec *)K.file;
+    for (uint32_t i = 0; i < n; i++)   // compute records: the bake's only
+        if ((score[i] > 0 || W.mode != WARM_RECENT || !W.n_runs) && (!rec[i].pad || W.mode == WARM_BAKE)) W.order[m++] = i;
     order_score = score;
     qsort(W.order, m, sizeof *W.order, order_cmp);
     free(score);
@@ -926,6 +950,26 @@ static void warm_main(void *arg) {
     const KeyRec *r = (const KeyRec *)K.file;
     double last_log = now_ms();
     plat_mutex_lock(&P.lock);
+    if (W.mode == WARM_BAKE && P.indep) {
+        // The vertex output unions over every record first, as the boot prebuild made them, and saved: the seed ships
+        // them (.vsouts), so a console's vertex modules, and the cache keys made from them, are the bake's from the
+        // first draw on (vk_pipe_layout.c). Base programs: an integer-input variant shares its program's entry.
+        uint32_t pairs = 0;
+        W.busy = 1;
+        for (uint32_t i = 0; i < W.nrec && !W.stop; i++) {
+            if (!r[i].has_fs) continue;
+            plat_mutex_unlock(&P.lock);
+            const GfxShader *vs, *fs;
+            int ok = warm_shaders(&r[i], &vs, &fs);
+            GfxShaderIo io[32];
+            if (ok) vs_outs(vs, fs, io), pairs++;
+            plat_mutex_lock(&P.lock);
+        }
+        W.busy = 0;
+        plat_cond_broadcast(&W.cv);
+        rt_log("vk_pipeline: warm bake: vertex output unions of %u pairs, %s", pairs,
+               vsouts_save() ? "saved" : "not saved (unchanged or cannot write)");
+    }
     for (;;) {
         if (W.stop) break;
         if (W.mode != WARM_BAKE && K.left >= (uint32_t)W.inflight_max) {   // the queue stays short
@@ -958,6 +1002,21 @@ static void warm_main(void *arg) {
             plat_cond_broadcast(&W.cv);
             continue;
         }
+        if (r[idx].pad == 1) {   // a compute record: baked only (on the console its creation is a cache hit at its dispatch)
+            if (W.mode == WARM_BAKE && vs && gfx_shader_stage(vs) == GFX_STAGE_CS) {
+                plat_mutex_unlock(&P.lock);   // vk_pipeline_compute takes it
+                const VkPipeInfo *info;
+                VkPipeline cp = vk_pipeline_compute(vs, &info);
+                plat_mutex_lock(&P.lock);
+                if (cp) W.baked++;
+                else W.failed++;
+            } else {
+                W.dropped += W.mode == WARM_BAKE;
+            }
+            W.busy = 0;
+            plat_cond_broadcast(&W.cv);
+            continue;
+        }
         VkPipeState s = r[idx].s;   // as vk_pipeline_prewarm: the integer-input variant the draw used
         GfxShaderAnswers a = {0}, af = {0};
         vk_pipeline_answers(&s, GFX_STAGE_VS, &a);
@@ -984,9 +1043,20 @@ static void warm_main(void *arg) {
     K.loading = 0;
     warm_report(W.stop ? "stopped" : "done");
     W.running = 0;   // warm_hot does nothing from here; the plan's arrays stay (cheap) for a late warm_hot reader
+    plat_cond_broadcast(&W.cv);   // vk_pipeline_warm_wait
     free(K.file);   // the records: noted ones keep their index (K.seen)
     K.file = NULL;
     plat_mutex_unlock(&P.lock);
+}
+
+// The offline bake (tools/ps5/pipebake, D-107): waits for the warm to end; 0 when none ran. Counts of the bake.
+int vk_pipeline_warm_wait(uint32_t *baked, uint32_t *failed, uint32_t *dropped, uint32_t *known) {
+    plat_mutex_lock(&P.lock);
+    int ran = W.nrec != 0;
+    while (W.running) plat_cond_wait_ms(&W.cv, &P.lock, 500);
+    *baked = W.mode == WARM_BAKE ? W.baked : K.built, *failed = K.failed + W.failed, *dropped = W.dropped, *known = W.known;
+    plat_mutex_unlock(&P.lock);
+    return ran;
 }
 
 // After ensure_init (vk_pipeline_prewarm, the boot thread): the plan, then the warm's own thread.
@@ -1105,7 +1175,7 @@ void vk_pipeline_prewarm(void) {
         for (size_t i = 0; i < n; i++) {
             const uint8_t (*v)[32] = bsearch(r[i].vs, ids, u, 32, id_cmp);
             const uint8_t (*f)[32] = r[i].has_fs ? bsearch(r[i].fs, ids, u, 32, id_cmp) : NULL;
-            if (!v || !f || !sh[v - ids] || !sh[f - ids]) continue;
+            if (r[i].pad || !v || !f || !sh[v - ids] || !sh[f - ids]) continue;
             GfxShaderIo io[32];
             vs_outs(sh[v - ids], sh[f - ids], io);
             pair += (uint64_t)__builtin_popcount(gfx_shader_inputs(sh[f - ids], NULL)), pairs++;
@@ -1122,7 +1192,7 @@ void vk_pipeline_prewarm(void) {
         const uint8_t (*v)[32] = bsearch(r[i].vs, ids, u, 32, id_cmp);
         const uint8_t (*f)[32] = r[i].has_fs ? bsearch(r[i].fs, ids, u, 32, id_cmp) : NULL;
         const GfxShader *vs = v ? sh[v - ids] : NULL, *fs = f ? sh[f - ids] : NULL;
-        if (!vs || (r[i].has_fs && !fs)) {
+        if (!vs || (r[i].has_fs && !fs) || r[i].pad) {   // pad: a compute record (D-107), the offline bake's
             dropped++;
             continue;
         }
@@ -1259,6 +1329,7 @@ VkPipeline vk_pipeline_compute(const GfxShader *cs, const VkPipeInfo **info) {
             rt_log("vk_pipeline: compute pipeline not built: %s", why);
         } else {
             P.stats.compute++;
+            keys_note_compute(cs);
         }
         p = pipe_add(&k, sizeof k, h, pipe, l, l ? &B : NULL, VK_PIPELINE_BIND_POINT_COMPUTE, 0);
     }
