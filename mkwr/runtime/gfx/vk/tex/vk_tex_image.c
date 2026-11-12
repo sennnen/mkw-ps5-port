@@ -369,6 +369,36 @@ Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
             f.vk = f.astc_srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
         }
     }
+    // MKW_ASTC_UI_RGBA=<K texels> (ours, D-078; default 1024 on the PS5, 0 = off elsewhere): a 2D ASTC texture of one
+    // level and at most that many thousand texels (1024: 4 MiB as RGBA8) stays RGBA8 instead of BC7 or BC1. Those are the
+    // layout's pictures (buttons, panels, icons, course thumbnails, the controller guide: 1263x660, one level), seen at
+    // about one texel a pixel, while the world's textures have their levels. The BC7 encoder writes mode 6 only (one
+    // line through RGBA per 4x4 block, bc7_encode.comp) and BC1 four colours on one line: a block holding a fill, its
+    // outline and the transparent border has three colours off any one line, so edges of UI art came out smeared or
+    // blocky. A log line at the 1st, 2nd, 4th ... such texture with the RGBA8 they hold in all.
+    if (f.astc_bc7 && d->target == NVN_TEXTURE_TARGET_2D && d->levels <= 1) {
+        static int ui_k = -2;
+        static volatile int32_t n_ui;
+        static volatile int64_t ui_bytes;
+        if (ui_k == -2) {
+            const char *s = cfg_get("MKW_ASTC_UI_RGBA");
+#ifdef __PROSPERO__
+            ui_k = s && *s ? atoi(s) : 1024;
+#else
+            ui_k = s && *s ? atoi(s) : 0;
+#endif
+        }
+        uint64_t texels = (uint64_t)d->width * d->height;
+        if (ui_k > 0 && texels <= (uint64_t)ui_k * 1024u) {
+            f.astc_bc7 = 0;
+            f.vk = f.astc_srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+            int32_t k = plat_inc32(&n_ui);
+            int64_t b = __atomic_add_fetch(&ui_bytes, (int64_t)texels * 4, __ATOMIC_RELAXED);
+            if (!(k & (k - 1)))
+                rt_log("vk: ASTC %ux%u fmt %#x of one level kept as RGBA8 (MKW_ASTC_UI_RGBA): %d such images made, %.1f MiB",
+                       d->width, d->height, d->format, k, b / 1048576.0);
+        }
+    }
     // ASTC without alpha in any block becomes BC1 (half of BC7): run-race11 held 1 136 MiB of BC7 in a 3 GB heap and
     // the race's targets did not fit. Only storage the CPU can read (the scan), under 4096 texels a side (the 8192x8192
     // ASTC textures are copy sources of the sparse arrays, which must stay BC7 to match them: vk_exec_xfer.c).

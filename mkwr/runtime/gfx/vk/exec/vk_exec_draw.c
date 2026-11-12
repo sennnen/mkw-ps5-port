@@ -390,6 +390,47 @@ static int pipe_skip_mode(void) {
     return mode;
 }
 
+// MKW_PIPE_WAIT_MS (ours, D-078; default 3 on the PS5, 0 = off elsewhere): a draw that would be skipped while its
+// pipeline builds waits for it instead, the waits of one replay thread sharing that many ms a frame; once they are
+// spent the draws are skipped as before. With a warm driver cache a missing pipeline is two libraries and a fast link
+// away (0.1-0.3 ms, gq4), so a menu's new text or panel shows in the frame it first appears instead of a frame or a few
+// later, while a cold build (seconds, a new shader set) still costs a frame at most 3 ms. A line every 5 s with the
+// waits that got their pipeline, those that ran out, and the draws skipped.
+static uint64_t pipe_wait_budget_ns(void) {
+    static int64_t ns = -1;
+    if (ns < 0) {
+        const char *e = cfg_get("MKW_PIPE_WAIT_MS");
+#ifdef __PROSPERO__
+        double ms = e && *e ? atof(e) : 3;
+#else
+        double ms = e && *e ? atof(e) : 0;
+#endif
+        ns = ms > 0 ? (int64_t)(ms * 1e6) : 0;
+        if (ns) rt_log("vk_exec: draws whose pipeline is building wait for it up to %.1f ms a frame before they are "
+                       "skipped (MKW_PIPE_WAIT_MS)", ms);
+    }
+    return (uint64_t)ns;
+}
+
+static struct { volatile uint64_t got, ran_out, ns, skipped, log_ns; } PW;
+static void pipe_wait_log(void) {
+    uint64_t now = kern_now_ns(), last = __atomic_load_n(&PW.log_ns, __ATOMIC_RELAXED);
+    if (now - last < 5000000000ull || !__atomic_compare_exchange_n(&PW.log_ns, &last, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        return;
+    uint64_t g = __atomic_exchange_n(&PW.got, 0, __ATOMIC_RELAXED), r = __atomic_exchange_n(&PW.ran_out, 0, __ATOMIC_RELAXED);
+    uint64_t ns = __atomic_exchange_n(&PW.ns, 0, __ATOMIC_RELAXED), sk = __atomic_exchange_n(&PW.skipped, 0, __ATOMIC_RELAXED);
+    if (last && (g || r || sk))
+        rt_log("vk_exec: pipeline waits, last 5 s: %llu draws got their pipeline by waiting, %llu waited and were skipped, "
+               "%.1f ms waited; %llu draws skipped while their pipeline built (MKW_PIPE_WAIT_MS)",
+               (unsigned long long)g, (unsigned long long)r, ns / 1e6, (unsigned long long)sk);
+}
+
+static void pipe_wait_note(int got, uint64_t ns) {
+    __atomic_add_fetch(got ? &PW.got : &PW.ran_out, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&PW.ns, ns, __ATOMIC_RELAXED);
+    pipe_wait_log();
+}
+
 // The previous draw's shaders, kept while its program and bound pipeline state stay the same: shader_for reads nothing
 // else (the vertex attribute formats are in the state), so it would return the same shaders. MKW_SHADER_MEMO=0 turns
 // it off; =check looks the shaders up on every hit too and stops on a difference.
@@ -531,7 +572,7 @@ int prepare_draw_ex(VkExec *ex, int prim, int32_t count, int restart, int mesh) 
     static _Thread_local uint64_t wait_frame;
     static _Thread_local uint64_t wait_left_ns;
     uint32_t wait_ms = 0;
-    uint64_t t0 = 0;
+    uint64_t t0 = 0, tb = 0;
     if (oneshot > 0) {
         wait_ms = ONESHOT_WAIT_MS;
     } else if (skip < 2 && count <= 6 && (uint64_t)sc.extent.width * sc.extent.height * 2 >= (uint64_t)ex->pass_w * ex->pass_h) {
@@ -539,6 +580,13 @@ int prepare_draw_ex(VkExec *ex, int prim, int32_t count, int restart, int mesh) 
         if (f != wait_frame) wait_frame = f, wait_left_ns = 50000000;
         wait_ms = (uint32_t)(wait_left_ns / 1000000);
         if (wait_ms) t0 = kern_now_ns();
+    }
+    // MKW_PIPE_WAIT_MS (D-078): what is left of this frame's wait budget for draws that would be skipped
+    static _Thread_local uint64_t bud_frame, bud_left_ns;
+    if (!wait_ms && pipe_wait_budget_ns()) {
+        uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+        if (f != bud_frame) bud_frame = f, bud_left_ns = pipe_wait_budget_ns();
+        if (bud_left_ns >= 200000) wait_ms = (uint32_t)((bud_left_ns + 999999) / 1000000), tb = 1;
     }
     // The previous draw's pipeline while its state repeats (PM, MKW_PIPE_MEMO=0 turns it off): the cache key is made
     // from the state alone, and a pipeline once found only changes from its fast link to its optimised build, read
@@ -560,7 +608,14 @@ int prepare_draw_ex(VkExec *ex, int prim, int32_t count, int restart, int mesh) 
             uint64_t spent = kern_now_ns() - t0;
             wait_left_ns = spent < wait_left_ns ? wait_left_ns - spent : 0;
         }
-        why = oneshot > 0 ? "one-shot, shader" : wait_ms ? "full-screen" : NULL;
+        if (tb) {   // a budget wait: charged only when the pipeline was not there at once
+            uint64_t spent = kern_now_ns() - w0;
+            if (spent > 20000) {
+                bud_left_ns = spent < bud_left_ns ? bud_left_ns - spent : 0;
+                pipe_wait_note(!pending, spent);
+            }
+        }
+        why = oneshot > 0 ? "one-shot, shader" : tb ? "frame budget" : wait_ms ? "full-screen" : NULL;
         if (pending && oneshot < 0 && !vk_exec_targets_recent(ex, skip >= 1)) {
             perf_count(PERF_CNT_ONESHOT_WAIT);
             why = "one-shot";
@@ -580,7 +635,11 @@ int prepare_draw_ex(VkExec *ex, int prim, int32_t count, int restart, int mesh) 
                (unsigned long long)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1, waited / 1e6, why,
                pending ? ", skipped after all" : "", count, ex->pass_w, ex->pass_h, tg);
     }
-    if (pending) return vk_exec_frame.skip[VK_SKIP_PIPE_WAIT]++, 0;   // a background worker is building it: the draw is skipped until it is ready
+    if (pending) {   // a background worker is building it: the draw is skipped until it is ready
+        __atomic_add_fetch(&PW.skipped, 1, __ATOMIC_RELAXED);
+        pipe_wait_log();
+        return vk_exec_frame.skip[VK_SKIP_PIPE_WAIT]++, 0;
+    }
     if (!p || !info) return vk_exec_frame.skip[VK_SKIP_PIPE_FAILED]++, warn_once(W_PIPELINE, "a graphics pipeline could not be created: draws with it are skipped"), 0;
     PD_MARK(PD_PIPE);
     bind_pipeline(ex, VK_PIPELINE_BIND_POINT_GRAPHICS, p);

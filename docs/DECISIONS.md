@@ -1850,3 +1850,66 @@ MKW_FPS=60), d72a (Grand Prix, 30 fps), p60 (profile) and the code. Ranked by me
   PS5_Vulkan's `tools/build-radv.sh`, copy the fork into the volume again (container-setup.sh's first docker run),
   `bash tools/build-radv.sh release` in the container (incremental: only changed files recompile), then
   `tools/ps5/build-mkwr.sh --link-only` and a console boot and Grand Prix run.
+
+## D-078 (2026-11-12) Gameplay video: MKW_VIDEO streams JPEG frames and audio to the Mac (not console-tested)
+
+The user wants gameplay videos to show friends. `MKW_SHOTS` stalls ~0.5 s a picture, and the console's storage takes
+only ~1.5 MiB/s during play, so the video goes over the network as MJPEG instead of to disk.
+- `MKW_VIDEO=<fps>[:<width>]` (`gfx/vk/diag/vk_video.c`, hooks: two calls in `gfx_present.c`, one in `seqwatch.c`,
+  one in `ps5_sdl.c`'s audio thread). A present that starts a new tick of the video clock (rounded, at most one a tick)
+  blits the finished swapchain image (after FSR and the menu overlay) down on the GPU (halving blits while the ratio
+  is over two, 3840x2160 -> 1920x1080 -> 1280x720) and copies it into a slot of a host-visible ring (default 4 slots,
+  `MKW_VIDEO_RING`), in the present's own submission: no wait. When a later present has waited for that fence (two
+  presents on) the slot goes to a writer thread at the lowest priority, which JPEG-encodes it (`vk_jpeg.c`, ours: 4:2:0,
+  standard tables, float AAN DCT; 3.2 ms for 1280x720 on this Mac, PSNR 40 dB at quality 85 against ffmpeg's decode,
+  `tests/vk_jpeg/run.sh`) and sends it. No free slot: the frame is dropped and counted; the stream repeats the frame
+  before at that tick, so the video keeps real time and the game never waits for the recording.
+- Out: `MKW_VIDEO_OUT=tcp:<ip>:<port>` (BSD sockets from libkernel; SO_NOSIGPIPE; reconnect tries every 2 s) or a file
+  path, kept in memory up to `MKW_VIDEO_MEM_MB` (160) and written when the range ends. Range: `MKW_VIDEO_FRAMES=a-b`
+  (presents) or `<Node>+<s0>-<s1>` (seconds after a sequence node first starts; needs MKW_SEQ_WATCH=1), e.g.
+  `ReadyRace+0-60`. `MKW_VIDEO_Q` (80). `MKW_VIDEO_AUDIO=1`: the PS5 audio thread copies each mixed grain (5.1 folded
+  to stereo, S16 48 kHz) into a 512-grain ring the writer drains; stamps are sample indices, so lost grains become
+  silence; the first grain's time against tick 0 aligns it (the ~40 ms the audio thread runs ahead is not corrected:
+  `video_demux.py --audio-offset-ms`).
+- Stream: header "MKWV" v1, then {type, bytes, stamp} packets (frame, audio, audio start, end with the statistics).
+  `tools/ps5/record-video.sh NAME SCRIPT SECONDS [KEY=VALUE...]` listens with nc (Python sockets are blocked here),
+  runs harness.sh with `MKW_VIDEO_OUT=tcp:<this Mac>:5600`, then `video_demux.py` makes `logs/video/NAME.mp4` (H.264
+  CRF 18, AAC). Tested on the Mac: a synthetic stream with dropped ticks and a lost grain through nc and the demuxer.
+- Homebrew's ffmpeg 8.1 no longer started (x265 had moved on): upgraded to 9.0.2.
+- UNVERIFIED on the console: that the title may open a TCP connection to the Mac (and that the Mac's firewall lets
+  nc take it), whether the readback ring is host-cached memory (the log says; uncached reads would make the encoder
+  slow), the encode time on the PS5's cores (estimated 6-10 ms a 720p frame), the effect on the game's frame rate,
+  the audio's sync.
+
+## D-078 (2026-11-12) Rendering consistency: CPU-rewritten textures hashed every check, UI ASTC kept RGBA8, short pipeline waits
+
+The user after play session 1: text renders wrong now and then, "inconsistent". Looked at the leads in order:
+- **Glyph caches went stale (the likely cause).** The game draws text from glyph caches the CPU fills while it runs
+  (nn::font's scalable font: `ScalableFontEngine` in the binary), and no PS5 log has a single WriteTexels: the CPU
+  writes the texture storage directly. Without a write watch (PS5) only the storage hash sees that, and since D-054 it
+  ran at every 8th check (MKW_TEX_HASH=8; one check per submit a texture is bound in, so ~1 a frame), since D-075 with
+  a backoff to every 64th check or 250 ms. A glyph written for a new menu therefore showed up to ~8 frames (~270 ms)
+  late, longer with the backoff: missing or wrong characters for a moment, depending on when the hash came round.
+  Fix `MKW_TEX_HASH_EXACT_KIB` (PS5 8192, else 0; vk_tex_upload.c): a texture whose hash changes after its first
+  upload, or one with linear (pitch) storage, of at most 8 MiB, is hashed at every check from then on, the interval and
+  the backoff no longer apply to it. The first change of a texture still waits for its interval. Log: "hashed at every
+  check from now on" (first 32 textures, with format and size) and the texture-hash line's CPU-rewritten checks, MiB
+  and uploads (the cost: ~0.08 ms per MiB hashed at ~12 GiB/s).
+- **UI pictures as mode-6 BC7 / BC1.** ASTC textures of 256x256 or more are re-encoded as BC7 mode 6 only (one line
+  through RGBA per 4x4 block) or BC1 (four colours on a line). UI art (fill, outline and transparent border in one
+  block) cannot be held on one line. `MKW_ASTC_UI_RGBA=<K texels>` (PS5 1024, else 0; vk_tex_image.c): a 2D ASTC
+  texture of one level (the layout's pictures; world textures have levels) of at most 1024 K texels stays RGBA8. Costs
+  4x the memory of BC7 for those: the log line gives their count and MiB (UNVERIFIED how much: watch Grand Prix memory).
+- **Draws skipped while their pipeline builds.** `MKW_PIPE_WAIT_MS` (PS5 3, else 0; vk_exec_draw.c): such a draw
+  waits for its pipeline from a budget of 3 ms a frame per replay thread before it is skipped; with a warm driver
+  cache the libraries take 0.1-0.3 ms (gq4), so new text or panels show in their first frame. A line every 5 s with
+  the waits and skips.
+- **Uniforms read after the game moved on (upstream's #61, labels swapping for a frame).** Uniform ranges are copied
+  where the replay starts recording a submission (vk_usnap.c), not at the submit; with MKW_SUBMIT_CATCHUP=prev the
+  game builds the next submit meanwhile. Not changed: run tx1 measures it (`MKW_USNAP_CMP=1`: ranges changed between
+  submit and recording). If menus show changes, `MKW_USNAP_AT_SUBMIT=1` closes it (0.3-1 ms of the game's thread per
+  submission). Vertex data is not snapshotted at all; the game's own syncs guard its rings.
+- Screenshots of sh1, d72a, pad1 (title intro, menus, race) show no visible text fault at 960 px; the attract scene with
+  CPU karts is in no shot set. The D-069 shaders are on the console since sh1.
+- UNVERIFIED on the console: all of it. Runs: tx1 (new defaults + MKW_USNAP_CMP=1, shots 600-3000:60) against tx0
+  (the three switches off).

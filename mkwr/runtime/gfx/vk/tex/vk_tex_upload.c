@@ -482,7 +482,45 @@ static void hash_backoff_cfg(int n) {
     if (hash_max > n) rt_log("vk: texture hash backoff: unchanged storage hashed at most every %d checks or %d ms (MKW_TEX_HASH_MAX, _MS)", hash_max, hash_ms);
 }
 
-static struct { uint64_t checks, lazy, same, uploads, bytes, ns, log_ns, cold, paged, backed; } H;   // texture lock
+// MKW_TEX_HASH_EXACT_KIB (ours, D-078; default 8192 on the PS5, 0 = off elsewhere): textures the CPU rewrites in
+// place are hashed at every check, whatever MKW_TEX_HASH and its backoff say, when their storage is at most that many
+// KiB: a texture whose hash changed after its first upload (from then on) and a linear one (pitch storage, made for the
+// CPU to write; from its first check). Why: the game's text comes from glyph caches the CPU fills while it runs
+// (nn::font's scalable font; "ScalableFontEngine" in the binary; no WriteTexels in any PS5 log), and with the hash at
+// every 8th check (1 a frame for a texture bound in one submit) a glyph written for a new menu showed up to 8 frames
+// late, with the backoff (D-075) up to 250 ms: missing or wrong characters for a moment, "inconsistent text" (the user,
+// play session 1). The first change of a texture still waits for its interval. The first 32 textures taken are logged.
+static int exact_kib = -1;
+static int hash_exact_kib(void) {
+    if (exact_kib < 0) {
+        const char *s = cfg_get("MKW_TEX_HASH_EXACT_KIB");
+#ifdef __PROSPERO__
+        exact_kib = s && *s ? atoi(s) : 8192;
+#else
+        exact_kib = s && *s ? atoi(s) : 0;
+#endif
+        if (exact_kib < 0) exact_kib = 0;
+        if (exact_kib) rt_log("vk: textures the CPU rewrites (changed after their first upload, or linear) of up to %d KiB "
+                              "are hashed at every check (MKW_TEX_HASH_EXACT_KIB)", exact_kib);
+    }
+    return exact_kib;
+}
+
+static void exact_take(Tex *e, uint8_t why) {
+    uint8_t was = e->hash_exact;
+    e->hash_exact |= why;
+    if (was) return;
+    static volatile int32_t n_taken;
+    int32_t k = plat_inc32(&n_taken);
+    const nvn_texdesc *d = &e->t.d;
+    if (k <= 32 || !(k & (k - 1)))
+        rt_log("vk: texture %#llx (fmt %#x target %d %ux%ux%u levels %u%s, %.1f KiB) hashed at every check from now on: "
+               "%s (MKW_TEX_HASH_EXACT_KIB; %d so far)", (unsigned long long)e->pub.addr, d->format, d->target, d->width,
+               d->height, d->depth, d->levels, nvn_tex_is_linear(d) ? ", linear" : "", e->t.L.size / 1024.0,
+               why & 1 ? "its storage changed after its first upload" : "linear storage", k);
+}
+
+static struct { uint64_t checks, lazy, same, uploads, bytes, ns, log_ns, cold, paged, backed, exact, exact_bytes, exact_up; } H;   // texture lock
 
 // MKW_PS5_SWAP (ours, D-064; ps5_mem.c "cold memory"): the storage of an uploaded texture is cold. Its whole 64 KiB
 // units are write-protected before it is hashed (cold_begin) and stamped once the hash is the image's content
@@ -520,10 +558,12 @@ static void hash_log(void) {
     if (H.log_ns)
         rt_log("vk: texture hash: %llu untracked checks, %llu unchanged (%llu not hashed), %llu uploaded; %.0f MiB "
                "hashed in %.1f ms; %llu by their ends alone, %llu of them paged out (MKW_PS5_SWAP); %llu checks left to "
-               "the backoff (MKW_TEX_HASH_MAX)",
+               "the backoff (MKW_TEX_HASH_MAX); %llu checks of CPU-rewritten textures, %.0f MiB, %llu uploads of them "
+               "(MKW_TEX_HASH_EXACT_KIB)",
                (unsigned long long)H.checks, (unsigned long long)(H.same + H.lazy),
                (unsigned long long)H.lazy, (unsigned long long)H.uploads, H.bytes / 1048576.0, H.ns / 1e6,
-               (unsigned long long)H.cold, (unsigned long long)H.paged, (unsigned long long)H.backed);
+               (unsigned long long)H.cold, (unsigned long long)H.paged, (unsigned long long)H.backed,
+               (unsigned long long)H.exact, H.exact_bytes / 1048576.0, (unsigned long long)H.exact_up);
     uint64_t t = now;
     memset(&H, 0, sizeof H);
     H.log_ns = t;
@@ -542,7 +582,11 @@ static void refresh(Tex *e, int ch) {
     int known = e->uploaded && e->hashed;
     H.checks++;
     uint64_t t0 = 0;
-    if (known && n > 1 && !e->wt_n) {
+    int xk = hash_exact_kib();
+    int fits = xk && e->t.L.size <= (uint64_t)xk << 10;
+    if (fits && !(e->hash_exact & 2) && nvn_tex_is_linear(&e->t.d)) exact_take(e, 2);
+    if (e->hash_exact && fits) H.exact++, H.exact_bytes += e->t.L.size;
+    if (known && n > 1 && !e->wt_n && !(e->hash_exact && fits)) {
         uint32_t c = ++e->hash_n, eff = (uint32_t)n << (e->hash_same < 6 ? e->hash_same : 6);
         if (eff > (uint32_t)hash_max) eff = (uint32_t)hash_max;
         int due = c >= eff;
@@ -583,6 +627,11 @@ static void refresh(Tex *e, int ch) {
     } else {
         H.uploads++;
         e->hash_same = 0;
+        if (known) {   // changed after its first upload: the CPU rewrites it in place
+            if (e->hash_changes < 0xffff) e->hash_changes++;
+            if (fits) exact_take(e, 1);
+            if (e->hash_exact) H.exact_up++;
+        }
         upload(e);
         e->hash = h, e->hashed = 1;
     }

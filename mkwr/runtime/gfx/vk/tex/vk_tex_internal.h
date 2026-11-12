@@ -35,6 +35,9 @@ typedef struct Tex {
     uint8_t hashed;
     uint8_t hash_same;            // MKW_TEX_HASH_MAX: hashes in a row that found the storage unchanged (saturates)
     uint64_t hash_t;              // plat_now_ns of the last hash (MKW_TEX_HASH_MS)
+    uint8_t hash_exact;           // MKW_TEX_HASH_EXACT_KIB: hashed at every check (1 its storage changed after its first
+                                  // upload, 2 linear storage, 3 that and changed); 0 the interval and backoff apply
+    uint16_t hash_changes;        // hashes that found the storage changed since the first upload (saturates)
     uint64_t hash_edge;          // MKW_PS5_SWAP (D-064): hash of the storage's ends outside its whole 64 KiB units
     uint32_t cold_id;             // the platform's stamp of those units, write-protected since that hash (0: none)
     struct Tex *next_at;          // other entries at the same storage address
