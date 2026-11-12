@@ -42,6 +42,7 @@ static int64_t cal_off;              // CLOCK_MONOTONIC ns = ticks * cal_period 
 static uint64_t cal_at;              // frame of the last calibration
 typedef struct { double v[T_N], busy, sub_last, interval, waits, cpu, rt[VK_TL_KINDS]; uint64_t n, g_n, w_n; } TlAcc;
 static TlAcc accs[2];   // with MKW_AB: the A and the B frames apart (rt_ab when the frame is read, TL_LAG presents late)
+static TlAcc split[2];  // D-083: frames whose first-submit interval was within 16.7 ms (0) or over it (1)
 static int64_t prev_s0;
 
 int vk_tl_on(void) {
@@ -173,7 +174,13 @@ static void frame_add(uint64_t lo, uint64_t hi) {
     for (int k = T_RS; k <= T_DONE; k++) a->v[k] += v[k] ? (double)(v[k] - s0) : 0;
     if (v[T_G0] && v[T_G1]) a->g_n++, a->v[T_G0] += (double)(v[T_G0] - s0), a->v[T_G1] += (double)(v[T_G1] - s0), a->busy += (double)busy;
     if (waits) a->w_n++, a->waits += waits, a->v[T_W0] += (double)(v[T_W0] - s0), a->v[T_W1] += (double)(v[T_W1] - s0);
-    if (prev_s0) a->interval += (double)(s0 - prev_s0);
+    if (prev_s0) {
+        a->interval += (double)(s0 - prev_s0);
+        TlAcc *q = &split[s0 - prev_s0 > 16683333 ? 1 : 0];   // one 59.94 Hz vsync
+        q->n++, q->interval += (double)(s0 - prev_s0), q->sub_last += (double)(sub_last - s0), q->cpu += (double)cpu;
+        for (int k = T_RS; k <= T_DONE; k++) q->v[k] += v[k] ? (double)(v[k] - s0) : 0;
+        if (v[T_G0] && v[T_G1]) q->g_n++, q->v[T_G0] += (double)(v[T_G0] - s0), q->v[T_G1] += (double)(v[T_G1] - s0);
+    }
     prev_s0 = s0;
 }
 
@@ -212,8 +219,19 @@ void vk_tl_present(uint64_t f, uint64_t frame) {
                "releases %.1f, registrations %.1f", k ? " B" : accs[1].n ? " A" : "", (unsigned long long)frame,
                MS(a->rt[VK_TL_IDLE] / n), MS(a->rt[VK_TL_SUBMIT] / n), MS(a->rt[VK_TL_PRESENT] / n),
                MS(a->rt[VK_TL_RELEASE] / n), MS(a->rt[VK_TL_REG] / n));
-#undef MS
     }
+    for (int k = 0; k < 2; k++) {
+        TlAcc *q = &split[k];
+        if (!q->n) continue;
+        double n = (double)q->n, g = q->g_n ? (double)q->g_n : 1;
+        rt_log("vk: timeline %s 16.7 ms: %llu frames, a frame every %.1f; from the first submit: last submit %.1f, "
+               "replay %.1f-%.1f (CPU %.1f), last vkQueueSubmit %.1f, GPU %.1f-%.1f, released %.1f",
+               k ? "over" : "within", (unsigned long long)q->n, MS(q->interval / n), MS(q->sub_last / n), MS(q->v[T_RS] / n),
+               MS(q->v[T_RE] / n), MS(q->cpu / n), MS(q->v[T_VK] / n), MS(q->v[T_G0] / g), MS(q->v[T_G1] / g),
+               MS(q->v[T_DONE] / n));
+    }
+#undef MS
+    memset(split, 0, sizeof split);
     memset(accs, 0, sizeof accs);
     prev_s0 = 0;
 }

@@ -2100,3 +2100,45 @@ m1 with `MKW_SUBMIT_CATCHUP=0`; m4 `MKW_TRACE=perf,draw` (serial: time per op cl
   encode a frame, the game at 1.00x meanwhile.
 - `MKW_USNAP_AT_SUBMIT=1` (pr3): no "changed between the submit and the recording" lines and no fps cost; tx1 had
   1904 such lines.
+
+**Measured (runs m0-m4, n0-n3, VS race at MKW_FPS=60 MKW_REPLAY_PAR=1 MKW_FRAME_STEP=1, 2160p output):**
+- A race frame is 5 submits: one of 1 700-2 600 draws and four small ones (0 draws; one costs 0.5-2 ms). ~29 000 vkCmd*
+  a frame (~14 a draw: push-descriptor template 1.07, index buffer 1.06, the dynamic-state set ~0.8 of draws), 10-12
+  vkQueueSubmit2 a frame costing 2.8-3.4 ms in the call (~0.29 ms each; RADV's flush + sceAgcDriverSubmitDcb ~0.13 of it),
+  3 parts sent, 16 command buffers begun, ~40 driver timeline queries.
+- The game's fence waits (catchup=prev): 2.1-2.8 a frame, 15-19 ms a frame in all; a wait is ~0.1-1 ms replay busy
+  with earlier items, 3.4-4.6 ms recording its submission, 2.0-2.9 ms from its last part queued to seen done (GPU tail,
+  the RADV kick thread's sceAgcSuspendPoint, ~0.3 ms each and 3.3-4.3 ms a frame on that thread, the completion
+  thread's callbacks: m1's timeline has reached -> released at 0.9-1.1 ms a frame), waking 0.02 ms.
+- The replay thread a frame (m1, TRACE=perf): idle ~5 ms, submits 21-23 ms, presents ~1 ms. With
+  MKW_SUBMIT_CATCHUP=0 (m3) the frame rate is the same (39 fps under TRACE=perf): the replay is the limit either way.
+- CPU (m2, profiler): chunk threads 67% of a core in all, replay thread 42%, completion 19%, recorder 10%, submit and
+  present 7% each, against ~6 cores of the guest's threads (much of it spinning: 17 000 sched_yield a second at 29 us).
+  Per frame: ~17 ms CPU in chunks + ~10 ms on the replay thread: ~12-13 us of CPU a draw in a chunk (n0 census), ~8.6
+  us of our own a draw serially (m4, MKW_TRACE=draw; RADV's part then on the recorder): resources 4.5 (textures 2.05,
+  c0/support 0.6, uniform blocks 0.5), feedback 0.8, pipeline bind and state 0.7, vertex buffers 0.5.
+- tex_lock (m1, MKW_LOCK_PROF, offsets: `exe+` minus 0x400000 on the PS5 for llvm-pie.elf): ~140 ms a second of waits
+  from the chunk threads' texture checks and pass-end GPU-written marks, about the 136 ms a second the storage hash
+  took under it (8.5 GiB per 5 s, 1.7 GiB of it D-078's every-check textures).
+- **What bounds the big submit's recording: the plan's balance, not the CPU in all.** n0: ~6 chunks of 4.3 ms on
+  average (24-27 ms of CPU, ~7 ms over the four recording threads), but the longest chunk takes 11-12 ms and sets the
+  span (12-14 ms). The plan never cut where the colour targets change and the depth image stays, so the passes over
+  the main depth buffer went into ~700-draw chunks (the in-pass cut at twice the chunk size).
+- MKW_TEX_HASH_UNLOCK + MKW_TEX_WRITTEN_MEMO: chunks 10-15% shorter (n0 against n1: 3.7-4.3 against 4.9-5.1 ms, 11.2-12.6
+  against 12.5-13.6 us a draw); frame rate within noise (n2 41.1/41.2 against m0 40.0/41.1 fps in the race windows): the
+  longest chunk still bounds. MKW_TEX_HASH_MS=1000 (n3): hashing 3.5-3.8 instead of 8.5 GiB per 5 s, fps within noise.
+- Third build (runs p0-p4, race windows in fps): p0 new defaults 39.1/42.3/45.7; p1 `MKW_REPLAY_PAR_SAMEDEPTH=0`
+  41.1/42.4/46.5; p2 `MKW_REPLAY_PRIO=normal` 38.3/41.0/45.5; p3 5 chunk threads + 256-draw chunks 42.0/46.1/48.3;
+  p4 `MKW_SUBMIT_CATCHUP=queued` 41.2/43.2/46.3 (its 16 shots: no dark trees or cacti seen in the ones looked at). The
+  longest chunk still held 450-680 draws of one pass (the in-pass cut at twice the chunk size): in-pass cuts now at
+  one chunk size on the PS5 (`MKW_REPLAY_PAR_INPASS_X`, 1; GPU cost of a pass end/begin is small on a GPU busy ~5 ms of
+  a 24 ms frame), 5 chunk threads and 256-draw chunks are the PS5 defaults (from p3).
+- Completion callbacks (p0 census): ~66 a frame, 1.05 ms a frame before the waiters were released, of it 0.95 ms in
+  ~42 vkGetQueryPoolResults (~23 us each in RADV's PS5 build: UNVERIFIED why; radv_GetQueryPoolResults computes an
+  absolute timeout with os_time_get_nano per query, a clock read, before it reads the slot). `MKW_CB_LATE` (PS5 1): the
+  timestamp moves (only with MKW_REPORT_AT_SUBMIT, whose reports hold the submit's CPU time meanwhile; D-082's meter reads
+  them two frames later), the uniform-snapshot arena frees and the perf timestamp reads run after the release.
+- The coordinator's reading: at 59.94 Hz FIFO a frame shows for 16.7 or 33.3 ms; ~23% late frames give ~46 fps, so
+  the mean moves only when frames cross 16.7 ms. New lines: `frametime:   frames by ms` (1 ms bins 10-39 of the
+  game's present intervals, and the share within 16.75 ms); with MKW_TRACE_TL the timeline is also split into frames
+  within and over 16.7 ms (from the first submit: last submit, replay span and CPU, last queue submit, GPU, release).

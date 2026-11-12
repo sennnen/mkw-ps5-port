@@ -133,6 +133,26 @@ static void ft_report(uint64_t now, const char *tag) {
         rt_log("frametime: %s: %llu frames in %.1f s, mean %.1f fps, 1%% low %.1f fps, over 25 ms %llu, 50 ms %llu, 100 ms %llu",
                tag, (unsigned long long)ft.frames, (now - ft.t0) / 1e9, ft.frames * 1e9 / ft.sum, low ? 1e9 / low : 0.0,
                (unsigned long long)ft.over25, (unsigned long long)ft.over50, (unsigned long long)ft.over100);
+        // Ours (D-083): the frame intervals in 1 ms bins from 10 to 40 ms (below 10 and from 40 counted at the ends),
+        // to tell how far over a vsync (16.7 ms at 59.94 Hz) the late frames are: a mean fps hides whether they are
+        // 17-19 ms (small cuts convert them) or 25-33. Then the share of the frames within 16.7 ms.
+        {
+            char hb[300];
+            int o = snprintf(hb, sizeof hb, "frametime:   frames by ms (<10, 10..39, >=40):");
+            uint32_t lo = 0, hi = 0, bin[30] = {0}, fast = 0;
+            for (int b = 0; b < FT_BINS; b++) {
+                uint32_t ms = (uint32_t)b / 4;
+                if (ms < 10) lo += ft.hist[b];
+                else if (ms >= 40) hi += ft.hist[b];
+                else bin[ms - 10] += ft.hist[b];
+                if (b < 67) fast += ft.hist[b];   // bins below 16.75 ms
+            }
+            o += snprintf(hb + o, sizeof hb - (size_t)o, " %u |", lo);
+            for (int i = 0; i < 30 && o < (int)sizeof hb - 8; i++) o += snprintf(hb + o, sizeof hb - (size_t)o, " %u", bin[i]);
+            snprintf(hb + o, sizeof hb - (size_t)o, " | %u", hi);
+            rt_log("%s", hb);
+            rt_log("frametime:   %.1f%% of the frames within 16.75 ms", 100.0 * fast / (double)ft.frames);
+        }
         // Ours (PS5 port): the worst five alone hid what the other slow frames were (play1: 20-48 a minute).
         if (ft.over50)
             rt_log("frametime:   frames over 50 ms by their largest part: pipeline build %u (%.0f ms), astc %u (%.0f), other "
