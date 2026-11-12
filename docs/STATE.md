@@ -41,6 +41,14 @@ Tools: MKW_REPLAY_CENSUS=1, the fence-wait split, `frametime:   frames by ms`, t
 CATCHUP=queued with shots, PRIO=normal); the remaining long chunk; the guest's ~15 ms of the critical path; read traps
 on the PS5 to drop the catch-up.
 
+## System calls on the hand-off path (D-086, 2026-11-12)
+
+~18 000 futex waits, ~17 500 wakes, 12-17 000 sched_yield a second in a race at ~25 us each (PERF_60.md f). Built:
+adaptive spin before condition-variable sleeps (`MKW_PS5_SPIN`), guest yields as a 2 us spin (`MKW_YIELD_SPIN_US`),
+batched wakes (`MKW_PS5_NWAKE`, self-tested), and 5 s lines of system calls a frame by kind. Host test
+`tests/ps5_sync/run.sh tsan`. Next: runs sys1/sys0/sys2 decide the defaults; the yield callers line confirms the
+guest's yields are the bulk; then the present thread's yield loop (gfx/vk) if it shows.
+
 ## Package builder (D-081, 2026-11-12)
 
 `./build-ps5-pkg.sh [DUMP] [--format pkg|ffpkg|exfat] [--layout split|full] [--with-data]` runs the whole pipeline from
