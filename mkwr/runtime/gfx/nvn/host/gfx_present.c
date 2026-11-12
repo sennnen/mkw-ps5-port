@@ -667,7 +667,9 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
                         .commandBufferInfoCount = 1, .pCommandBufferInfos = &cbi, .signalSemaphoreInfoCount = 1,
                         .pSignalSemaphoreInfos = &sig};
     vk_queue_lock();
+    uint64_t cn0 = vk_census_on ? kern_now_ns() : 0;
     r = vkQueueSubmit2(c->gfx_queue, 1, &si, g_fence[slot]);
+    if (cn0) VK_CENSUS(VK_CN_QSUBMIT), VK_CENSUS_ADD(VK_CN_QSUBMIT_NS, kern_now_ns() - cn0);
     vk_queue_unlock();
     if (r == VK_SUCCESS) {
         g_flip_on = 1;

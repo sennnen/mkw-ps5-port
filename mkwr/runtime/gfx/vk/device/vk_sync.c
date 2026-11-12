@@ -122,6 +122,7 @@ void vk_sync_parts_flush(void) {
         uint64_t t0 = kern_now_ns();
         VkResult r = vkQueueSubmit2(q, 1, &p->si, VK_NULL_HANDLE);
         pend_ns += kern_now_ns() - t0;
+        VK_CENSUS(VK_CN_QSUBMIT), VK_CENSUS_ADD(VK_CN_QSUBMIT_NS, kern_now_ns() - t0);
         if (is_submitter) pend_by_thread++;
         else pend_by_other++;
         part_sent(p->fence, r);
@@ -215,6 +216,21 @@ static void cb_log(uint64_t values) {
 static int gpu_poll_us = -1, gpu_spin_us = -1;
 static volatile int fw_waiters;   // threads in fence_wait_impl whose value is not done yet
 static volatile uint64_t fw_n, fw_ns, fw_spun, fw_slept, cp_polls, cp_sleeps;   // counts for gpu_wait_log
+// Where a fence wait's time went (D-083): when each value's recording began (vk_sync_submit took sub_lock), when its
+// last part went to the queue and when the completion thread saw it done, in a ring by value; a wait's span is cut at
+// those moments: the replay busy with earlier items, recording this one, GPU + completion latency, waking the waiter.
+#define FW_RING 1024
+static struct { volatile uint64_t v, ns; } fw_at[3][FW_RING];   // 0 recording began, 1 queued, 2 done
+static volatile uint64_t fw_part[4];                               // ns summed over the waits since the last line
+static void fw_mark(int k, uint64_t v, uint64_t ns) {
+    __atomic_store_n(&fw_at[k][v % FW_RING].ns, ns, __ATOMIC_RELAXED);
+    __atomic_store_n(&fw_at[k][v % FW_RING].v, v, __ATOMIC_RELEASE);
+}
+static uint64_t fw_when(int k, uint64_t v, uint64_t lo, uint64_t hi) {   // clamped into [lo, hi]; unknown: lo
+    uint64_t ns = __atomic_load_n(&fw_at[k][v % FW_RING].ns, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&fw_at[k][v % FW_RING].v, __ATOMIC_ACQUIRE) != v || ns < lo) return lo;
+    return ns > hi ? hi : ns;
+}
 
 static void gpu_wait_cfg(void) {
     static int claimed;
@@ -248,10 +264,14 @@ static void gpu_wait_log(void) {
     uint64_t n = __atomic_exchange_n(&fw_n, 0, __ATOMIC_RELAXED), ns = __atomic_exchange_n(&fw_ns, 0, __ATOMIC_RELAXED);
     uint64_t sp = __atomic_exchange_n(&fw_spun, 0, __ATOMIC_RELAXED), sl = __atomic_exchange_n(&fw_slept, 0, __ATOMIC_RELAXED);
     uint64_t po = __atomic_exchange_n(&cp_polls, 0, __ATOMIC_RELAXED), sz = __atomic_exchange_n(&cp_sleeps, 0, __ATOMIC_RELAXED);
-    double s = (now - t) / 1e9;
+    uint64_t pt[4];
+    for (int i = 0; i < 4; i++) pt[i] = __atomic_exchange_n(&fw_part[i], 0, __ATOMIC_RELAXED);
+    double s = (now - t) / 1e9, dn = n ? (double)n * 1e6 : 1.0;
     rt_log("vk: GPU fence waits a second: %.0f that had to wait, %.2f ms each on average (%.1f ms a second); %.0f ended "
-           "while spinning, %.0f slept; completion thread: %.0f polls, %.0f sleeps a second",
-           n / s, n ? ns / 1e6 / n : 0.0, ns / 1e6 / s, sp / s, sl / s, po / s, sz / s);
+           "while spinning, %.0f slept; completion thread: %.0f polls, %.0f sleeps a second; a wait: replay busy with "
+           "earlier items %.2f ms, recording its submission %.2f, queued to seen done %.2f, waking %.2f",
+           n / s, n ? ns / 1e6 / n : 0.0, ns / 1e6 / s, sp / s, sl / s, po / s, sz / s, pt[0] / dn, pt[1] / dn, pt[2] / dn,
+           pt[3] / dn);
 }
 
 // The completion thread's wait for want (st_lock not held): the newest value reached (may be below want after 100 ms).
@@ -332,6 +352,8 @@ static void completion_main(void *arg) {
             // Waiters are released first: freeing what the completed work used is not a side effect the guest sees,
             // and the game's main thread waits on these fences (nvnSyncWait 40% of it in the cup movie, live33).
             uint64_t was = done;
+            uint64_t dn = kern_now_ns();
+            for (uint64_t v = reached - was > FW_RING ? reached - FW_RING + 1 : was + 1; v <= reached; v++) fw_mark(2, v, dn);
             __atomic_store_n(&done, reached, __ATOMIC_RELEASE);
             plat_cond_broadcast(&cv_done);
             plat_mutex_unlock(&st_lock);
@@ -350,6 +372,7 @@ void vk_sync_start(void) {
     plat_mutex_lock(&start_lock);
     if (!started) {
         if (!vk_init()) rt_fatal("vk: no usable Vulkan device (see the vk: lines above; MKW_GPU=null runs without a GPU)");
+        vk_census_init();
         VkCtx *c = vk_ctx();
         VkCommandPoolCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
                                       .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
@@ -395,7 +418,7 @@ static int claim_slot(VkCtx *c, uint64_t fence) {
     }
     uint64_t gpu = 0;
     if (slot_done) gpu = __atomic_load_n(&done, __ATOMIC_ACQUIRE);
-    else vkGetSemaphoreCounterValue(c->device, c->timeline, &gpu);
+    else vkGetSemaphoreCounterValue(c->device, c->timeline, &gpu), VK_CENSUS(VK_CN_SEMVAL);
     for (int i = 0; i < nslots; i++)
         if (slots[i].fence <= gpu) {
             slots[i].fence = fence;
@@ -445,6 +468,7 @@ static VkCommandBuffer prologue(VkCtx *c, uint64_t fence) {
     VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                                    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     vkBeginCommandBuffer(cb, &bi);
+    VK_CENSUS(VK_CN_CB_BEGIN);
     if (vk_guard_on()) vk_guard_cb_begin(cb);
     int pair = vk_ts_open(cb);
     vk_mem_mirror_prologue(cb);
@@ -542,10 +566,13 @@ VkCommandBuffer vk_sync_split_with(const VkCommandBuffer *extra, int nextra) {
     if (RT_KNOB_ON(submit_on)) {
         part_defer(&si, pro ? cbi : cbi + 1, (int)si.commandBufferInfoCount, sig, cur_fence);
     } else {
+        uint64_t cn0 = vk_census_on ? kern_now_ns() : 0;
         VkResult r = vkQueueSubmit2(c->gfx_queue, 1, &si, VK_NULL_HANDLE);
+        if (cn0) VK_CENSUS(VK_CN_QSUBMIT), VK_CENSUS_ADD(VK_CN_QSUBMIT_NS, kern_now_ns() - cn0);
         part_sent(cur_fence, r);
     }
     if (ss) ss_ns[SS_SPLIT_SUBMIT2] += kern_now_ns() - k0, ss_splits++;
+    VK_CENSUS(VK_CN_PART);
     vk_queue_unlock();
     vk_mem_note_submit(++part_val);   // objects destroyed from here on may be in use by the part just submitted
     if (ss) k0 = kern_now_ns();
@@ -554,6 +581,7 @@ VkCommandBuffer vk_sync_split_with(const VkCommandBuffer *extra, int nextra) {
                                    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     if (ss) q1 = kern_now_ns(), ss_ns[SS_SPLIT_CLAIM] += q1 - k0, k0 = q1;
     vkBeginCommandBuffer(s->cb, &bi);
+    VK_CENSUS(VK_CN_CB_BEGIN);
     if (ss) ss_ns[SS_SPLIT_BEGIN] += kern_now_ns() - k0;
     if (vk_guard_on()) vk_guard_cb_begin(s->cb);
     vk_ts_begin(s->cb);
@@ -584,12 +612,14 @@ uint64_t vk_sync_submit(const uint64_t *handles, int n) {
     vk_mem_dirty_submit();   // MKW_TRACE=perf: what a mirror would upload before this submit
     uint64_t fence = __atomic_load_n(&issued, __ATOMIC_ACQUIRE) + 1;
     cur_fence = fence;
+    fw_mark(0, fence, kern_now_ns());
     vk_mem_recording(fence);
     CmdSlot *s = take_slot(c, fence);
     VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                                    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     uint64_t t0 = perf_begin();
     vkBeginCommandBuffer(s->cb, &bi);
+    VK_CENSUS(VK_CN_CB_BEGIN);
     if (vk_guard_on()) vk_guard_cb_begin(s->cb);
     vk_ts_begin(s->cb);
     rec_begin(s->cb);
@@ -635,8 +665,11 @@ uint64_t vk_sync_submit(const uint64_t *handles, int n) {
                                      .value = so.signal, .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
     if (!so.ssem) si.signalSemaphoreInfoCount = 2;
     if (so.wsem && (so.wait || so.wsem != so.ssem)) si.waitSemaphoreInfoCount = 1, si.pWaitSemaphoreInfos = &bw;
+    uint64_t cn0 = vk_census_on ? kern_now_ns() : 0;
     VkResult r = vkQueueSubmit2(c->gfx_queue, 1, &si, VK_NULL_HANDLE);
+    if (cn0) VK_CENSUS(VK_CN_QSUBMIT), VK_CENSUS_ADD(VK_CN_QSUBMIT_NS, kern_now_ns() - cn0);
     vk_queue_unlock();
+    fw_mark(1, fence, kern_now_ns());
     vk_tl_queue_submit(fence);
     __atomic_store_n(&queued, fence, __ATOMIC_RELEASE);
     if (r == VK_ERROR_DEVICE_LOST) vk_exec_recent_log();
@@ -748,8 +781,15 @@ static int fence_wait_impl(uint64_t value, uint64_t timeout_ns) {
         ok = done >= value;
         if (waited) {
             __atomic_fetch_sub(&fw_waiters, 1, __ATOMIC_SEQ_CST);
+            uint64_t t1 = kern_now_ns();
             __atomic_fetch_add(&fw_n, 1, __ATOMIC_RELAXED);
-            __atomic_fetch_add(&fw_ns, kern_now_ns() - t0, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&fw_ns, t1 - t0, __ATOMIC_RELAXED);
+            uint64_t rs = fw_when(0, value, t0, t1), is = fw_when(1, value, rs, t1), dd = fw_when(2, value, is, t1);
+            __atomic_fetch_add(&fw_part[0], rs - t0, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&fw_part[1], is - rs, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&fw_part[2], dd - is, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&fw_part[3], t1 - dd, __ATOMIC_RELAXED);
+            VK_CENSUS(VK_CN_FWAIT), VK_CENSUS_ADD(VK_CN_FWAIT_NS, t1 - t0);
         }
     }
     plat_mutex_unlock(&st_lock);
@@ -792,7 +832,7 @@ uint64_t vk_sync_issued_pair(uint64_t *part) {
 uint64_t vk_sync_part_done(void) {
     VkCtx *c = vk_ctx();
     uint64_t v = 0;
-    if (c && part_sem) vkGetSemaphoreCounterValue(c->device, part_sem, &v);
+    if (c && part_sem) vkGetSemaphoreCounterValue(c->device, part_sem, &v), VK_CENSUS(VK_CN_SEMVAL);
     return v;
 }
 

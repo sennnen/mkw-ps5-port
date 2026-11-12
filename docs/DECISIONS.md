@@ -2062,3 +2062,22 @@ From the code alone (UNVERIFIED until the profile runs):
 
 Runs (the user's): gt0/gt1 = `MKW_GPU_TIMESTAMPS=0/1` with `MKW_GPU_PROFILE=1` at MKW_FPS=60 (+ REPLAY_PAR, FRAME_STEP)
 and one at the PS5 default 30 fps; read `dynres:`, `gpu:`, `vk: counter reports`, `game: speed`, fps.
+
+## D-083 (2026-11-12) Replay performance at 60 fps: measuring where a frame's replay goes (census, fence-wait split)
+
+Starting point (pf1/pf2/pr1/pr2/gt1/crit1): at `MKW_FPS=60 MKW_REPLAY_PAR=1 MKW_FRAME_STEP=1` the race renders 41-48 fps at
+0.998x speed whatever the output size; the GPU works 3-4 ms a frame; crit1's critical path is 9.6 ms guest code and
+16.8 ms of the render workers inside nvnQueueSubmitCommands waiting (MKW_SUBMIT_CATCHUP=prev) for the previous submit's
+replay and GPU. So the replay (CPU) paces the frame. Instruments added first (no behaviour change):
+- **`MKW_REPLAY_CENSUS=1`** (default 0; `diag/vk_census.c`): every vkCmd* the runtime makes passes the recorder's
+  rc_*/rec_* wrappers, which now count it per thread by packet op (`OWNED_N`); vk_sync.c counts vkQueueSubmit(2) and
+  the time in it, parts sent, command buffers begun, driver timeline queries outside the completion thread, fence
+  waits; on the PS5 the line adds RADV's own split of its submits (`radv_ps5_submit_times`, weak: the cache flush of the
+  words, sceAgcDriverSubmitDcb, the kick thread's sceAgcSuspendPoint). Two lines every 5 s, per frame.
+- **The fence-wait line splits each wait** (always on, vk_sync.c): a ring by value of when its recording began, when its
+  last part was queued and when the completion thread saw it done cuts a wait into "replay busy with earlier items",
+  "recording its submission", "queued to seen done" (GPU + completion latency) and "waking".
+- Note: RADV's PS5 winsys prints its submission window (claim/copy/flush/agc/suspend ms) to stderr every 10 s, which
+  reaches neither our log nor klog.
+Runs m0-m4 (the user's): m0 census; m1 + `MKW_TRACE=perf MKW_TRACE_TL=300 MKW_LOCK_PROF=1`; m2 `MKW_PS5_PROF=200`; m3 as
+m1 with `MKW_SUBMIT_CATCHUP=0`; m4 `MKW_TRACE=perf,draw` (serial: time per op class and per draw stage).

@@ -87,7 +87,7 @@ static void retire(VkCtx *c, int wait_all) {
 static void collect_locked(VkCtx *c) {
     retire(c, 0);
     uint64_t tl = vk_sync_part_done(), fdone = 0;
-    if (c->timeline) vkGetSemaphoreCounterValue(c->device, c->timeline, &fdone);
+    if (c->timeline) vkGetSemaphoreCounterValue(c->device, c->timeline, &fdone), VK_CENSUS(VK_CN_SEMVAL);
     int k = 0;
     for (int i = 0; i < ndead; i++) {
         Dead *d = &dead[i];
@@ -141,6 +141,7 @@ VkCommandBuffer vk_upload_begin(void) {
     VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                                    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     vkBeginCommandBuffer(open_b.cb, &bi);
+    VK_CENSUS(VK_CN_CB_BEGIN);
     open_b.seq = ++next_seq;
     open_b.crumb = vk_crumb_begin(open_b.cb, VK_CRUMB_UPLOAD, (uint32_t)open_b.seq, 0, 0, 0, NULL, 0);
     open_b.calls = 1;
@@ -384,7 +385,9 @@ uint64_t vk_upload_flush(int wait) {
                                             .signalSemaphoreValueCount = 1, .pSignalSemaphoreValues = &so.signal};
         if (so.ssem) si.pNext = &tl, si.signalSemaphoreCount = 1, si.pSignalSemaphores = &so.ssem;
         if (so.ssem && so.wait) si.waitSemaphoreCount = 1, si.pWaitSemaphores = &so.wsem, si.pWaitDstStageMask = &ws;
+        uint64_t cn0 = vk_census_on ? kern_now_ns() : 0;
         VkResult r = vkQueueSubmit(c->gfx_queue, 1, &si, open_b.fence);
+        if (cn0) VK_CENSUS(VK_CN_QSUBMIT), VK_CENSUS_ADD(VK_CN_QSUBMIT_NS, kern_now_ns() - cn0);
         vk_queue_unlock();
         if (r == VK_ERROR_DEVICE_LOST) vk_exec_recent_log();
         if (r != VK_SUCCESS) rt_fatal("vk: upload submit failed (%d)", (int)r);

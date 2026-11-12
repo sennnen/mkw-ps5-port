@@ -56,6 +56,8 @@ extern int rec_live;             // producer: rec_begin started the recorder for
 extern uint32_t lz[256];         // MKW_REC_DIFF: words of the packet being built hashed as zero in the loose hash
 extern int nlz;
 #define OWNED(cb) (rec_live && (cb) == rec_cb)
+// MKW_REPLAY_CENSUS (diag/vk_census.c): every wrapper counts its call by packet op, on the calling thread.
+#define OWNED_N(cb, op) (VK_CENSUS(op), OWNED(cb))
 #define A8(x) (((x) + 7) & ~(size_t)7)
 void *rec_put(uint32_t op, size_t bytes);   // room for a packet of bytes of arguments; the caller fills it, then rec_pub
 void rec_pub(void);

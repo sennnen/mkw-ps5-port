@@ -283,7 +283,7 @@ static VkCommandBuffer chunk_cb(int t, uint64_t fence) {
     if (slot_done < 0) slot_done = cfg_get("MKW_SLOT_DONE") && atoi(cfg_get("MKW_SLOT_DONE")) > 0;
     uint64_t gpu = 0;
     if (slot_done) gpu = vk_sync_fence_done();
-    else vkGetSemaphoreCounterValue(c->device, c->timeline, &gpu);
+    else vkGetSemaphoreCounterValue(c->device, c->timeline, &gpu), VK_CENSUS(VK_CN_SEMVAL);
     CbSlot *s = NULL;
     for (int i = 0; i < tc->nslot && !s; i++)
         if (tc->slot[i].fence <= gpu) s = &tc->slot[i];
@@ -301,6 +301,7 @@ static VkCommandBuffer chunk_cb(int t, uint64_t fence) {
     VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                                    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     vkBeginCommandBuffer(s->cb, &bi);
+    VK_CENSUS(VK_CN_CB_BEGIN);
     if (vk_guard_on()) vk_guard_cb_begin(s->cb);
     return s->cb;
 }

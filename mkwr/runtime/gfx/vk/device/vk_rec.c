@@ -228,7 +228,7 @@ void *rec_tail_copy(uint8_t **at, const void *arr, size_t bytes) {
 #define FIXED(name, params, call_args, ...)                                                                             \
     typedef struct { __VA_ARGS__; } A_##name;                                                                          \
     void rc_vkCmd##name params {                                                                                       \
-        if (!OWNED(cb)) { vkCmd##name call_args; return; }                                                             \
+        if (!OWNED_N(cb, R_##name)) { vkCmd##name call_args; return; }                                                             \
         A_##name *a = put(R_##name, sizeof *a);                                                                        \
         PACK_##name;                                                                                                    \
         pub();                                                                                                          \
@@ -243,7 +243,7 @@ FIXED(BindIndexBuffer, (VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, VkIndexT
 // Not FIXED: MKW_GPU_GUARD notes the bind on both paths (vk_guard.c).
 void rc_vkCmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p) {
     if (vk_guard_on()) vk_guard_bound_pipe(cb, bp, p);
-    if (!OWNED(cb)) { vkCmdBindPipeline(cb, bp, p); return; }
+    if (!OWNED_N(cb, R_BindPipeline)) { vkCmdBindPipeline(cb, bp, p); return; }
     A_BindPipeline *a = put(R_BindPipeline, sizeof *a);
     *a = (A_BindPipeline){bp, p};
     pub();

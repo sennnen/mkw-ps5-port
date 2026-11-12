@@ -14,7 +14,7 @@
 // ---- commands with arrays: a struct with the call's arguments, the arrays after it, pointers into the packet
 
 void rc_vkCmdSetViewportWithCount(VkCommandBuffer cb, uint32_t n, const VkViewport *v) {
-    if (!OWNED(cb)) { vkCmdSetViewportWithCount(cb, n, v); return; }
+    if (!OWNED_N(cb, R_SetViewportWithCount)) { vkCmdSetViewportWithCount(cb, n, v); return; }
     A_SetViewportWithCount *a = put(R_SetViewportWithCount, sizeof *a + sizeof *v * n);
     uint8_t *at = (uint8_t *)(a + 1);
     a->n = n, a->v = tail_copy(&at, v, sizeof *v * n);
@@ -22,7 +22,7 @@ void rc_vkCmdSetViewportWithCount(VkCommandBuffer cb, uint32_t n, const VkViewpo
 }
 
 void rc_vkCmdSetScissorWithCount(VkCommandBuffer cb, uint32_t n, const VkRect2D *r) {
-    if (!OWNED(cb)) { vkCmdSetScissorWithCount(cb, n, r); return; }
+    if (!OWNED_N(cb, R_SetScissorWithCount)) { vkCmdSetScissorWithCount(cb, n, r); return; }
     A_SetScissorWithCount *a = put(R_SetScissorWithCount, sizeof *a + sizeof *r * n);
     uint8_t *at = (uint8_t *)(a + 1);
     a->n = n, a->r = tail_copy(&at, r, sizeof *r * n);
@@ -32,7 +32,7 @@ void rc_vkCmdSetScissorWithCount(VkCommandBuffer cb, uint32_t n, const VkRect2D 
 void rc_vkCmdBindDescriptorSets(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout l, uint32_t first,
                                 uint32_t n, const VkDescriptorSet *s, uint32_t nd, const uint32_t *d) {
     if (vk_guard_on()) vk_guard_bound_sets(cb, bp, first, n, s);
-    if (!OWNED(cb)) { vkCmdBindDescriptorSets(cb, bp, l, first, n, s, nd, d); return; }
+    if (!OWNED_N(cb, R_BindDescriptorSets)) { vkCmdBindDescriptorSets(cb, bp, l, first, n, s, nd, d); return; }
     A_BindDescriptorSets *a = put(R_BindDescriptorSets, sizeof *a + A8(sizeof *s * n) + A8(sizeof *d * nd));
     uint8_t *at = (uint8_t *)(a + 1);
     *a = (A_BindDescriptorSets){bp, l, first, n, nd, NULL, NULL};
@@ -46,7 +46,7 @@ void rc_vkCmdBindDescriptorSets(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPi
 
 void rc_vkCmdBindVertexBuffers2(VkCommandBuffer cb, uint32_t first, uint32_t n, const VkBuffer *b, const VkDeviceSize *o,
                                 const VkDeviceSize *sz, const VkDeviceSize *st) {
-    if (!OWNED(cb)) { vkCmdBindVertexBuffers2(cb, first, n, b, o, sz, st); return; }
+    if (!OWNED_N(cb, R_BindVertexBuffers2)) { vkCmdBindVertexBuffers2(cb, first, n, b, o, sz, st); return; }
     size_t e = sizeof(VkDeviceSize) * n;
     A_BindVertexBuffers2 *a = put(R_BindVertexBuffers2, sizeof *a + A8(sizeof *b * n) + 3 * A8(e));
     uint8_t *at = (uint8_t *)(a + 1);
@@ -58,7 +58,7 @@ void rc_vkCmdBindVertexBuffers2(VkCommandBuffer cb, uint32_t first, uint32_t n, 
 
 #define IMG_CMD(name, rtype, params, call, ...)                                                                         \
     void rc_vkCmd##name params {                                                                                       \
-        if (!OWNED(cb)) { vkCmd##name call; return; }                                                                  \
+        if (!OWNED_N(cb, R_##name)) { vkCmd##name call; return; }                                                                  \
         A_Img *a = put(R_##name, sizeof *a + sizeof(rtype) * n);                                                       \
         uint8_t *at = (uint8_t *)(a + 1);                                                                              \
         *a = (A_Img){__VA_ARGS__};                                                                                      \
@@ -74,7 +74,7 @@ IMG_CMD(ResolveImage, VkImageResolve, (VkCommandBuffer cb, VkImage s, VkImageLay
 
 #define XFER_CMD(name, rtype, params, call, S, D, L)                                                                    \
     void rc_vkCmd##name params {                                                                                       \
-        if (!OWNED(cb)) { vkCmd##name call; return; }                                                                  \
+        if (!OWNED_N(cb, R_##name)) { vkCmd##name call; return; }                                                                  \
         A_Xfer *a = put(R_##name, sizeof *a + sizeof(rtype) * n);                                                      \
         uint8_t *at = (uint8_t *)(a + 1);                                                                              \
         *a = (A_Xfer){(uint64_t)(S), (uint64_t)(D), L, n, NULL};                                                        \
@@ -89,7 +89,7 @@ XFER_CMD(CopyImageToBuffer, VkBufferImageCopy, (VkCommandBuffer cb, VkImage s, V
          const VkBufferImageCopy *r), (cb, s, sl, d, n, r), s, d, sl)
 
 void rc_vkCmdClearAttachments(VkCommandBuffer cb, uint32_t na, const VkClearAttachment *ca, uint32_t nr, const VkClearRect *r) {
-    if (!OWNED(cb)) { vkCmdClearAttachments(cb, na, ca, nr, r); return; }
+    if (!OWNED_N(cb, R_ClearAttachments)) { vkCmdClearAttachments(cb, na, ca, nr, r); return; }
     A_ClearAttachments *a = put(R_ClearAttachments, sizeof *a + A8(sizeof *ca * na) + A8(sizeof *r * nr));
     uint8_t *at = (uint8_t *)(a + 1);
     a->na = na, a->nr = nr;
@@ -99,7 +99,7 @@ void rc_vkCmdClearAttachments(VkCommandBuffer cb, uint32_t na, const VkClearAtta
 
 void rc_vkCmdClearColorImage(VkCommandBuffer cb, VkImage i, VkImageLayout l, const VkClearColorValue *c, uint32_t n,
                              const VkImageSubresourceRange *r) {
-    if (!OWNED(cb)) { vkCmdClearColorImage(cb, i, l, c, n, r); return; }
+    if (!OWNED_N(cb, R_ClearColorImage)) { vkCmdClearColorImage(cb, i, l, c, n, r); return; }
     A_ClearImage *a = put(R_ClearColorImage, sizeof *a + sizeof *r * n);
     uint8_t *at = (uint8_t *)(a + 1);
     a->i = i, a->l = l, a->v.c = *c, a->n = n, a->r = tail_copy(&at, r, sizeof *r * n);
@@ -107,7 +107,7 @@ void rc_vkCmdClearColorImage(VkCommandBuffer cb, VkImage i, VkImageLayout l, con
 }
 void rc_vkCmdClearDepthStencilImage(VkCommandBuffer cb, VkImage i, VkImageLayout l, const VkClearDepthStencilValue *c,
                                     uint32_t n, const VkImageSubresourceRange *r) {
-    if (!OWNED(cb)) { vkCmdClearDepthStencilImage(cb, i, l, c, n, r); return; }
+    if (!OWNED_N(cb, R_ClearDepthStencilImage)) { vkCmdClearDepthStencilImage(cb, i, l, c, n, r); return; }
     A_ClearImage *a = put(R_ClearDepthStencilImage, sizeof *a + sizeof *r * n);
     uint8_t *at = (uint8_t *)(a + 1);
     a->i = i, a->l = l, a->v.ds = *c, a->n = n, a->r = tail_copy(&at, r, sizeof *r * n);
@@ -116,7 +116,7 @@ void rc_vkCmdClearDepthStencilImage(VkCommandBuffer cb, VkImage i, VkImageLayout
 
 void rc_vkCmdPushConstants(VkCommandBuffer cb, VkPipelineLayout l, VkShaderStageFlags st, uint32_t o, uint32_t n,
                            const void *v) {
-    if (!OWNED(cb)) { vkCmdPushConstants(cb, l, st, o, n, v); return; }
+    if (!OWNED_N(cb, R_PushConstants)) { vkCmdPushConstants(cb, l, st, o, n, v); return; }
     A_PushConstants *a = put(R_PushConstants, sizeof *a + n);
     uint8_t *at = (uint8_t *)(a + 1);
     *a = (A_PushConstants){l, st, o, n, NULL};
@@ -125,7 +125,7 @@ void rc_vkCmdPushConstants(VkCommandBuffer cb, VkPipelineLayout l, VkShaderStage
 }
 
 void rc_vkCmdPipelineBarrier2(VkCommandBuffer cb, const VkDependencyInfo *di) {
-    if (!OWNED(cb)) { vkCmdPipelineBarrier2(cb, di); return; }
+    if (!OWNED_N(cb, R_PipelineBarrier2)) { vkCmdPipelineBarrier2(cb, di); return; }
     int chained = di->pNext != NULL;
     for (uint32_t i = 0; i < di->memoryBarrierCount; i++) chained |= di->pMemoryBarriers[i].pNext != NULL;
     for (uint32_t i = 0; i < di->bufferMemoryBarrierCount; i++) chained |= di->pBufferMemoryBarriers[i].pNext != NULL;
@@ -144,7 +144,7 @@ void rc_vkCmdPipelineBarrier2(VkCommandBuffer cb, const VkDependencyInfo *di) {
 }
 
 void rc_vkCmdBeginRendering(VkCommandBuffer cb, const VkRenderingInfo *ri) {
-    if (!OWNED(cb)) { vkCmdBeginRendering(cb, ri); return; }
+    if (!OWNED_N(cb, R_BeginRendering)) { vkCmdBeginRendering(cb, ri); return; }
     int chained = ri->pNext != NULL || (ri->pDepthAttachment && ri->pDepthAttachment->pNext) ||
                   (ri->pStencilAttachment && ri->pStencilAttachment->pNext);
     for (uint32_t i = 0; i < ri->colorAttachmentCount; i++) chained |= ri->pColorAttachments[i].pNext != NULL;
@@ -163,7 +163,7 @@ void rc_vkCmdBeginRendering(VkCommandBuffer cb, const VkRenderingInfo *ri) {
 
 void rec_push_tpl(PFN_vkCmdPushDescriptorSetWithTemplateKHR fn, VkCommandBuffer cb, VkDescriptorUpdateTemplate tpl,
                   VkPipelineLayout layout, uint32_t set, const void *data, uint32_t bytes) {
-    if (!OWNED(cb)) { fn(cb, tpl, layout, set, data); return; }
+    if (!OWNED_N(cb, R_PushTpl)) { fn(cb, tpl, layout, set, data); return; }
     A_PushTpl *a = put(R_PushTpl, sizeof *a + bytes);
     uint8_t *at = (uint8_t *)(a + 1);
     *a = (A_PushTpl){fn, tpl, layout, set, NULL};
@@ -180,7 +180,7 @@ void rec_push_tpl(PFN_vkCmdPushDescriptorSetWithTemplateKHR fn, VkCommandBuffer 
 void rec_push(PFN_vkCmdPushDescriptorSetKHR fn, VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout layout,
               uint32_t set, uint32_t n, const VkWriteDescriptorSet *w) {
     if (vk_guard_on()) vk_guard_pushed(cb, bp, set);
-    if (!OWNED(cb)) { fn(cb, bp, layout, set, n, w); return; }
+    if (!OWNED_N(cb, R_Push)) { fn(cb, bp, layout, set, n, w); return; }
     size_t bytes = A8(sizeof *w * n);
     int chained = 0;
     for (uint32_t i = 0; i < n; i++) {
@@ -207,7 +207,7 @@ void rec_push(PFN_vkCmdPushDescriptorSetKHR fn, VkCommandBuffer cb, VkPipelineBi
 void rec_vertex_input(PFN_vkCmdSetVertexInputEXT fn, VkCommandBuffer cb, uint32_t nb,
                       const VkVertexInputBindingDescription2EXT *b, uint32_t na,
                       const VkVertexInputAttributeDescription2EXT *v) {
-    if (!OWNED(cb)) { fn(cb, nb, b, na, v); return; }
+    if (!OWNED_N(cb, R_VertexInput)) { fn(cb, nb, b, na, v); return; }
     A_VertexInput *a = put(R_VertexInput, sizeof *a + A8(sizeof *b * nb) + A8(sizeof *v * na));
     uint8_t *at = (uint8_t *)(a + 1);
     *a = (A_VertexInput){fn, nb, na, NULL, NULL};
@@ -216,21 +216,21 @@ void rec_vertex_input(PFN_vkCmdSetVertexInputEXT fn, VkCommandBuffer cb, uint32_
 }
 
 void rec_bool(PFN_vkCmdSetDepthClampEnableEXT fn, VkCommandBuffer cb, VkBool32 v) {
-    if (!OWNED(cb)) { fn(cb, v); return; }
+    if (!OWNED_N(cb, R_Bool)) { fn(cb, v); return; }
     A_Bool *a = put(R_Bool, sizeof *a);
     *a = (A_Bool){fn, v};
     pub();
 }
 
 void rec_polygon_mode(PFN_vkCmdSetPolygonModeEXT fn, VkCommandBuffer cb, VkPolygonMode m) {
-    if (!OWNED(cb)) { fn(cb, m); return; }
+    if (!OWNED_N(cb, R_PolygonMode)) { fn(cb, m); return; }
     A_PolygonMode *a = put(R_PolygonMode, sizeof *a);
     *a = (A_PolygonMode){fn, m};
     pub();
 }
 
 void rec_draw_mesh(PFN_vkCmdDrawMeshTasksEXT fn, VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t z) {
-    if (!OWNED(cb)) { fn(cb, x, y, z); return; }
+    if (!OWNED_N(cb, R_DrawMesh)) { fn(cb, x, y, z); return; }
     A_DrawMesh *a = put(R_DrawMesh, sizeof *a);
     *a = (A_DrawMesh){fn, x, y, z};
     pub();
@@ -238,14 +238,14 @@ void rec_draw_mesh(PFN_vkCmdDrawMeshTasksEXT fn, VkCommandBuffer cb, uint32_t x,
 
 void rec_marker(PFN_vkCmdWriteBufferMarkerAMD fn, VkCommandBuffer cb, VkPipelineStageFlagBits stage, VkBuffer b,
                 VkDeviceSize o, uint32_t v) {
-    if (!OWNED(cb)) { fn(cb, stage, b, o, v); return; }
+    if (!OWNED_N(cb, R_Marker)) { fn(cb, stage, b, o, v); return; }
     A_Marker *a = put(R_Marker, sizeof *a);
     *a = (A_Marker){fn, stage, b, o, v};
     pub();
 }
 
 void rec_checkpoint(PFN_vkCmdSetCheckpointNV fn, VkCommandBuffer cb, const void *m) {
-    if (!OWNED(cb)) { fn(cb, m); return; }
+    if (!OWNED_N(cb, R_Checkpoint)) { fn(cb, m); return; }
     A_Checkpoint *a = put(R_Checkpoint, sizeof *a);
     *a = (A_Checkpoint){fn, m};
     pub();
@@ -253,7 +253,7 @@ void rec_checkpoint(PFN_vkCmdSetCheckpointNV fn, VkCommandBuffer cb, const void 
 
 #define TARGET_CMD(fname, R, PFN, T)                                                                                    \
     void fname(PFN fn, VkCommandBuffer cb, uint32_t first, uint32_t n, const T *v) {                                    \
-        if (!OWNED(cb)) { fn(cb, first, n, v); return; }                                                               \
+        if (!OWNED_N(cb, R)) { fn(cb, first, n, v); return; }                                                               \
         A_Targets *a = put(R, sizeof *a + sizeof *v * n);                                                              \
         uint8_t *at = (uint8_t *)(a + 1);                                                                              \
         *a = (A_Targets){(void *)fn, first, n, NULL};                                                                   \
