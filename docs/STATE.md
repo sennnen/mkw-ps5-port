@@ -87,6 +87,13 @@ Play session 1 (the user, 2026-11-11 evening, D-070; fixes built, NOT yet run on
 - To check on the console: runs d70a-d70d in D-070's hand-over (a Grand Prix with and without `MKW_PIPE_DELTA`, the
   `cache piece` and `frames over 50 ms by their largest part` lines).
 
+Grand Prix memory (D-077, built 2026-11-12, NOT run on the console; off by default):
+- `MKW_PS5_CRAM=1`: the swap's machinery with an in-memory zstd store in place of the file. Idle guest units
+  (unchanged for 60 s, never GPU-imported) and cold texture storage are packed while less than 1 GiB is free; a touch
+  unpacks them (fault handler, ps5_mem_touch for the kernel). Host test `tests/ps5_mem/run.sh` (plain, asan, tsan)
+  passes. New log line every 30 s with or without it: `platform: mem:` (pool free, guest by region, packed, ratio,
+  page-ins/s, title heap, GPU driver). Console runs to make: cr0/cr1 in D-077.
+
 Broken / to do:
 - Since D-061 the zero-unit reclaimer gives back all-zero guest memory when less than 1 GiB is free: Knockout Tour
   lasted 12 min with three rallies (h4). Free memory still runs as low as ~110 MiB there.
@@ -153,7 +160,8 @@ Next three steps:
    so not the GPU. No host thread is saturated; guest threads spend ~85% of their CPU in system calls. Next: measure
    with kstuff paused (etaHEN pause_kstuff_on_open=1, enable_kstuff_on_close=1; the auto-mode safety check refused
    that config change, so it needs the user), then remove hand-offs from the guest frame chain.
-2. Memory: the direct pool in Knockout Tour (guest memory and GPU textures held twice); the mapping limit that keeps
+2. Memory: run cr0/cr1 (D-077, `MKW_PS5_CRAM=1`) through a Grand Prix; if race 4 survives at ~1.00x, make it the
+   default. Then the PS5_Mesa update (22 commits, its own memory fixes; steps in D-077). The mapping limit that keeps
    the material arrays one level down (RADV's zero views). Compare the menu backdrops with a Switch 2 capture.
 3. PS5_NATIVE.md on this base (light bar done, adaptive triggers behind MKW_PS5_TRIGGERS, unverified).
 

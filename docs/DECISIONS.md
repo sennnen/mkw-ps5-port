@@ -1797,3 +1797,56 @@ MKW_FPS=60), d72a (Grand Prix, 30 fps), p60 (profile) and the code. Ranked by me
 - Not done: the other players' names in the game (the game asks the account service for one user only; local
   players 2-4 are not accounts in our account service), account icons (follow-up: sceUserService has no icon call in
   the stubs; the avatar would come from the profile cache files).
+
+## D-077 (2026-11-12) Packed store for idle guest memory (`MKW_PS5_CRAM`, off until a console run)
+
+- The problem: a Grand Prix runs the 12 GiB direct pool dry in race 4 (d70a "out of memory"; d72a "nvn: command copy
+  allocation" with the title heap at 782 MiB and 690 libc fallbacks; gpe0). Guest memory grows to 6.1-6.3 GiB beside
+  the GPU budget (4608 MiB) and the title heap. Measured dead ends: the swap file (D-067: ~1.5 MiB/s writes under
+  load, 0.42x), a 3840 MiB GPU budget (survives, 0.70x from texture trims), the zero-unit reclaimer alone.
+- `MKW_PS5_CRAM=1`: the swap's machinery (cold units, stamps, faults, page_in's windows, no I/O under back_lock) with
+  memory in place of the file. A unit is packed with zstd (level 1) into 4 KiB slots of 64 KiB chunks of direct
+  memory, at most 12 slots (48 KiB) or it is marked "does not pack" until written; its backing is released and a
+  touch unpacks it: page_in through a private window with no lock held, or the fault block's fill under the lock.
+  The fault handler unpacks with zstd contexts made at the start in memory backed then (one per window plus one for
+  the lock holder): no allocation, no lock but back_lock. Each stored unit carries its hash (XXH3), checked on load.
+- What is packed: the texture cache's cold storage (as D-064) and **idle memory**: every pass hashes each backed
+  read-write guest unit; one unchanged for `MKW_PS5_CRAM_IDLE_S` (60) is write-protected and made cold by the
+  reclaimer (a write faults and opens it, as for textures), then packed in the same pass. A unit that comes back needs
+  twice the quiet time (five returns: never again); the memory chosen a pass halves when more than a quarter came back
+  within the period and doubles under a sixteenth (4 MiB to `MKW_PS5_SWAP_PASS_MIB`). From twice the reclaimer's mark
+  down a pass only hashes, so idle memory is known when memory gets short. Packing only while less than
+  `MKW_PS5_SWAP_BELOW_MIB` (1024) is free.
+- Never packed: units the GPU imported (ps5_mem_pin: the only guest memory mapped for the GPU, gpu_of), watched
+  units, untracked memory (our stacks, tables, the title heap). EglantinePS5 (REFERENCES) saw GPU reads corrupted
+  until GPU-reachable slots were skipped; here the GPU cannot reach a packed unit at all, and a pin pages it in first.
+  The kernel answers EFAULT instead of faulting: ps5_fs.c touches and retries (ps5_mem_touch pages in and opens);
+  a kernel futex wait (_umtx_op) on a word in a packed unit returns EFAULT, a spurious wake for its callers (the lock
+  code loops; UNVERIFIED for every caller).
+- The store's search for room is bounded (the chunk used last, 128 chunks from a moving cursor, a list of the empty
+  chunks, then the lowest unbacked chunk), so a 2 GiB store does not hold back_lock for a scan of 32 768 chunks.
+- Fixed beside it: decommit pages in and opens a partly decommitted end unit under one lock hold (a pass between
+  could pack it again and the clear would miss it).
+- `platform: mem:` every `MKW_PS5_MEM_LINE` seconds (30; 0 off; also without the store): the pool's free memory and
+  largest block, guest memory backed (GPU-imported part), packed units and what they take (ratio, store size,
+  page-ins a second), our lazy memory, the title heap, RADV's live buffers (radv_ps5_allocated_bytes, weak), the rest.
+  With the store, `platform: cram:` and `platform: cram, more:` after each pass that changed something.
+- Host test `tests/ps5_mem/run.sh [plain|asan|tsan] [seconds] [small]`: ps5_mem.c built for the Mac over a model of
+  the console's memory calls (a file as direct memory, poisoned on release, junk when fresh; 16 KiB pages as here);
+  4 workers own pages of a 192 MiB guest range (read, write, kernel pread/pwrite with the EFAULT retry, decommit),
+  2 readers and the texture cache's calls on shared read-only textures, a GPU pin over packed units, passes every
+  20 ms beside the module's own thread, invariants of the maps and the store under back_lock. 20 s runs: ~9 700 units
+  packed and paged in, 0 errors plain, under ASan+UBSan, under TSan (suppressions in tsan.supp: the maps' lock-free
+  hint reads by design, the log counters); a 4 MiB store that runs full passes too. Mutations it catches: no stamp
+  check at commit, no unpack in page_in, the kernel's touch not opening cold units. UNVERIFIED on the console: the
+  pack and unpack speed, the ratio of real guest memory (EglantinePS5 reports ~27 % with LZ4), whether idle memory is
+  enough, the extra CPU of hashing (~6 GiB a pass, ~0.4 s of the reclaimer's thread, estimated).
+- Console runs (title built 2026-11-12): cr0 `tools/ps5/harness.sh cr0 <gp-cup0 script> 1300 MKW_UNLOCK_ALL=1`
+  (baseline with the memory line), cr1 the same with `MKW_PS5_CRAM=1`. Read `platform: mem:`, `platform: cram`,
+  `zero reclaim ... packed`, `out of direct memory`, the speed lines.
+- PS5_Mesa update (not done): upstream `0f86253f674` is 22 commits past our pinned `7b59ef27c1b` (REFERENCES: memory
+  fixes `53cc83ff82b`, `249fe49d2d8`, `f5610fe2709`). Steps: fetch it in `$PS5_MESA_DIR` (two local commits sit on
+  top of our pin there, Zink and the broker overlay: check they are not needed for RADV), set `mesa_revision` in
+  PS5_Vulkan's `tools/build-radv.sh`, copy the fork into the volume again (container-setup.sh's first docker run),
+  `bash tools/build-radv.sh release` in the container (incremental: only changed files recompile), then
+  `tools/ps5/build-mkwr.sh --link-only` and a console boot and Grand Prix run.
