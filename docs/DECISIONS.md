@@ -2197,3 +2197,10 @@ m1 with `MKW_SUBMIT_CATCHUP=0`; m4 `MKW_TRACE=perf,draw` (serial: time per op cl
   (`MKW_PS5_PROF=500 MKW_PS5_PROF_WALL=1`) died at boot (rt_dispatch at a bad pc under SIGPROF).
 - `MKW_REPLAY_PAR_COST=1` (off; vk_exec_par.c cost_learn): the walk weighs draws by what the draws at that place of
   the big submission cost the last times (buckets of 64 draws), so chunks are cut by expected time. Not run yet.
+- **Merged by hand from mkw-recomp (MIT): PR #141**, the MKW_REPLAY_PAR command-pool race: the replay thread wrote
+  the part's end timestamp into the last chunk and ended every chunk while the chunk threads recorded their next
+  chunks from the same pools, and send_ready ended a chunk before recording it again. Each chunk thread now ends its
+  own command buffer (chunk_record); the end timestamp goes into a command buffer from the replay thread's pool
+  (claim_slot), submitted after the chunks. A prime suspect for the flashing meshes (more threads and smaller chunks
+  since build 4). **PR #129**: cached_shader keeps a miss (no prepared SPIR-V) instead of hashing the program at every
+  draw. Built, not run on the console.

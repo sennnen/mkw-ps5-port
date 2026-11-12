@@ -33,6 +33,14 @@ The user saw meshes flashing on the TV at ~07:00, during r2 (`MKW_SUBMIT_CATCHUP
   `MKW_TEX_WRITTEN_MEMO` skips a GPU-written mark only within one submission for the same entry (gpu_owned is never
   cleared, wr_fence already holds the fence); `MKW_CB_LATE` moves only timestamp reports (read two frames later),
   arena returns and profiling reads. None of these makes a mesh flash by itself, as far as the code shows.
+- **A real data race in MKW_REPLAY_PAR, fixed after this was written** (mkw-recomp PR #141, merged by hand): the
+  replay thread wrote the part's end timestamp into the last chunk and ended every chunk's command buffer, while the
+  chunk threads were already recording their next chunks from the same VkCommandPools (Vulkan requires one thread at
+  a time per pool); send_ready also ended a chunk before recording it again. On RADV a pool's command buffers share
+  allocation state, so this can corrupt a command stream: garbage or missing draws for a frame, or a crash. Build 4's
+  5 threads and smaller chunks made the overlap likelier: a prime suspect for the flashing meshes along with queued.
+  Now each chunk thread ends its own command buffer and the end timestamp goes into a command buffer of the replay
+  thread's pool, submitted after the chunks.
 - The coordinator's two videos (defaults against queued, frame differencing) decide it. If the defaults flicker too,
   bisect by switch, `MKW_REPLAY_PAR_INPASS_X=2` and `MKW_REPLAY_PAR_SAMEDEPTH=0` first (they change what each chunk holds).
 
@@ -142,3 +150,14 @@ length: at the r0 distribution the shown rate would be ~48-55 fps with even paci
    radv_ps5_cs_submit/radv_ps5_submit, the emulated timeline semaphores), the kick thread's ~0.3 ms suspend point
    before each submission starts: ~1.5 ms a frame on the replay thread, plus GPU start latency.
 7. **120 Hz / VRR output**: no work saved, the largest visible gain for frames of 17-25 ms.
+
+Ideas from other projects (GPL sources, ideas only, no code; docs/REFERENCES.md): Hookshot reached the same reading
+of the same architecture (not GPU-bound, no thread saturated, the frame paced by hand-offs) and recorded every blocking
+wait with the signal that ended it, walked back from each present; it moved the present's GPU wait to a presenter
+thread, put the game's sub-millisecond SleepThread on a timer instead of a yield loop (our SVC 0x0B path: on the PS5
+each yield is a ~25 us system call, 18 000 a second in a race), and made a CPU read-back wait only for the part that
+writes its range. Lichii made an idle guest core's poll adaptive (double the spin when a longer one would have caught
+the wake, halve when not): on the PS5 blocking is the expensive side (~22 us call + ~70 us until the woken thread runs),
+so an adaptive spin before blocking in the core hand-off (kernel.c wake_to_core/core_take) addresses item 1 in our
+code. nxnative found its MKW at ~40 fps because the frame-step hold stepped up after three late frames: check that
+MKW_FRAME_STEP never holds two vsyncs for stretches.
