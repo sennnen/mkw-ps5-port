@@ -205,6 +205,30 @@ void init_image(Tex *e, VkCommandBuffer cb) {
 }
 
 // astc_opaque, astc_alpha_one: vk_texbake.h (shared with the texture baker, D-103)
+// MKW_ASTC_ALPHA_CACHE (ours, D-116; default 1): astc_alpha_one's answer per content (XXH3 of the storage). The game
+// streams the course's textures in and out all race long (sl3: ~12 000 images made in a race, 1.5 s of alpha decodes on
+// the threads that record the draws, a slow chunk's texture work 12-43 ms), and the same content comes back lap after
+// lap at new addresses. The hash costs ~0.1 ms a MiB; the decode of the alpha-mode blocks 30-60 times that. The answer
+// depends only on the bytes, so a hit is exact (a 64-bit hash collision aside).
+static nvn_hmap ac_map = {.klen = 8};
+static PlatMutex ac_lock = PLAT_MUTEX_INIT;
+static uint64_t ac_hit, ac_miss;
+static int alpha_one_cached(const uint8_t *mem, uint64_t size, int bw, int bh) {
+    static int on = -1;
+    if (on < 0) on = !cfg_get("MKW_ASTC_ALPHA_CACHE") || atoi(cfg_get("MKW_ASTC_ALPHA_CACHE")) != 0;
+    if (!on) return astc_alpha_one(mem, size, bw, bh);
+    uint64_t h = vk_texpre_hash(mem, size) ^ (uint64_t)bw << 56 ^ (uint64_t)bh << 48 ^ size;
+    plat_mutex_lock(&ac_lock);
+    uintptr_t v = (uintptr_t)nvn_hm_get(&ac_map, &h);
+    plat_mutex_unlock(&ac_lock);
+    if (v) return __atomic_add_fetch(&ac_hit, 1, __ATOMIC_RELAXED), (int)(v - 1);
+    int a = astc_alpha_one(mem, size, bw, bh);
+    plat_mutex_lock(&ac_lock);
+    nvn_hm_put(&ac_map, &h, (void *)(uintptr_t)(a + 1));
+    plat_mutex_unlock(&ac_lock);
+    __atomic_add_fetch(&ac_miss, 1, __ATOMIC_RELAXED);
+    return a;
+}
 
 // Texture memory made before play (MKW_VK_TEX_POOL_MIN=<blocks>, default half the VRAM, 0 off; by default on discrete
 // GPUs only, a value set makes it on any): a pool of fixed 256 MiB blocks, that many of them allocated at start on a
@@ -376,9 +400,11 @@ Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
               : d->flags & NVN_TEXTURE_FLAGS_SPARSE ? 4 : !astc_opaque(t->mem, t->L.size) ? 5 : 0;
         int bw = 0, bh = 0;
         uint64_t t0 = plat_now_ns();
-        if (w == 5 && nvn_fmt_bpb(d->format, &bw, &bh) && astc_alpha_one(t->mem, t->L.size, bw, bh))
+        if (w == 5 && nvn_fmt_bpb(d->format, &bw, &bh) && alpha_one_cached(t->mem, t->L.size, bw, bh))
             plat_inc32(&alpha_one), w = 0;   // alpha modes, alpha 1 decoded: BC1 too (bca1: 553 of the 728)
-        __atomic_add_fetch(&alpha_ns, (int64_t)(plat_now_ns() - t0), __ATOMIC_RELAXED);
+        uint64_t dt = plat_now_ns() - t0;
+        __atomic_add_fetch(&alpha_ns, (int64_t)dt, __ATOMIC_RELAXED);
+        if (plat_wait_track) vk_tex_work_ns[2] += dt;   // MKW_SLOW_REC_MS
         if (!w) {
             f.astc_bc7 = 2;
             f.vk = f.astc_srgb ? VK_FORMAT_BC1_RGB_SRGB_BLOCK : VK_FORMAT_BC1_RGB_UNORM_BLOCK;
@@ -388,8 +414,9 @@ Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
         for (int i = 0; i < 6; i++) all += why[i];
         if (all % 256 == 0)
             rt_log("vk: ASTC BC1 (MKW_ASTC_BC1): %d of %d images; BC7 for 4096+ %d, no CPU storage %d, GPU-only %d, "
-                   "sparse %d, alpha %d (BC1 for alpha 1 decoded in every texel %d, %.0f ms decoding)", why[0], all,
-                   why[1], why[2], why[3], why[4], why[5], alpha_one, alpha_ns / 1e6);
+                   "sparse %d, alpha %d (BC1 for alpha 1 decoded in every texel %d, %.0f ms decoding; content cache %llu "
+                   "hits, %llu misses: MKW_ASTC_ALPHA_CACHE)", why[0], all, why[1], why[2], why[3], why[4], why[5],
+                   alpha_one, alpha_ns / 1e6, (unsigned long long)ac_hit, (unsigned long long)ac_miss);
     }
     if (!tex_vk_format_supported(&f)) {
         log_limited(&n_unsupported, "texture format %#x: VkFormat %d lacks features %#x", d->format, (int)f.vk, (unsigned)f.need);

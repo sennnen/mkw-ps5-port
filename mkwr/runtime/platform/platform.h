@@ -34,6 +34,13 @@ uint64_t plat_thread_affinity(PlatThread *t, uint64_t mask);
 uint32_t plat_cpu_count(void);            // logical processors
 uint64_t plat_thread_cpu_ns(uint32_t tid);  // CPU time of the thread with id tid (plat_thread_id) so far; 0 unknown
 uint64_t plat_self_cpu_ns(void);            // CPU time of the calling thread, fine-grained (diagnosis); 0 unknown
+// MKW_SLOW_REC_MS (diagnosis, D-116): while plat_wait_track is set the PS5's locks and condition variables add the
+// calling thread's waits to plat_waited_ns: [0] taking a contended lock (its spin and sleep), [1] a condition wait.
+// Elsewhere both stay 0.
+extern int plat_wait_track;
+extern _Thread_local uint64_t plat_waited_ns[2];
+typedef struct { uint64_t ns; uintptr_t lk, ra; } PlatWaitTop;   // the longest lock wait since reset: lock, caller
+extern _Thread_local PlatWaitTop plat_wait_top;
 // The logical processors the process may use (bit n = processor n, the first 64), into *all, and the lowest of each
 // physical core among them into *first; returns the number of physical cores, 0 when unknown.
 int plat_cpu_cores(uint64_t *all, uint64_t *first);

@@ -1,6 +1,6 @@
 # State
 
-Last updated: 2026-11-12 (D-075 to D-115). Read this and DECISIONS.md first.
+Last updated: 2026-11-12 (D-075 to D-116). Read this and DECISIONS.md first.
 
 ## Where it stands (2026-11-12, 14:30)
 
@@ -65,6 +65,14 @@ Tested with a stand-in RomFS (the Mac has ~26 GiB free: the full one needs ~45 G
 A of docs/PS5_PKG.md tonight (split PPSA99204, env.txt pointing at the folder title's big files: install, the panel,
 the sandbox's /data, saves in /data/mkw/PPSA99204); (2) test B, the full package from an external drive; (3) then
 decide the release title id and move the saves.
+
+## Slow frames (D-116, 2026-11-12)
+
+The remaining slow frames are one chunk that meets the textures the game streams in (creation, alpha decision, first
+upload) while the other chunk threads wait. `MKW_ASTC_ALPHA_CACHE` (default 1) cut the alpha decoding 80% and the slow
+recordings 31% (ac1); laps 2-3 at 59.8 fps, 1% low 44-49. `MKW_SLOW_REC_MS=20` logs any slow recording's anatomy.
+Next three steps: (1) persist the alpha cache and seed it from the texture scan (lap 1); (2) spread texture creation
+and first uploads over the idle chunk threads; (3) eyes-on ground fighting (`MKW_SPARSE_SKIP=0`, `MKW_ANISO=game`).
 
 ## Texture lock (D-115, 2026-11-12)
 

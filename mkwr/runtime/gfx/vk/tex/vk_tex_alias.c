@@ -212,8 +212,11 @@ void vk_texture_debug(const VkTexImage *img, uint32_t *uploads, int *last_change
 const VkTexImage *vk_texture_get(const tex_t *t) {
     if (!t || !t->mem) return NULL;
     lock();
+    uint64_t w0 = plat_wait_track ? plat_now_ns() : 0;   // MKW_SLOW_REC_MS
     Tex *e = entry_of(t);
+    uint64_t w1 = w0 ? plat_now_ns() : 0;
     if (e) make_fresh(e), e->seen = submit_epoch;
+    if (w0) vk_tex_work_ns[0] += w1 - w0, vk_tex_work_ns[1] += plat_now_ns() - w1;
     if (e && vk_guard_on()) vk_guard_note(&e->use);
     unlock();
     return e ? &e->pub : NULL;

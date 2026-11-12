@@ -378,7 +378,9 @@ restart:
     if (!s->ce || s->cgen != g) {   // resolved again: an entry at its address was created, dropped or released, or the
         view_t v;                   // slot registered (s->ce cleared); an empty result is not kept: image creation may
         int hv;                     // succeed later
+        uint64_t w0 = plat_wait_track ? plat_now_ns() : 0;   // MKW_SLOW_REC_MS
         s->ce = slot_resolve(s, &v, &hv);   // entry_of may create an entry and bump g: g read before it
+        if (w0) vk_tex_work_ns[0] += plat_now_ns() - w0;
         s->cview = v, s->chas_view = (uint8_t)hv;
         s->cgen = g;
         s->cepoch = 0;
@@ -391,7 +393,9 @@ restart:
         if (!e->uploaded || e->checked != submit_epoch) {
             tex_hash_may_unlock = !again;
             tex_lease_want = tex_lease_mode > 0, tex_lease_k = 0;   // MKW_TEX_LEASE: whether the check could be skipped
+            uint64_t w1 = plat_wait_track ? plat_now_ns() : 0;   // MKW_SLOW_REC_MS
             int redo = make_fresh_snap(e);
+            if (w1) vk_tex_work_ns[1] += plat_now_ns() - w1;
             tex_lease_want = 0;
             tex_hash_may_unlock = 0;
             if (redo) { again = 1; goto restart; }   // e or the slot may have changed while the lock was dropped

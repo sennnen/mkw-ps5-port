@@ -67,6 +67,7 @@ uint32_t samp_gen = 1;   // bumped whenever a sampler slot is registered: vk_sam
 uint64_t n_checks;    // draw-binding storage checks (make_fresh_snap) since the last perf line
 uint64_t tex_unlock_mod;           // MKW_TEX_HASH_UNLOCK (vk_tex_internal.h)
 _Thread_local int tex_hash_may_unlock;
+_Thread_local uint64_t vk_tex_work_ns[3];   // vk.h (MKW_SLOW_REC_MS)
 // tex_gen per storage address (hashed): a slot resolves through the entries at its own address only (slot_resolve), so
 // a slot's resolution stays valid while its address's generation does. TotK finalizes and initializes transient
 // textures every frame: about 90 tex_gen and 160 slots_gen bumps per frame in the monsters fight, one every 16 draws,

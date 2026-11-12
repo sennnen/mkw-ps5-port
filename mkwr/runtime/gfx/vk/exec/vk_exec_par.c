@@ -57,6 +57,9 @@ typedef struct {
     VkExecFrame counters;  // its MKW_TRACE=gfx frame counters, summed into vk_exec_frame_all at the join
     VkUsnapLog ulog;       // the uniform snapshot regions it bound from the copy and those it dropped
     uint64_t t0, t1, cpu;  // MKW_REPLAY_CENSUS: when its recording began and ended, its thread's CPU time meanwhile
+    uint64_t lw, cw;       // MKW_SLOW_REC_MS: its thread's lock and condition waits meanwhile (plat_waited_ns)
+    PlatWaitTop top;       // and its longest lock wait
+    uint64_t tr, tc, ta;   // and its texture resolves, storage checks and alpha decisions (vk_tex_work_ns)
     int thread, draws;
     int d0;                // the submission's draws before it (the walk's count: MKW_REPLAY_PAR_COST)
 } Chunk;
@@ -330,8 +333,11 @@ static VkCommandBuffer chunk_cb(int t, uint64_t fence) {
 
 static void chunk_record(int k, int t, int again) {
     Chunk *c = &P.ch[k];
-    if (vk_census_on) c->t0 = kern_now_ns(), c->cpu = plat_self_cpu_ns(), c->thread = t;
+    int slow = vk_slow_rec_ms() > 0;
+    if (vk_census_on || slow) c->t0 = kern_now_ns(), c->cpu = plat_self_cpu_ns(), c->thread = t;
     else if (P.cost_on) c->t0 = kern_now_ns();
+    PlatWaitTop top0 = plat_wait_top;
+    if (slow) c->lw = plat_waited_ns[0], c->cw = plat_waited_ns[1], plat_wait_top = (PlatWaitTop){0}, c->tr = vk_tex_work_ns[0], c->tc = vk_tex_work_ns[1], c->ta = vk_tex_work_ns[2];
     VkExec *ex = c->ex;
     if (again) *ex = *c->ex0, memset(&c->counters, 0, sizeof c->counters);   // the first recording is not submitted
     else *c->ex0 = *ex;
@@ -370,8 +376,38 @@ static void chunk_record(int k, int t, int again) {
     vk_exec_xfer_again(0);
     vk_mem_recording(t == 0 ? P.fence : 0);   // the replay thread goes on recording the submission
     c->drops = vk_usnap_thread_drops() - d0;
-    if (vk_census_on) c->t1 = kern_now_ns(), c->cpu = plat_self_cpu_ns() - c->cpu;
+    if (vk_census_on || slow) c->t1 = kern_now_ns(), c->cpu = plat_self_cpu_ns() - c->cpu;
     else if (P.cost_on) c->t1 = kern_now_ns();
+    if (slow) {
+        c->lw = plat_waited_ns[0] - c->lw, c->cw = plat_waited_ns[1] - c->cw, c->top = plat_wait_top;
+        c->tr = vk_tex_work_ns[0] - c->tr, c->tc = vk_tex_work_ns[1] - c->tc, c->ta = vk_tex_work_ns[2] - c->ta;
+        if (top0.ns > plat_wait_top.ns) plat_wait_top = top0;   // the thread's own longest, for its recording's line
+    }
+}
+
+// MKW_SLOW_REC_MS: this recording's parallel submissions, for vk_sync.c's slow-recording line (replay thread only).
+static char slow_buf[4096];
+static int slow_len;
+static uint64_t slow_t0;   // when the recording began
+void vk_exec_par_slow_reset(void) { slow_len = 0, slow_buf[0] = 0, slow_t0 = kern_now_ns(); }
+const char *vk_exec_par_slow(void) { return slow_len ? slow_buf : " | no parallel submission"; }
+static void slow_add(uint64_t t0, uint64_t tp, uint64_t t1, uint64_t t2) {
+    int k = slow_len, cap = (int)sizeof slow_buf;
+    if (k >= cap - 64) return;
+    k += snprintf(slow_buf + k, (size_t)(cap - k), " | par %d draws: walk %.1f, precheck %.1f, chunks %.1f ms, ended %.1f ms "
+                  "into the recording; chunk (thread, draws: start+wall cpu lock cond, tex resolve check alpha ms, longest lock wait lock@caller)",
+                  P.plan_draws, (tp - t0) / 1e6, (t1 - tp) / 1e6, (t2 - t1) / 1e6, (t2 - slow_t0) / 1e6);
+    for (int i = 0; i < P.nch && k < cap - 96; i++) {
+        const Chunk *c = &P.ch[i];
+        k += snprintf(slow_buf + k, (size_t)(cap - k), " | %d(t%d,%d: %.1f+%.1f %.1f %.1f %.1f tex %.1f %.1f %.1f", i,
+                      c->thread, c->draws, c->t0 > t1 ? (c->t0 - t1) / 1e6 : 0.0, (c->t1 - c->t0) / 1e6, c->cpu / 1e6,
+                      c->lw / 1e6, c->cw / 1e6, c->tr / 1e6, c->tc / 1e6, c->ta / 1e6);
+        if (c->top.ns >= 500000 && k < cap - 64)
+            k += snprintf(slow_buf + k, (size_t)(cap - k), " %.1f exe+%#lx@exe+%#lx", c->top.ns / 1e6,
+                          (unsigned long)(c->top.lk - plat_exe_base()), (unsigned long)(c->top.ra - plat_exe_base()));
+        k += snprintf(slow_buf + k, (size_t)(cap - k), ")");
+    }
+    slow_len = k < cap ? k : cap - 1;
 }
 
 static void send_ready(int wait);
@@ -586,6 +622,7 @@ int vk_exec_par(VkExec *ex, const uint64_t *handles, int n, int diag) {
     uint64_t t0 = kern_now_ns();
     if (!plan(ex, handles, n, P.chunk_draws)) return 0;
     if (P.nch < 2) return P.n_serial[WHY_FEW]++, 0;
+    uint64_t tp = kern_now_ns();   // MKW_SLOW_REC_MS: the walk ends, the pre-check starts
     vk_texture_precheck(handles, n);   // MKW_TEX_PRECHECK (D-109): the chunks' first bindings find their slots checked
     uint64_t t1 = kern_now_ns();
     P.handles = handles, P.n = n, P.fence = ex->fence, P.ex = ex, P.sent = 0, P.t_job = t1;
@@ -599,6 +636,7 @@ int vk_exec_par(VkExec *ex, const uint64_t *handles, int n, int diag) {
     send_ready(1);
     if (rcn_on) rcn_par(P.nch);
     uint64_t t2 = kern_now_ns();
+    if (vk_slow_rec_ms()) slow_add(t0, tp, t1, t2);
     if (P.cost_on && P.plan_draws >= 512) cost_learn();
     if (vk_census_on) {
         uint64_t end = t1, maxch = 0;

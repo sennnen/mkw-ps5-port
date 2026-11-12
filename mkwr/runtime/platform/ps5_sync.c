@@ -294,7 +294,13 @@ static uint64_t lp_begin(void) {
         const char *e = getenv("MKW_LOCK_PROF");
         lp_on = e && *e && *e != '0';
     }
-    return lp_on ? plat_now_ns() : 0;
+    return lp_on || plat_wait_track ? plat_now_ns() : 0;
+}
+
+static void wait_note(const void *m, uint64_t t0, uintptr_t ra) {   // MKW_SLOW_REC_MS (platform.h)
+    uint64_t d = plat_now_ns() - t0;
+    plat_waited_ns[0] += d;
+    if (d > plat_wait_top.ns) plat_wait_top = (PlatWaitTop){d, (uintptr_t)m, ra};
 }
 
 static void lp_add(LpEnt *lp, const void *m, uint64_t t0, uintptr_t ra) {
@@ -351,7 +357,10 @@ static inline __attribute__((always_inline)) void lock_at(PlatMutex *m, uintptr_
         uint32_t s = __atomic_load_n(w, __ATOMIC_RELAXED);
         if (!(s & (LK_W | LK_R))) {
             if (__atomic_compare_exchange_n(w, &s, s | LK_W | slept, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-                if (t0) lp_add(lp, m, t0, ra);
+                if (t0) {
+                    if (plat_wait_track) wait_note(m, t0, ra);
+                    if (lp_on > 0) lp_add(lp, m, t0, ra);
+                }
                 if (lp_on > 0) lh_push(m, ra);
                 return;
             }
@@ -389,7 +398,10 @@ void plat_mutex_lock_shared(PlatMutex *m) {
         uint32_t s = __atomic_load_n(w, __ATOMIC_RELAXED);
         if (!(s & (LK_W | LK_S))) {
             if (__atomic_compare_exchange_n(w, &s, (s + 1) | slept, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-                if (t0) lp_add(lp, m, t0, (uintptr_t)__builtin_return_address(0));
+                if (t0) {
+                    if (plat_wait_track) wait_note(m, t0, (uintptr_t)__builtin_return_address(0));
+                    if (lp_on > 0) lp_add(lp, m, t0, (uintptr_t)__builtin_return_address(0));
+                }
                 return;
             }
             continue;
@@ -510,6 +522,7 @@ static void cv_adapt(const SpWait *w, uint64_t slept, int timed_out) {
 }
 
 void plat_cond_wait(PlatCond *c, PlatMutex *m) {
+    uint64_t tw = plat_wait_track ? plat_now_ns() : 0;   // MKW_SLOW_REC_MS
     uint32_t seq = __atomic_load_n(cv(c), __ATOMIC_SEQ_CST);
     plat_mutex_unlock(m);
     SpWait w;
@@ -521,9 +534,11 @@ void plat_cond_wait(PlatCond *c, PlatMutex *m) {
         cv_adapt(&w, plat_now_ns() - t, 0);
     }
     plat_mutex_lock(m);
+    if (tw) plat_waited_ns[1] += plat_now_ns() - tw;
 }
 
 int plat_cond_wait_ns(PlatCond *c, PlatMutex *m, uint64_t ns) {
+    uint64_t tw = plat_wait_track ? plat_now_ns() : 0;   // MKW_SLOW_REC_MS
     uint32_t seq = __atomic_load_n(cv(c), __ATOMIC_SEQ_CST);
     plat_mutex_unlock(m);
     int timed_out = 0;
@@ -542,6 +557,7 @@ int plat_cond_wait_ns(PlatCond *c, PlatMutex *m, uint64_t ns) {
         cv_adapt(&w, plat_now_ns() - t, timed_out);
     }
     plat_mutex_lock(m);
+    if (tw) plat_waited_ns[1] += plat_now_ns() - tw;
     return !timed_out;
 }
 

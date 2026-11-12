@@ -860,6 +860,33 @@ the main reason a frame is late; one long chunk of a submission is. Next: what m
 the chunk split), then a lock-free first-binding check (the write-watch snapshot answer without tex_lock when the entry
 is uploaded and clean).
 
+## (r) The long chunk behind a slow recording: streamed texture creation (sl1-sl3, ac1, D-116)
+
+**`MKW_SLOW_REC_MS=N`** (diagnosis; vk_sync.c, vk_exec_par.c, ps5_sync.c): every recording of N ms or more logs its wall
+and CPU time, the replay thread's lock and condition waits with its longest lock wait (lock@caller, exe+ offsets for
+llvm-symbolizer at -0x400000), and per chunk of a parallel submission: thread, draws, start, wall, CPU, lock waits,
+condition waits, time resolving texture entries (creation included), checking their storage (hash, upload) and deciding
+the ASTC alpha (BC1 or BC7), and its longest lock wait. rt_log cuts lines at ~300 characters: the chunks follow on
+lines "slow recording <fence> |...". Reader: scratchpad slowread.py (not in the repo).
+
+**sl3** (race-vs-fresh, 60 fps): 71 recordings of 20 ms or more in the race. In each, one chunk of ~200-256 draws runs
+12-120 ms (normally ~3) while the other chunk threads finish in a few ms and wait. That chunk is CPU-busy (6-75 ms) and
+waits on tex_lock (1-62 ms); its texture work is 4-43 ms resolving entries and 2-35 ms checking storage. Over the
+slow chunks: wall 5.2 s, CPU 3.4 s, lock waits 2.4 s, texture resolve 0.7 s, texture check 1.2 s. The game streams the
+course in and out: ~12 000 images made in a race (~60 a second), and the ASTC alpha decision at creation decoded
+1.5 s of blocks on the recording threads (`ASTC BC1` line). Longest lock waits: tex_lock from bind_resources,
+sampled_sub, refresh, vk_texture_gpu_written; cmd_lock from vk_upload_begin/flush_over; g_vkq from vk_upload_flush.
+
+**`MKW_ASTC_ALPHA_CACHE`** (default 1; vk_tex_image.c): the alpha answer per content (XXH3 of the storage with the
+block size and length), so a texture that comes back at a new address is hashed (~0.1 ms a MiB) instead of decoded.
+**ac1**: alpha decoding in the race 1.5 s -> 0.3 s (~10 000 hits, 535 misses), recordings of 20 ms or more 71 -> 49,
+slow chunks' wall 5.2 -> 3.1 s (texture resolve 0.7 -> 0.3 s). Laps 2-3: 59.8 fps, 1% low 44-49 (sl3 40-43), 15-20
+frames a minute over 25 ms (sl3 23-33). Lap 1 still meets every texture for the first time.
+
+Next: keep the cache across runs (a file beside the pipeline cache) and seed it offline from the texture bake's scan
+(content-derived: built, never committed), so lap 1 hits too; then the remaining texture check and creation work of the
+slow chunk (uploads of new textures, image allocation) off the one chunk that meets them.
+
 ## Ranked plan (expected ms a frame on the path, risk)
 
 1. **System-call cost** (section c; D-086 took ~6 fps of it in our code, section f; what is left: ~250 futex waits and

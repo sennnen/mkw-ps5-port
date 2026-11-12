@@ -730,6 +730,19 @@ uint64_t vk_sync_reserve(void) {
     return v;
 }
 
+int vk_slow_rec_ms(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = cfg_get("MKW_SLOW_REC_MS");
+        v = e && atoi(e) > 0 ? atoi(e) : 0;
+        if (v) {
+            plat_wait_track = 1;
+            rt_log("vk: recordings of %d ms or more are logged with their chunks (MKW_SLOW_REC_MS)", v);
+        }
+    }
+    return v;
+}
+
 uint64_t vk_sync_submit(const uint64_t *handles, int n) {
     vk_sync_start();
     VkCtx *c = vk_ctx();
@@ -748,6 +761,10 @@ uint64_t vk_sync_submit(const uint64_t *handles, int n) {
                                    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     uint64_t t0 = perf_begin();
     perf_rec_mark(1);
+    int slow_ms = vk_slow_rec_ms();   // MKW_SLOW_REC_MS
+    uint64_t sw0 = 0, sc0 = 0, sl0 = 0, sv0 = 0;
+    if (slow_ms) sw0 = kern_now_ns(), sc0 = plat_self_cpu_ns(), sl0 = plat_waited_ns[0], sv0 = plat_waited_ns[1], vk_exec_par_slow_reset(),
+                 plat_wait_top = (PlatWaitTop){0};
     vkBeginCommandBuffer(s->cb, &bi);
     VK_CENSUS(VK_CN_CB_BEGIN);
     if (vk_guard_on()) vk_guard_cb_begin(s->cb);
@@ -761,6 +778,23 @@ uint64_t vk_sync_submit(const uint64_t *handles, int n) {
     else vk_ts_drop();
     vkEndCommandBuffer(s->cb);
     perf_rec_mark(0);
+    if (slow_ms && kern_now_ns() - sw0 >= (uint64_t)slow_ms * 1000000u) {
+        PlatWaitTop tw = plat_wait_top;
+        rt_log("vk: slow recording, fence %llu, %d handles: %.1f ms, replay thread CPU %.1f ms, lock waits %.1f ms "
+               "(longest %.1f exe+%#lx@exe+%#lx), condition waits %.1f ms", (unsigned long long)fence, n,
+               (kern_now_ns() - sw0) / 1e6, (plat_self_cpu_ns() - sc0) / 1e6, (plat_waited_ns[0] - sl0) / 1e6, tw.ns / 1e6,
+               (unsigned long)(tw.lk ? tw.lk - plat_exe_base() : 0), (unsigned long)(tw.ra ? tw.ra - plat_exe_base() : 0),
+               (plat_waited_ns[1] - sv0) / 1e6);
+        // rt_log cuts a line at ~300 characters: the chunks in pieces, each "slow recording <fence> |..."
+        const char *b = vk_exec_par_slow();
+        for (size_t at = 0, len = strlen(b); at < len;) {
+            size_t take = len - at > 220 ? 220 : len - at;
+            while (take < len - at && take > 40 && b[at + take] != '|') take--;   // whole entries where possible
+            if (take <= 40) take = len - at > 220 ? 220 : len - at;
+            rt_log("vk: slow recording %llu %.*s", (unsigned long long)fence, (int)take, b + at);
+            at += take;
+        }
+    }
     perf_replay(t0);
     if (ss) q1 = kern_now_ns(), ss_ns[SS_RECORD] += q1 - q0, q0 = q1, ss_ns[SS_RECORD_CPU] += thread_cpu_ns() - c0;
     // After the recording: the uploads it asked for (and every earlier one) precede it in queue order, behind the

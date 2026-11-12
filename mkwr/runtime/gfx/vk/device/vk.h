@@ -327,6 +327,14 @@ void vk_upload_work(uint64_t texels);            // ASTC texels the open batch d
 // buf/alloc), then handed to the open batch between vk_upload_begin and vk_upload_end, which frees it once complete
 void *vk_staging_try(VkDeviceSize size, VkBuffer *buf, VmaAllocation *alloc);
 void vk_upload_adopt(VkBuffer buf, VmaAllocation alloc, VkDeviceSize size);
+// MKW_SLOW_REC_MS=N (diagnosis, D-116; vk_sync.c): a recording of N ms or more logs its wall and CPU time and its
+// threads' lock and condition waits; vk_exec_par.c adds each parallel submission's chunks (vk_exec_par_slow)
+int vk_slow_rec_ms(void);
+// with it: the calling thread's time resolving texture entries ([0], creation included) and checking their storage ([1],
+// hash and upload) (vk_tex_slots.c, vk_tex_alias.c)
+extern _Thread_local uint64_t vk_tex_work_ns[3];   // [2]: the ASTC alpha decision at image creation (part of [0])
+void vk_exec_par_slow_reset(void);
+const char *vk_exec_par_slow(void);
 // Deferred destruction: freed once the upload batches recorded so far and the timeline value last noted have completed.
 void vk_defer_image(VkImage img, VmaAllocation alloc);   // alloc NULL: vkDestroyImage only
 void vk_defer_view(VkImageView view);

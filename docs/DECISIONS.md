@@ -3111,3 +3111,12 @@ it was paused etaHEN's `enable_kstuff_on_close` did not run: every later fake-si
   short first-binding checks still cost ~24 s of spinning a run, spread over the chunk threads.
 - Test-run lesson: in the Bash tool's zsh an unquoted variable holding several KEY=VALUE settings is one argument; the
   first u1/u0 pair ran without them (MKW_REPLAY_PAR missing, ~50 fps) and was thrown away.
+
+## D-116: the slow frames are streamed textures met by one chunk; the ASTC alpha decision cached by content (2026-11-12)
+
+- New diagnosis `MKW_SLOW_REC_MS` (off by default): per slow recording, per chunk, CPU vs lock vs condition waits and
+  texture work. It showed the slow frames' long chunk doing texture creation and storage checks for textures the game
+  streams in, with the other chunk threads idle.
+- `MKW_ASTC_ALPHA_CACHE` (default 1): the BC1/BC7 decision keyed by the storage's XXH3, size and block size; exact for
+  identical bytes. ac1 vs sl3: alpha decode time in a race -80%, slow recordings -31%, laps 2-3 1% low +4-6 fps.
+- Next: persist and seed the cache (lap 1), then spread a chunk's texture work.

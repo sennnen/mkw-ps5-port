@@ -5,6 +5,10 @@
 
 #include "platform.h"
 
+int plat_wait_track;                    // platform.h (MKW_SLOW_REC_MS)
+_Thread_local uint64_t plat_waited_ns[2];
+_Thread_local PlatWaitTop plat_wait_top;
+
 // ---- recursive mutex: owner is the holder's thread id (0 when free); only the holder writes depth.
 
 void plat_rmutex_lock_from(PlatRMutex *m, uintptr_t ra) {
