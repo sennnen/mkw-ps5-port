@@ -317,7 +317,13 @@ void vsouts_open(const char *path, const char *seed, int prefer_seed) {
         }
         VT.n = n;
         qsort(VT.e, n, sizeof *VT.e, vout_cmp);
-        rt_log("vk_pipeline: vertex output unions of earlier runs: %u vertex programs (%s)", n, from);
+        int widest = 0, over = 0;
+        for (uint32_t i = 0; i < n; i++) {
+            int w = __builtin_popcount(VT.e[i].mask);
+            widest = w > widest ? w : widest, over += w > 24;
+        }
+        rt_log("vk_pipeline: vertex output unions of earlier runs: %u vertex programs (%s), the widest %d locations, %d "
+               "over 24", n, from, widest, over);
     } else if (f) {
         rt_log("vk_pipeline: %s has another format; the unions start again", from);
     }

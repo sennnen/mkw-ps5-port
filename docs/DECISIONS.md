@@ -2999,3 +2999,28 @@ with no console in the loop. Done; baked and checked here on made-up pipelines, 
   with the cold-begin mprotect inside the unlocked window; `MKW_TEX_AT_SUBMIT` only for textures changed in the last
   ~1 800 submissions (it cost 0.08-0.23 ms a submit for almost no copies). Old behaviour: `MKW_TEX_AT_SUBMIT=0
   MKW_TEX_HASH_UNLOCK=256`. Not done: per-entry locks, `vk_texture_register` off the draw path's lock, g_ql.
+
+## D-110 (2026-11-12) Vertex output unions capped: never over 24 locations, never at RADV's locations 30/31
+
+Run title5 (build 6d5dfdf): every 3D draw black in the race, HUD and menus fine, after a home-screen session had grown
+`pipeline-vsouts.bin` (D-102: the unions kept across runs) from 97 696 to 130 696 bytes; the same build had rendered
+before it. Read from the code (the console test bk1/bk2 decides it):
+
+- **What cannot happen:** a pipeline built with other unions reused. RADV's cache key hashes each stage's module code
+  (`vk_pipeline_hash_shader_stage_blake3`: `module->hash`), and the union is in that code (`spirv_add_outputs`); the
+  in-memory pre-rasterization libraries are keyed by `PrKey`, which holds the union's `missing`/`fin`; optimised
+  pipelines are built from both modules at once. Within a pair, `vs_union_missing` already gives the pair's own type and
+  size where another fragment shader's differ.
+- **What can:** a vertex module with more outputs than the PS5 can export. The unions now carry every fragment shader
+  ever met with a vertex program, across all play: one shared by the world's materials can approach 32 locations.
+  RADV's `SPI_VS_OUT_CONFIG.VS_EXPORT_COUNT` is 5 bits (count - 1): 33 parameters wrap to 1, and every fragment shader
+  of that vertex shader reads the wrong parameters. RADV adds its own beside ours: on the PS5 the emulated strict
+  vertex order puts two tags at locations 30 and 31 (`radv_nir_lower_fs_vertex_order.c`: "a program using them as well
+  loses them"). The harvested unions of 97 696 bytes are 21 locations at the widest, none at 30/31
+  (`tools/ps5/pipeline-seed.sh vsouts FILE`); the console's 130 696-byte file is not here to read: UNVERIFIED cause.
+- **Fix** (`vs_union_missing`): the union never adds locations 30 and 31 (only a fragment shader reading them itself
+  has them), and a union wider than `MKW_VS_OUTS_MAX` (24) locations with the shader's own outputs gives the pair its
+  fragment shader's inputs instead (as before D-102: correct, just less shared). A self-check logs once if any unpacked
+  fragment input of a pair is left unwritten. At start: `vertex output unions of earlier runs: N vertex programs (...),
+  the widest W locations, K over 24`; when the cap acts: `a vertex output union of N locations ... is over
+  MKW_VS_OUTS_MAX`. The offline bake (D-107) runs the same code, so its seed keeps matching.

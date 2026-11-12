@@ -7,6 +7,7 @@
 #   tools/ps5/pipeline-seed.sh uuid [REV]     RADV's pipeline cache UUID for it (BLAKE3 of the revision's bytes:
 #                                             -Dradv-build-id=<rev> in PS5_Vulkan's tools/build-radv.sh)
 #   tools/ps5/pipeline-seed.sh check [DIR]    0 a seed for this RADV; 3 stale (another RADV made it); 4 none; 5 damaged
+#   tools/ps5/pipeline-seed.sh vsouts FILE    the widest vertex output unions of a pipeline-vsouts.bin
 #   tools/ps5/pipeline-seed.sh stage GAMEDIR  copies a good seed into GAMEDIR (a title's game/ folder) and removes a
 #                                             stale one from it; says which. Never fails the build.
 #
@@ -65,6 +66,16 @@ check() {   # DIR; prints one line
 case "${1:-}" in
 rev) rev ;;
 uuid) r=${2:-$(rev)}; uuid "$r" ;;
+vsouts)   # FILE: the widest vertex output unions of a pipeline-vsouts.bin (D-110: over 24, or at 30/31, is capped)
+    python3 -I - "${2:?vsouts FILE}" <<'PY'
+import struct, sys
+d = open(sys.argv[1], "rb").read()
+n = struct.unpack_from("<I", d, 12)[0]
+w = sorted(bin(struct.unpack_from("<I", d, 16 + i * 132 + 32)[0]).count("1") for i in range(n))
+r = sum(1 for i in range(n) if struct.unpack_from("<I", d, 16 + i * 132 + 32)[0] >> 30)
+print(f"{n} vertex programs; widest unions {w[-5:]}; over 24 locations: {sum(x > 24 for x in w)}; at locations 30/31: {r}")
+PY
+    ;;
 check) set +e; check "${2:-$SEED_DIR}"; exit $? ;;
 stage)
     dest=${2:?stage GAMEDIR}

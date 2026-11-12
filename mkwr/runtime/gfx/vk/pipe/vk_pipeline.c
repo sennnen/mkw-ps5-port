@@ -788,9 +788,43 @@ void gkey_fill(const VkPipeState *s, GKey *k) {
 
 // Independent layouts: the outputs the vertex shader lacks from its union with s->fs's inputs added (vs_outs), types in
 // fin. The vertex module (and its pre-rasterization library) depends on the vertex shader and this mask only.
+// The most output locations a vertex module may have (ours, D-110; MKW_VS_OUTS_MAX). The hardware exports at most 32
+// parameters a vertex (SPI_VS_OUT_CONFIG.VS_EXPORT_COUNT is 5 bits) and RADV adds its own beside the locations (the
+// PS5's emulated strict vertex order, primitive id, layer): a union wider than that overflowed the count, every
+// fragment shader read the wrong parameters, and every 3D draw was black (run title5, 2026-11-12, after the unions kept
+// across runs, D-102, had grown over many play sessions; the widest also reached locations 30 and 31, which RADV keeps
+// for its vertex tags). Wider unions give this pair its own inputs instead.
+static uint32_t vs_out_max(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = cfg_get("MKW_VS_OUTS_MAX");
+        v = e && atoi(e) > 0 && atoi(e) <= 32 ? atoi(e) : 24;
+    }
+    return (uint32_t)v;
+}
+
 uint32_t vs_union_missing(const VkPipeState *s, GfxShaderIo fin[32]) {
     GfxShaderIo vout[32];
     uint32_t need = vs_outs(s->vs, s->fs, fin), have = gfx_shader_outputs(s->vs, vout), missing = 0;
+    if (s->fs) {   // locations 30 and 31 are RADV's on the PS5 (the vertex tags of radv_nir_lower_fs_vertex_order.c):
+                   // the union never adds them, only a fragment shader that reads them itself
+        GfxShaderIo fi[32];
+        uint32_t fneed = gfx_shader_inputs(s->fs, fi);
+        need &= ~(3u << 30) | fneed;
+    }
+    if (s->fs && (uint32_t)__builtin_popcount(need | have) > vs_out_max()) {
+        // Too wide (above): the pair's own fragment inputs, as before the union (a module of this pair only)
+        static volatile int32_t told;
+        GfxShaderIo fi[32];
+        uint32_t fneed = gfx_shader_inputs(s->fs, fi), own = 0;
+        for (int i = 0; i < 32; i++)
+            if (fneed >> i & 1 && !fi[i].packed) own |= 1u << i, fin[i] = fi[i];
+        if (plat_inc32(&told) <= 8)
+            rt_log("vk_pipeline: a vertex output union of %d locations (with the shader's own) is over MKW_VS_OUTS_MAX %u: "
+                   "this pair gets its fragment shader's %d inputs", __builtin_popcount(need | have), vs_out_max(),
+                   __builtin_popcount(own));
+        need = own;
+    }
     if (s->fs) {   // a location another fragment shader reads as another type: this pair's type (rare)
         GfxShaderIo fi[32];
         uint32_t fneed = gfx_shader_inputs(s->fs, fi);
@@ -807,6 +841,16 @@ uint32_t vs_union_missing(const VkPipeState *s, GfxShaderIo fin[32]) {
             if (!(need >> i & 1)) fin[i] = (GfxShaderIo){GFX_TYPE_FLOAT, 4, 0}, need |= 1u << i;
     for (int i = 0; i < 32; i++)
         if (need >> i & 1 && !(have >> i & 1)) missing |= 1u << i;
+    // Self-check: every unpacked input of the fragment shader is written (by the shader or added) with its type
+    if (s->fs) {
+        GfxShaderIo fi[32];
+        uint32_t fneed = gfx_shader_inputs(s->fs, fi), bad = 0;
+        for (int i = 0; i < 32; i++)
+            if (fneed >> i & 1 && !fi[i].packed && !(have >> i & 1) &&
+                (!(missing >> i & 1) || fin[i].type != fi[i].type || fin[i].comps < fi[i].comps))
+                bad |= 1u << i;
+        if (bad) LOG_ONCE("vk_pipeline: SELF-CHECK: fragment inputs %#x not written by the vertex module of a pair", bad);
+    }
     return missing;
 }
 
