@@ -400,7 +400,9 @@ split by kind and reader) or keep `queued` for the submits whose destinations th
   `vk_present_drain` before every queued texture release (~15 a frame: 26 000-36 000 releases per 1 800 frames), and
   that drain waits until the present thread is idle, i.e. through its pacing wait to the vsync target and the flip, not
   only until the blit is submitted. The frame split shows 2.3-6.6 ms a frame of "drain" in lr2 with every replay-queue
-  drain cause at 0 waits, so it is this. A replay thread that waits for the vsync in the middle of the next frame's
+  drain cause at 0 waits, so it is most likely this (the other callers that drain the same way are game threads:
+  `vk_be_cpu_synced` after a fence wait when small mirrored targets are dirty, `guest_read`; the split does not say
+  which thread). A replay thread that waits for the vsync in the middle of the next frame's
   submissions starts them late, and a frame with a longer submission then misses its vsync: the 18-30 ms frames.
   The release only needs the blit submitted (the release marks the entry; images go later through the sweep's deferred
   destruction, whose fence follows the blit). `MKW_RELEASE_DRAIN=blit` (built, default off) makes it wait for that only.
