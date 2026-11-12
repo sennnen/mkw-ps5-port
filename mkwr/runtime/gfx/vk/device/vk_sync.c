@@ -135,6 +135,7 @@ void vk_sync_parts_flush(void) {
 static void submit_main(void *arg) {
     (void)arg;
     is_submitter = 1;
+    vk_replay_prio();
     plat_mutex_lock(&pend_mx);
     for (;;) {
         while (!__atomic_load_n(&pend_n, __ATOMIC_ACQUIRE)) plat_cond_wait(&pend_cv, &pend_mx);
@@ -311,6 +312,7 @@ static uint64_t gpu_poll_wait(VkCtx *c, uint64_t want) {
 
 static void completion_main(void *arg) {
     VkCtx *c = arg;
+    vk_replay_prio();
     plat_mutex_lock(&st_lock);
     for (;;) {
         while (!stop && done == issued && !(qn && queue[qhead].fence <= done))
@@ -343,6 +345,10 @@ static void completion_main(void *arg) {
                 uint64_t t0 = kern_now_ns();
                 p.fn(p.arg);
                 cb_note(p.fn, kern_now_ns() - t0);
+            } else if (vk_census_on) {
+                uint64_t t0 = kern_now_ns();
+                p.fn(p.arg);
+                VK_CENSUS(VK_CN_CB), VK_CENSUS_ADD(VK_CN_CB_NS, kern_now_ns() - t0);
             } else {
                 p.fn(p.arg);
             }

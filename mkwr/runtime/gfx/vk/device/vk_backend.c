@@ -282,12 +282,35 @@ static void replay_core(void) {
     plat_thread_affinity(NULL, on ? own : all);
 }
 
+// MKW_REPLAY_PRIO=normal|above|highest (ours, D-083; PS5 default above, elsewhere normal): the scheduling priority of
+// the threads that make a frame's replay (the replay thread, MKW_REPLAY_PAR's chunk threads, the recorder, the submit
+// and completion threads). On the PS5 they ran at the normal level (700) beside ~95 guest threads, those of guest
+// priority 40 or less above it (650, kernel.c), while the replay paces the frame (crit1) and the guest spends ~6
+// cores of CPU, much of it spinning (run m2); a chunk thread off its core holds up the whole submission.
+void vk_replay_prio(void) {
+    static int prio = -100;
+    if (prio == -100) {
+        const char *e = cfg_get("MKW_REPLAY_PRIO");
+#ifdef __PROSPERO__
+        if (!e || !*e) e = "above";
+#else
+        if (!e || !*e) e = "normal";
+#endif
+        int p = !strcmp(e, "highest") ? PLAT_PRIO_HIGHEST : !strcmp(e, "above") ? PLAT_PRIO_ABOVE_NORMAL : PLAT_PRIO_NORMAL;
+        if (__atomic_exchange_n(&prio, p, __ATOMIC_ACQ_REL) == -100)
+            rt_log("vk: replay threads at priority %s (MKW_REPLAY_PRIO)", e);
+    }
+    int p = __atomic_load_n(&prio, __ATOMIC_ACQUIRE);
+    if (p != PLAT_PRIO_NORMAL) plat_thread_priority(p);
+}
+
 // MKW_REPLAY_DELAY_US (a measurement, default 0): the replay thread waits that long before each
 // submission, so a capture's replay (--replay with MKW_REPLAY_ASYNC=1) restores the memory the game wrote after a submit
 // while that submit is still to be recorded, as the game's threads do in a run.
 static void replay_main(void *arg) {
     (void)arg;
     perf_replay_thread();
+    vk_replay_prio();
     const char *de = cfg_get("MKW_REPLAY_DELAY_US");
     uint64_t delay_ns = de ? strtoull(de, NULL, 10) * 1000 : 0;
     if (delay_ns) rt_log("vk: the replay waits %llu us before each submission (MKW_REPLAY_DELAY_US)", (unsigned long long)(delay_ns / 1000));

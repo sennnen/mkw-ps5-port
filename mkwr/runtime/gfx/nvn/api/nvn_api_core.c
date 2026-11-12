@@ -769,7 +769,12 @@ NVN_API(nvnQueueSubmitCommands) {
     // (memory_early.c, MKW_EARLY_READ=3, says the same of one page), and the game builds N+1 while N is replayed and
     // run. For hosts without read traps (the PS5, Windows), where the full wait is the default and puts every hand-off
     // of every submit on the frame's critical path. A held submit neither waits nor is waited for.
-    static int only_prev;
+    // MKW_SUBMIT_CATCHUP=queued (ours, D-083; a candidate, not the default): as prev, but the submit returns once the
+    // submit before it is recorded and on the GPU queue, not done: the console's GPU also may still run N-1 when the CPU
+    // submits N. Run m0: of a ~5.7 ms wait, ~2.0-2.7 ms is "queued to seen done" (the GPU's tail, the kick thread's
+    // suspend point, the completion thread's callbacks). What the game reads of N-1 right after the submit may then be
+    // unwritten for those ms (prev was chosen against a replay ~3 submits behind: trees and cacti dark for a frame).
+    static int only_prev, only_queued;
     static uint64_t prev_plain;   // the newest fence of a submit that was not held
     static int catchup = -1, last = -1, only_reports;
     static uint64_t cs_n, cs_sp, cs_rep, cs_ev, cs_sp_n;
@@ -786,9 +791,11 @@ NVN_API(nvnQueueSubmitCommands) {
         if (!e || !*e) e = "prev";   // the PS5's default (D-066): 36-38 -> 42-44 fps at MKW_FPS=60, no visible change
 #endif
         only_reports = e && !strcmp(e, "report");
-        only_prev = e && !strcmp(e, "prev");
+        only_queued = e && !strcmp(e, "queued");
+        only_prev = (e && !strcmp(e, "prev")) || only_queued;
         catchup = only_reports || only_prev ? 1 : rt_knob("SUBMIT_CATCHUP", mem_early_waits() ? "0" : "1");
-        if (only_prev) rt_log("nvn: submits wait for the replay and GPU work of the submit before them (MKW_SUBMIT_CATCHUP=prev)");
+        if (only_queued) rt_log("nvn: submits wait until the submit before them is recorded and queued (MKW_SUBMIT_CATCHUP=queued)");
+        else if (only_prev) rt_log("nvn: submits wait for the replay and GPU work of the submit before them (MKW_SUBMIT_CATCHUP=prev)");
         else
         rt_log("nvn: submits wait for their replay and GPU work%s (MKW_SUBMIT_CATCHUP)",
                !catchup ? ": off" : catchup == 2 ? " in the B blocks" : only_reports ? " when they report samples passed" : "");
@@ -801,7 +808,10 @@ NVN_API(nvnQueueSubmitCommands) {
     // (not a held one: the console's GPU stops at its wait too, until the other queue's submit; that one waits for both)
     if (catchup && RT_KNOB_ON(catchup) && gfx_replay_async() && !held && (!only_reports || nvn_sub_sp_reports)) {
         uint64_t w = only_prev ? __atomic_load_n(&prev_plain, __ATOMIC_RELAXED) : f;
-        if (w && w <= f && gfx_backend()->fence_done() < w) gfx_backend()->fence_wait(w, 500000000ull);
+        if (w && w <= f && gfx_backend()->fence_done() < w) {
+            if (only_queued && gfx_backend()->fence_wait_issued) gfx_backend()->fence_wait_issued(w, 500000000ull);
+            else gfx_backend()->fence_wait(w, 500000000ull);
+        }
     }
     if (!held) {
         uint64_t pp = __atomic_load_n(&prev_plain, __ATOMIC_RELAXED);

@@ -122,6 +122,9 @@ void vk_census_frame(void) {
            d[VK_CN_PART] / nf, cn_name(VK_CN_CB_BEGIN), d[VK_CN_CB_BEGIN] / nf, cn_name(VK_CN_SEMVAL),
            d[VK_CN_SEMVAL] / nf, cn_name(VK_CN_FWAIT), d[VK_CN_FWAIT] / nf, d[VK_CN_FWAIT_NS] / 1e6 / nf);
     if (*drv) rt_log("vk: census%s", drv);
+    rt_log("vk: census per frame: completion callbacks %.1f (%.3f ms, before the waiters are released); timestamp query "
+           "reads %.1f (%.3f ms in vkGetQueryPoolResults, %.3f ms in vkResetQueryPool)", d[VK_CN_CB] / nf,
+           d[VK_CN_CB_NS] / 1e6 / nf, d[VK_CN_QRES] / nf, d[VK_CN_QRES_NS] / 1e6 / nf, d[VK_CN_QRESET_NS] / 1e6 / nf);
     vk_exec_par_census(nf);
     cn_t0 = now, cn_frames = 0;
 }

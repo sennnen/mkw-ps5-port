@@ -215,9 +215,12 @@ static void ts_rewrite(VkExec *ex, const p_report_counter *p) {
 static int ts_read(int32_t q, uint64_t *real) {
     VkDevice dev = vk_ctx()->device;
     uint64_t v[2] = {0, 0};
+    uint64_t c0 = vk_census_on ? kern_now_ns() : 0, c1 = 0;
     VkResult res = vkGetQueryPoolResults(dev, ts_pool, (uint32_t)q, 1, sizeof v, v, sizeof v,
                                          VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+    if (c0) c1 = kern_now_ns(), VK_CENSUS(VK_CN_QRES), VK_CENSUS_ADD(VK_CN_QRES_NS, c1 - c0);
     vkResetQueryPool(dev, ts_pool, (uint32_t)q, 1);
+    if (c0) VK_CENSUS_ADD(VK_CN_QRESET_NS, kern_now_ns() - c1);
     __atomic_store_n(&ts_busy[q], 0, __ATOMIC_RELEASE);
     if ((res != VK_SUCCESS && res != VK_NOT_READY) || !v[1]) return ts_n_old++, 0;
     uint64_t now = rt_ticks_real();

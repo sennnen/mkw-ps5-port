@@ -538,13 +538,14 @@ void vk_gp_frame(void);                     // at a present: reads the finished 
 // MKW_REPLAY_CENSUS (diag/vk_census.c): Vulkan calls, submits and waits per frame, a line every 5 s. Keys below
 // VK_CN_CMDS are the recorder's packet ops (vk_rec_int.h R_*), counted by the rc_*/rec_* wrappers on every thread.
 enum { VK_CN_CMDS = 64, VK_CN_QSUBMIT = VK_CN_CMDS, VK_CN_QSUBMIT_NS, VK_CN_CB_BEGIN, VK_CN_SEMVAL, VK_CN_PART,
-       VK_CN_FWAIT, VK_CN_FWAIT_NS, VK_CN_N };
+       VK_CN_FWAIT, VK_CN_FWAIT_NS, VK_CN_QRES, VK_CN_QRES_NS, VK_CN_QRESET_NS, VK_CN_CB, VK_CN_CB_NS, VK_CN_N };
 extern int vk_census_on;
 void vk_census_init(void);                  // reads the switch (vk_sync_start)
 uint64_t *vk_census_tl(void);               // this thread's counters
 #define VK_CENSUS_ADD(k, v) (vk_census_on ? (void)(vk_census_tl()[k] += (v)) : (void)0)
 #define VK_CENSUS(k) VK_CENSUS_ADD(k, 1)
 void vk_census_frame(void);                 // the replay thread at each present
+void vk_replay_prio(void);                  // MKW_REPLAY_PRIO (vk_backend.c): the calling replay thread's priority
 int vk_pt_on(void);
 void vk_pt_mark(VkCommandBuffer cb, uint32_t key);   // outside a pass; key: w << 16 | h of the pass beginning, else 0
 void vk_pt_submit_begin(VkCommandBuffer cb);

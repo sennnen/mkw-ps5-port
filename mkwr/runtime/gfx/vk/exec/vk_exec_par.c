@@ -111,11 +111,14 @@ static struct {
     uint64_t n_par, n_serial[WHY_N], n_chunks, n_draws, walk_ns, rec_ns, max_rec_ns, drops_early, w_subs, w_frames0, n_cond, n_again;
     uint64_t n_inpass;    // chunks cut inside a pass (at twice their draws without a target change)
     int inpass;           // MKW_REPLAY_PAR_INPASS (default 1): those cuts made
+    int inpass_x;         // MKW_REPLAY_PAR_INPASS_X (default 2): a cut inside a pass at that many times the chunk's draws
+    int samedepth;        // MKW_REPLAY_PAR_SAMEDEPTH (D-083): a target change keeping a one-layer depth image may cut
     // MKW_REPLAY_CENSUS (D-083), since the last census line: chunk recordings, their wall and CPU time and draws, the
     // delay from the job's start to each chunk's start, the replay thread's waits for chunks in send_ready, the span
     // from the job's start to its last chunk's end, and the same span had each chunk run alone at its own speed
     // (the critical chunk: the longest).
     uint64_t cs_n, cs_wall, cs_cpu, cs_draws, cs_pick, cs_wait, cs_span, cs_maxch, cs_jobs, cs_rt_chunks;
+    uint64_t cs_maxdraws, cs_maxk, cs_maxdraws_cur, cs_maxk_cur;   // the longest chunk's draws and index, summed
 } P;
 
 
@@ -210,7 +213,7 @@ static int plan(const VkExec *ex0, const uint64_t *handles, int n, int C) {
                 const VkTexImage *di = r->depth ? vk_texture_get(r->depth) : NULL;
                 VkImage dimg = di ? di->image : VK_NULL_HANDLE;
                 if (!P.cut && !P.cut_op && in_chunk >= chunk_size(P.nch - 1, C) && P.nch < MAX_CHUNKS &&
-                    (P.depth_off || ((!dimg || dimg != P.wdimg) && !P.dc_img)))
+                    (P.depth_off || ((!dimg || dimg != P.wdimg || (P.samedepth && P.wdlayers < 2)) && !P.dc_img)))
                     in_chunk = 0, chunk_add(&at, w);
                 P.wdimg = dimg, P.wdlayers = di ? di->layers : 0;
                 if (dimg) dimg_note(dimg);
@@ -261,7 +264,7 @@ static int plan(const VkExec *ex0, const uint64_t *handles, int n, int C) {
             if (is_draw(h->op)) {
                 draws++;
                 if (P.cut_op ? 0 : P.cut ? draws == P.cut
-                             : ++in_chunk >= 2 * chunk_size(P.nch - 1, C) && P.inpass && P.nch < MAX_CHUNKS && !P.dc_img)
+                             : ++in_chunk >= P.inpass_x * chunk_size(P.nch - 1, C) && P.inpass && P.nch < MAX_CHUNKS && !P.dc_img)
                     P.plan_ops++, in_chunk = 0, chunk_add(&p, w), P.plan_ops--, P.n_inpass += !P.cut;
             } else if (!vk_exec_state_op(w, h->op, a) && !vk_exec_bind_state(w, h->op, a)) {
                 vk_exec_xfer_state(w, h->op, a);
@@ -373,6 +376,7 @@ static void take_chunks(int t, uint32_t gen) {
 static void worker_main(void *arg) {
     int t = (int)(intptr_t)arg;
     uint32_t seen = 0;
+    vk_replay_prio();
     for (;;) {
         plat_mutex_lock(&P.lock);
         while (P.gen == seen) plat_cond_wait(&P.work, &P.lock);
@@ -398,6 +402,20 @@ static void setup(void) {
     // and load the pass's targets again behind a full barrier (pab3); with them the GPU went +1.6-1.9 ms a frame on the
     // 660M (cut2) and +3 on the GTX 1050 Ti (wpar1).
     P.inpass = rt_knob("REPLAY_PAR_INPASS", "1") != 0;
+    e = cfg_get("MKW_REPLAY_PAR_INPASS_X");
+    P.inpass_x = e && atoi(e) > 0 ? atoi(e) : 2;
+    // MKW_REPLAY_PAR_SAMEDEPTH (ours, D-083; PS5 default 1, elsewhere 0): a chunk may also end where the colour targets
+    // change and the depth image stays, when that image has one layer. The rule against cutting while the depth image
+    // stays is for the layered shadow map (its layers cleared at once within one chunk, dc_layered), but it held for
+    // the race's main depth buffer too, which most of the scene's passes share: chunks then grew to the in-pass cut at
+    // twice their draws (~700), and the longest chunk set the submission's recording time (run n0: 11-12 ms of a 12-14
+    // ms span, chunks 4.3-4.9 ms on average). A cut there costs what a target change already costs: the pass ends.
+    e = cfg_get("MKW_REPLAY_PAR_SAMEDEPTH");
+#ifdef __PROSPERO__
+    P.samedepth = !e || !*e || atoi(e) > 0;
+#else
+    P.samedepth = e && atoi(e) > 0;
+#endif
     e = cfg_get("MKW_REPLAY_PAR_THREADS");   // threads besides the replay thread
     uint32_t cpus = plat_cpu_count();
     P.threads = e ? atoi(e) : cpus >= 8 ? 3 : cpus >= 4 ? 2 : 1;
@@ -523,9 +541,10 @@ int vk_exec_par(VkExec *ex, const uint64_t *handles, int n, int diag) {
             P.cs_n++, P.cs_wall += c->t1 - c->t0, P.cs_cpu += c->cpu, P.cs_draws += (uint64_t)c->draws;
             P.cs_pick += c->t0 > t1 ? c->t0 - t1 : 0, P.cs_rt_chunks += c->thread == 0;
             if (c->t1 > end) end = c->t1;
-            if (c->t1 - c->t0 > maxch) maxch = c->t1 - c->t0;
+            if (c->t1 - c->t0 > maxch) maxch = c->t1 - c->t0, P.cs_maxdraws_cur = (uint64_t)c->draws, P.cs_maxk_cur = (uint64_t)k;
         }
         P.cs_span += end - t1, P.cs_maxch += maxch, P.cs_jobs++;
+        P.cs_maxdraws += P.cs_maxdraws_cur, P.cs_maxk += P.cs_maxk_cur;
     }
     // The rest of the submission continues from the state after its last op, in the command buffer of the last send.
     VkExec keep = *ex;
@@ -576,8 +595,9 @@ void vk_exec_par_census(double nf) {
            "chunk; a chunk: %.2f ms wall, %.2f ms CPU (%.1f us a draw), starts %.2f ms after the job",
            j / nf, n / j, P.cs_rt_chunks / j, P.cs_draws / n, P.cs_wall / 1e6 / n, P.cs_cpu / 1e6 / n,
            P.cs_draws ? P.cs_cpu / 1e3 / (double)P.cs_draws : 0.0, P.cs_pick / 1e6 / n);
-    rt_log("vk: census chunks: a submission: chunks from start to last end %.2f ms, its longest chunk %.2f ms, the "
-           "replay thread waiting for chunks %.2f ms", P.cs_span / 1e6 / j, P.cs_maxch / 1e6 / j, P.cs_wait / 1e6 / j);
+    rt_log("vk: census chunks: a submission: chunks from start to last end %.2f ms, its longest chunk %.2f ms (%.0f "
+           "draws, chunk %.1f on average), the replay thread waiting for chunks %.2f ms", P.cs_span / 1e6 / j,
+           P.cs_maxch / 1e6 / j, P.cs_maxdraws / j, P.cs_maxk / j, P.cs_wait / 1e6 / j);
     P.cs_n = P.cs_wall = P.cs_cpu = P.cs_draws = P.cs_pick = P.cs_wait = P.cs_span = P.cs_maxch = P.cs_jobs = 0;
-    P.cs_rt_chunks = 0;
+    P.cs_rt_chunks = P.cs_maxdraws = P.cs_maxk = 0;
 }
