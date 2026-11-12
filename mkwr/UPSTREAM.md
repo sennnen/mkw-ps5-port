@@ -128,3 +128,21 @@ under the queue lock), `4267d75` (texture pool capped at 8 blocks), `af5f324` (s
 the GPU's own), `c85d03c` (a focus change reaches the game only after its startup logo), `dba9868` (task/mesh as
 compute on AMD's own driver), `15a0173` (nn::socket answered by name; ours answers it in `ov_net.c`), the translator's
 speed-ups (`36d48dd`, `1175d47`, `b0061b7`), frame generation, ultrawide.
+
+Looked at again on 2026-11-12 (upstream `649bab1`, 5 commits past `05057d8`; open pull requests read as data, not
+built). Most valuable first:
+
+| Upstream | What | For us |
+|---|---|---|
+| PR #141 (riyadhHDA, `fix/replay-par-amd`, open) | `MKW_REPLAY_PAR` chunks are ended by the thread that recorded them; the part's end timestamp goes into a command buffer of the replay thread's own pool; `send_ready` no longer ends a chunk before recording it again. The validation layer saw two threads in one `VkCommandPool` (`vk_sync_split_with` wrote `vk_ts_end` into the last chunk and ended every chunk while the chunk threads recorded their next chunks); AMD's Windows driver crashed after ~3 min of race | Ours has the same code (`device/vk_sync.c vk_sync_split_with`, `exec/vk_exec_par.c send_ready`); we run `MKW_REPLAY_PAR` on the PS5. A data race on RADV too: a candidate for flicker and crashes in races. Merge (MIT) |
+| PR #129 (guillo1990, open) | `cached_shader` keeps a miss, so a program without prepared SPIR-V is not hashed and looked up at every draw (4.9 us each on the replay thread) | `exec/vk_exec_draw.c cached_shader`, same code. Merge (MIT) |
+| `649bab1` | ASTC regions larger than the scratch chunk are decoded in bands of block rows instead of taking a buffer of their own; VMA allocations of 5 ms or more logged | Overlaps our `MKW_STAGING_MAX_MIB` banding (D-064) in `tex/vk_astc.c`; merge with care |
+| `18c7c34` | the sparse bind log line gives the time spent in `vkQueueBindSparse` | Diagnostic; merge |
+| PR #131 (open) | the boot prewarm's wait for the pipe pool's jobs has the 20 s stall limit too | We run `MKW_PIPE_PREBUILD=0`; low |
+| PR #144 (open) | nn::socket over host sockets and LAN play (`MKW_LAN`); replaces `15a0173` | Online/LAN, not split screen; idea for later |
+| PR #80, #130, #109 | draw-level dump diagnostics (`MKW_DUMP_DRAWS`, `MKW_RTSTATS`); the output's lines fitted to a narrower window; AArch64 Linux | #80 is worth taking for the flicker hunt; the others no |
+| issue #61 (open) | text glyphs of other labels drawn over a label in the same frame, with the replay on the submitting thread too; the maintainer's reading: the GPU reads the vertices while the game already writes the next frame's, "when the game is told the GPU is done" | Bears on `MKW_SUBMIT_CATCHUP=prev` (`nvn/api/nvn_api_core.c`) and our flicker; no fix upstream yet |
+
+Of the list above, `60961f0` stays the most important (needs the lifted code made again); `dba9868` is moot (Hookshot
+found RADV's native task/mesh path deadlocks gfx and gang-compute rings; we already run `MKW_MESH_COMPUTE=1`);
+`4267d75` matters more now that Grand Prix memory is the limit (D-063, D-070).
