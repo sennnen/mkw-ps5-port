@@ -14,6 +14,8 @@
 // change can show only where the game rewrites bytes its own sync does not cover; with a relaxed catch-up it is the
 // proof that the replay read nothing that changed (or the list of what does). A binding covers a whole buffer while a
 // draw may read part of it, so a change found here is an upper bound: the chunk's address says which buffer.
+// Textures the CPU rewrites (D-078's set, hashed at every check) are read when the replay records the submission, not
+// at the submit: their storage is hashed at each submit as well and compared where the replay checks them.
 // The census line also answers how many distinct bytes a submission references by kind (the size a per-submit copy of
 // the dynamic ones would have to handle).
 #include <stdio.h>
@@ -24,6 +26,7 @@
 #include "host.h"
 #include "nvn_api.h"
 #include "vk.h"
+#include "vk_exec.h"
 #include "platform/platform.h"
 
 #define CHUNK (64ull << 10)
@@ -37,11 +40,22 @@ static const char *const kind_name[NKIND] = {"vertex", "index", "storage", "indi
 
 typedef struct { uint64_t lo, hi; uint32_t kinds; } LRng;
 typedef struct { uint64_t lo, hash; uint32_t len, kinds; int cls; } LChunk;
+#define TEX_MAX 256
+#define TSNAP 64
+typedef struct { uint64_t fence; int n; uint64_t addr[TEX_MAX], hash[TEX_MAX]; } TexSnap;
 typedef struct {
     uint64_t fence, done0, frame;
+    TexSnap *tex;   // the CPU-rewritten textures as the submit found them (handed to tsnap once queued)
     int n;
     LChunk c[];
 } LRec;
+// The CPU-rewritten textures: storage and size (tl_lock); their hashes per submission by fence (ts_lock).
+static struct { uint64_t addr, size; } tlist[TEX_MAX];
+static int ntlist;
+static PlatMutex tl_lock = PLAT_MUTEX_INIT, ts_lock = PLAT_MUTEX_INIT;
+static TexSnap *tsnap[TSNAP];
+static volatile uint64_t t_checks, t_changed, t_missing;
+static volatile int32_t t_logged;
 
 static int budget_mib = -1;   // 0: off
 // The game's thread under the front end's submit lock (vk_be_submit): one submission at a time.
@@ -186,6 +200,40 @@ void vk_late_cmp_gpu_write(uint64_t a, uint64_t n, uint64_t fence) {
     if (budget_mib > 0 && n && fence) gw_add(a, n, fence);
 }
 
+void vk_late_cmp_tex_exact(uint64_t storage, uint64_t size) {
+    if (budget_mib <= 0 || !storage || !size) return;
+    plat_mutex_lock(&tl_lock);
+    int i = 0;
+    while (i < ntlist && tlist[i].addr != storage) i++;
+    if (i < TEX_MAX) {
+        tlist[i].addr = storage, tlist[i].size = size;
+        if (i == ntlist) ntlist++;
+    }
+    plat_mutex_unlock(&tl_lock);
+}
+
+void vk_late_cmp_tex_check(uint64_t storage, uint64_t hash) {
+    uint64_t f = vk_exec_recording_fence();
+    if (budget_mib <= 0 || !f) return;
+    int found = 0, changed = 0;
+    plat_mutex_lock(&ts_lock);
+    const TexSnap *s = tsnap[f % TSNAP];
+    if (s && s->fence == f)
+        for (int i = 0; i < s->n; i++)
+            if (s->addr[i] == storage) {
+                found = 1, changed = s->hash[i] != hash;
+                break;
+            }
+    plat_mutex_unlock(&ts_lock);
+    __atomic_fetch_add(&t_checks, 1, __ATOMIC_RELAXED);
+    if (!found) __atomic_fetch_add(&t_missing, 1, __ATOMIC_RELAXED);
+    if (!changed) return;
+    __atomic_fetch_add(&t_changed, 1, __ATOMIC_RELAXED);
+    if (__atomic_add_fetch(&t_logged, 1, __ATOMIC_RELAXED) <= FIRST_LOGGED)
+        rt_log("vk: late read: texture storage %#llx changed between the submit of fence %llu and its recording (GPU at %llu)",
+               (unsigned long long)storage, (unsigned long long)f, (unsigned long long)vk_sync_fence_done());
+}
+
 static void done_cb(void *arg) {   // the completion thread, before the fence's waiters are released
     LRec *r = arg;
     uint64_t t0 = kern_now_ns(), frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
@@ -233,7 +281,8 @@ static void line(void) {
            "storage %.2f indirect %.3f copy-src %.2f (not in a host pool %.2f); hashed %.2f MiB (%.0f chunks, %.0f known "
            "to change) in %.3f ms at the submit; at the fence %.3f ms a submit; changed in between: %llu chunks in %llu "
            "frames (vertex %llu index %llu storage %llu indirect %llu copy-src %llu; CPU_CACHED %llu CPU_UNCACHED %llu), "
-           "written by the GPU itself %llu, left alone while watched %llu, ring overruns %llu",
+           "written by the GPU itself %llu, left alone while watched %llu, ring overruns %llu; CPU-rewritten textures "
+           "checked at the recording %llu, changed since the submit %llu (not hashed at it %llu)",
            (unsigned long long)c_subs, c_ranges / s, c_regions / s, c_bytes[0] / s / 1048576.0, c_bytes[1] / s / 1048576.0,
            c_bytes[2] / s / 1048576.0, c_bytes[3] / s / 1048576.0, c_bytes[4] / s / 1048576.0, c_unres / s / 1048576.0,
            c_hashed / s / 1048576.0, c_chunks / s, c_hot / s, c_ns / s / 1e6,
@@ -249,8 +298,12 @@ static void line(void) {
            (unsigned long long)__atomic_exchange_n(&d_cls_unc, 0, __ATOMIC_RELAXED),
            (unsigned long long)__atomic_exchange_n(&d_gpu, 0, __ATOMIC_RELAXED),
            (unsigned long long)__atomic_exchange_n(&d_watched, 0, __ATOMIC_RELAXED),
-           (unsigned long long)__atomic_exchange_n(&d_ring, 0, __ATOMIC_RELAXED));
+           (unsigned long long)__atomic_exchange_n(&d_ring, 0, __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_exchange_n(&t_checks, 0, __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_exchange_n(&t_changed, 0, __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_exchange_n(&t_missing, 0, __ATOMIC_RELAXED));
     __atomic_store_n(&d_logged, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&t_logged, 0, __ATOMIC_RELAXED);
     c_subs = c_ranges = c_regions = c_unres = c_hashed = c_chunks = c_hot = c_ns = 0;
     memset(c_bytes, 0, sizeof c_bytes);
     __atomic_store_n(&d_chunks, 0, __ATOMIC_RELAXED);
@@ -315,7 +368,13 @@ void *vk_late_cmp_take(const uint64_t *handles, int n) {
     if (used < budget) cursor = 0;   // all of it fitted: start over next time
     c_hashed += used, c_chunks += (uint64_t)np;
     LRec *r = malloc(sizeof *r + sizeof *r->c * (size_t)np);
-    if (!r) rt_fatal("vk_late_cmp: out of memory");
+    if (!r || !(r->tex = malloc(sizeof *r->tex))) rt_fatal("vk_late_cmp: out of memory");
+    plat_mutex_lock(&tl_lock);
+    r->tex->n = ntlist;
+    for (int i = 0; i < ntlist; i++) r->tex->addr[i] = tlist[i].addr, r->tex->hash[i] = tlist[i].size;
+    plat_mutex_unlock(&tl_lock);
+    for (int i = 0; i < r->tex->n; i++)   // (a texture freed since is hashed for nothing: its check never comes)
+        r->tex->hash[i] = vk_texpre_hash((const void *)(uintptr_t)r->tex->addr[i], r->tex->hash[i]);
     r->done0 = done0, r->frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), r->n = np;
     memcpy(r->c, pick, sizeof *r->c * (size_t)np);
     c_ns += kern_now_ns() - t0;
@@ -330,5 +389,12 @@ void vk_late_cmp_queued(void *take, uint64_t fence) {
     if (!r) return;
     for (int i = 0; i < nvn_sub_ndst; i++) gw_add(nvn_sub_dst[i].addr, nvn_sub_dst[i].size, fence);
     r->fence = fence;
+    r->tex->fence = fence;
+    plat_mutex_lock(&ts_lock);
+    TexSnap *old = tsnap[fence % TSNAP];
+    tsnap[fence % TSNAP] = r->tex;
+    plat_mutex_unlock(&ts_lock);
+    free(old);
+    r->tex = NULL;
     vk_completion_add(fence, done_cb, r);
 }

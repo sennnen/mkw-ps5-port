@@ -510,6 +510,7 @@ static void exact_take(Tex *e, uint8_t why) {
     uint8_t was = e->hash_exact;
     e->hash_exact |= why;
     if (was) return;
+    vk_late_cmp_tex_exact((uint64_t)(uintptr_t)e->t.mem, e->t.L.size);   // MKW_LATE_READ_CMP: hashed at each submit too
     static volatile int32_t n_taken;
     int32_t k = plat_inc32(&n_taken);
     const nvn_texdesc *d = &e->t.d;
@@ -669,6 +670,7 @@ static int refresh(Tex *e, int ch) {
     known = e->uploaded && e->hashed;      // (another thread may have checked it while the lock was dropped)
     H.bytes += e->t.L.size + en, H.ns += plat_now_ns() - t0;
     e->hash_n = 0, e->hash_t = t0;
+    if (e->hash_exact && fits) vk_late_cmp_tex_check((uint64_t)(uintptr_t)e->t.mem, h);   // MKW_LATE_READ_CMP
     if (known && h == e->hash) {
         H.same++;
         if (e->hash_same < 255) e->hash_same++;
