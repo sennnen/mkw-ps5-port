@@ -26,6 +26,8 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
+# Our RADV carries wsi_videoout_handle() (tools/ps5/patches/ps5_mesa-videoout-handle.patch, D-095): the display clock uses it.
+export MKW_RT_DEFS="${MKW_RT_DEFS--DMKW_RADV_VIDEOOUT_HANDLE}"
 if [ "$link_only" = 0 ]; then
     [ -f "$DEPS/libvpx.a" ] || "$MKW_ROOT/tools/ps5/deps-mkwr.sh"
     MKW_CCACHE=0 python3 "$M/tools/build/build.py" --target ps5 --gen "$MKW_WORK_DIR/mkwr/generated" \
