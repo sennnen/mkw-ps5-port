@@ -179,6 +179,60 @@ spinning by the cap, spinning cores, mean window), `platform: sched_yield a fram
 sends with 2+ signals). Host test: `tests/ps5_sync/run.sh tsan` (relay ring, fan-out with batched wakes, window growth
 and shrink, the spinner cap, the NWAKE self-test; a lost wake fails it, checked by breaking the batched wake).
 
+## (g) After the diet: what is left, the 1% low, NWAKE (runs sys0/sys1/sys2, logs and code only)
+
+**The ~250 futex waits and ~245 wakes a frame left (sys1).** The counters count only our own primitives
+(`plat_cond_*`, `plat_mutex_*` in ps5_sync.c): RADV's and libc's own waits are not in them (they are in the "kernel"
+CPU). Split: 12 lock sleeps and 17 lock wakes (G, the address queues, tex_lock and the other runtime locks after their
+30 us spin); the rest condition-variable sleeps, ~241 of 530 waits. Signals a frame: ~600, of which ~490 are the
+kernel's deferred signals to guest threads (`deferred signals: 27 700 sends a second`), so ~110 are the runtime's own
+(replay, chunk, completion, recorder, present threads); at that ratio ~40 sleeps a frame are host threads and ~200 are
+guest threads asleep on their own `t->cv`: in a WaitForAddress (the game's light events and semaphores, its job
+system: 512 of the ~560 guest waits a frame in q2's trace; ArbitrateLock 28, WaitProcessWideKey 6, WaitSynchronization
+5) or waiting for a virtual core (192 in q2). Of the guest's address waits 27% last over 200 us and of the core waits
+15%: ~170 a frame, close to the ~200 sleeps left, so what still sleeps is mostly threads that really idle (workers
+between bursts, 0.2 to several ms), which no affordable spin catches (sys2: a 400 us window, 6 spinners: 45 sleeps
+fewer for 0.5 core more, no gain). Per-thread parking with a state word and wake elision for a spinning target are
+what the counted-sleeper word already does; a hand-off without a wake is impossible once the target sleeps in the
+host kernel. What could take the next slice:
+- **Pre-waking by phase**: a worker's long waits end at about the same point of each frame (the game's job bursts).
+  A per-thread predictor keyed on time since the frame's start (not on the wait's length) could start the spin ~100 us
+  before the predicted wake: haltpoll's window applied to a phase. Worth up to the wake latency (~70 us) on each of
+  the ~170 a frame, of which the path holds perhaps 5-15 (0.3-1 ms). Speculative; needs the crit trace below first.
+- **Waking from a helper**: the waker pays the ~25 us wake call on its own thread before it goes on; a dedicated
+  thread (spinning while the game is in a frame: ~1 core) could make the call instead. The woken thread's latency is
+  unchanged; the waker's path loses ~25 us per sleeper it wakes (~10-15 on the path: 0.25-0.4 ms). Costs a core.
+- **Pausing kstuff** (the user's call): every remaining call ~1 us instead of ~24: ~500 calls a frame, ~12 ms of CPU
+  and the 70 us latencies, in one switch.
+
+**The 1% low of ~29 fps.** It is a quantisation, not a stall: 1% low reports the 1st percentile frame, and as long as
+more than 1% of frames take two vsyncs (33.4 ms -> 29.9 fps) it stays near 29.4. In sys1's race windows 42-52 frames a
+minute took 33 ms or more (1.2-1.5%; 16-17 a minute 40 ms or more), 79-102 took 25-32 ms. Not periodic: the stats
+thread runs once a minute (one frame at most), the reclaim thread made no pass in sys1 (0 "zero reclaim" lines; r0 had
+19, at 65-90 ms each, when the pool was shorter), pipeline waits were 0.2-2.5 ms per 5 s in all, and the worst frames
+(6756, 7317-8, 7816, 8495, 9824, 10682, 10988, 13037, 13131, 13330, 13519) have no common spacing. What they are:
+- **Memory pool finalizes** (`vk: replay queue at frame N: pool_fini`): 37-83 a half minute, 9-17 of them waited
+  81-150 ms in all, ~9 ms each: ~25-30 frames a minute get ~9 ms longer, enough to push a 20-25 ms frame past 33 ms.
+  The game frees pools mid-race; on the Switch that does not wait for anything (ours: the replay must finish with the
+  pool first). Fix direction: a finalize that only waits for the submits that use the pool, or defers the free.
+- **Replay spikes** of 40-133 ms (~4 a minute in the race, more at the map change: frames 14480-14800 load the next
+  course, `PreloadCourse`): `frametime: worst frame` puts them in "replay" with no pipeline build and no upload, so
+  something inside the replay thread's work (RADV allocation or binding, a texture hash, a lock) for tens of ms:
+  `MKW_TRACE=perf` (the op-class split) is the measurement.
+
+**Why NWAKE was never used.** It passed its self-test on the console (`umtx NWAKE: on`, a sleeper woke in 0.09 ms),
+but every deferred flush carried exactly one signal (0 of ~28 000 a second with two or more): the game's
+SignalToAddress wakes one waiter per call (count 1), a core release grants one core, and the broadcasts
+(SignalProcessWideKey to all) are ~6 a frame. Batching would need holding signals across SVCs, which adds latency.
+Off by default since; the code stays (`MKW_PS5_NWAKE=1`).
+
+**Next batch (three runs, this build, defaults on):**
+1. `crit-s1`: `MKW_TRACE=sched MKW_CRIT=5000-5300 MKW_CRIT_OUT=/app0/game/crit-s1.bin`: the critical path with the diet
+   on (wake latency and core waits on the path now; which sleeps remain on it); decides pre-waking vs a wake helper.
+2. `perf-s1`: `MKW_TRACE=perf MKW_TRACE_TL=300`: the replay spikes and the pool finalize waits by op class.
+3. `sys0b`: a second `MKW_PS5_SPIN=fixed MKW_YIELD_SPIN_US=0` run, to put a noise bar on the +6 fps (sys0's later
+   60 s windows came within 2-5 fps of sys1's).
+
 ## Ranked plan (expected ms a frame on the path, risk)
 
 1. **System-call cost** (section c; D-086 took ~6 fps of it in our code, section f; what is left: ~250 futex waits and
