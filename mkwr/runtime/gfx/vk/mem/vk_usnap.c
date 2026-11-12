@@ -333,7 +333,7 @@ void vk_usnap_begin(const uint64_t *handles, int n, uint64_t fence) {
 }
 
 void vk_usnap_end(uint64_t fence) {
-    if (U.arena) vk_completion_add(fence, arena_done, U.arena), U.arena = NULL;
+    if (U.arena) vk_completion_mark_late(arena_done), vk_completion_add(fence, arena_done, U.arena), U.arena = NULL;
     U.on = 0, U.gen++;
 }
 

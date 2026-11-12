@@ -488,6 +488,7 @@ static void report_counter(VkExec *ex, const p_report_counter *p) {
             if (r->ts > r->g->last) r->g->last = r->ts;
             r->q = ts_write(ex, p);
         }
+        if (nvn_report_at_submit()) vk_completion_mark_late(counter_cb);   // else it writes the report itself
         vk_completion_add(ex->fence, counter_cb, r);
     }
     pending[pending_head++ % PENDING] = (typeof(pending[0])){p->addr, ex->fence, samples};

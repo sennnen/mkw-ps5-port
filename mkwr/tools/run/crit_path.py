@@ -11,10 +11,16 @@ the wake that ended the wait names the waker: the time from that signal to the e
 the walk goes on on the waker at the moment it signalled. A wait no guest thread ended (a timeout, a host signal)
 counts whole. The sums per frame add up to the frame interval.
 
-Usage: uv run tools/run/crit_path.py <crit.bin> [--top N]   (MKW_CRIT=w8-20 MKW_CRIT_OUT=... tools/run/race.sh NAME)
+Usage: uv run tools/run/crit_path.py <crit.bin> [--top N] [--sites ELF [--base HEX]]   (MKW_CRIT=w8-20 MKW_CRIT_OUT=...)
+
+--sites (ours, D-083): the host-call time on the path by call site (the state's object is the return address of the
+core hand-off, kernel_cores.c), named with llvm-symbolizer against the build's ELF; --base: what to subtract first
+(0x400000 on the PS5, where plat_exe_base reads 0).
 """
 
 import argparse
+import os
+import subprocess
 import bisect
 import struct
 from collections import Counter, defaultdict
@@ -53,9 +59,11 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("crit")
     ap.add_argument("--top", type=int, default=30)
+    ap.add_argument("--sites", help="ELF to name host-call sites with")
+    ap.add_argument("--base", default="0", help="subtracted from a site before symbolizing (hex)")
     a = ap.parse_args()
     threads, ev = load(a.crit)
-    seg = defaultdict(lambda: ([], [], []))  # per thread: starts, states, wakers at the start
+    seg = defaultdict(lambda: ([], [], [], []))  # per thread: starts, states, wakers at the start, objects
     wakes = defaultdict(lambda: ([], []))  # per thread: signal times, wakers
     frames = []
     for e in ev:
@@ -65,6 +73,7 @@ def main():
             s[0].append(int(e["ts"]))
             s[1].append(int(e["st"]))
             s[2].append(int(e["b"]))
+            s[3].append(int(e["obj"]))
         elif k == CRIT_WAKE:
             w = wakes[int(e["a"])]
             w[0].append(int(e["ts"]))
@@ -72,13 +81,14 @@ def main():
         else:
             frames.append((int(e["ts"]), int(e["a"]), int(e["obj"])))
     tot = Counter()
+    sites = Counter()   # host time on the path by (thread, site)
     lens = []
     for (t0, p0, _), (t1, p1, _) in pairwise(frames):
         x, t, steps = p1, t1, 0
         acc = Counter()
         while t > t0 and steps < 100000:
             steps += 1
-            starts, states, _ = seg[x]
+            starts, states, _, objs = seg[x]
             i = bisect.bisect_left(starts, t) - 1
             if i < 0:
                 acc[(x, "unknown")] += t - t0
@@ -86,6 +96,8 @@ def main():
             st, lo = states[i], max(starts[i], t0)
             if st in (S_RUN, S_CORE, S_HOST, S_SLEEP) or st >= len(STATES):
                 acc[(x, STATES[st] if st < len(STATES) else f"s{st}")] += t - lo
+                if st == S_HOST:
+                    sites[(x, objs[i])] += t - lo
                 t = lo
                 continue
             if st == 0:
@@ -123,6 +135,17 @@ def main():
     for (h, kind), ns in tot.items():
         by_thread[h] += ns
     print("by thread: " + ", ".join(f"{label(h, threads)} {v / n / 1e6:.2f}" for h, v in by_thread.most_common(10)))
+    if a.sites:
+        base = int(a.base, 16)
+        top = sites.most_common(a.top)
+        addrs = [f"{max(0, o - base):#x}" for (_, o), _ in top]
+        tool = os.path.join(os.environ.get("PS5_LLVM_BIN", "/opt/homebrew/opt/llvm/bin"), "llvm-symbolizer")
+        out = subprocess.run([tool, "--obj=" + a.sites, "--functions=linkage", "--no-inlines"] + addrs,
+                             capture_output=True, text=True).stdout.split("\n\n")
+        print("host time on the path by call site (ms a frame):")
+        for ((h, o), ns), sym in zip(top, out):
+            fn = sym.strip().splitlines()[0] if sym.strip() else "?"
+            print(f"  {ns / n / 1e6:7.3f}  {label(h, threads):24} {o:#x} {fn}")
 
 
 if __name__ == "__main__":

@@ -422,8 +422,23 @@ void vk_exec_op_timing_log(void) {
                       100.0 * (double)op_tsc[ord[i]] / (double)span,
                       (double)op_tsc[ord[i]] / (double)op_cnt[ord[i]] * us_per_tick,
                       (unsigned long long)op_cnt[ord[i]]);
-    if (span) rt_log("perf: replay ops, share of the wall clock (%.1f%% in all):%s", 100.0 * (double)all / (double)span, buf);
-    if (span && vk_exec_draw_timing(buf, sizeof buf, us_per_tick)) rt_log("perf: prepare_draw per draw, us:%s", buf);
+    // klog cuts lines at 300 characters: the parts on lines of their own
+    if (span) {
+        rt_log("perf: replay ops, share of the wall clock (%.1f%% in all)", 100.0 * (double)all / (double)span);
+        for (char *p = buf, *q; p && *p; p = q) {
+            q = strchr(p + 1, ';');
+            if (q) *q++ = 0;
+            rt_log("perf: replay op:%s", p);
+        }
+    }
+    if (span && vk_exec_draw_timing(buf, sizeof buf, us_per_tick)) {
+        char *r = strstr(buf, "; resources:"), *t = r ? strstr(r, "; textures per draw:") : NULL;
+        if (r) *r = 0, r += 2;
+        if (t) *t = 0, t += 2;
+        rt_log("perf: prepare_draw per draw, us:%s", buf);
+        if (r) rt_log("perf: prepare_draw %s", r);
+        if (t) rt_log("perf: prepare_draw %s", t);
+    }
     memset(op_tsc, 0, sizeof op_tsc), memset(op_cnt, 0, sizeof op_cnt);
 }
 

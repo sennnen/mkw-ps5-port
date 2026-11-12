@@ -390,8 +390,14 @@ static void setup(void) {
     P.mode = rt_knob("REPLAY_PAR", "0");
     const char *e = cfg_get("MKW_REPLAY_WALK");
     P.walk_diag = e && atoi(e) > 0;
+    // MKW_REPLAY_PAR_DRAWS (384; PS5 256, D-083): run p3 (with 5 threads) against p0: 42.0/46.1/48.3 against
+    // 39.1/42.3/45.7 fps in the race windows, the longest chunk 9.9 against 10.4-10.8 ms.
     e = cfg_get("MKW_REPLAY_PAR_DRAWS");
+#ifdef __PROSPERO__
+    P.chunk_draws = e && atoi(e) > 0 ? atoi(e) : 256;
+#else
     P.chunk_draws = e && atoi(e) > 0 ? atoi(e) : 384;
+#endif
     // MKW_REPLAY_PAR_WARM (120): submissions replayed serially first, so the lazily set up switches and caches settle.
     // mkw --replay sets 0: a capture holds 12-16 submissions, and with 120 none was ever recorded in chunks.
     e = cfg_get("MKW_REPLAY_PAR_WARM");
@@ -402,8 +408,16 @@ static void setup(void) {
     // and load the pass's targets again behind a full barrier (pab3); with them the GPU went +1.6-1.9 ms a frame on the
     // 660M (cut2) and +3 on the GTX 1050 Ti (wpar1).
     P.inpass = rt_knob("REPLAY_PAR_INPASS", "1") != 0;
+    // MKW_REPLAY_PAR_INPASS_X (D-083; PS5 default 1, elsewhere 2): a cut inside a pass at that many times the chunk's
+    // draws. Run p0: with the target-change cuts the longest chunk still held 640-680 draws of one pass (10.4-10.8 ms
+    // of a 10.5-11 ms span; the others ~4 ms); the PS5's GPU is busy ~5 ms of a 24 ms frame, so the pass that a cut
+    // ends and begins again (its targets stored and loaded) costs less there than the chunk's length.
     e = cfg_get("MKW_REPLAY_PAR_INPASS_X");
+#ifdef __PROSPERO__
+    P.inpass_x = e && atoi(e) > 0 ? atoi(e) : 1;
+#else
     P.inpass_x = e && atoi(e) > 0 ? atoi(e) : 2;
+#endif
     // MKW_REPLAY_PAR_SAMEDEPTH (ours, D-083; PS5 default 1, elsewhere 0): a chunk may also end where the colour targets
     // change and the depth image stays, when that image has one layer. The rule against cutting while the depth image
     // stays is for the layered shadow map (its layers cleared at once within one chunk, dc_layered), but it held for
@@ -419,6 +433,9 @@ static void setup(void) {
     e = cfg_get("MKW_REPLAY_PAR_THREADS");   // threads besides the replay thread
     uint32_t cpus = plat_cpu_count();
     P.threads = e ? atoi(e) : cpus >= 8 ? 3 : cpus >= 4 ? 2 : 1;
+#ifdef __PROSPERO__
+    if (!e) P.threads = 5;   // D-083 (run p3, with MKW_REPLAY_PAR_DRAWS 256); pf2's 6 threads gained nothing at 384 draws
+#endif
     if (P.threads < 0) P.threads = 0;   // 0: the chunks in order on the replay thread (a check of the chunking alone)
     // MKW_REPLAY_PAR_DEPTH=0 (a measurement): as before 07/11/2026, chunks after the first clear depth layer by layer
     // and are cut between the layers of one depth image.

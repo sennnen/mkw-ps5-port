@@ -310,9 +310,62 @@ static uint64_t gpu_poll_wait(VkCtx *c, uint64_t want) {
     }
 }
 
+// MKW_CB_LATE (ours, D-083; PS5 default 1, elsewhere 0): callbacks of functions marked late (vk_completion_mark_late)
+// run after the value's waiters are released. The completion thread ran every callback of a value first, then set done
+// and woke its waiters, as their side effects are what the game reads after its wait; on the PS5 that took ~1 ms a
+// frame (run m1's timeline: reached to released 0.9-1.1 ms), mostly the timestamp reports' GPU-time move (counter_cb,
+// ~23 us each: a query read and a host reset). The game reads those reports two frames later (D-082's meter: a ring of
+// three) and they hold the submit's CPU time meanwhile (MKW_REPORT_AT_SUBMIT); the others marked late only free.
+#define LATE_FNS 8
+static void (*late_fn[LATE_FNS])(void *);
+static volatile int32_t n_late_fn;
+static int cb_late_on = -1;
+void vk_completion_mark_late(void (*fn)(void *)) {
+    for (int i = 0; i < __atomic_load_n(&n_late_fn, __ATOMIC_ACQUIRE); i++)
+        if (late_fn[i] == fn) return;
+    static PlatMutex ml = PLAT_MUTEX_INIT;
+    plat_mutex_lock(&ml);
+    int n = n_late_fn, have = 0;
+    for (int i = 0; i < n; i++) have |= late_fn[i] == fn;
+    if (!have && n < LATE_FNS) late_fn[n] = fn, __atomic_store_n(&n_late_fn, n + 1, __ATOMIC_RELEASE);
+    plat_mutex_unlock(&ml);
+}
+static int is_late(void (*fn)(void *)) {
+    if (cb_late_on < 0) {
+        const char *e = cfg_get("MKW_CB_LATE");
+#ifdef __PROSPERO__
+        cb_late_on = !e || !*e || atoi(e) > 0;
+#else
+        cb_late_on = e && atoi(e) > 0;
+#endif
+        if (cb_late_on) rt_log("vk: frees and timestamp moves run after the fence's waiters are released (MKW_CB_LATE)");
+    }
+    if (!cb_late_on) return 0;
+    int n = __atomic_load_n(&n_late_fn, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < n; i++)
+        if (late_fn[i] == fn) return 1;
+    return 0;
+}
+
+static void run_cb(const Pending *p) {   // st_lock not held
+    if (vk_tl_on() > 0) {
+        uint64_t t0 = kern_now_ns();
+        p->fn(p->arg);
+        cb_note(p->fn, kern_now_ns() - t0);
+    } else if (vk_census_on) {
+        uint64_t t0 = kern_now_ns();
+        p->fn(p->arg);
+        VK_CENSUS(VK_CN_CB), VK_CENSUS_ADD(VK_CN_CB_NS, kern_now_ns() - t0);
+    } else {
+        p->fn(p->arg);
+    }
+}
+
 static void completion_main(void *arg) {
     VkCtx *c = arg;
     vk_replay_prio();
+    Pending *late = NULL;   // callbacks run after the release (MKW_CB_LATE)
+    int nlate = 0, clate = 0;
     plat_mutex_lock(&st_lock);
     for (;;) {
         while (!stop && done == issued && !(qn && queue[qhead].fence <= done))
@@ -340,18 +393,16 @@ static void completion_main(void *arg) {
         while (qn && queue[qhead].fence <= reached) {
             Pending p = queue[qhead++];
             qn--;
-            plat_mutex_unlock(&st_lock);
-            if (vk_tl_on() > 0) {
-                uint64_t t0 = kern_now_ns();
-                p.fn(p.arg);
-                cb_note(p.fn, kern_now_ns() - t0);
-            } else if (vk_census_on) {
-                uint64_t t0 = kern_now_ns();
-                p.fn(p.arg);
-                VK_CENSUS(VK_CN_CB), VK_CENSUS_ADD(VK_CN_CB_NS, kern_now_ns() - t0);
-            } else {
-                p.fn(p.arg);
+            if (is_late(p.fn)) {   // after the release below (MKW_CB_LATE), in order
+                if (nlate == clate) {
+                    clate = clate ? clate * 2 : 64;
+                    if (!(late = realloc(late, sizeof *late * (size_t)clate))) rt_fatal("vk: out of memory (late callbacks)");
+                }
+                late[nlate++] = p;
+                continue;
             }
+            plat_mutex_unlock(&st_lock);
+            run_cb(&p);
             plat_mutex_lock(&st_lock);
         }
         if (reached > done) {
@@ -366,6 +417,12 @@ static void completion_main(void *arg) {
             vk_tl_reached(was, reached, 1);
             if (vk_tl_on() > 0) cb_log(reached - was);
             vk_mem_collect();
+            plat_mutex_lock(&st_lock);
+        }
+        if (nlate) {
+            plat_mutex_unlock(&st_lock);
+            for (int i = 0; i < nlate; i++) run_cb(&late[i]);
+            nlate = 0;
             plat_mutex_lock(&st_lock);
         }
     }

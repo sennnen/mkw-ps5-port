@@ -558,6 +558,9 @@ void vk_pt_draw(VkCommandBuffer cb, const GfxShader *a, const GfxShader *b);   /
 // Runs fn(arg) on the completion thread once fence is done on the GPU (event writes, counter reports, sync state).
 // Callbacks run in the order they were added, after those of earlier values; a value already done runs at once there.
 void vk_completion_add(uint64_t fence, void (*fn)(void *), void *arg);
+// MKW_CB_LATE (vk_sync.c): fn's callbacks run after the waiters of their value are released, not before (they write
+// nothing the game reads right after its wait: frees, the GPU-time move of timestamp reports, profiling reads).
+void vk_completion_mark_late(void (*fn)(void *));
 // MKW_REPLAY_PAR: while a list is set on a thread, its vk_completion_add calls go to the list instead, so the chunks
 // recorded on several threads hand their callbacks to the queue in op order (the caller adds each entry afterwards).
 typedef struct { uint64_t fence; void (*fn)(void *); void *arg; } VkCompletionEnt;
