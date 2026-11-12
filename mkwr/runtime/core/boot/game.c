@@ -31,6 +31,7 @@
 #include "cfg.h"
 #include "hacks.h"
 #include "host.h"
+#include "platform/platform.h"
 
 #define GUEST_FRAME_UPDATE 0x70003a9e28ull        // MKW 1.0.0 main: the frame object's per-frame virtual
 #define GUEST_FRAME_UPDATE_SLOT 0x700329fd50ull   // its vtable slot (main's data segment, writable)
@@ -72,6 +73,7 @@ static void speed_note(int interval) {
     double real = (double)(now - sp.t0) / 1e9;
     rt_log("game: speed %.2fx over %.1f s (%u frames, %u interval changes, MKW_FPS %s)",
            (double)(clock - sp.clock0) / 60.0 / real, real, sp.frames, sp.changes, cfg_value("MKW_FPS"));
+    plat_sched_stats(sp.frames, real);   // the window's scheduling system calls a frame (PS5, D-086)
     sp.t0 = now, sp.clock0 = clock, sp.frames = sp.changes = 0;
     frame_step_log();
 }

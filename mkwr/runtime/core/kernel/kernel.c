@@ -121,6 +121,20 @@ void wake_signal(RtThread *t) {   // holding G
     plat_cond_signal(&t->cv);
 }
 
+// Several signals go out in one system call where the platform has one (plat_cond_signal_many, D-086).
+static volatile uint64_t g_kw_flush[3];   // flushes, of them with two or more signals, the signals in those
+
+void kw_signal_many(RtThread *const *t, int n) {
+    PlatCond *c[KW_PEND];
+    for (int i = 0; i < n;) {
+        int k = 0;
+        for (; k < KW_PEND && i < n; k++, i++) c[k] = &t[i]->cv;
+        plat_cond_signal_many(c, k);
+    }
+    __atomic_fetch_add(&g_kw_flush[0], 1, __ATOMIC_RELAXED);
+    if (n > 1) __atomic_fetch_add(&g_kw_flush[1], 1, __ATOMIC_RELAXED), __atomic_fetch_add(&g_kw_flush[2], (uint64_t)n, __ATOMIC_RELAXED);
+}
+
 // Releases G, then sends the signals made under it (holding G).
 void kw_unlock_flush(void) {
     RtThread *p[KW_PEND];
@@ -128,7 +142,7 @@ void kw_unlock_flush(void) {
     memcpy(p, kw_pend, (size_t)n * sizeof *p);
     kw_npend = 0;
     plat_mutex_unlock(&G);
-    for (int i = 0; i < n; i++) plat_cond_signal(&p[i]->cv);
+    kw_signal_many(p, n);
     kw_count_deferred(n);
     kw_hold(-n);
 }
@@ -169,6 +183,20 @@ static void kw_log(void) {
                "free core, %.0f WaitSynchronization wakes skipped (MKW_KWAKE_DEFER, _CORE, _SYNC)",
                (c[0] - last[0]) / s, (c[1] - last[1]) / s, (c[2] - last[2]) / s, (c[3] - last[3]) / s);
     }
+    // D-086: the guest's yields (SVC 0x0B with 0, -1, -2) and how the deferred signals were sent
+    static uint64_t ly[3], lf[3];
+    uint64_t y[3], fl[3];
+    for (int i = 0; i < 3; i++)
+        y[i] = __atomic_load_n(&g_yield_n[i], __ATOMIC_RELAXED), fl[i] = __atomic_load_n(&g_kw_flush[i], __ATOMIC_RELAXED);
+    if (t_last) {
+        double s = (now - t_last) / 1e9;
+        rt_log("kernel: guest yields a second: %.0f gave the virtual core to a waiter, %.0f answered by a %d us spin, %.0f "
+               "by sched_yield (MKW_YIELD_SPIN_US); deferred signals: %.0f sends a second, %.0f of them with 2+ signals "
+               "(%.0f signals)", (y[0] - ly[0]) / s, (y[1] - ly[1]) / s, kw_yield_spin_us(), (y[2] - ly[2]) / s,
+               (fl[0] - lf[0]) / s, (fl[1] - lf[1]) / s, (fl[2] - lf[2]) / s);
+    }
+    memcpy(ly, y, sizeof y);
+    memcpy(lf, fl, sizeof fl);
     memcpy(last, c, sizeof c);
     t_last = now;
 }

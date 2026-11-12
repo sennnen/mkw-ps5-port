@@ -78,6 +78,44 @@ void kern_handle_close(uint32_t h) {
     if (handle_close(h)) rt_fatal("kern_handle_close(%#x): bad handle", h);
 }
 
+// ---- a guest yield no waiting guest thread takes the core for (ours, D-086). On the Switch such a SleepThread(0)
+// returns at once; here it was a sched_yield, a ~25 us system call with kstuff: ~15 000 a second in a race (the
+// runtime's yields, D-075; the spin hand-offs and the present thread make few), a guest thread polling with yields
+// saw its condition ~25 us late each time, and the kernel time was the console's. MKW_YIELD_SPIN_US (PS5 default 2,
+// elsewhere 0 = sched_yield): a pause spin of that long instead, except that a thread yielding in a loop (yields less
+// than 100 us apart) makes a real sched_yield once a millisecond, so a host thread it waits for still gets a CPU if
+// the CPUs are all taken. The virtual core is kept either way, as before.
+volatile uint64_t g_yield_n[3];
+static int g_yield_spin_us = -1;
+
+int kw_yield_spin_us(void) {
+    if (g_yield_spin_us < 0) {
+        const char *e = cfg_get("MKW_YIELD_SPIN_US");
+#ifdef __PROSPERO__
+        g_yield_spin_us = e && *e ? atoi(e) : 2;
+#else
+        g_yield_spin_us = e && *e ? atoi(e) : 0;
+#endif
+        if (g_yield_spin_us < 0 || g_yield_spin_us > 1000) g_yield_spin_us = 0;
+    }
+    return g_yield_spin_us;
+}
+
+static void guest_yield(RtThread *t) {
+    uint64_t now = kern_now_ns(), spin = (uint64_t)kw_yield_spin_us() * 1000u;
+    int loop = now - t->y_last < 100000;
+    t->y_last = now;
+    if (!loop) t->y_real = now;
+    if (spin && now - t->y_real < 1000000) {
+        __atomic_fetch_add(&g_yield_n[1], 1, __ATOMIC_RELAXED);
+        while (kern_now_ns() - now < spin) plat_pause();
+        return;
+    }
+    __atomic_fetch_add(&g_yield_n[2], 1, __ATOMIC_RELAXED);
+    t->y_real = now;
+    plat_yield();
+}
+
 // Hooks of the probe's condvar negative control.
 volatile int kern_test_cv_old_order;
 void (*volatile kern_test_cv_hook)(void);
@@ -158,18 +196,22 @@ int kern_svc(Cpu *c, uint32_t imm) {
             unlock();
             return 1;
         }
-        // Yield: hand the core to a waiting thread of equal or better priority.
-        lock();
+        // Yield: hand the core to a waiting thread of equal or better priority. G only when some thread waits for a
+        // core (a racy look, as rt_spin_gate's: a waiter missed now is seen at the next yield; D-086).
         int give = 0;
-        int tp = prio_of(t);
-        for (RtThread *w = g_core_wait; w && !give; w = w->cnext)
-            give = t->cur_core >= 0 && core_allowed(w, t->cur_core) && prio_of(w) <= tp;
-        if (give) {
-            core_put(t);
-            core_take(t);
+        if (t->cur_core >= 0 && __atomic_load_n(&g_core_wait, __ATOMIC_RELAXED)) {
+            lock();
+            int tp = prio_of(t);
+            for (RtThread *w = g_core_wait; w && !give; w = w->cnext)
+                give = t->cur_core >= 0 && core_allowed(w, t->cur_core) && prio_of(w) <= tp;
+            if (give) {
+                core_put(t);
+                core_take(t);
+            }
+            unlock();
         }
-        unlock();
-        if (!give) plat_yield();
+        if (give) __atomic_fetch_add(&g_yield_n[0], 1, __ATOMIC_RELAXED);
+        else guest_yield(t);
         return 1;
     }
     case 0x0C: {   // GetThreadPriority(w1 handle -> w1)
@@ -393,7 +435,7 @@ int kern_svc(Cpu *c, uint32_t imm) {
             kw_hold(-nwk);
             unlock();
         } else if (nwk) {
-            for (int i = 0; i < nwk; i++) plat_cond_signal(&woken[i]->cv);
+            kw_signal_many(woken, nwk);
             kw_count_deferred(nwk);
             kw_hold(-nwk);
         }

@@ -903,5 +903,6 @@ int plat_thread_priority_get(void) {
 volatile uint64_t ps5_n_yield, ps5_n_sleep;   // plat_yield and the runtime's own sleeps (ps5_sync.c), for the stats
 void plat_yield(void) {
     __atomic_fetch_add(&ps5_n_yield, 1, __ATOMIC_RELAXED);
+    ps5_yield_note((uintptr_t)__builtin_return_address(0));
     sched_yield();
 }

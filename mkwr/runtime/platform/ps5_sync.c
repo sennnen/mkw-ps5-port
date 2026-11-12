@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -163,6 +164,7 @@ void plat_timer_1ms(void) {}   // the PS5's timers have no slack setting
 
 void plat_sleep_ns(uint64_t ns) {
     uint64_t end = plat_now_ns() + ns;
+    uintptr_t ra = (uintptr_t)__builtin_return_address(0);
     if (ns > PLAT_SPIN_NS) {
         uint64_t at = end - PLAT_SPIN_NS;
         for (uint64_t now = plat_now_ns(); now < at; now = plat_now_ns()) {   // relative sleeps (no clock_nanosleep)
@@ -171,7 +173,7 @@ void plat_sleep_ns(uint64_t ns) {
             nanosleep(&ts, NULL);
         }
     }
-    while (plat_now_ns() < end) __atomic_fetch_add(&ps5_n_yield, 1, __ATOMIC_RELAXED), sched_yield();
+    while (plat_now_ns() < end) __atomic_fetch_add(&ps5_n_yield, 1, __ATOMIC_RELAXED), ps5_yield_note(ra), sched_yield();
 }
 
 void plat_wait_ns(uint64_t ns) {
@@ -415,23 +417,54 @@ static inline volatile uint32_t *cvn(PlatCond *c) { return (volatile uint32_t *)
 
 void plat_cond_init(PlatCond *c) { c->p = 0; }
 
-// A waiter first spins up to CV_SPIN_NS watching the sequence (a signal then costs neither the wait's nor the wake's
-// ~22 us system call), and counts itself a sleeper only when it goes to sleep, checking the sequence once more after.
-// MKW_PS5_CV_SPIN_US (default 15): the game uses ~2 of the console's cores and waits on hand-offs, so spinning
-// longer trades idle CPU for wake latency.
-static uint64_t cv_spin_ns_v;
-static inline uint64_t cv_spin_ns(void) {
-    uint64_t v = __atomic_load_n(&cv_spin_ns_v, __ATOMIC_RELAXED);
-    if (!v) {
-        const char *e = getenv("MKW_PS5_CV_SPIN_US");
-        v = (uint64_t)(e && *e ? atoi(e) : 15) * 1000u + 1;
-        __atomic_store_n(&cv_spin_ns_v, v, __ATOMIC_RELAXED);
-    }
-    return v;
+// A waiter first spins watching the sequence (a signal then costs neither the wait's nor the wake's ~22 us system
+// call: the signaller sees no sleeper and makes no call), and counts itself a sleeper only when it goes to sleep,
+// checking the sequence once more after. MKW_PS5_CV_SPIN_US (default 15) is the spin every wait makes.
+//
+// MKW_PS5_SPIN (ours, D-086; default "adaptive", "fixed" keeps the 15 us spin alone): beyond it, each thread spins
+// for a window of its own per condition variable (4 per thread, by address), the cpuidle-haltpoll rule: a wait that
+// slept but whose signal came within MKW_PS5_SPIN_MAX_US (default 200) doubles the window, one that came later (or
+// timed out) halves it, one caught while spinning keeps it. On this console a sleep costs ~22 us to enter, the wake
+// another ~22 us on the signaller's thread, and the woken thread runs ~70 us after the signal (D-075), so a hand-off
+// caught by a spin of up to a few hundred us is cheaper in latency and often in CPU too. The guest's waits in a race
+// (crit-q2, PERF_60.md): 35% end within 15 us, ~60% within 200 us; a fixed 200 us spin would burn ~45 ms of CPU a
+// frame on the waits that end later, the per-thread windows ~20 (simulated on the trace). At most MKW_PS5_SPINNERS
+// (default 4) threads spin beyond the 15 us at once (the title may use 13 CPUs and keeps ~6.5 busy); the others sleep.
+// The signal of a sleeper whose window it misses only arrives as before: the predicate is checked under the mutex.
+#define SP_SLOTS 4
+#define SP_LAT_NS 70000u   // a sleeper runs ~70 us after its signal (D-075): the signal came about that much earlier
+static struct { int mode, cap; uint64_t floor_ns, max_ns; } sp = {-1, 0, 0, 0};
+static volatile int sp_spinners;   // threads spinning beyond the floor now
+typedef struct { const void *key[SP_SLOTS]; uint32_t win[SP_SLOTS]; } SpThr;   // window per condition variable, ns
+static _Thread_local SpThr sp_thr;
+// What the waits and signals did (plat_sched_stats). One cache line apart from everything else.
+static struct {
+    volatile uint64_t waits, floor_hits, ext_hits, slept, capped, spin_ns, win_ns, signals, timeouts;
+} __attribute__((aligned(64))) cs;
+
+static void sp_read(void) {
+    const char *f = getenv("MKW_PS5_CV_SPIN_US"), *m = getenv("MKW_PS5_SPIN"), *x = getenv("MKW_PS5_SPIN_MAX_US"),
+               *n = getenv("MKW_PS5_SPINNERS");
+    sp.floor_ns = (uint64_t)(f && *f ? atoi(f) : 15) * 1000u;
+    sp.max_ns = (uint64_t)(x && *x ? atoi(x) : 200) * 1000u;
+    if (sp.max_ns < sp.floor_ns) sp.max_ns = sp.floor_ns;
+    if (sp.max_ns > 4000000u) sp.max_ns = 4000000u;   // windows are kept in 32 bits
+    sp.cap = n && *n ? atoi(n) : 4;
+    __atomic_store_n(&sp.mode, !(m && (!strcmp(m, "fixed") || !strcmp(m, "0"))), __ATOMIC_RELEASE);
 }
-#define CV_SPIN_NS cv_spin_ns()
-static int cv_spin(PlatCond *c, uint32_t seq) {   // 1: signalled while spinning
-    uint64_t end = plat_now_ns() + CV_SPIN_NS;
+static pthread_once_t sp_once = PTHREAD_ONCE_INIT;
+static inline void sp_setup(void) {
+    if (__atomic_load_n(&sp.mode, __ATOMIC_ACQUIRE) < 0) pthread_once(&sp_once, sp_read);
+}
+
+static inline uint32_t *sp_win(const void *c) {
+    unsigned i = (unsigned)(((uintptr_t)c >> 3) * 0x9E3779B1u) >> 30;
+    SpThr *s = &sp_thr;
+    if (s->key[i] != c) s->key[i] = c, s->win[i] = (uint32_t)sp.floor_ns;
+    return &s->win[i];
+}
+
+static int cv_spin_until(PlatCond *c, uint32_t seq, uint64_t end) {   // 1: signalled while spinning
     do {
         if (__atomic_load_n(cv(c), __ATOMIC_ACQUIRE) != seq) return 1;
         plat_pause();
@@ -439,13 +472,53 @@ static int cv_spin(PlatCond *c, uint32_t seq) {   // 1: signalled while spinning
     return 0;
 }
 
+typedef struct { uint64_t t0, t1; uint32_t *win; } SpWait;
+
+// The spin before a sleep, at most limit ns (0: none). 1 when the sequence moved meanwhile.
+static int cv_spin(PlatCond *c, uint32_t seq, uint64_t limit, SpWait *w) {
+    sp_setup();
+    w->t0 = plat_now_ns();
+    w->win = NULL;
+    uint64_t floor = sp.floor_ns, win = floor;
+    if (sp.mode > 0) w->win = sp_win(c), win = *w->win;
+    if (win > limit) win = limit;
+    if (floor > win) floor = win;
+    int got = floor ? cv_spin_until(c, seq, w->t0 + floor) : 0, ext = 0;
+    if (!got && win > floor) {
+        if (__atomic_add_fetch(&sp_spinners, 1, __ATOMIC_RELAXED) <= sp.cap) ext = 1, got = cv_spin_until(c, seq, w->t0 + win);
+        else __atomic_fetch_add(&cs.capped, 1, __ATOMIC_RELAXED);
+        __atomic_sub_fetch(&sp_spinners, 1, __ATOMIC_RELAXED);
+    }
+    w->t1 = plat_now_ns();
+    __atomic_fetch_add(&cs.waits, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&cs.spin_ns, w->t1 - w->t0, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&cs.win_ns, ext ? win : floor, __ATOMIC_RELAXED);
+    if (got) __atomic_fetch_add(ext && w->t1 - w->t0 > floor ? &cs.ext_hits : &cs.floor_hits, 1, __ATOMIC_RELAXED);
+    return got;
+}
+
+// After a sleep of slept ns (timed_out: no signal came): the window grows when a spin of up to the maximum would have
+// caught the signal, shrinks otherwise.
+static void cv_adapt(const SpWait *w, uint64_t slept, int timed_out) {
+    __atomic_fetch_add(&cs.slept, 1, __ATOMIC_RELAXED);
+    if (timed_out) __atomic_fetch_add(&cs.timeouts, 1, __ATOMIC_RELAXED);
+    if (!w->win) return;
+    uint64_t at = (w->t1 - w->t0) + (slept > SP_LAT_NS ? slept - SP_LAT_NS : 0), v = *w->win;
+    if (!timed_out && at <= sp.max_ns) v = v * 2 > sp.max_ns ? sp.max_ns : v * 2;
+    else v = v / 2 < sp.floor_ns ? sp.floor_ns : v / 2;
+    *w->win = (uint32_t)v;
+}
+
 void plat_cond_wait(PlatCond *c, PlatMutex *m) {
     uint32_t seq = __atomic_load_n(cv(c), __ATOMIC_SEQ_CST);
     plat_mutex_unlock(m);
-    if (!cv_spin(c, seq)) {
+    SpWait w;
+    if (!cv_spin(c, seq, UINT64_MAX, &w)) {
+        uint64_t t = plat_now_ns();
         __atomic_add_fetch(cvn(c), 1, __ATOMIC_SEQ_CST);
         if (__atomic_load_n(cv(c), __ATOMIC_SEQ_CST) == seq) futex(cv(c), FUTEX_WAIT, seq, NULL);
         __atomic_sub_fetch(cvn(c), 1, __ATOMIC_SEQ_CST);
+        cv_adapt(&w, plat_now_ns() - t, 0);
     }
     plat_mutex_lock(m);
 }
@@ -454,8 +527,11 @@ int plat_cond_wait_ns(PlatCond *c, PlatMutex *m, uint64_t ns) {
     uint32_t seq = __atomic_load_n(cv(c), __ATOMIC_SEQ_CST);
     plat_mutex_unlock(m);
     int timed_out = 0;
-    if (!(ns > CV_SPIN_NS && cv_spin(c, seq))) {
-        if (ns > CV_SPIN_NS) ns -= CV_SPIN_NS;
+    SpWait w;
+    sp_setup();
+    if (!cv_spin(c, seq, ns > sp.floor_ns ? ns : 0, &w)) {   // no spin for waits as short as the floor (as before)
+        uint64_t spun = w.t1 - w.t0, t = w.t1;
+        ns = ns > spun ? ns - spun : 1;
         struct timespec ts = {(time_t)(ns / 1000000000u), (long)(ns % 1000000000u)};
         __atomic_add_fetch(cvn(c), 1, __ATOMIC_SEQ_CST);
         if (__atomic_load_n(cv(c), __ATOMIC_SEQ_CST) == seq) {
@@ -463,18 +539,161 @@ int plat_cond_wait_ns(PlatCond *c, PlatMutex *m, uint64_t ns) {
             timed_out = r == -1 && errno == ETIMEDOUT;
         }
         __atomic_sub_fetch(cvn(c), 1, __ATOMIC_SEQ_CST);
+        cv_adapt(&w, plat_now_ns() - t, timed_out);
     }
     plat_mutex_lock(m);
     return !timed_out;
 }
 
 void plat_cond_signal(PlatCond *c) {
+    __atomic_fetch_add(&cs.signals, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(cv(c), 1, __ATOMIC_SEQ_CST);
     if (__atomic_load_n(cvn(c), __ATOMIC_SEQ_CST)) futex(cv(c), FUTEX_WAKE, 1, NULL);
 }
 
 void plat_cond_broadcast(PlatCond *c) {
+    __atomic_fetch_add(&cs.signals, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(cv(c), 1, __ATOMIC_SEQ_CST);
     if (__atomic_load_n(cvn(c), __ATOMIC_SEQ_CST)) futex(cv(c), FUTEX_WAKE, INT_MAX, NULL);
+}
+
+// ---- several signals in one system call (ours, D-086): the kernel's deferred wakes (kernel.c kw_unlock_flush) go
+// to the threads' own condition variables, which only their thread waits on. FreeBSD's _umtx_op NWAKE_PRIVATE (21)
+// wakes every waiter of each of n words in one call; a condition variable may wake spuriously, so a shared one woken
+// that way is still correct. MKW_PS5_NWAKE (default 1) uses it once a self-test at the start has seen it wake a
+// sleeping thread (ps5_sync_init); otherwise, and for one word, one wake call per sleeper as before.
+#define UMTX_NWAKE_PRIVATE 21
+static int nwake_ok;
+static volatile uint64_t n_nwake[2];   // NWAKE calls, words in them
+
+void plat_cond_signal_many(PlatCond *const *c, int n) {
+    volatile uint32_t *w[64];
+    int k = 0;
+    for (int i = 0; i < n; i++) {
+        __atomic_fetch_add(&cs.signals, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(cv(c[i]), 1, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(cvn(c[i]), __ATOMIC_SEQ_CST)) {
+            if (k < 64) w[k++] = cv(c[i]);
+            else futex(cv(c[i]), FUTEX_WAKE, 1, NULL);
+        }
+    }
+    if (k > 1 && __atomic_load_n(&nwake_ok, __ATOMIC_RELAXED)) {
+        __atomic_fetch_add(&n_futex[1], 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&n_nwake[0], 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&n_nwake[1], (uint64_t)k, __ATOMIC_RELAXED);
+        if (!_umtx_op((void *)w, UMTX_NWAKE_PRIVATE, (unsigned long)k, NULL, NULL)) return;
+        __atomic_store_n(&nwake_ok, 0, __ATOMIC_RELAXED);   // refused after all: one call each from now on
+    }
+    for (int i = 0; i < k; i++) futex(w[i], FUTEX_WAKE, 1, NULL);
+}
+
+static volatile uint32_t nw_word;
+static volatile int nw_woke;
+static void *nw_waiter(void *a) {
+    (void)a;
+    struct ps5_umtx_time t = {{0, 500000000}, 0, CLOCK_MONOTONIC};
+    while (!nw_woke) {   // a spurious return before the wake waits again; the timeout ends the test
+        int r = _umtx_op((void *)&nw_word, UMTX_WAIT_UINT_PRIVATE, 0, (void *)(uintptr_t)sizeof t, &t);
+        if (__atomic_load_n(&nw_word, __ATOMIC_ACQUIRE)) __atomic_store_n(&nw_woke, 1, __ATOMIC_RELEASE);
+        else if (r == -1 && errno == ETIMEDOUT) break;
+    }
+    return NULL;
+}
+
+// At the start, before other threads: whether NWAKE wakes a thread asleep on a word (the call is FreeBSD's since 9;
+// the PS5's kernel answering it is UNVERIFIED until this test passes on the console).
+void ps5_sync_init(void) {
+    const char *e = getenv("MKW_PS5_NWAKE"), *f = getenv("MKW_PS5_FUTEX");
+    if ((e && !strcmp(e, "0")) || (f && !strcmp(f, "emul"))) return;
+    pthread_t th;
+    if (pthread_create(&th, NULL, nw_waiter, NULL)) return;
+    struct timespec d = {0, 30000000};
+    nanosleep(&d, NULL);   // the waiter asleep by now (if not, its wait sees the word changed and ends: still a pass)
+    __atomic_store_n(&nw_word, 1, __ATOMIC_RELEASE);
+    volatile uint32_t *w[2] = {&nw_word, &nw_word};
+    uint64_t t0 = plat_now_ns();
+    int r = _umtx_op((void *)w, UMTX_NWAKE_PRIVATE, 2, NULL, NULL);
+    pthread_join(th, NULL);
+    uint64_t took = plat_now_ns() - t0;
+    int ok = !r && nw_woke && took < 200000000u;
+    __atomic_store_n(&nwake_ok, ok, __ATOMIC_RELEASE);
+    char line[160];
+    snprintf(line, sizeof line, "platform: several wakes in one system call (umtx NWAKE): %s (returned %d, waiter woke after "
+             "%.2f ms; MKW_PS5_NWAKE)", ok ? "on" : "off", r, took / 1e6);
+    ps5_log(line);
+}
+
+// ---- where the yields come from (plat_yield, plat_sleep_ns's last stretch): calls by caller.
+#define YS_N 16
+static struct { volatile uintptr_t ra; volatile uint64_t n; uint64_t last; } ys[YS_N];
+static volatile uint64_t ys_other;
+void ps5_yield_note(uintptr_t ra) {
+    for (unsigned i = (unsigned)((ra >> 2) * 0x9E3779B1u) % YS_N, k = 0; k < YS_N; k++, i = (i + 1) % YS_N) {
+        uintptr_t cur = __atomic_load_n(&ys[i].ra, __ATOMIC_RELAXED);
+        if (!cur && __atomic_compare_exchange_n(&ys[i].ra, &cur, ra, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) cur = ra;
+        if (cur == ra) {
+            __atomic_fetch_add(&ys[i].n, 1, __ATOMIC_RELAXED);
+            return;
+        }
+    }
+    __atomic_fetch_add(&ys_other, 1, __ATOMIC_RELAXED);
+}
+
+// ---- a window's system calls a frame by kind (game.c, next to the "game: speed" line, every 5 s)
+void plat_sched_stats(unsigned frames, double secs) {
+    static uint64_t l_fx[4], l_nw[2], l_y, l_sl, l_cs[9], l_u, l_k, l_other;
+    uint64_t fx[4], nw[2], c[9];
+    for (int i = 0; i < 4; i++) fx[i] = __atomic_load_n(&n_futex[i], __ATOMIC_RELAXED);
+    for (int i = 0; i < 2; i++) nw[i] = __atomic_load_n(&n_nwake[i], __ATOMIC_RELAXED);
+    uint64_t y = __atomic_load_n(&ps5_n_yield, __ATOMIC_RELAXED), sl = __atomic_load_n(&ps5_n_sleep, __ATOMIC_RELAXED);
+    const volatile uint64_t *cp = &cs.waits;
+    for (int i = 0; i < 9; i++) c[i] = __atomic_load_n(&cp[i], __ATOMIC_RELAXED);
+    struct rusage ru;
+    uint64_t u = 0, k = 0;
+    if (!getrusage(RUSAGE_SELF, &ru)) {
+        u = (uint64_t)ru.ru_utime.tv_sec * 1000000u + (uint64_t)ru.ru_utime.tv_usec;
+        k = (uint64_t)ru.ru_stime.tv_sec * 1000000u + (uint64_t)ru.ru_stime.tv_usec;
+    }
+    int first = !l_u && !l_k;
+    double f = frames ? frames : 1, d[9];
+    for (int i = 0; i < 9; i++) d[i] = (double)(c[i] - l_cs[i]);
+    if (!first && secs > 0) {
+        char line[512];
+        snprintf(line, sizeof line,
+                 "platform: system calls a frame (%u frames in %.1f s): futex wait %.1f (locks %.1f), futex wake %.1f (locks "
+                 "%.1f; %.1f NWAKE calls for %.1f wakes), sched_yield %.1f, nanosleep %.1f; CPU %.2f cores user, %.2f kernel",
+                 frames, secs, (fx[0] - l_fx[0]) / f, (fx[2] - l_fx[2]) / f, (fx[1] - l_fx[1]) / f, (fx[3] - l_fx[3]) / f,
+                 (nw[0] - l_nw[0]) / f, (nw[1] - l_nw[1]) / f, (y - l_y) / f, (sl - l_sl) / f, (u - l_u) / 1e6 / secs,
+                 (k - l_k) / 1e6 / secs);
+        ps5_log(line);
+        snprintf(line, sizeof line,
+                 "platform: cond waits a frame %.1f: caught spinning %.1f in the first %llu us + %.1f longer, slept %.1f "
+                 "(%.1f timed out; %.1f not let spin longer: %d spinners); signals %.1f; spinning %.2f cores, window %.0f us "
+                 "on average (MKW_PS5_SPIN %s, max %llu us)",
+                 d[0] / f, d[1] / f, (unsigned long long)(sp.floor_ns / 1000), d[2] / f, d[3] / f, d[8] / f, d[4] / f, sp.cap,
+                 d[7] / f, d[5] / 1e9 / secs, d[0] ? d[6] / d[0] / 1e3 : 0.0, sp.mode > 0 ? "adaptive" : "fixed",
+                 (unsigned long long)(sp.max_ns / 1000));
+        ps5_log(line);
+        int o = snprintf(line, sizeof line, "platform: sched_yield a frame by caller:");
+        for (int top = 0; top < 5 && o < (int)sizeof line - 48; top++) {
+            int best = -1;
+            uint64_t bn = 0;
+            for (int i = 0; i < YS_N; i++) {
+                uint64_t n = __atomic_load_n(&ys[i].n, __ATOMIC_RELAXED) - ys[i].last;
+                if (__atomic_load_n(&ys[i].ra, __ATOMIC_RELAXED) && n > bn && !(ys[i].last & (1ull << 63))) best = i, bn = n;
+            }
+            if (best < 0) break;
+            o += snprintf(line + o, sizeof line - (size_t)o, "%s exe+%#lx %.1f", top ? ";" : "",
+                          (unsigned long)(ys[best].ra - plat_exe_base()), bn / f);
+            ys[best].last |= 1ull << 63;   // listed; restored below
+        }
+        snprintf(line + o, sizeof line - (size_t)o, "; others %.1f", (__atomic_load_n(&ys_other, __ATOMIC_RELAXED) - l_other) / f);
+        ps5_log(line);
+    }
+    for (int i = 0; i < YS_N; i++) ys[i].last = __atomic_load_n(&ys[i].n, __ATOMIC_RELAXED);
+    for (int i = 0; i < 4; i++) l_fx[i] = fx[i];
+    for (int i = 0; i < 2; i++) l_nw[i] = nw[i];
+    for (int i = 0; i < 9; i++) l_cs[i] = c[i];
+    l_y = y, l_sl = sl, l_u = u, l_k = k ? k : 1, l_other = __atomic_load_n(&ys_other, __ATOMIC_RELAXED);
 }
 

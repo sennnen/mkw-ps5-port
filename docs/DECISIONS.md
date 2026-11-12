@@ -2244,3 +2244,48 @@ m1 with `MKW_SUBMIT_CATCHUP=0`; m4 `MKW_TRACE=perf,draw` (serial: time per op cl
      0.14-0.21 ms (the driver's cache is warm even with our cache empty). A skipped draw cannot use a fast link
      instead: pending means its stage libraries are not compiled yet, which the fast link needs.
   5. Depth bias (above): shimmering of decals and shadows, not whole meshes.
+
+## D-086 (2026-11-12) The hand-off path on a system-call diet: adaptive spin, guest yields without sched_yield, batched wakes
+
+Accounting (docs/PERF_60.md section f; r0/r4 stats, q2 sched lines and crit-q2.bin, m1/m2): a race second makes ~18 000
+futex waits (~13 a frame by locks, the rest condition-variable sleeps of guest threads in `wait_woken`/`core_take_gated`
+and of the replay's threads), ~17 500 futex wakes (the kernel's deferred signals that found a sleeper; ~19 a frame by
+locks), 12 000-17 000 sched_yield and ~1 000 nanosleep, at 22-29 us each: ~2 cores of kernel time. The yields are,
+by elimination over every `plat_yield`/`plat_sleep_ns` caller, mostly the guest's own SleepThread(0) (SVC 0x0B) that
+no waiting thread takes the core for (the spin gate's hand-offs are 0, the recorder's drains and the window acquire
+negligible, the present thread's early-frame wait at most ~1 700 a second): inferred, UNVERIFIED until the new caller
+line. The ~500 WaitForAddress waits a frame are the game's own; ~190 waits a frame for a virtual core are ours; what
+makes them cost is that ~65% end in a sleep (the 15 us spin catches 35%), paying a wait call, the waker's wake call and
+~70 us until the woken thread runs. G is not the problem (~13 lock sleeps a frame).
+Changes (each a switch; PS5 defaults on, elsewhere off or unchanged):
+- **`MKW_PS5_SPIN`** (default `adaptive`; `fixed` = the 15 us spin alone), `MKW_PS5_SPIN_MAX_US` (200),
+  `MKW_PS5_SPINNERS` (4), ps5_sync.c: a waiter spins for a window of its own per condition variable (4 slots a thread),
+  doubled when it slept but a spin of up to the maximum would have caught the signal (time spun plus time asleep minus
+  ~70 us of wake latency), halved when not or on a timeout; beyond the 15 us floor at most 4 threads spin at once. A
+  replay of crit-q2's waits: ~64% caught at ~19 ms of spinning a frame (now 35% at ~9 ms). The signaller already skips
+  its wake when no thread sleeps (D-055's counted sleepers): that is the "spinning flag".
+- **`MKW_YIELD_SPIN_US`** (PS5 2, elsewhere 0), kernel_svc.c: a guest yield that gives no core away spins 2 us instead
+  of sched_yield; a thread yielding in a loop (<100 us apart) still makes a real sched_yield once a millisecond. The yield
+  takes G only when some thread waits for a core (a racy look, as rt_spin_gate's). Horizon semantics kept: the core goes
+  to a waiter of equal or better priority as before, and on the Switch a yield with nobody to run returns at once.
+- **`MKW_PS5_NWAKE`** (1), ps5_sync.c, kernel.c: `plat_cond_signal_many` (new in platform.h; a loop elsewhere): the
+  signals deferred under one lock hold (kw_unlock_flush, SignalToAddress's wakes) go out in one umtx NWAKE_PRIVATE (21)
+  call when two or more find sleepers. NWAKE wakes every waiter of each word: the threads' own condition variables have
+  one; a shared one wakes spuriously, which waiters tolerate. A self-test at the start (a thread asleep on a word must
+  wake) turns it on; an error return turns it off for good. That the PS5 kernel has the op is UNVERIFIED until the line.
+- Stats every 5 s (game.c, next to `game: speed`): `platform: system calls a frame` (futex wait/wake with the locks'
+  share and NWAKE, sched_yield, nanosleep; CPU user/kernel cores), `platform: cond waits a frame` (caught in the floor
+  and longer, slept, timed out, kept from spinning by the cap, cores spinning, mean window), `platform: sched_yield a
+  frame by caller` (exe+ addresses), `kernel: guest yields a second` (gave the core, spun, sched_yield; deferred sends
+  with 2+ signals).
+- Host test `tests/ps5_sync/` (run.sh plain|asan|tsan): ps5_sync.c on the Mac over a model of _umtx_op (Darwin's
+  __ulock_wait/__ulock_wake): a relay ring under one lock with per-thread condition variables and signals after the
+  unlock (the kernel's shape, timed waits mixed in), a fan-out with batched wakes, window growth to catch 60 us
+  hand-offs and shrink back at 2 ms, the spinner cap, the NWAKE self-test. Clean under TSan (suppressed: two existing
+  lazy settings, use_umtx and lp_on) and ASan; a deliberately dropped batched wake fails it (watchdog).
+Not done: a direct core hand-off (wake_to_core grants or queues already; the cost was the signal), a timer for the
+guest's sleeps (already spun under 120 us), the present thread's yield loop (gfx/vk), RADV's yields.
+Risks: CPU (bounded by the cap and the windows; the stats line shows the spinning cores), a yield loop waiting on a
+host thread starved of CPUs (a real yield each millisecond), NWAKE on this kernel (self-tested). Runs sys1 (defaults),
+sys0 (`MKW_PS5_SPIN=fixed MKW_YIELD_SPIN_US=0 MKW_PS5_NWAKE=0`), sys2 (`MKW_PS5_SPIN_MAX_US=400 MKW_PS5_SPINNERS=6`):
+requested, results below when they come.

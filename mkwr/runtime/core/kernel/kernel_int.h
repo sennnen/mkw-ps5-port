@@ -108,6 +108,7 @@ struct RtThread {
     int cq;                    // on g_core_wait
     const uint32_t *ws_hs;     // WaitSynchronization's handles and count while it waits
     int ws_n;
+    uint64_t y_last, y_real;   // SVC 0x0B yields (MKW_YIELD_SPIN_US): the last one, the last sched_yield (the thread's)
 };
 
 extern PlatMutex G;   // the kernel lock
@@ -167,6 +168,9 @@ int kw_relock(PlatMutex *m);   // kernel.c: before a wait on m: G dropped to sen
 int kw_defer_on(void);   // kernel.c
 void kw_count_deferred(int n);   // kernel.c
 void kw_hold(int n);   // kernel.c: n threads that may be signalled outside G (thr_free keeps them meanwhile)
+void kw_signal_many(RtThread *const *t, int n);   // kernel.c: their condition variables signalled, one call if it can
+extern volatile uint64_t g_yield_n[3];   // kernel_svc.c: guest yields that gave the core, spun, made a sched_yield
+int kw_yield_spin_us(void);   // kernel_svc.c: MKW_YIELD_SPIN_US
 extern uint64_t g_kw_core, g_kw_grant, g_kw_sync_skip;   // kernel.c: MKW_KWAKE_* counts
 int sync_ready(const RtThread *w);   // kernel_svc.c: whether WaitSynchronization's waiter w would end its wait now
 int wake_to_core(RtThread *t);   // kernel_cores.c: MKW_KWAKE_CORE; 1 when t needs no signal now

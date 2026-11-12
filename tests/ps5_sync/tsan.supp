@@ -1,0 +1,5 @@
+# ThreadSanitizer suppressions for the ps5_sync host test (run.sh tsan). Both are one-time settings read from the
+# environment by whichever thread gets there first: racing threads write the same value, and a reader that sees the
+# unset value (-1) reads the environment itself.
+race:use_umtx
+race:lp_on

@@ -147,6 +147,7 @@ __attribute__((constructor)) static void ps5_start(void) {
     }
     for (size_t i = 0; i < sizeof ps5_defaults / sizeof *ps5_defaults; i++) setenv(ps5_defaults[i][0], ps5_defaults[i][1], 0);
     ps5_thread_register("main");
+    ps5_sync_init();   // the batched wake's self-test (D-086)
     ps5_syscall_cost_log("start");
     ps5_stacks_start();
     ps5_stats_start();

@@ -128,6 +128,11 @@ static inline int plat_cond_wait_ms(PlatCond *c, PlatMutex *m, uint32_t ms) {
 }
 void plat_cond_signal(PlatCond *c);
 void plat_cond_broadcast(PlatCond *c);
+// plat_cond_signal on each of n condition variables, with the wakes in one system call where the OS has one (the
+// PS5's umtx NWAKE, D-086); it may wake more than one waiter of a shared one (a spurious wakeup). Elsewhere a loop.
+void plat_cond_signal_many(PlatCond *const *c, int n);
+// The scheduling system calls of a window of frames (game.c, every 5 s next to "game: speed"): a log line on the PS5.
+void plat_sched_stats(unsigned frames, double secs);
 
 // A mutex the thread that holds it may take again; unlocked as many times as locked. Zero-initialised is unlocked.
 typedef struct { PlatMutex m; uint32_t owner, depth; } PlatRMutex;

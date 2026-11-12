@@ -129,6 +129,52 @@ refreshes. A 120 Hz output turns a 17-19 ms frame into 25 ms on screen instead o
 length: at the r0 distribution the shown rate would be ~48-55 fps with even pacing, with no work saved. Cutting
 1-2 ms of work would move ~40% of frames under 16.7 ms on a 60 Hz output.
 
+## (f) The hand-off path's system calls, accounted (D-086)
+
+From the code and r0/r4 (stats over 60 s, race-heavy), q2 (`MKW_TRACE=sched` lines, crit-q2.bin), m1/m2. A frame below
+is one of ~47 a second; a system call costs 22-29 us (kstuff).
+
+| Kind | A second | A frame | Who makes them |
+|---|---|---|---|
+| futex wait | 17 800-19 400 | ~380 | ~365 condition-variable sleeps (`plat_cond_wait*`: a guest thread's own `t->cv` in `wait_woken` (WaitForAddress, the other waits) and `core_take_gated` (a virtual core), plus the replay's threads), ~13 lock sleeps (`lk_sleep`, 30 us spin first) |
+| futex wake | 17 300-18 900 | ~370 | ~350 signals that found a sleeper (most of the kernel's ~27 000 deferred signals a second: 19 000 grants of a free core with the wake, the core-queue grants, the address waits' wakes), ~19 lock releases |
+| sched_yield | 12 000-17 000 | ~300 | `plat_yield` and `plat_sleep_ns`'s last 100 us; of the callers, `rt_spin_gate` made 0 core hand-offs (q2), the recorder's drains ~1-5 a second (m1), the window acquire 0 in a race, `plat_sleep_ns` only the stats threads, the present thread's `wait_until` at most ~1 ms of yields when a frame is early (<= ~1 700 a second): **the rest, >= 11 000 a second, are the guest's own yields** (SVC 0x0B with 0/-1/-2 and no waiting thread to give the core to). Inferred, UNVERIFIED until the new caller line |
+| nanosleep | ~1 000 | ~20 | vsync, audio, input, the completion thread's idle polls; the guest's sleeps (51 a frame, 91% <= 50 us) already spin (`sleep_ns` <= 120 us) |
+
+Waits per frame in q2's trace (25 ms frames under tracing): 512 WaitForAddress, 192 waits for a virtual core, 28 lock,
+6 condvar, 5 WaitSynchronization, 51 sleeps. The ~500 address waits are the game's own (its job system's hand-offs:
+it really signals that often, on the Switch too); the 192 core waits are ours (six virtual cores among ~17 busy
+threads; `MKW_KWAKE_CORE` already leaves 4 000 a second asleep in the core queue instead of waking them twice); the
+global lock G costs few calls (~13 lock sleeps a frame). What makes each hand-off expensive is not how many there are
+but that ~65% of them end in a sleep: the 15 us spin catches 35% of the address waits; then the waiter's sleep is one
+call, the waker's wake another (on the waker's thread, before it goes on), and the woken thread runs ~70 us later.
+Duration of the guest's waits (q2): address waits 27% <= 10 us, 50% <= 57 us, 60% <= 100 us, 73% <= 200 us, 81% <= 400
+us; core waits median 51 us, 85% <= 200 us. A fixed 200 us spin would catch 73% of the address waits but burn ~45 ms of
+CPU a frame on the rest (the sweep of D-062, `MKW_PS5_CV_SPIN_US=400`, burned 6 cores and gained nothing); per-thread
+windows that double when a spin of up to 200 us would have caught the signal and halve otherwise catch ~64% for ~19 ms
+of spinning a frame in a replay of the trace (at 100 us: 58% for 11 ms), against ~9 ms spun now.
+
+The diet (D-086), each behind a switch, PS5 defaults on:
+1. `MKW_PS5_SPIN` adaptive (ps5_sync.c): the haltpoll window above, per thread and condition variable, 15 us floor,
+   `MKW_PS5_SPIN_MAX_US` 200, at most `MKW_PS5_SPINNERS` 4 threads beyond the floor at once. A caught hand-off costs
+   no call on either side (the signaller sees no sleeper: the counted-sleeper word of D-055 is the "spinning flag").
+   Expected: ~150-200 fewer sleeps and as many fewer wakes a frame, the woken threads ~70 us sooner each.
+2. `MKW_YIELD_SPIN_US` 2 (kernel_svc.c): a guest yield nobody takes the core for spins 2 us instead of a sched_yield,
+   with a real sched_yield once a millisecond in a yield loop; G is taken only when some thread waits for a core.
+   Expected: ~280 fewer calls a frame (~7 ms of CPU) and polling loops that see their condition ~25 us sooner per pass.
+3. `MKW_PS5_NWAKE` 1 (ps5_sync.c, kernel.c): the deferred signals of one lock release go out in one umtx NWAKE call
+   when two or more find sleepers (self-tested at the start; how often a release wakes several is what the new line
+   counts).
+Not done, and why: direct core hand-off (wake_to_core already grants or queues under G; the cost was the signal, which
+1 removes when the woken thread spins); a timer for the guest's sleeps (they are already spun); the present thread's
+yield loop (gfx/vk, the rendering helper's files; at most ~1 ms a frame off the path); RADV's own yields (not ours).
+New lines every 5 s: `platform: system calls a frame` (futex wait/wake with the locks' share and NWAKE, sched_yield,
+nanosleep, CPU user/kernel), `platform: cond waits a frame` (caught in the floor / longer, slept, timed out, kept from
+spinning by the cap, spinning cores, mean window), `platform: sched_yield a frame by caller` (exe+ offsets: subtract
+0x400000 and symbolize the ELF), `kernel: guest yields a second` (gave the core / spun / sched_yield; deferred signal
+sends with 2+ signals). Host test: `tests/ps5_sync/run.sh tsan` (relay ring, fan-out with batched wakes, window growth
+and shrink, the spinner cap, the NWAKE self-test; a lost wake fails it, checked by breaking the batched wake).
+
 ## Ranked plan (expected ms a frame on the path, risk)
 
 1. **System-call cost** (section c): with kstuff paused after boot (the user's decision, etaHEN), each call drops

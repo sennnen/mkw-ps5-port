@@ -29,3 +29,5 @@ void ps5_syscall_cost_log(const char *when);  // ps5.c: logs what a system call 
 // gives it; "" when the call fails); 0 when fewer users are logged in.
 int ps5_user(int player, int32_t *id, char *name, size_t cap);
 extern volatile uint64_t ps5_n_yield, ps5_n_sleep;   // ps5.c: plat_yield calls, runtime sleeps (stats)
+void ps5_sync_init(void);                     // ps5_sync.c: at the start, the NWAKE self-test (MKW_PS5_NWAKE, D-086)
+void ps5_yield_note(uintptr_t ra);            // ps5_sync.c: a sched_yield the runtime makes, by caller (plat_sched_stats)

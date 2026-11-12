@@ -122,3 +122,10 @@ int plat_file_atomic_cleanup(const char *path) {
     plat_file_list(s.dir, ".tmp", stale_tmp, &s);
     return s.n;
 }
+
+#ifndef __PROSPERO__   // ps5_sync.c has its own (D-086)
+void plat_cond_signal_many(PlatCond *const *c, int n) {
+    for (int i = 0; i < n; i++) plat_cond_signal(c[i]);
+}
+void plat_sched_stats(unsigned frames, double secs) { (void)frames, (void)secs; }
+#endif
