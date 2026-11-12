@@ -174,7 +174,7 @@ static uint32_t swap_batch;   // units a file holds, and a write carries (below)
 static int slot_fd(uint32_t slot) { return swap_fds[slot / swap_batch]; }
 static uint64_t slot_off(uint32_t slot) { return (uint64_t)(slot % swap_batch) * UNIT; }
 
-// ---- the packed store (ours, D-077; MKW_PS5_CRAM=1, off by default): the swap with memory in place of the files.
+// ---- the packed store (ours, D-077; MKW_PS5_CRAM, on by default on the console since runs cr3, gq4-gq7): the swap with memory in place of the files.
 // The console's storage took ~1.5 MiB/s under load (runs sw1, sw2: a Grand Prix survived, at 0.42-0.65x); the same
 // units packed with zstd and kept in direct memory come back in a fraction of a millisecond. Everything above and
 // below stays as the swap has it (the cold units, their stamps, the faults, page_in's windows): only where a unit's
@@ -2495,13 +2495,13 @@ static void reclaim_pass(int force) {
     __atomic_store_n(&pass_busy, 0, __ATOMIC_RELEASE);
 }
 
-// MKW_PS5_CRAM=1 (D-077, off by default): the packed store set up; 1 when it is on (the swap files are then not used).
+// MKW_PS5_CRAM=1 (D-077; on by default on the console, ps5_sys.c ps5_defaults; "0" off): the packed store set up; 1 when it is on (the swap files are then not used).
 //   MKW_PS5_CRAM_MIB        the most the store holds, packed (2048; 64 to 8192)
 //   MKW_PS5_CRAM_LEVEL      zstd's level (1; negative levels are faster and pack less)
 //   MKW_PS5_CRAM_IDLE_S     seconds a unit must stay unchanged before the reclaimer chooses it (60; 0: only what the
 //                           texture cache names, the storage of uploaded textures)
 //   MKW_PS5_CRAM_TEX        0: the texture cache does not make texture storage cold (idle memory is still packed)
-//   MKW_PS5_SWAP_BELOW_MIB  packing only while less direct memory than this is free in all (1024)
+//   MKW_PS5_SWAP_BELOW_MIB  packing only while less direct memory than this is free in all (1536)
 //   MKW_PS5_SWAP_PASS_MIB   the most one pass packs, in unit bytes (128)
 static int cram_start(void) {
     const char *e = getenv("MKW_PS5_CRAM"), *c = getenv("MKW_PS5_CRAM_MIB"), *lv = getenv("MKW_PS5_CRAM_LEVEL"),
@@ -2516,7 +2516,9 @@ static int cram_start(void) {
     if (lv && *lv) cram_level = atoi(lv) < -7 ? -7 : atoi(lv) > 9 ? 9 : atoi(lv);
     if (id && *id) cram_idle_ticks = (uint32_t)((atoll(id) < 0 ? 0 : atoll(id) > 2400 ? 2400 : atoll(id)) + 9) / 10;
     if (q && *q && atoll(q) > 0) swap_pass_bytes = (uint64_t)atoll(q) << 20;
-    if (bl && *bl && atoll(bl) > 0) swap_below_mib = (uint64_t)atoll(bl);
+    // 1536 by default with the store (1024 for the swap file): runs gq4-gq7 packed only ~0.5 GiB at a time and race 4
+    // still ran short of large free blocks (a 33 MB malloc refused); packing earlier keeps more of the pool free.
+    swap_below_mib = bl && *bl && atoll(bl) > 0 ? (uint64_t)atoll(bl) : 1536;
     const char *tx = getenv("MKW_PS5_CRAM_TEX");
     if (tx && !strcmp(tx, "0")) cram_tex = 0;
     const char *tk = getenv("MKW_PS5_CRAM_TICK_MS");   // the host test's short ticks

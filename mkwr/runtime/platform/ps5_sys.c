@@ -84,7 +84,8 @@ static const char *const ps5_defaults[][2] = {
     {"MKW_PIPE_DELTA", "1"},       // D-070: the pipeline cache saved in pieces (the whole-cache save every 20 s
                                    // stopped the game 0.3-1.9 s once memory was short; vk_pipe_delta.c)
     {"MKW_TEX_HASH", "8"},         // hash untracked texture storage at every 8th check: at 1 the replay thread hashed
-                                   // ~30 GiB a stats interval and the title idled at 0.3-0.6x (run 88)
+                                   // ~30 GiB a stats interval and the title idled at 0.3-0.6x (run 88)    {"MKW_PS5_CRAM", "1"},         // D-077: idle and cold guest memory packed in memory while the pool is short (a Grand
+                                   // Prix ran the pool dry in race 4 without it; cr3, gq4-gq7 lasted); "0" turns it off
 };
 
 // A packaged title (tools/ps5/make-pkg.sh, docs/PS5_PKG.md) has /app0/game/packaged.txt: /app0 is then a mounted

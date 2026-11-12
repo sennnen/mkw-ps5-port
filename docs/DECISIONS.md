@@ -1853,6 +1853,32 @@ MKW_FPS=60), d72a (Grand Prix, 30 fps), p60 (profile) and the code. Ranked by me
   queue now everywhere: vk_sync.c takes the sparse lock (vk_sparse_lock) before the queue lock around vk_sparse_order,
   which no longer locks itself. `MKW_PS5_CRAM_TEX=0` leaves the texture cache's cold calls off under the store (idle
   memory is still packed). Runs to make: cr3 (`MKW_PS5_CRAM=1`), and a run without it to check the order change.
+- **Runs cr3, gq4-gq7 (2026-11-12, with the lock fix): the store carries a Grand Prix.** cr3 (cup 0): four races,
+  results and a second cup's first race, 0.948x mean (Grand Prix runs without it: d70a 0.977, d72a 0.899), 1207 MiB
+  packed into 275 MiB, 57 185 loads (longest 10.4 ms), 0 bad loads; gq5 0.967, gq6 four races, gq4 0.897 over two;
+  gq7 (cup 7) died in race 4 only on the diagnostic screenshot's 33 MB malloc (now not fatal in boot.c).
+  - Why a 33 MB malloc failed with "free >601 (largest 288)": `free >N` is a lower bound (the census stops after 512
+    blocks: the pool is in many small pieces, the 64 KiB holes left by the zero reclaimer and the store), and the
+    largest block was measured up to 30 s before; meanwhile the GPU took large blocks (12 "out of memory for an
+    image" trims, 22-41 MB each). The title heap (the SDK's dlmalloc) grows by one contiguous direct allocation per
+    segment and its fallback, libc's heap in flexible memory (~177 MiB free), cannot serve 33 MB. The heap has no
+    out-of-memory hook we could tie to the packer (ps5platform/heap.h), unlike the guest's faults (MKW_PS5_OOM_WAIT_MS).
+    The holes serve only guest units and store chunks (hole filling), never a GPU image or a heap segment.
+  - "did not pack": cold units whose zstd output exceeds 48 KiB, ~470 MiB at a time in gq7, almost all texture
+    storage the texture cache made cold: the game's ASTC/BC data, already compressed. They cannot be dropped and read
+    again (nothing records which file and offset filled a guest unit). "MiB did not pack" in the cram line counts
+    attempts since the start, not memory.
+  - The memory chosen as idle stayed at the 4 MiB floor a pass (more than a quarter came back each period); most of
+    what is packed is cold texture storage. Page-ins 50-80 a second at ~0.13 ms of unpacking each (1794 ms for 13 794
+    loads in gq7) plus a fault each: ~1-2 % of a core, and the races ran at the speed of runs without the store; the
+    churn comes mostly from textures read again (uploads after GPU trims evict images).
+  - GPU driver 4.4-4.7 GiB (radv_ps5_allocated_bytes: VMA blocks plus RADV's descriptor, command and shader memory)
+    against MKW_GPU_MEM_LIMIT 4608 (the VMA heaps): the budget is full in race 4.
+  - Default: **`MKW_PS5_CRAM=1` on the console** (ps5_sys.c ps5_defaults; `MKW_PS5_CRAM=0` off). It does nothing until
+    the largest free block is under 2 GiB (hashing only) and packs only while the pool is short, so runs with memory
+    to spare are unchanged except the texture cache's cold calls. Packing starts at 1536 MiB of total free memory with
+    the store (`MKW_PS5_SWAP_BELOW_MIB`, was 1024), to keep more of the pool free when race 4 comes. Built 2026-11-12,
+    not yet run with these defaults: runs cr4 (Grand Prix), ko1 (Knockout Tour), fr1 (Free Roam 25 min) in STATE.
 - PS5_Mesa update (not done): upstream `0f86253f674` is 22 commits past our pinned `7b59ef27c1b` (REFERENCES: memory
   fixes `53cc83ff82b`, `249fe49d2d8`, `f5610fe2709`). Steps: fetch it in `$PS5_MESA_DIR` (two local commits sit on
   top of our pin there, Zink and the broker overlay: check they are not needed for RADV), set `mesa_revision` in

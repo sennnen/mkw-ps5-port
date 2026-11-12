@@ -148,7 +148,9 @@ Play session 1 (the user, 2026-11-11 evening, D-070; fixes built, NOT yet run on
 - To check on the console: runs d70a-d70d in D-070's hand-over (a Grand Prix with and without `MKW_PIPE_DELTA`, the
   `cache piece` and `frames over 50 ms by their largest part` lines).
 
-Grand Prix memory (D-077, built 2026-11-12, NOT run on the console; off by default):
+Grand Prix memory (D-077): **`MKW_PS5_CRAM=1` is the console default** (runs cr3, gq4-gq7 lasted whole Grand Prix
+at 0.90-0.98x; a boot stall with it was a lock cycle in vk_sync/vk_sparse, fixed). Runs to make with the new defaults:
+cr4 (cup 0), ko1 (Knockout Tour), fr1 (25 min Free Roam). Earlier notes:
 - `MKW_PS5_CRAM=1`: the swap's machinery with an in-memory zstd store in place of the file. Idle guest units
   (unchanged for 60 s, never GPU-imported) and cold texture storage are packed while less than 1 GiB is free; a touch
   unpacks them (fault handler, ps5_mem_touch for the kernel). Host test `tests/ps5_mem/run.sh` (plain, asan, tsan)
