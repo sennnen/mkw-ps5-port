@@ -55,6 +55,8 @@ typedef struct {
     VkCompletionList done; // its completion callbacks, added in chunk order once every chunk is recorded
     VkExecFrame counters;  // its MKW_TRACE=gfx frame counters, summed into vk_exec_frame_all at the join
     VkUsnapLog ulog;       // the uniform snapshot regions it bound from the copy and those it dropped
+    uint64_t t0, t1, cpu;  // MKW_REPLAY_CENSUS: when its recording began and ended, its thread's CPU time meanwhile
+    int thread, draws;
 } Chunk;
 
 typedef struct { VkCommandBuffer cb; uint64_t fence; } CbSlot;
@@ -109,6 +111,11 @@ static struct {
     uint64_t n_par, n_serial[WHY_N], n_chunks, n_draws, walk_ns, rec_ns, max_rec_ns, drops_early, w_subs, w_frames0, n_cond, n_again;
     uint64_t n_inpass;    // chunks cut inside a pass (at twice their draws without a target change)
     int inpass;           // MKW_REPLAY_PAR_INPASS (default 1): those cuts made
+    // MKW_REPLAY_CENSUS (D-083), since the last census line: chunk recordings, their wall and CPU time and draws, the
+    // delay from the job's start to each chunk's start, the replay thread's waits for chunks in send_ready, the span
+    // from the job's start to its last chunk's end, and the same span had each chunk run alone at its own speed
+    // (the critical chunk: the longest).
+    uint64_t cs_n, cs_wall, cs_cpu, cs_draws, cs_pick, cs_wait, cs_span, cs_maxch, cs_jobs, cs_rt_chunks;
 } P;
 
 
@@ -308,6 +315,7 @@ static VkCommandBuffer chunk_cb(int t, uint64_t fence) {
 
 static void chunk_record(int k, int t, int again) {
     Chunk *c = &P.ch[k];
+    if (vk_census_on) c->t0 = kern_now_ns(), c->cpu = plat_self_cpu_ns(), c->thread = t;
     VkExec *ex = c->ex;
     if (again) *ex = *c->ex0, memset(&c->counters, 0, sizeof c->counters);   // the first recording is not submitted
     else *c->ex0 = *ex;
@@ -326,11 +334,13 @@ static void chunk_record(int k, int t, int again) {
     uint64_t d0 = vk_usnap_thread_drops();
     uint64_t ops = k == P.nch - 1 ? UINT64_MAX : P.ch[k + 1].op0 - c->op0;   // up to the next chunk's first op
     Pos p = c->pos;
+    int nd = 0;
     while (ops-- && settle(&p, P.handles, P.n)) {
         const op_hdr *h = p.h;
         p.h = nvn_op_next(h);
-        vk_exec_op(ex, h);
+        nd += vk_exec_op(ex, h);
     }
+    c->draws = nd;
     vk_exec_chunk_end(ex);
     vk_exec_cond_use(NULL, 0);
     vk_completion_defer(NULL);
@@ -339,6 +349,7 @@ static void chunk_record(int k, int t, int again) {
     vk_exec_xfer_again(0);
     vk_mem_recording(t == 0 ? P.fence : 0);   // the replay thread goes on recording the submission
     c->drops = vk_usnap_thread_drops() - d0;
+    if (vk_census_on) c->t1 = kern_now_ns(), c->cpu = plat_self_cpu_ns() - c->cpu;
 }
 
 static void send_ready(int wait);
@@ -453,9 +464,11 @@ static void send_ready(int wait) {
                 if (P.sender)   // nothing else to do: a short spin spares the sleep and its wake-up
                     for (uint64_t end = plat_now_ns() + 200000; !__atomic_load_n(&P.ready[k], __ATOMIC_ACQUIRE) && plat_now_ns() < end;)
                         _mm_pause();
+                uint64_t w0 = vk_census_on ? kern_now_ns() : 0;
                 plat_mutex_lock(&P.lock);
                 while (!__atomic_load_n(&P.ready[k], __ATOMIC_ACQUIRE)) plat_cond_wait(&P.finished, &P.lock);
                 plat_mutex_unlock(&P.lock);
+                if (w0) P.cs_wait += kern_now_ns() - w0;
             }
             Chunk *c = &P.ch[k];
             if (vk_usnap_regions() && wrong_hits(c)) vkEndCommandBuffer(c->cb), chunk_record(k, 0, 1), P.n_again++;
@@ -503,6 +516,17 @@ int vk_exec_par(VkExec *ex, const uint64_t *handles, int n, int diag) {
     if (!P.sender) take_chunks(0, gen);
     send_ready(1);
     uint64_t t2 = kern_now_ns();
+    if (vk_census_on) {
+        uint64_t end = t1, maxch = 0;
+        for (int k = 0; k < P.nch; k++) {
+            const Chunk *c = &P.ch[k];
+            P.cs_n++, P.cs_wall += c->t1 - c->t0, P.cs_cpu += c->cpu, P.cs_draws += (uint64_t)c->draws;
+            P.cs_pick += c->t0 > t1 ? c->t0 - t1 : 0, P.cs_rt_chunks += c->thread == 0;
+            if (c->t1 > end) end = c->t1;
+            if (c->t1 - c->t0 > maxch) maxch = c->t1 - c->t0;
+        }
+        P.cs_span += end - t1, P.cs_maxch += maxch, P.cs_jobs++;
+    }
     // The rest of the submission continues from the state after its last op, in the command buffer of the last send.
     VkExec keep = *ex;
     *ex = P.end;
@@ -542,4 +566,18 @@ void vk_exec_par_log(void) {
     P.walk_ns = P.rec_ns = P.max_rec_ns = P.first_ns = P.n_par = P.n_chunks = P.n_draws = P.drops_early = P.w_subs = P.n_cond = P.n_again = 0;
     P.n_inpass = 0;
     memset(P.n_serial, 0, sizeof P.n_serial);
+}
+
+// MKW_REPLAY_CENSUS (diag/vk_census.c): the chunks since the last line, per frame over nf frames.
+void vk_exec_par_census(double nf) {
+    if (!P.cs_jobs || nf <= 0) return;
+    double n = (double)P.cs_n, j = (double)P.cs_jobs;
+    rt_log("vk: census chunks: %.1f submissions a frame, %.1f chunks each (%.1f by the replay thread), %.0f draws a "
+           "chunk; a chunk: %.2f ms wall, %.2f ms CPU (%.1f us a draw), starts %.2f ms after the job",
+           j / nf, n / j, P.cs_rt_chunks / j, P.cs_draws / n, P.cs_wall / 1e6 / n, P.cs_cpu / 1e6 / n,
+           P.cs_draws ? P.cs_cpu / 1e3 / (double)P.cs_draws : 0.0, P.cs_pick / 1e6 / n);
+    rt_log("vk: census chunks: a submission: chunks from start to last end %.2f ms, its longest chunk %.2f ms, the "
+           "replay thread waiting for chunks %.2f ms", P.cs_span / 1e6 / j, P.cs_maxch / 1e6 / j, P.cs_wait / 1e6 / j);
+    P.cs_n = P.cs_wall = P.cs_cpu = P.cs_draws = P.cs_pick = P.cs_wait = P.cs_span = P.cs_maxch = P.cs_jobs = 0;
+    P.cs_rt_chunks = 0;
 }

@@ -268,10 +268,10 @@ static void gpu_wait_log(void) {
     for (int i = 0; i < 4; i++) pt[i] = __atomic_exchange_n(&fw_part[i], 0, __ATOMIC_RELAXED);
     double s = (now - t) / 1e9, dn = n ? (double)n * 1e6 : 1.0;
     rt_log("vk: GPU fence waits a second: %.0f that had to wait, %.2f ms each on average (%.1f ms a second); %.0f ended "
-           "while spinning, %.0f slept; completion thread: %.0f polls, %.0f sleeps a second; a wait: replay busy with "
-           "earlier items %.2f ms, recording its submission %.2f, queued to seen done %.2f, waking %.2f",
-           n / s, n ? ns / 1e6 / n : 0.0, ns / 1e6 / s, sp / s, sl / s, po / s, sz / s, pt[0] / dn, pt[1] / dn, pt[2] / dn,
-           pt[3] / dn);
+           "while spinning, %.0f slept; completion thread: %.0f polls, %.0f sleeps a second",
+           n / s, n ? ns / 1e6 / n : 0.0, ns / 1e6 / s, sp / s, sl / s, po / s, sz / s);
+    rt_log("vk: GPU fence waits, ms of a wait: replay busy with earlier items %.2f, recording its submission %.2f, "
+           "queued to seen done %.2f, waking %.2f", pt[0] / dn, pt[1] / dn, pt[2] / dn, pt[3] / dn);
 }
 
 // The completion thread's wait for want (st_lock not held): the newest value reached (may be below want after 100 ms).

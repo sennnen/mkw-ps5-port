@@ -45,6 +45,7 @@ uint64_t *vk_census_tl(void) {
 
 // The names of the vkCmd* keys follow vk_rec_int.h's R_ enum (rec_op_name); the rest are ours.
 const char *rec_op_name(uint32_t op);
+void vk_exec_par_census(double nf);   // vk_exec_par.c
 static const char *cn_name(int k) {
     switch (k) {
     case VK_CN_QSUBMIT: return "vkQueueSubmit2";
@@ -98,23 +99,29 @@ void vk_census_frame(void) {
         if (d[k]) ord[n++] = k, all += d[k];
     for (int i = 1; i < n; i++)
         for (int j = i; j > 0 && d[ord[j]] > d[ord[j - 1]]; j--) { int x = ord[j]; ord[j] = ord[j - 1], ord[j - 1] = x; }
-    char buf[1400];
-    int o = 0;
-    for (int i = 0; i < n && o < (int)sizeof buf - 48; i++)
-        o += snprintf(buf + o, sizeof buf - (size_t)o, "%s %s %.1f", i ? "," : "", cn_name(ord[i]), d[ord[i]] / nf);
-    rt_log("vk: census per frame over %.0f frames (%.1f fps): vkCmd* %.0f:%s", nf, nf / s, all / nf, buf);
-    char drv[200] = "";
+    // klog cuts lines at 300 characters: eight calls a line
+    rt_log("vk: census per frame over %.0f frames (%.1f fps): vkCmd* %.0f", nf, nf / s, all / nf);
+    for (int i = 0; i < n && i < 48; i += 8) {
+        char buf[300];
+        int o = 0;
+        for (int j = i; j < n && j < i + 8; j++)
+            o += snprintf(buf + o, sizeof buf - (size_t)o, "%s %s %.1f", j > i ? "," : "", cn_name(ord[j]), d[ord[j]] / nf);
+        rt_log("vk: census cmds:%s", buf);
+    }
+    char drv[300] = "";
 #ifdef __PROSPERO__
     if (radv_ps5_submit_times) {
         uint64_t t[3];
         radv_ps5_submit_times(t);
-        snprintf(drv, sizeof drv, "; RADV per frame: word flush %.3f ms, sceAgcDriverSubmitDcb %.3f ms, kick thread's "
+        snprintf(drv, sizeof drv, ": RADV per frame (its own 10 s line resets the same sums): word flush %.3f ms, sceAgcDriverSubmitDcb %.3f ms, kick thread's "
                  "suspend points %.3f ms", t[0] / 1e6 / nf, t[1] / 1e6 / nf, t[2] / 1e6 / nf);
     }
 #endif
-    rt_log("vk: census per frame: %s %.1f (%.3f ms in the call), %s %.1f, %s %.1f, %s %.1f, %s %.1f (%.3f ms)%s",
+    rt_log("vk: census per frame: %s %.1f (%.3f ms in the call), %s %.1f, %s %.1f, %s %.1f, %s %.1f (%.3f ms)",
            cn_name(VK_CN_QSUBMIT), d[VK_CN_QSUBMIT] / nf, d[VK_CN_QSUBMIT_NS] / 1e6 / nf, cn_name(VK_CN_PART),
            d[VK_CN_PART] / nf, cn_name(VK_CN_CB_BEGIN), d[VK_CN_CB_BEGIN] / nf, cn_name(VK_CN_SEMVAL),
-           d[VK_CN_SEMVAL] / nf, cn_name(VK_CN_FWAIT), d[VK_CN_FWAIT] / nf, d[VK_CN_FWAIT_NS] / 1e6 / nf, drv);
+           d[VK_CN_SEMVAL] / nf, cn_name(VK_CN_FWAIT), d[VK_CN_FWAIT] / nf, d[VK_CN_FWAIT_NS] / 1e6 / nf);
+    if (*drv) rt_log("vk: census%s", drv);
+    vk_exec_par_census(nf);
     cn_t0 = now, cn_frames = 0;
 }
