@@ -1935,7 +1935,7 @@ The user after play session 1: text renders wrong now and then, "inconsistent". 
 - Open: Grand Prix cup 4 hangs loading its first course on the build of 2026-11-11 evening (run gq4: speed 0.08x,
   then no frames, CPU idle; a pre-rasterization library took 5.5 s just before).
 
-## D-080 (2026-11-12) One-command PS5 package builder (`build-ps5-pkg.sh`, `tools/pkgbuilder/`)
+## D-081 (2026-11-12) One-command PS5 package builder (`build-ps5-pkg.sh`, `tools/pkgbuilder/`)
 
 The user wants the whole pipeline as a simple script for a private GitHub repository: a dump in any form in, a PS5
 package out. Decided:

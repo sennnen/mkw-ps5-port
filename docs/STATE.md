@@ -2,7 +2,7 @@
 
 Last updated: 2026-11-11 afternoon (PS5-native features, memory fixes, 60 fps work; D-054 to D-066). Read this and DECISIONS.md first.
 
-## Package builder (D-080, 2026-11-12)
+## Package builder (D-081, 2026-11-12)
 
 `./build-ps5-pkg.sh [DUMP] [--format pkg|ffpkg|exfat] [--layout split|full] [--with-data]` runs the whole pipeline from
 the user's dump to `<MKW_WORK_DIR>/pkgbuilder/out/*.pkg`, skipping up-to-date stages (`--doctor`, `--dry-run`, `--clean`,
