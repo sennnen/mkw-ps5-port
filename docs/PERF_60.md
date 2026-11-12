@@ -913,6 +913,13 @@ Built and measured on one build (race-vs-fresh, 60 fps, `MKW_SLOW_REC_MS=20`; mi
 | 1% low | 34-39 | 52-56 | 51-58 | 38-48 |
 | frames over 25 ms a minute | 43-56 | 4-12 | 3-11 | 16-39 |
 
+**Final defaults confirmed** (fin1 with 5 screenshots, fin2 plain, fin3 with `MKW_SLOW_REC_MS=20`): laps 2-3 at
+59.7-59.9 fps, 1% low 43-51, 7-25 frames a minute over 25 ms; on the display 99.6-99.9% of frames one vblank, 0.1-0.3%
+two. q0/q2 (3-12, 1% low 51-58) were the good end of the run-to-run spread, not a setting (fin3 = q0's settings). The
+race's first minute (60-120 s) keeps 35-44: it holds the course load (60-68 s) and the intro; its recordings of 20 ms or
+more are ~11, two of them 50-92 ms (a chunk's texture checks 14-35 ms). New in it: a 14 ms wait on sp_lock from
+vk_sparse_written (the streamed ground arrays' binds).
+
 
 ## Ranked plan (expected ms a frame on the path, risk)
 
