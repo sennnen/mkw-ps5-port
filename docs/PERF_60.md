@@ -883,9 +883,16 @@ block size and length), so a texture that comes back at a new address is hashed 
 slow chunks' wall 5.2 -> 3.1 s (texture resolve 0.7 -> 0.3 s). Laps 2-3: 59.8 fps, 1% low 44-49 (sl3 40-43), 15-20
 frames a minute over 25 ms (sl3 23-33). Lap 1 still meets every texture for the first time.
 
-Next: keep the cache across runs (a file beside the pipeline cache) and seed it offline from the texture bake's scan
-(content-derived: built, never committed), so lap 1 hits too; then the remaining texture check and creation work of the
-slow chunk (uploads of new textures, image allocation) off the one chunk that meets them.
+**Kept across runs** (`astc-alpha.bin` beside the pipeline cache, "MKWAAC01" + (key, answer+1) pairs, written by the
+pipeline autosave thread at most every 20 s when it has new answers, and at shutdown). ac2 (empty file) then ac3 (1 778
+answers loaded): misses in the race 1 765-1 218 -> 125-4, i.e. ~121 against ~550; what the `ms decoding` figure still
+counts is mostly the hash (~20 us a texture). Lap 1 (the race's first minute) keeps ~45 frames over 25 ms in every run
+(ac1-ac3): its slow chunks are the creation and first upload of the textures streamed in, not the alpha decision.
+Laps 2-3 in ac3: 59.8-59.9 fps, 1% low 46-49, 14-21 frames a minute over 25 ms.
+
+Next: the creation and first upload of streamed textures off the one chunk that meets them (the other chunk threads
+are idle meanwhile), e.g. new slots of a submission resolved by all chunk threads before the chunks start; a seed of
+the alpha cache from the texture bake's scan (content-derived: built, never committed) for a fresh install.
 
 ## Ranked plan (expected ms a frame on the path, risk)
 

@@ -332,6 +332,10 @@ void vk_upload_adopt(VkBuffer buf, VmaAllocation alloc, VkDeviceSize size);
 int vk_slow_rec_ms(void);
 // with it: the calling thread's time resolving texture entries ([0], creation included) and checking their storage ([1],
 // hash and upload) (vk_tex_slots.c, vk_tex_alias.c)
+// D-116: the ASTC alpha cache's file (astc-alpha.bin beside the pipeline cache), written when it has new entries
+// (vk_pipeline.c's autosave thread); vk_pipeline_cache_file: that cache's path ("" when memory only)
+void vk_tex_alpha_save(void);
+const char *vk_pipeline_cache_file(void);
 extern _Thread_local uint64_t vk_tex_work_ns[3];   // [2]: the ASTC alpha decision at image creation (part of [0])
 void vk_exec_par_slow_reset(void);
 const char *vk_exec_par_slow(void);

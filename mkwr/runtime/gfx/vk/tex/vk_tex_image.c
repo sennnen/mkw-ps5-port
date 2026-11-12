@@ -210,21 +210,86 @@ void init_image(Tex *e, VkCommandBuffer cb) {
 // the threads that record the draws, a slow chunk's texture work 12-43 ms), and the same content comes back lap after
 // lap at new addresses. The hash costs ~0.1 ms a MiB; the decode of the alpha-mode blocks 30-60 times that. The answer
 // depends only on the bytes, so a hit is exact (a 64-bit hash collision aside).
+// Kept across runs in astc-alpha.bin beside the pipeline cache: "MKWAAC01", then (key, answer + 1) pairs of u64. The
+// magic's version goes up whenever astc_alpha_one's answer for some bytes could change.
 static nvn_hmap ac_map = {.klen = 8};
 static PlatMutex ac_lock = PLAT_MUTEX_INIT;
 static uint64_t ac_hit, ac_miss;
+static uint64_t (*ac_rec)[2];
+static size_t ac_n, ac_cap, ac_saved, ac_loaded_n;
+static int ac_loaded;
+static char ac_path[PLAT_PATH_MAX + 32];
+#define AC_MAGIC "MKWAAC01"
+
+static void ac_put(uint64_t k, uintptr_t v) {   // ac_lock held
+    if (nvn_hm_get(&ac_map, &k)) return;
+    nvn_hm_put(&ac_map, &k, (void *)v);
+    if (ac_n == ac_cap) {
+        size_t cap = ac_cap ? ac_cap * 2 : 4096;
+        void *p = realloc(ac_rec, cap * sizeof *ac_rec);
+        if (!p) return;
+        ac_rec = p, ac_cap = cap;
+    }
+    ac_rec[ac_n][0] = k, ac_rec[ac_n][1] = v, ac_n++;
+}
+
+static void ac_load(void) {   // ac_lock held; once
+    ac_loaded = 1;
+    const char *pc = vk_pipeline_cache_file();
+    if (!pc || !*pc) return;
+    snprintf(ac_path, sizeof ac_path, "%s", pc);
+    char *cut = plat_last_sep(ac_path);
+    if (!cut) { ac_path[0] = 0; return; }
+    snprintf(cut + 1, sizeof ac_path - (size_t)(cut + 1 - ac_path), "astc-alpha.bin");
+    uint64_t size = 0;
+    uint8_t *d = plat_file_read(ac_path, &size);
+    if (d && size >= 8 && !memcmp(d, AC_MAGIC, 8)) {
+        for (uint64_t at = 8; at + 16 <= size; at += 16) {
+            uint64_t r[2];
+            memcpy(r, d + at, 16);
+            if (r[1] == 1 || r[1] == 2) ac_put(r[0], (uintptr_t)r[1]);
+        }
+    }
+    free(d);
+    ac_saved = ac_loaded_n = ac_n;
+    rt_log("vk: ASTC alpha cache %s: %zu answers loaded (MKW_ASTC_ALPHA_CACHE)", ac_path, ac_n);
+}
+
+void vk_tex_alpha_save(void) {
+    plat_mutex_lock(&ac_lock);
+    size_t n = ac_n;
+    if (!ac_loaded || !ac_path[0] || n == ac_saved) {
+        plat_mutex_unlock(&ac_lock);
+        return;
+    }
+    size_t bytes = 8 + n * 16;
+    uint8_t *buf = malloc(bytes);
+    if (buf) memcpy(buf, AC_MAGIC, 8), memcpy(buf + 8, ac_rec, n * 16);
+    char path[sizeof ac_path];
+    memcpy(path, ac_path, sizeof path);
+    plat_mutex_unlock(&ac_lock);
+    if (!buf) return;
+    int ok = plat_file_write_atomic(path, buf, bytes);
+    free(buf);
+    plat_mutex_lock(&ac_lock);
+    if (ok && n > ac_saved) ac_saved = n;
+    plat_mutex_unlock(&ac_lock);
+    rt_log("vk: ASTC alpha cache %s: %zu answers (%zu loaded at start)%s", path, n, ac_loaded_n, ok ? "" : ": NOT written");
+}
+
 static int alpha_one_cached(const uint8_t *mem, uint64_t size, int bw, int bh) {
     static int on = -1;
     if (on < 0) on = !cfg_get("MKW_ASTC_ALPHA_CACHE") || atoi(cfg_get("MKW_ASTC_ALPHA_CACHE")) != 0;
     if (!on) return astc_alpha_one(mem, size, bw, bh);
     uint64_t h = vk_texpre_hash(mem, size) ^ (uint64_t)bw << 56 ^ (uint64_t)bh << 48 ^ size;
     plat_mutex_lock(&ac_lock);
+    if (!ac_loaded) ac_load();
     uintptr_t v = (uintptr_t)nvn_hm_get(&ac_map, &h);
     plat_mutex_unlock(&ac_lock);
     if (v) return __atomic_add_fetch(&ac_hit, 1, __ATOMIC_RELAXED), (int)(v - 1);
     int a = astc_alpha_one(mem, size, bw, bh);
     plat_mutex_lock(&ac_lock);
-    nvn_hm_put(&ac_map, &h, (void *)(uintptr_t)(a + 1));
+    ac_put(h, (uintptr_t)(a + 1));
     plat_mutex_unlock(&ac_lock);
     __atomic_add_fetch(&ac_miss, 1, __ATOMIC_RELAXED);
     return a;

@@ -92,6 +92,8 @@ static void cache_path_init(void) {
     snprintf(P.cache_path, sizeof P.cache_path, "%s/pipeline-cache.bin", exe);
 }
 
+const char *vk_pipeline_cache_file(void) { return P.cache_path; }
+
 // The cache's own leftovers: a run killed while saving it leaves a full-size temporary file (plat_file_write_atomic).
 static void cache_tmp_cleanup(void) {
     int n = P.cache_path[0] ? plat_file_atomic_cleanup(P.cache_path) : 0;
@@ -1498,6 +1500,8 @@ static void autosave_once(void) {
         period_ms = (e && atoi(e) > 0 ? (uint64_t)atoi(e) : 20) * 1000;
     }
     uint64_t now = plat_now_ms();
+    static uint64_t last_alpha;
+    if (now - last_alpha >= 20000) last_alpha = now, vk_tex_alpha_save();   // D-116: when it has new entries
     if (*(volatile uint32_t *)&K.pend_n && now - last_keys >= 2000) last_keys = now, keys_flush();
     if (now - last_use >= 10000) last_use = now, keys_use_flush();   // the use history and unions (D-102), when changed
     if (pipe_delta_compact_due()) {   // once, at the start (the game is loading): the pieces into the main file
@@ -1538,6 +1542,7 @@ void vk_pipeline_autosave(void) {
 
 void vk_pipeline_shutdown(void) {
     if (!P.ready) return;
+    vk_tex_alpha_save();
     workers_drain();   // jobs point at layouts and Pipe entries freed below
     vk_pipeline_save();
     plat_mutex_lock(&P.lock);

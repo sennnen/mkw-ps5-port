@@ -3120,3 +3120,5 @@ it was paused etaHEN's `enable_kstuff_on_close` did not run: every later fake-si
 - `MKW_ASTC_ALPHA_CACHE` (default 1): the BC1/BC7 decision keyed by the storage's XXH3, size and block size; exact for
   identical bytes. ac1 vs sl3: alpha decode time in a race -80%, slow recordings -31%, laps 2-3 1% low +4-6 fps.
 - Next: persist and seed the cache (lap 1), then spread a chunk's texture work.
+- (D-116, later) The alpha cache is kept in `astc-alpha.bin` beside the pipeline cache (ac2/ac3: race misses ~550 ->
+  ~121). Lap 1's slow frames remain: texture creation and first uploads, the next target.
