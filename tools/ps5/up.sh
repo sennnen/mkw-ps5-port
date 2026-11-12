@@ -54,4 +54,27 @@ if ! grep -q -i shadowmount <<< "$procs"; then
 else
     echo "ShadowMountPlus: running"
 fi
+# kstuffctl (D-112): kstuff paused while our title runs, resumed when it is gone. Loaded with MKW_KSTUFF_PAUSE=1.
+KP=${PS5_KSTUFF_PORT:-9112}
+if [ "${MKW_KSTUFF_PAUSE:-0}" = 1 ]; then
+    if nc -z -G 2 "$H" "$KP" 2>/dev/null; then
+        echo "kstuffctl: already listening on $KP"
+    else
+        make -s -C "$MKW_ROOT/payloads" ../build/ps5/kstuffctl.elf || true   # rebuilt when its source changed
+        nc -w 3 "$H" "$PS5_ELFLDR_PORT" < "$MKW_ROOT/build/ps5/kstuffctl.elf" | tail -1 || true
+        echo "kstuffctl.elf: sent"
+        sleep 2
+    fi
+fi
+# A kstuff left paused with nothing running refuses every fake-signed launch (0x80020008): resume it.
+if nc -z -G 2 "$H" "$KP" 2>/dev/null; then
+    ks=$(printf 'kstuff status\n' | nc -w 10 "$H" "$KP" || true)
+    echo "kstuffctl: $ks"
+    case "$ks" in
+        *"kstuff paused "*|*"kstuff partly-paused "*)
+            if printf 'status\n' | nc -w 10 "$H" "$PS5_CTL_PORT" | grep -q '^ok idle'; then
+                printf 'kstuff resume up.sh: paused with no application running\n' | nc -w 10 "$H" "$KP" || true
+            fi ;;
+    esac
+fi
 printf 'status\n' | nc -w 10 "$H" "$PS5_CTL_PORT" || echo "(control payload did not answer)"

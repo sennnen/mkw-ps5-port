@@ -14,7 +14,9 @@ ftp="ftp://$PS5_HOST:$PS5_FTP_PORT"
 nc -z -G 3 "$PS5_HOST" 9111 2>/dev/null || "$MKW_ROOT/tools/ps5/up.sh" > /dev/null 2>&1 || true
 game=/data/homebrew/PPSA99203/game
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+# With MKW_KSTUFF_PAUSE=1 run-title.py pauses kstuff while the title runs and resumes it on its way out; the trap asks
+# again whatever happened to run-title.py (kstuffctl's watchdog is the last line, D-112).
+trap 'rm -rf "$tmp"; [ "${MKW_KSTUFF_PAUSE:-0}" != 1 ] || printf "kstuff resume harness.sh: run over\n" | nc -w 10 "$PS5_HOST" "${PS5_KSTUFF_PORT:-9112}" >/dev/null 2>&1 || true' EXIT
 curl -s -Q "-MKD $game/profile-$name" "$ftp/" >/dev/null 2>&1 || true
 curl -s -Q "-MKD $game/shots-$name" "$ftp/" >/dev/null 2>&1 || true
 {

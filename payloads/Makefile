@@ -8,7 +8,7 @@ OUT := ../build/ps5
 CFLAGS := -O2 -g -Wall -Wextra -Werror -std=c11
 LIFT_TESTS := ../build/lifter-tests
 
-all: $(OUT)/hello.elf $(OUT)/ps.elf
+all: $(OUT)/hello.elf $(OUT)/ps.elf $(OUT)/kstuffctl.elf
 
 # Process list, built from the SDK's own sample (used by tools/ps5/up.sh to see what is running).
 $(OUT)/ps.elf: $(PS5_PAYLOAD_SDK)/samples/ps/main.c
@@ -18,6 +18,11 @@ $(OUT)/ps.elf: $(PS5_PAYLOAD_SDK)/samples/ps/main.c
 $(OUT)/hello.elf: hello/main.c
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) -o $@ $< -lkernel_sys
+
+# kstuffctl: kstuff paused while our title runs, resumed when it is gone (D-112); port 9112.
+$(OUT)/kstuffctl.elf: kstuffctl/main.c
+	@mkdir -p $(OUT)
+	$(CC) $(CFLAGS) -o $@ $< -lkernel_sys -lSceSystemService
 
 $(OUT)/df.elf: df/main.c
 	@mkdir -p $(OUT)

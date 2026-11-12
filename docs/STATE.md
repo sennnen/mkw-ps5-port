@@ -42,6 +42,19 @@ user's decision: system calls cost 22-29 us each); native mesh shaders on the ne
 the console's control service drops now and then (the harness restarts it).
 Test scripts: `race-gp.txt` holds A between presses (a missed Auto-Accelerate toggle parked the kart in gq4, cr4).
 
+## kstuff paused while the title runs (D-112, 2026-11-12, built, NOT run on the console)
+
+kstuff makes every system call cost ~22-29 us (0.92 us paused, measured with etaHEN's pause on open). New payload
+`payloads/kstuffctl` (port 9112, `build/ps5/kstuffctl.elf`): `kstuff status | pause <TITLE> | resume [reason]`; it
+pauses only while that title runs and its watchdog resumes once the title is gone (any pause, also etaHEN's), with
+nothing written unless kstuff's own marks show it is loaded. Switch: `MKW_KSTUFF_PAUSE=1` for up.sh (loads it),
+run-title.py (resume before launch/kill, pause at `boot: guest starts`) and harness.sh. Default off until the console
+test passes (the plan is in D-112's report; manual recovery: `printf 'kstuff resume\n' | nc $PS5_HOST 9112`, or
+etaHEN's Kstuff menu "Pause Kstuff" toggle, re-injecting etaHEN last). Next three steps: (1) load it and check
+`kstuff status` reads `active` with marks 0xdeb7; (2) one harness run with `MKW_KSTUFF_PAUSE=1` and `MKW_LOG=verbose`:
+"a system call costs" under 2 us, then `active` after the kill and a second launch working; (3) an abrupt end
+(run-title.py killed, the title closed by hand): the watchdog's "kstuff resumed" line.
+
 ## One install (D-106, 2026-11-12, built and tested on the Mac, NOT run on the console)
 
 `./build-ps5-pkg.sh --format pkg --layout full --out /Volumes/<drive>/mkw` makes one ~23.5 GB fake package with

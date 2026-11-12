@@ -3040,3 +3040,32 @@ had saved its pipeline files; bk1 (the same build, a fresh cache folder that too
 - `MKW_REG_QUEUED` PS5 default 1 (registrations applied by the replay between submissions; the game's threads no longer
   wait on tex_lock to register); registrations queue without waking an idle replay thread.
 - Built, UNVERIFIED on the console. Back: `MKW_QUEUE_SPLIT=0 MKW_REG_QUEUED=0`.
+
+## D-112 (2026-11-12) kstuff paused while our title runs, by our own payload (kstuffctl), never left paused without it
+
+System calls cost ~22-29 us with kstuff active and 0.92 us paused (home-screen launch with etaHEN's
+`pause_kstuff_on_open=1`); but etaHEN pauses only for home-screen launches, and when our tools killed the title while
+it was paused etaHEN's `enable_kstuff_on_close` did not run: every later fake-signed launch failed with 0x80020008
+(`sceSblACMgrGetFsSandboxType`, klog) until etaHEN was re-injected.
+
+- **How the pause works** (read in LightningMods/etaHEN `main`: shellui `HookFunctions.cpp` `pause_resume_kstuff`,
+  daemon `msg.cpp`; EchoStretch/kstuff `ps5-kstuff/main.c`, `prosper0gdb/offsets.c`): kstuff writes 0xdeb7 into the top
+  two bytes of `sv_table` in the native and the PS4 `sysentvec` (kernel data + 0xdba648 / 0xdba7c0 on 9.00-9.60, both
+  sources agree), so every system call faults into kstuff. Pausing writes 0xffff back, resuming 0xdeb7: a two-byte
+  kernel write. etaHEN has no IPC command for it (0x9000010, seen in its log, is `BREW_TESTKIT_CHECK`); its toggle
+  lives in the ShellUI toolbox (menu, shortcut, `kstuff_pause_thread` after `LaunchApp`). `enable_kstuff_on_close` is
+  not in the public source. etaHEN also pauses kstuff itself while it injects its toolbox at start.
+- **Decision**: our own payload `payloads/kstuffctl` (port 9112, written for this repo; ps5vkctl is GPL code of another
+  project and blocks for seconds in launch/kill, so the watchdog lives apart). It writes only with kstuff loaded: kstuff
+  also marks two crypt singleton pointers with 0xdeb7 (crypt_singleton_array 0x2c6da30 + 0x6e / + 0xa6), which a pause
+  never touches; with those marks absent, or a value other than 0xffff/0xdeb7, nothing is written (0xdeb7 with no
+  kstuff would bring the kernel down). `pause <TITLE>` acts only while TITLE is the running application; a watchdog
+  (1 s) ties every pause, ours or etaHEN's, to the application running when it was made or first seen, and resumes as
+  soon as that application is gone or another runs; a pause with nothing running is resumed after 60 s (etaHEN's own
+  start-up pause). `quit` and the end of the process resume. One thread: the SDK's kernel read/write shares one pipe
+  pair per process.
+- `MKW_KSTUFF_PAUSE=1` (default off until a console test): up.sh loads kstuffctl and resumes a pause it finds with no
+  application running; run-title.py resumes before every launch and kill and on every way out (finally, SIGTERM,
+  SIGHUP), and pauses once the title logs `boot: guest starts` (`--kstuff-ready`); harness.sh's exit trap resumes too.
+  Home-screen launches: etaHEN's own `pause_kstuff_on_open` (the user's setting); kstuffctl's watchdog does the resume.
+- Built, UNVERIFIED on the console. Offsets are for firmware 9.00-9.60 only; other firmware: read and write nothing.
