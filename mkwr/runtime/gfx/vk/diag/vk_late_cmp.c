@@ -239,7 +239,8 @@ static void done_cb(void *arg) {   // the completion thread, before the fence's 
     uint64_t t0 = kern_now_ns(), frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
     for (int i = 0; i < r->n; i++) {
         const LChunk *c = &r->c[i];
-        if (mem_early_watched(c->lo, c->len)) {   // a touch would lift the watch: left alone
+        if (mem_early_watched(c->lo, c->len) || !plat_mem_readable(c->lo, c->len)) {   // watched (a touch would lift
+                                                                                    // it) or given back since: left alone
             __atomic_fetch_add(&d_watched, 1, __ATOMIC_RELAXED);
             continue;
         }
@@ -353,7 +354,7 @@ void *vk_late_cmp_take(const uint64_t *handles, int n) {
                 uint64_t lo = c > g->lo ? c : g->lo, hi = c + CHUNK < g->hi ? c + CHUNK : g->hi;
                 int h = hot_has(c);
                 if (pass == 0 ? !h : h || (pass == 1 ? c < cursor : c >= cursor)) continue;
-                if (mem_early_watched(lo, hi - lo)) continue;
+                if (mem_early_watched(lo, hi - lo) || !plat_mem_readable(lo, hi - lo)) continue;
                 if (np == cpick) {
                     cpick = cpick ? cpick * 2 : 256;
                     if (!(pick = realloc(pick, sizeof *pick * (size_t)cpick))) rt_fatal("vk_late_cmp: out of memory");
