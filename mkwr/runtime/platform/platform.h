@@ -138,6 +138,7 @@ void plat_sched_stats(unsigned frames, double secs);
 typedef struct { PlatMutex m; uint32_t owner, depth; } PlatRMutex;
 #define PLAT_RMUTEX_INIT {PLAT_MUTEX_INIT, 0, 0}
 void plat_rmutex_lock(PlatRMutex *m);
+void plat_rmutex_lock_from(PlatRMutex *m, uintptr_t ra);   // ra: the caller MKW_LOCK_PROF names (a wrapper's caller)
 void plat_rmutex_unlock(PlatRMutex *m);
 int plat_rmutex_trylock(PlatRMutex *m);   // 1 when acquired (or already held by this thread)
 

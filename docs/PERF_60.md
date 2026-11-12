@@ -677,6 +677,37 @@ texture lock contention and first-binding checks (0.3-1.5 + ~0.5 us a draw), uni
 in bind_resources. Reuse stays on file with its design above (local packets and the census's state hash are in place
 for it) if those are done and the replay is still the limit (two-player split screen).
 
+## (n) What the replay's long recordings wait for: the texture lock (st1-st3, D-108)
+
+st1/st2 (stall mode, recordings of 25 / 12 ms or more): the replay thread asleep in a futex in 85% of its samples, the
+five chunk threads in 92%. The first return address of a sleeping sample is the futex wrapper, so st3 took call
+chains (5 return addresses) and the lock profiler (MKW_LOCK_PROF=1), build with MKW_TEX_LEASE on. tools/ps5/prof_chains.py
+on st3's race reports (recordings of 20 ms or more: 0.1-0.7 s a minute of them):
+- **Chunk threads** (3 053 samples): 2 136 idle in `take_chunks` (no chunk to take: the recording is waiting on the ones
+  taken); ~450 asleep on **tex_lock** (`plat_rmutex_lock` from `sampled_sub` 248, `bind_resources` 142, `vk_texture_get`,
+  `vk_texture_by_id`, `vk_exec_target_view`, `refresh`, `vk_texture_gpu_written`); ~250 on the uniform snapshot's lock
+  path (`vk_usnap_find`); a little CPU: RADV's `radv_ps5_memory_alloc` (a new BO), XXH3, `create_tex`.
+- **Replay thread** (544): 285 in `send_ready` waiting for its chunks, ~80 on tex_lock directly, ~60 on the usnap path,
+  ~38 on the queue lock (`vk_queue_lock`), ~50 in RADV's submit (`radv_ps5_submit`: clock reads).
+- **Who holds tex_lock** (lock holds that made a thread sleep, a race minute): chunk threads in `sampled_sub` 1.0-2.1 s
+  (7-14 k holds) and in `refresh` (vk_tex_upload.c: the storage check's hash and upload under the lock, `XXH3` and
+  `ps5_mem_cold_begin`'s mprotect on the chains) 0.85-1.1 s (2.4-3.5 k holds, ~0.35 ms each). Waits on tex_lock a race
+  minute: 1.3-3.2 s from each of `sampled_sub`, `bind_resources` (two sites), `vk_exec_target_view`, and 1.5-1.7 s on the
+  game's threads in `vk_texture_register`: **~8-10 s of threads asleep on one lock every minute**, with the leases on.
+- So a long recording is a convoy: one chunk thread checks a texture (hash, upload, mprotect) holding the global
+  texture lock, the other chunks block on it at their next binding, the replay waits for the chunks, and the game's
+  own registrations wait behind all of them (which also delays its next submit: the body of 17-25 ms frames).
+  The fix is in the texture lookup/check path (vk_exec_bind.c, vk_exec_draw.c `sampled_sub`, vk_tex_upload.c
+  `refresh`/`make_fresh_snap`): the check's hash and upload outside tex_lock for every size (MKW_TEX_HASH_UNLOCK is 256
+  KiB and up now; `make_fresh_snap` hashes the small ones under it), per-entry state instead of one lock for the
+  lookup, registrations not behind the draw path. Those files belong to the texture-lock work in progress (not
+  changed here).
+- **The queue lock** (`g_ql`, gfx_present.c): 2.8-6.2 s of waits a race minute (4.6-6.2 k waits, ~0.6-1 ms each) and as
+  much in holds, all named `vk_queue_lock` because the lock profiler named the wrapper. Holders: the replay's submits,
+  the submit thread's part flushes, the present's blit submit and `vkQueuePresentKHR`, uploads, sparse binds
+  (`radv_ps5_map_fixed` was on st1's chains). Built: `vk_queue_lock` passes its caller (`plat_rmutex_lock_from`), so the
+  next run names who waits and who holds.
+
 ## Ranked plan (expected ms a frame on the path, risk)
 
 1. **System-call cost** (section c; D-086 took ~6 fps of it in our code, section f; what is left: ~250 futex waits and

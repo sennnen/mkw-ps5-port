@@ -7,16 +7,18 @@
 
 // ---- recursive mutex: owner is the holder's thread id (0 when free); only the holder writes depth.
 
-void plat_rmutex_lock(PlatRMutex *m) {
+void plat_rmutex_lock_from(PlatRMutex *m, uintptr_t ra) {
     uint32_t me = plat_thread_id();
     if (__atomic_load_n(&m->owner, __ATOMIC_RELAXED) == me) {
         m->depth++;
         return;
     }
-    plat_mutex_lock_from(&m->m, (uintptr_t)__builtin_return_address(0));
+    plat_mutex_lock_from(&m->m, ra);
     __atomic_store_n(&m->owner, me, __ATOMIC_RELAXED);
     m->depth = 1;
 }
+
+void plat_rmutex_lock(PlatRMutex *m) { plat_rmutex_lock_from(m, (uintptr_t)__builtin_return_address(0)); }
 
 int plat_rmutex_trylock(PlatRMutex *m) {
     uint32_t me = plat_thread_id();

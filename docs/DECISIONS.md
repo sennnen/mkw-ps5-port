@@ -2962,3 +2962,16 @@ with no console in the loop. Done; baked and checked here on made-up pipelines, 
   would make it fast; that is the user's VM setting).
 - **Build-time tools in the throwaway container**: libdrm, libzstd headers (apt, per run); libelf and SPIRV-Tools from the
   image (RADV's ELF loader; SPIR-V disassembly for debug prints only). Nothing of them ships.
+
+## D-108 (2026-11-12) The replay's long recordings are a texture-lock convoy (st3); the queue lock's waits attributed
+
+- st3 (profiler stall mode with call chains, MKW_LOCK_PROF=1, MKW_TEX_LEASE on; PERF_60.md (n)): during recordings of
+  20 ms or more the chunk threads are idle (no chunk left to take) or asleep on tex_lock at their next binding
+  (`sampled_sub`, `bind_resources`, `vk_exec_target_view`); the replay waits for its chunks in `send_ready`. tex_lock is
+  held by a chunk thread checking a texture (`refresh`: XXH3 of the storage, the upload, `ps5_mem_cold_begin`'s
+  mprotect, ~0.35 ms a hold that made someone sleep) or in `sampled_sub`. Threads asleep on tex_lock: ~8-10 s a race
+  minute, 1.5-1.7 s of it the game's own `vk_texture_register`. The fix belongs to the texture-lock work (lookup and
+  check outside the lock, per-entry state): handed to it, not changed here.
+- The queue lock (`g_ql`): 2.8-6.2 s of waits a race minute, unattributed (the profiler named the wrapper).
+  `plat_rmutex_lock_from` (common.c, every OS) and `vk_queue_lock` passing its caller: the next MKW_LOCK_PROF run names
+  the waiters and holders. No behaviour change.

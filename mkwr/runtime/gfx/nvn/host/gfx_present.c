@@ -39,8 +39,9 @@
 // Taking it sends the parts waiting for the submit thread first (vk_sync.c, MKW_SUBMIT_THREAD): what the taker submits
 // comes after them in queue order.
 static PlatRMutex g_ql;
-void vk_queue_lock(void) {
-    plat_rmutex_lock(&g_ql);
+// noinline: MKW_LOCK_PROF names the caller of this wrapper (D-108: 3-6 s a minute of waits on it, st3, unattributed).
+__attribute__((noinline)) void vk_queue_lock(void) {
+    plat_rmutex_lock_from(&g_ql, (uintptr_t)__builtin_return_address(0));
     vk_sync_parts_flush();
 }
 void vk_queue_unlock(void) { plat_rmutex_unlock(&g_ql); }
