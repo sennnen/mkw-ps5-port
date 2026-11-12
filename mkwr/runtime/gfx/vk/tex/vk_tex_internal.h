@@ -53,6 +53,9 @@ typedef struct Tex {
     struct Tex *rel_prev, *rel_next;   // while released: the list of released entries, oldest first
     uint8_t sparse;               // a Vulkan sparse image whose tiles follow the game's MapVirtual (vk_sparse.c)
     uint64_t use;                 // MKW_GPU_GUARD: newest submission part that looked it up (vk_guard_note)
+    uint8_t baked;                // MKW_TEX_BAKED (D-103): the last upload came from the bake (vk_texbake.c); 2: one whose
+                                  // sample another RomFS texture shares (no MKW_TEX_BAKED_STATIC)
+    uint64_t bake_sample;         // vk_texbake_sample of the storage at that upload (MKW_TEX_BAKED_STATIC)
 } Tex;
 
 // A slot keeps what vk_texture_by_id resolved for it, so a draw binding skips the key lookup and the address chain: the
@@ -155,6 +158,16 @@ void shrink_rgb(int format, const uint8_t *src, uint8_t *dst, size_t n);
 int storage_rewritten(const Tex *e, uint32_t since, uint32_t *now);
 extern uint64_t trace_addr;
 int tracing(uint64_t addr);
+
+// vk_texbake.c: baked textures (MKW_TEX_BAKED, D-103)
+int vk_texbake_on(void);
+int vk_texbake_static(void);   // MKW_TEX_BAKED_STATIC: 0 off, 1 sample checks, 2 none
+// 1: e's every level and layer uploaded from the bake (sets e->baked, e->bake_sample); 0: not in it, take the GPU path.
+// hash: XXH3 of the storage when the caller has it, else NULL.
+int vk_texbake_upload(Tex *e, uint32_t levels, uint32_t layers, const uint64_t *hash);
+uint64_t vk_texbake_sample(const void *mem, uint64_t size);
+void vk_texbake_count_sample(int same);
+void vk_texbake_log(void);
 
 // vk_tex_alias.c: aliases (MKW_TEX_ALIAS) and GPU writes into mirrored storage
 enum { WB_SMALL = 64 << 10 };

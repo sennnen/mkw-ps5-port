@@ -42,6 +42,16 @@ user's decision: system calls cost 22-29 us each); native mesh shaders on the ne
 the console's control service drops now and then (the harness restarts it).
 Test scripts: `race-gp.txt` holds A between presses (a missed Auto-Accelerate toggle parked the kart in gq4, cr4).
 
+## Baked textures (D-103, 2026-11-12, built, NOT run on the console)
+
+`tools/ps5/bake-textures.sh scan|bake|verify` bakes the RomFS's 57 073 distinct ASTC textures (37.2 G texels) into the
+form the PS5 uploads (BC7 / BC1 / RGBA8, each block the better of bc7enc and the runtime's encoder: 0 textures worse,
+BC7 +3.7 dB mean), keyed by the storage's XXH3, in one `texbake.pak` (~16 GiB, ~1-1.5 h; builder stage `textures`,
+`--with-textures`). Runtime `MKW_TEX_BAKED=1` (off) uploads hits with no GPU decode; `MKW_TEX_BAKED_STATIC` checks
+baked images by a 4 KiB sample (230 ambiguous textures flagged, full hash). docs/TEXTURE_BAKE.md. Next: (1) the trial
+pack run tb0/tb1 (D-103 has the steps): hits, misses, astc GPU ms, shots; (2) the full bake once the Mac has ~17 GiB
+free; (3) `MKW_TEX_BAKED=1` as the PS5 default, and the bake's kind used at image creation (skips the alpha scans).
+
 ## Replay at 60 fps (D-084, 2026-11-12)
 
 A race frame is one submit of 1 700-2 600 draws plus four small ones; MKW_REPLAY_PAR records the big one in chunks.

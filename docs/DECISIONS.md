@@ -2735,3 +2735,58 @@ while ~2 000 pipelines compile. Done (built, NOT run on the console):
   the keys, the unions and `spirv/` and writes the seed; (3) a check on the console: a run with a fresh cache path and
   the offline seed must show "compiled" near 0 in its `cache piece` lines. Risks: host-dependent compiler output (none
   known: both x86-64), features the console enables that the host build would not report.
+
+## D-103 (2026-11-12) ASTC textures baked at build time (`MKW_TEX_BAKED`), storage checks of baked images by a sample (`MKW_TEX_BAKED_STATIC`)
+
+The user asked for everything rendering does at run time to be made by the build script. For textures: the GPU's ASTC
+decode and BC7/BC1 encode at upload (bursts at loads) done once on the Mac, and the knowledge that the RomFS's textures
+do not change. Plan, numbers and format: `docs/TEXTURE_BAKE.md`. Built and checked on the Mac; **not run on the console**.
+
+- **What MKW_TEXPRE was** (`vk_texpre.c`, off): the runtime records ASTC storage it uploads (`texpre/src`), `mkw
+  --texpre` encodes those with bc7enc, keyed by the XXH3 of the storage; BC7 only, one file per texture, only what a
+  session met, and slower than the GPU in the menus (3 088 against 1 543 ms, 31/10). It stays as it was; the bake
+  replaces its purpose.
+- **Enumeration** (`tools/ps5/bake-textures.sh scan`, 12 s): 88 718 textures in 58 331 BNTX (`.bntx.zs`, SARC
+  archives, the BNTX inside `Effect/` and `Font/`); 57 073 distinct ASTC, 37.2 G texels, 10.5 GiB; every layout equal
+  to the runtime's `nvn_tex_layout` (0 differ). Kinds as `create_tex` picks them with the PS5's defaults (the rules
+  moved to `vk_texbake.h`, `texbake_kind`, shared): RGBA8 under 256x256 34 582, RGBA8 UI 1 987, BC7 5 808 (22.3 G
+  texels), BC1 14 696 (14.0 G). Baked: 30.7 GiB raw, **~11-16.5 GiB with zstd (plan 16)**.
+- **Baker** (`tools/ps5/bake-textures.c`, `bake-textures-bc.cpp`; built by `bake-textures.sh` with the runtime's
+  `nvn_tex.c`, `tex_deswizzle.c`, `tex_astc.c` and bc7enc): the runtime's deswizzle and ASTC decoder (bit-exact with the
+  GPU's), then per block the better (squared error against the decoded texels) of the offline encoder (bc7enc, modes 1,
+  5, 6, 7, uber 4; BC1 ours) and a C port of the runtime's GPU encoder: never worse than today's, per block. zstd 12
+  frames of whole block rows (at most 2 MiB) per region, one pack with a sorted index (`texbake.pak`). Incremental
+  (`.done`, index rewritten every minute), parallel inside a texture (8 threads, ~300 MB). Measured 11-19 M texels/s:
+  a full bake ~1-1.5 h. `verify` reads a pack back as the runtime does. Builder stage `textures` (`--with-textures`,
+  keyed by the baker's sources, resumes, clones the pack to `out/data/`).
+- **Quality** (`--psnr`, per texture against the ASTC decode, all levels): `Stage_FirstCircuit` + `Layout/`: BC7 47.65 dB
+  baked against 43.93 for the runtime's encoder (+3.7 mean, +0.14 least), BC1 39.49 against 39.14 (+0.35, +0.03 least);
+  worst baked 30.69 dB (a BC1 "Mix" map; runtime 30.43); 1 % sample: worst 25.90 (BC1 baked light; runtime 25.63); 0
+  textures worse than the runtime anywhere. Memory: the same kinds as today, so the same. RGBA8 as BC7 was measured
+  and rejected: `Layout/`'s 4 183 RGBA8 textures would average 42.3 dB as offline BC7, 458 reach 50 dB, worst 14.9.
+- **Runtime** (`vk_texbake.c`): `MKW_TEX_BAKED=1` (texbake.pak beside the RomFS image, the built-in RomFS path, the
+  executable or its `game/`) or `=<file>`; off by default. At an ASTC upload (GPU decoder path, not the pad-art
+  pictures, not `MKW_ASTC=check`) the storage hash refresh just took is looked up (binary search); an entry of the same
+  format, size, levels, layers and kind is read in chunks of whole frames of at most `MKW_STAGING_MAX_MIB`, decoded
+  into staging (4 threads for chunks of 4 MiB or more) and copied: no `vk_astc_record`. Misses and failures take the
+  GPU path. Logs: the pack at first use, hits at 1, 2, 4..., a 5-s line (hits, MiB, ms, misses, other shape, failed,
+  sample checks), the first 16 misses with shape and hash.
+- **Part B** (`MKW_TEX_BAKED_STATIC`, default 1 with the bake): from the code the CPU rewrites glyph caches and
+  generated maps, never RomFS ASTC; what can change a baked image's storage is another texture loaded into the same
+  memory. No hook on the NVN texture object's re-initialisation in our scope, so the due checks stay (same cadence)
+  but hash a 4 KiB sample (64 x 64 bytes spread) instead of the storage; equal counts as unchanged ("checks skipped as
+  baked-static" in `vk: texture hash:`), different runs the full hash. Checked on the whole RomFS: 230 of the 57 073
+  share shape and sample with another texture of other content; the bake flags them and they keep the full hash.
+  WriteTexels, take-backs (D-094) and the CPU-rewritten set (D-078) always hash fully.
+- Title built (`logs/build-tex.txt`). A trial pack (`Stage_FirstCircuit` + all of `Layout/`: 4 473 textures, 433 MiB)
+  is at `$MKW_WORK_DIR/texbake/trial/texbake.pak`. The full bake was **not** run: ~16 GiB and this Mac has under 2 GiB
+  free.
+- **Console check (for the user)**: (1) the title from `tools/ps5/build-mkwr.sh` as usual; (2) the trial pack next to
+  the console's `romfs.img`: `curl -T "$MKW_WORK_DIR/texbake/trial/texbake.pak"
+  ftp://$PS5_HOST:2121/data/homebrew/PPSA99203/game/texbake.pak` (development title; `/data/mkw/game/` for the
+  package); (3) `tools/ps5/harness.sh tb0 tools/ps5/race-gp.txt 600 MKW_TEX_BAKED=0 MKW_GPU_PROFILE=1
+  MKW_SHOTS=1800-36000:1800` and the same as `tb1` with `MKW_TEX_BAKED=1`. Pass: `vk: baked textures: 4473 in ...`,
+  `uploads from the bake so far` climbing in the menus and on the course, the 5-s lines with hits and few "not in it"
+  on the `Stage_FirstCircuit` course (if race-gp.txt reaches it; else the menus), the `gpu: ms a frame` astc group lower than tb0's at the loads, `checks skipped as
+  baked-static` in the texture hash lines, the same pictures (shots) as tb0, no `does not fit` or `failed` lines. Then
+  the full bake when the Mac has ~17 GiB free, and `MKW_TEX_BAKED=1` as the PS5 default after a run with it.

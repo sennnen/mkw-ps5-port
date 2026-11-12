@@ -15,3 +15,4 @@ sparse and precomputed BC7.
 | `vk_astc.c` | ASTC on the GPU: decoded by compute and recompressed to BC7 (`MKW_ASTC_BC7`) |
 | `vk_sparse.c` | MKW's own: sparse textures as Vulkan sparse images, tiles bound at each `MapVirtual` |
 | `vk_texpre.c` | MKW's own: BC7 of the ASTC textures encoded offline (`MKW_TEXPRE`, off) |
+| `vk_texbake.c`, `vk_texbake.h` | MKW's own: the RomFS's ASTC textures baked at build time (`MKW_TEX_BAKED`, off; `tools/ps5/bake-textures.sh`, docs/TEXTURE_BAKE.md), and the storage checks of baked images by a sample (`MKW_TEX_BAKED_STATIC`) |

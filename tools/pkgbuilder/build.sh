@@ -17,9 +17,11 @@
 #   pkgtools  the package tools (ps5upload's fpkg crates, or UFS2Tool)                tools/ps5/setup-pkgtool.sh
 #   package   the .pkg (or .ffpkg / .exfat image)                                      tools/ps5/make-pkg.sh
 #   data      (--with-data) romfs.img and spirv/ for the console's data folder
+#   textures  (--with-textures) every ASTC texture baked for the GPU: texbake.pak     tools/ps5/bake-textures.sh
+#             (~16 GiB, ~1-1.5 h; resumable; for the data folder beside romfs.img, MKW_TEX_BAKED=1; D-103)
 #
 #   build-ps5-pkg.sh [DUMP...] [--out DIR] [--layout split|full] [--format pkg|ffpkg|exfat] [--work DIR]
-#                    [--with-data] [--force STAGE[,STAGE]] [--skip STAGE[,STAGE]] [--jobs N] [--dry-run]
+#                    [--with-data] [--with-textures] [--force STAGE[,STAGE]] [--skip STAGE[,STAGE]] [--jobs N] [--dry-run]
 #   build-ps5-pkg.sh --doctor | --clean [all [--yes]]
 #
 # DUMP: one or more paths (a folder, files; e.g. an exefs/ folder and a romfs.img); default MKW_DUMP_DIR from
@@ -30,14 +32,15 @@ set -euo pipefail
 HERE=$(cd -- "$(dirname -- "$0")" && pwd)
 ROOT=$(cd -- "$HERE/../.." && pwd)
 M="$ROOT/mkwr"
-STAGES="dump pydeps generate spec shaders container deps art title pipelines pkgtools package data"
+STAGES="dump pydeps generate spec shaders container deps art title pipelines pkgtools package data textures"
+NST=$(echo $STAGES | wc -w | tr -d ' ')
 
-usage() { sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,/^# MKW_BUILD_LOCK/p' "$0" | sed 's/^# \{0,1\}//'; }
 die() { printf 'build-ps5-pkg: %s\n' "$*" >&2; exit 1; }
 say() { printf '%s\n' "$*"; }
 
 # ---- options
-dumps=() out="" layout=split format=pkg force="" skip="" jobs="" dry=0 doctor=0 clean="" yes=0 with_data=0 work=""
+dumps=() out="" layout=split format=pkg force="" skip="" jobs="" dry=0 doctor=0 clean="" yes=0 with_data=0 work="" with_textures=0
 while [ $# -gt 0 ]; do
     case "$1" in
     --out) out="$2"; shift ;;
@@ -48,6 +51,7 @@ while [ $# -gt 0 ]; do
     --skip) skip="$skip,$2"; shift ;;
     --jobs) jobs="$2"; shift ;;
     --with-data) with_data=1 ;;
+    --with-textures) with_textures=1 ;;
     --dry-run|-n) dry=1 ;;
     --doctor) doctor=1 ;;
     --clean) clean=state; [ "${2:-}" = all ] && { clean=all; shift; } ;;
@@ -134,6 +138,7 @@ disk_of() {
     deps) echo 100 ;; art) echo 5 ;; title) echo 1400 ;; pipelines) echo 0 ;; pkgtools) echo 900 ;;
     package) if [ "$layout" = full ]; then echo 26000; elif [ "$format" = exfat ]; then echo 400; else echo 800; fi ;;
     data) echo 24000 ;;
+    textures) echo 16500 ;;   # measured on a 1 % sample and a course (D-103): ~11-16.5 GiB
     esac
 }
 time_of() {
@@ -145,6 +150,7 @@ time_of() {
     title) if [ -f "$OBJ/link.txt" ]; then echo "incremental: minutes for runtime changes, ~75 min if the lifted code changed; + ~5 min link/sign"
            else echo "~75 min compile at 2 jobs + ~5 min link/sign"; fi ;;
     pkgtools) echo "~5-10 min" ;; package) echo "~1-2 min (full: ~15 min)" ;; data) echo "~10 min" ;;
+    textures) echo "~1-1.5 h (all cores; resumes where it stopped)" ;;
     esac
 }
 tools_of() {
@@ -155,11 +161,13 @@ tools_of() {
     pkgtools) [ "$format" = pkg ] && echo "git cargo" || echo "git curl" ;;
     package) [ "$format" = exfat ] && echo "hdiutil newfs_exfat diskutil mkfile sips" || echo "sips" ;;
     data) echo "" ;;
+    textures) echo "clang clang++" ;;
     esac
 }
 enabled() {
     case "$1" in
     data) [ "$with_data" = 1 ] && [ "$layout" = split ] ;;
+    textures) [ "$with_textures" = 1 ] ;;
     pkgtools) [ "$format" != exfat ] ;;
     *) true ;;
     esac
@@ -185,6 +193,11 @@ key_shaders() {
     echo "$dump_id-$(hash_tree mkwr/sm86/translate mkwr/sm86/decode mkwr/tools/shaders/extract.py mkwr/tools/shaders/translate.py)-$spec"
 }
 key_art() { echo "$dump_id-$(hash_tree tools/ps5/make-art.sh tools/ps5/make_art.py)"; }
+key_textures() {   # the baker and everything it decodes or encodes with (a change re-bakes from the start)
+    echo "$dump_id-$(hash_tree tools/ps5/bake-textures.sh tools/ps5/bake-textures.c tools/ps5/bake-textures-bc.cpp \
+        mkwr/runtime/gfx/vk/tex/vk_texbake.h mkwr/runtime/gfx/nvn/tex/nvn_tex.c mkwr/runtime/gfx/nvn/tex/tex_deswizzle.c \
+        mkwr/runtime/gfx/nvn/tex/tex_astc.c mkwr/runtime/third_party/bc7enc)"
+}
 title_id="" content_id=""
 read_param() { read -r title_id content_id < <(param "$ROOT/titles/mkw/param.json"); }
 image_path() {
@@ -273,6 +286,7 @@ status() {
     pkgtools) pkgtools_status ;;
     package) keyed package "$(key_package)" test -f "$(image_path)" ;;
     data) keyed data "$dump_id-$(stamp_get shaders | cut -c1-40)" test -f "$out/data/romfs.img" ;;
+    textures) keyed textures "$(key_textures)" test -f "$W/texbake/texbake.pak" ;;
     esac
 }
 
@@ -328,12 +342,24 @@ run_stage() {
         mkdir -p "$d/spirv"   # APFS clones: no new disk for the shaders
         (cd "$W/mkwr/spirv" && find . -maxdepth 1 \( -name '*.spv' -o -name '*.res.json' \) -print0 |
             xargs -0 -n 2000 sh -c 'cp -c "$@" "$0" 2>/dev/null || cp "$@" "$0"' "$d/spirv") ;;
+    textures)
+        # A pack started with other baker sources is made again from the start; one of the same sources goes on.
+        local t="$W/texbake" k; k=$(key_textures)
+        mkdir -p "$t"
+        if [ "$(cat "$t/texbake.key" 2>/dev/null)" != "$k" ]; then rm -f "$t/texbake.pak" "$t/texbake.pak.done"; echo "$k" > "$t/texbake.key"; fi
+        "$ROOT/tools/ps5/bake-textures.sh" bake --romfs "$dump_root/base/romfs" --out "$t/texbake.pak"
+        "$ROOT/tools/ps5/bake-textures.sh" verify --out "$t/texbake.pak"
+        if [ "$layout" = split ]; then   # an APFS clone beside romfs.img: no new disk
+            mkdir -p "$out/data"; rm -f "$out/data/texbake.pak"
+            cp -c "$t/texbake.pak" "$out/data/texbake.pak" 2>/dev/null || cp "$t/texbake.pak" "$out/data/texbake.pak"
+        fi ;;
     esac
 }
 key_after() {   # the key a stage leaves behind once it ran
     case "$1" in
     generate) key_generate ;; spec) key_spec ;; shaders) key_shaders ;; art) key_art ;; package) key_package ;;
     data) echo "$dump_id-$(stamp_get shaders | cut -c1-40)" ;;
+    textures) key_textures ;;
     esac
 }
 builds() { case "$1" in dump|pydeps) return 1 ;; esac; return 0; }   # stages that take MKW_BUILD_LOCK
@@ -406,7 +432,7 @@ say "build-ps5-pkg: $format, $layout layout, work dir $W"
 # Stage 1, the dump: always first, its identity keys the rest.
 t0=$(date +%s)
 log="$LOGS/01-dump.log"
-say "[1/12] dump       checking ${dumps[*]}"
+say "[1/$NST] dump       checking ${dumps[*]}"
 if ! python3 -I "$HERE/dump.py" prepare --work "$B" "${dumps[@]}" > "$B/dump.env" 2> "$log"; then
     sed 's/^/    /' "$log" >&2; die "the dump is not usable (log: $log)"
 fi
@@ -429,7 +455,7 @@ for s in $STAGES; do
     if [ "${st%% *}" = run ]; then
         plan_run="$plan_run $s"; need=$((need + $(disk_of "$s")))
     fi
-    [ "$dry" = 1 ] && printf '[%d/12] %-10s %s: %s\n' "$i" "$s" "$( [ "${st%% *}" = ok ] && echo "up to date" || echo "would run, $(time_of "$s"), ~$(disk_of "$s") MiB")" "${st#* }"
+    [ "$dry" = 1 ] && printf "[%d/$NST] %-10s %s: %s\n" "$i" "$s" "$( [ "${st%% *}" = ok ] && echo "up to date" || echo "would run, $(time_of "$s"), ~$(disk_of "$s") MiB")" "${st#* }"
 done
 
 # Preflight: tools for what will run, disk, memory.
@@ -457,14 +483,14 @@ for s in $STAGES; do
     i=$((i + 1))
     enabled "$s" || continue
     log="$LOGS/$(printf '%02d' "$i")-$s.log"
-    if has "$skip" "$s"; then printf '[%d/12] %-10s skipped (--skip)\n' "$i" "$s"; continue; fi
+    if has "$skip" "$s"; then printf "[%d/$NST] %-10s skipped (--skip)\n" "$i" "$s"; continue; fi
     builds "$s" && take_shared
     if has "$force" "$s"; then st="run forced"; else st=$(status "$s"); fi
     if [ "${st%% *}" = ok ]; then
         drop_shared
-        printf '[%d/12] %-10s up to date (%s)\n' "$i" "$s" "${st#* }"; continue
+        printf "[%d/$NST] %-10s up to date (%s)\n" "$i" "$s" "${st#* }"; continue
     fi
-    printf '[%d/12] %-10s running: %s; %s; log %s\n' "$i" "$s" "${st#* }" "$(time_of "$s")" "$log"
+    printf "[%d/$NST] %-10s running: %s; %s; log %s\n" "$i" "$s" "${st#* }" "$(time_of "$s")" "$log"
     t0=$(date +%s)
     # Not inside "if": bash ignores set -e in a condition, even in a subshell that sets it again.
     set +e
@@ -493,6 +519,7 @@ say "  size    $size bytes ($(( (size + 1048575) / 1048576 )) MiB)"
 say "  sha256  $sha"
 say "  title   $title_id ($content_id), $layout layout"
 [ "$with_data" = 1 ] && [ "$layout" = split ] && say "  data    $out/data (romfs.img + spirv/ for /data/mkw/game)"
+[ "$with_textures" = 1 ] && say "  textures $W/texbake/texbake.pak (to /data/mkw/game beside romfs.img; MKW_TEX_BAKED=1 in env.txt)"
 say ""
 say "Install (docs/BUILD.md; the console steps are UNVERIFIED on a fresh console):"
 if [ "$layout" = split ]; then

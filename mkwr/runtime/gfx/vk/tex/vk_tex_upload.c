@@ -125,6 +125,10 @@ static int upload_texpre(Tex *e, uint32_t levels, uint32_t layers) {
     return ok;
 }
 
+// The storage hash refresh took just before it calls upload (MKW_TEX_BAKED looks it up instead of hashing again).
+static _Thread_local const Tex *up_hash_e;
+static _Thread_local uint64_t up_hash;
+
 // Copies the whole storage into the image (every level and layer the image has).
 // MKW_TRACE_ADDR=<hex> (diagnosis): the texture whose storage starts there: its GPU writes (vk_texture_gpu_written),
 // uploads and WriteTexels, the first 64 events.
@@ -190,6 +194,11 @@ static void upload(Tex *e) {
     int agpu = astc && vk_astc_gpu(),
         acheck = agpu && vk_astc_mode() == VK_ASTC_CHECK && (uint64_t)e->pub.width * e->pub.height * e->pub.layers * 4 <= (16ull << 20);
     uint32_t n = levels * layers, k = 0;
+    // MKW_TEX_BAKED (D-103): the bake's BC7 / BC1 / RGBA8 of this storage straight into the image, no GPU decode
+    e->baked = 0;
+    if (agpu && !acheck && !linear && !pad_art_candidate(d->width, d->height, bw, bh, bpb) && vk_texbake_on() &&
+        vk_texbake_upload(e, levels, layers, up_hash_e == e ? &up_hash : NULL))
+        goto counted;
     if (agpu && e->f.astc_bc7 == 1 && !acheck && !linear && !pad_art_candidate(d->width, d->height, bw, bh, bpb) &&
         vk_texpre_on() && upload_texpre(e, levels, layers))
         goto counted;
@@ -521,7 +530,7 @@ static void exact_take(Tex *e, uint8_t why) {
                why & 1 ? "its storage changed after its first upload" : "linear storage", k);
 }
 
-static struct { uint64_t checks, lazy, same, uploads, bytes, ns, log_ns, cold, paged, backed, exact, exact_bytes, exact_up; } H;   // texture lock
+static struct { uint64_t checks, lazy, same, uploads, bytes, ns, log_ns, cold, paged, backed, exact, exact_bytes, exact_up, baked; } H;   // texture lock
 
 // MKW_PS5_SWAP (ours, D-064; ps5_mem.c "cold memory"): the storage of an uploaded texture is cold. Its whole 64 KiB
 // units are write-protected before it is hashed (cold_begin) and stamped once the hash is the image's content
@@ -561,11 +570,13 @@ static void hash_log(void) {
         rt_log("vk: texture hash: %llu untracked checks, %llu unchanged (%llu not hashed), %llu uploaded; %.0f MiB "
                "hashed in %.1f ms; %llu by their ends alone, %llu of them paged out (MKW_PS5_SWAP); %llu checks left to "
                "the backoff (MKW_TEX_HASH_MAX); %llu checks of CPU-rewritten textures, %.0f MiB, %llu uploads of them "
-               "(MKW_TEX_HASH_EXACT_KIB)",
+               "(MKW_TEX_HASH_EXACT_KIB); %llu checks skipped as baked-static (MKW_TEX_BAKED_STATIC)",
                (unsigned long long)H.checks, (unsigned long long)(H.same + H.lazy),
                (unsigned long long)H.lazy, (unsigned long long)H.uploads, H.bytes / 1048576.0, H.ns / 1e6,
                (unsigned long long)H.cold, (unsigned long long)H.paged, (unsigned long long)H.backed,
-               (unsigned long long)H.exact, H.exact_bytes / 1048576.0, (unsigned long long)H.exact_up);
+               (unsigned long long)H.exact, H.exact_bytes / 1048576.0, (unsigned long long)H.exact_up,
+               (unsigned long long)H.baked);
+    if (H.log_ns) vk_texbake_log();
     if (H.log_ns && hu_n)
         rt_log("vk: texture hash: %llu hashes made without the texture lock, %llu lookups made again after one "
                "(MKW_TEX_HASH_UNLOCK)", (unsigned long long)hu_n, (unsigned long long)hu_redo);
@@ -647,6 +658,22 @@ static int refresh(Tex *e, int ch) {
             return 0;
         }
     }
+    // MKW_TEX_BAKED_STATIC (D-103, vk_texbake.c): storage that matched the bake at its last upload is the game's file
+    // data; a due check compares a 4 KiB sample of it instead of hashing all of it (2: not even that).
+    int bst = known && e->baked == 1 && !e->wt_n && !e->hash_now && !(e->hash_exact && fits) ? vk_texbake_static() : 0;
+    if (bst) {
+        if (!t0) t0 = plat_now_ns();
+        int same = bst == 2 || vk_texbake_sample(e->t.mem, e->t.L.size) == e->bake_sample;
+        vk_texbake_count_sample(same);
+        if (same) {
+            H.ns += plat_now_ns() - t0, H.bytes += bst == 2 ? 0 : 4096;
+            e->hash_n = 0, e->hash_t = t0, e->hash_now = 0;
+            if (e->hash_same < 255) e->hash_same++;
+            H.same++, H.baked++;
+            hash_log();
+            return 0;
+        }
+    }
     // D-064: storage with whole 64 KiB units inside, when the platform pages cold memory out (MKW_PS5_SWAP)
     uint64_t en = 0, he = 0;
     if (!t0) t0 = plat_now_ns();
@@ -682,7 +709,9 @@ static int refresh(Tex *e, int ch) {
             if (fits) exact_take(e, 1);
             if (e->hash_exact) H.exact_up++;
         }
+        up_hash_e = e, up_hash = h;
         upload(e);
+        up_hash_e = NULL;
         e->hash = h, e->hashed = 1;
     }
     // The ends were hashed before the whole: a write to them since shows at the next check as a different end hash.

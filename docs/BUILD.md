@@ -73,6 +73,7 @@ build at once with the reason. Only 1.0.0 is supported (an update's ExeFS is a d
 | 11 | pkgtools | ps5upload's fpkg crates (pkg) or UFS2Tool (ffpkg) | ~5-10 min | 0.9 GB |
 | 12 | package | `make-pkg.sh`: build, verify, extract again and compare | ~1 min (full: ~15 min) | 0.1-0.4 GB (full: 25 GB) |
 | 13 | data | `--with-data`: `romfs.img` + `spirv/` for the console | ~10 min | ~23 GB |
+| 14 | textures | `--with-textures`: every ASTC texture baked for the GPU, `texbake.pak` for the data folder (D-103) | ~1-1.5 h | ~16 GB |
 
 A first build from nothing takes about **3.5-4 hours** and ~5 GB in the work dir plus ~8 GB in Colima (and the 23 GB
 dump itself). A re-run with nothing changed takes seconds; after a change to the port's runtime only the title (an
@@ -85,8 +86,16 @@ the title is checked against ninja and file times. Output made before the builde
 with other builds on the Mac; the builder also holds its own lock (`<work>/pkgbuilder/lock`).
 
 Other options: `--out DIR` (default `<work>/pkgbuilder/out`; never inside the repository), `--layout split|full`,
-`--format pkg|ffpkg|exfat`, `--jobs N`, `--with-data`, `--clean` (the builder's own state: logs, stamps, unpacked
+`--format pkg|ffpkg|exfat`, `--jobs N`, `--with-data`, `--with-textures`, `--clean` (the builder's own state: logs, stamps, unpacked
 dumps) and `--clean all --yes` (also every stage's output: hours to make again; without `--yes` it only lists them).
+
+## Baked textures (D-103)
+
+`--with-textures` runs `tools/ps5/bake-textures.sh bake` and `verify`: the 57 073 distinct ASTC textures of the RomFS in
+the form the runtime uploads them (BC7, BC1, RGBA8), ~16 GB in `<work>/texbake/texbake.pak`, cloned to
+`<out>/data/texbake.pak`. It resumes where it stopped (`texbake.pak.done`); a change of the baker starts it again. On
+the console the file goes beside `romfs.img` with `MKW_TEX_BAKED=1` in `env.txt`. Details, numbers and the check:
+`docs/TEXTURE_BAKE.md`.
 
 ## Pipeline cache seed: no compile stutter on the first play (D-102)
 

@@ -14,6 +14,7 @@
 #include "vk.h"
 #include "vk_exec.h"
 #include "vk_tex_internal.h"
+#include "vk_texbake.h"
 #include "platform/platform.h"
 
 // ---------------------------------------------------------------- images
@@ -203,55 +204,7 @@ void init_image(Tex *e, VkCommandBuffer cb) {
     }
 }
 
-// 1 when no ASTC block of the storage can produce alpha below 1: every block is a void-extent block with alpha
-// 0xffff or uses one partition (or several of one class, CEM selector 0) with a colour endpoint mode without alpha
-// (CEM 0-3, 6-9, 11). Anything else (alpha modes 4, 5, 10, 12-15, mixed classes, reserved blocks) counts as alpha;
-// blocks of zeros are layout padding, and storage of only zeros (not loaded yet) is not taken as opaque. Khronos Data Format Specification 1.3, ASTC section (block mode, CEM).
-#define ASTC_ALPHA_CEM (1u << 4 | 1u << 5 | 1u << 10 | 1u << 12 | 1u << 13 | 1u << 14 | 1u << 15)
-static int astc_opaque(const uint8_t *p, uint64_t size) {
-    int any = 0;
-    static const uint16_t alpha_cem = ASTC_ALPHA_CEM;
-    for (uint64_t at = 0; at + 16 <= size; at += 16) {
-        uint64_t lo, hi;
-        memcpy(&lo, p + at, 8), memcpy(&hi, p + at + 8, 8);
-        if ((lo & 0x1ff) == 0x1fc) {   // void extent: RGBA as four u16 in the top 64 bits
-            if ((hi >> 48) != 0xffff) return 0;
-            continue;
-        }
-        if (!lo && !hi) continue;   // layout padding between rows and levels
-        if (!(lo & 0x7ff)) return 0;   // reserved block mode: the error colour
-        unsigned parts = (unsigned)((lo >> 11) & 3) + 1, cem;
-        if (parts == 1) cem = (unsigned)((lo >> 13) & 15);
-        else if (((lo >> 23) & 3) == 0) cem = (unsigned)((lo >> 25) & 15);
-        else return 0;
-        if (alpha_cem >> cem & 1) return 0;
-        any = 1;
-    }
-    return any;
-}
-
-// 1 when every block of the storage decodes to alpha 255 (tex_astc.c, from each block's endpoints): the blocks
-// astc_opaque takes as alpha because of their colour endpoint mode may still hold alpha 1 everywhere (728 of 768 ASTC
-// images of the race stayed BC7 for their modes, bc1r; 552 of them decode to alpha 1, bca1). Decoding every texel took
-// 5.4 s of the load on the replay thread (bca2). Storage is block-linear, but every 16 bytes is still one block.
-static int astc_alpha_one(const uint8_t *p, uint64_t size, int bw, int bh) {
-    int any = 0;
-    for (uint64_t at = 0; at + 16 <= size; at += 16) {
-        uint64_t lo, hi;
-        memcpy(&lo, p + at, 8), memcpy(&hi, p + at + 8, 8);
-        if (!lo && !hi) continue;   // layout padding; only zeros: not loaded yet, not opaque
-        any = 1;
-        // a single partition (or one class) without an alpha mode needs no decode (astc_opaque's test)
-        if ((lo & 0x1ff) != 0x1fc && (lo & 0x7ff)) {
-            unsigned parts = (unsigned)((lo >> 11) & 3) + 1, cem = 16;
-            if (parts == 1) cem = (unsigned)((lo >> 13) & 15);
-            else if (((lo >> 23) & 3) == 0) cem = (unsigned)((lo >> 25) & 15);
-            if (cem < 16 && !(ASTC_ALPHA_CEM >> cem & 1)) continue;
-        }
-        if (!astc_block_alpha_one(p + at, (uint32_t)bw, (uint32_t)bh)) return 0;
-    }
-    return any;
-}
+// astc_opaque, astc_alpha_one: vk_texbake.h (shared with the texture baker, D-103)
 
 // Texture memory made before play (MKW_VK_TEX_POOL_MIN=<blocks>, default half the VRAM, 0 off; by default on discrete
 // GPUs only, a value set makes it on any): a pool of fixed 256 MiB blocks, that many of them allocated at start on a

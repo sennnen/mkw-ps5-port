@@ -9,7 +9,7 @@ with their licences); paths are configured in `config/local.env`.
 | Apple Clang (Xcode) | 21.0.0 | Apache-2.0 WITH LLVM-exception | Builds and runs the Mac differential harness | No |
 | CMake, Ninja | 4.4.3, system | BSD-3-Clause, Apache-2.0 | Build | No |
 | Python 3 (stdlib only) | 3.15.0 | PSF | Test generation, tools | No |
-| zstd (Homebrew) | 1.5.7 | BSD-3-Clause | `textool` reads the RomFS's `.zs` archives (gfx/texture); `tests/ps5_mem` links it statically (with xxHash's header from `$MKW_WORK_DIR/ps5-deps`) | No (tool and test only) |
+| zstd (Homebrew) | 1.5.7 | BSD-3-Clause | `textool` and `tools/ps5/bake-textures.c` (D-103, with xxHash 0.8.3's header from `$MKW_WORK_DIR/ps5-deps`) read the RomFS's `.zs` archives; `tests/ps5_mem` links it statically (with xxHash's header from `$MKW_WORK_DIR/ps5-deps`) | No (tool and test only) |
 | ps5-payload-dev/sdk (as installed by the PS5_PayloadSDK fork) | v0.42 base, fork `b83202be` | **GPL-3.0-or-later** | Toolchain for payloads and titles (CRT, libc stubs, headers) | **Yes**: payloads and titles |
 | mihawk-99/PS5_Vulkan | `5b5e4fc2d80` | **GPL-3.0-or-later** | Title link recipe, app CRT, packaging/signing tool, `libc.prx` (D-007) | **Yes**: titles |
 | mihawk-99/PS5_Mesa (RADV, PS5 winsys) | `7b59ef27c1b` (Mesa 26.2.0) | MIT | The Vulkan driver, linked into titles | Yes: titles |
@@ -18,7 +18,7 @@ with their licences); paths are configured in `config/local.env`.
 | SPIRV-Tools `spirv-val` (Homebrew) | v2026.3 | Apache-2.0 | Validates translated shaders in the `shader-*` tests | No (command-line tool) |
 | **mkw-recomp** (adriadam10/mkw-recomp), in `mkwr/` | `e3f3b99` | MIT (its parts from totk-pc-recomp, MacNativeGames, LAS Recomp keep their `LICENSE.*`) | The base of the port since D-054: generator, runtime, shader translator; vendored with its licences (`mkwr/UPSTREAM.md`) | **Yes**: the title |
 | volk (zeux/volk), in `mkwr/runtime/third_party/volk` | `b8f91c0` (header 368) | MIT | Vulkan entry points from RADV's ICD on the PS5 | Yes: the title |
-| Dear ImGui, bc7enc (inside mkw-recomp) | as vendored upstream | MIT | The in-game menu; BC7 encoding | Yes: the title |
+| Dear ImGui, bc7enc (inside mkw-recomp) | as vendored upstream | MIT | The in-game menu; BC7 encoding; bc7enc also in the texture baker (`tools/ps5/bake-textures-bc.cpp` includes `bc7enc.cpp` for its encoder and tables, D-103) | Yes: the title; the baker (a Mac tool, not distributed) |
 | Vulkan Memory Allocator | 3.4.0 (`$MKW_WORK_DIR/mkwr/vma`) | MIT | mkw-recomp's GPU memory | Yes: the title (header-only) |
 | Vulkan headers (`$MKW_WORK_DIR/vk-include`) | 1.4.357 | Apache-2.0 OR MIT | mkw-recomp's runtime on the PS5 | Headers only |
 | zstd, xxHash, Opus, libvpx (VP9 decoder) | 1.5.7, 0.8.3, 1.5.2, 1.15.2 | BSD-3, BSD-2, BSD-3, BSD-3 | Built for the PS5 by `tools/ps5/deps-mkwr.sh` into `$MKW_WORK_DIR/ps5-deps` (not in the repository) | Yes: the title |
