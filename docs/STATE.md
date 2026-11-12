@@ -95,6 +95,10 @@ Broken / to do:
   allocation"). Run 75 lasted 25 min, run 94 died at ~17 min. MKW_GPU_MEM_LIMIT is 4608 by default since then (half a
   GiB more for the guest: run 95 then ran 25 min of Free Roam at 0.998x with no heap fallback, guest 5.5 GiB). The fix is giving back guest pages the game no longer uses (e.g. all-zero
   64 KiB units, write-protected, checked and released) or holding textures once instead of twice.
+- **Performance (D-075, built, NOT run yet)**: run crit1 shows the 60 fps frame paced by nvnQueueSubmitCommands waiting
+  for the previous submit's replay + GPU (16 of 28 ms on the critical path), not by kernel wakes (0.8 ms). New PS5
+  defaults to A/B: MKW_TEX_HASH_MAX=64 (hash backoff), MKW_GPU_POLL_US=200 + MKW_GPU_SPIN_US=2000 (GPU completion),
+  MKW_GPU_TRIM_MIB=256 (trims before the GPU heap is full: the 60-123 ms vk_mem_relieve hitches). Runs pf0/pf1 in D-075.
 - Race speed. Measured in the game: **every system call costs ~22 us** on this console (`platform: a system call
   costs` with each stack report; normally well under 1 us). Suspected cause: kstuff (etaHEN's kernel debugger hooks
   every system call; UNVERIFIED). The race makes ~11 000 futex waits and ~11 000 wakes a second (`platform: futex
