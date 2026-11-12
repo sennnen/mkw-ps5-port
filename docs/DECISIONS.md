@@ -1844,6 +1844,15 @@ MKW_FPS=60), d72a (Grand Prix, 30 fps), p60 (profile) and the code. Ranked by me
 - Console runs (title built 2026-11-12): cr0 `tools/ps5/harness.sh cr0 <gp-cup0 script> 1300 MKW_UNLOCK_ALL=1`
   (baseline with the memory line), cr1 the same with `MKW_PS5_CRAM=1`. Read `platform: mem:`, `platform: cram`,
   `zero reclaim ... packed`, `out of direct memory`, the speed lines.
+- **Runs cr1, cr2 (2026-11-12): the boot stopped at a course load** (SequenceSetup, frame 157/161) with nothing
+  packed. Not the store: a lock cycle in the graphics code that the store's texture calls (on with it) made happen
+  every time. cr2's stack report (symbols from a near build, offsets shifted): the replay held the queue lock and
+  waited for the sparse lock (vk_sync.c -> vk_sparse_order with binds), nvnSyncWait's write-back held the upload lock
+  and waited for the queue lock (vk_upload_flush), the present thread waited for the queue lock, and a guest thread in
+  texture creation waited for the upload lock (slot_get takes it under the sparse lock). Order sparse -> upload ->
+  queue now everywhere: vk_sync.c takes the sparse lock (vk_sparse_lock) before the queue lock around vk_sparse_order,
+  which no longer locks itself. `MKW_PS5_CRAM_TEX=0` leaves the texture cache's cold calls off under the store (idle
+  memory is still packed). Runs to make: cr3 (`MKW_PS5_CRAM=1`), and a run without it to check the order change.
 - PS5_Mesa update (not done): upstream `0f86253f674` is 22 commits past our pinned `7b59ef27c1b` (REFERENCES: memory
   fixes `53cc83ff82b`, `249fe49d2d8`, `f5610fe2709`). Steps: fetch it in `$PS5_MESA_DIR` (two local commits sit on
   top of our pin there, Zink and the broker overlay: check they are not needed for RADV), set `mesa_revision` in

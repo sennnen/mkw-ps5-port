@@ -1105,7 +1105,10 @@ int64_t ps5_mem_backed(void) { return __atomic_load_n(&backed_bytes, __ATOMIC_RE
 
 // ---- cold memory: what the texture cache calls (D-064, see the top; vk_tex_upload.c). All three do nothing and
 // answer 0 unless MKW_PS5_SWAP is on.
-int ps5_mem_swap_on(void) { return __atomic_load_n(&swap_on, __ATOMIC_RELAXED); }
+static int cram_tex = 1;   // MKW_PS5_CRAM_TEX=0: the packed store leaves the texture cache's calls off (idle memory only)
+int ps5_mem_swap_on(void) {
+    return __atomic_load_n(&swap_on, __ATOMIC_RELAXED) && (cram_tex || !__atomic_load_n(&cram_on, __ATOMIC_RELAXED));
+}
 
 static int cold_span(const void *p, size_t n, uint64_t *lo, uint64_t *hi) {   // the whole units inside [p, p + n)
     uint64_t a = (uint64_t)(uintptr_t)p;
@@ -2497,6 +2500,7 @@ static void reclaim_pass(int force) {
 //   MKW_PS5_CRAM_LEVEL      zstd's level (1; negative levels are faster and pack less)
 //   MKW_PS5_CRAM_IDLE_S     seconds a unit must stay unchanged before the reclaimer chooses it (60; 0: only what the
 //                           texture cache names, the storage of uploaded textures)
+//   MKW_PS5_CRAM_TEX        0: the texture cache does not make texture storage cold (idle memory is still packed)
 //   MKW_PS5_SWAP_BELOW_MIB  packing only while less direct memory than this is free in all (1024)
 //   MKW_PS5_SWAP_PASS_MIB   the most one pass packs, in unit bytes (128)
 static int cram_start(void) {
@@ -2513,6 +2517,8 @@ static int cram_start(void) {
     if (id && *id) cram_idle_ticks = (uint32_t)((atoll(id) < 0 ? 0 : atoll(id) > 2400 ? 2400 : atoll(id)) + 9) / 10;
     if (q && *q && atoll(q) > 0) swap_pass_bytes = (uint64_t)atoll(q) << 20;
     if (bl && *bl && atoll(bl) > 0) swap_below_mib = (uint64_t)atoll(bl);
+    const char *tx = getenv("MKW_PS5_CRAM_TEX");
+    if (tx && !strcmp(tx, "0")) cram_tex = 0;
     const char *tk = getenv("MKW_PS5_CRAM_TICK_MS");   // the host test's short ticks
     if (tk && atoll(tk) > 0) cram_tick_ns = (uint64_t)atoll(tk) * 1000000ull;
     // Its tables, buffers and zstd's contexts in one piece of direct memory, backed now: the fault handler unpacks

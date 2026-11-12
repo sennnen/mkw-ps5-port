@@ -507,9 +507,11 @@ VkCommandBuffer vk_sync_split_with(const VkCommandBuffer *extra, int nextra) {
     vkEndCommandBuffer(cb);
     for (int i = 0; i < nextra; i++) vkEndCommandBuffer(extra[i]);
     if (ss) q1 = kern_now_ns(), ss_ns[SS_SPLIT_END] += q1 - q0, q0 = q1;
+    vk_sparse_lock();   // before the queue lock (vk_sparse.c: the lock order)
     vk_queue_lock();
     vk_sparse_order(cur_fence, 2);   // its sparse binds first: the uploads may copy into the levels they bind
     vk_queue_unlock();
+    vk_sparse_unlock();
     vk_upload_flush(0);   // the uploads this part asked for precede it in queue order
     VkCommandBuffer pro = prologue(c, cur_fence);
     if (ss) q1 = kern_now_ns(), ss_ns[SS_SPLIT_PRO] += q1 - q0, q0 = q1;
@@ -524,8 +526,10 @@ VkCommandBuffer vk_sync_split_with(const VkCommandBuffer *extra, int nextra) {
     VkSemaphoreSubmitInfo sig[2] = {{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = part_sem,
                                      .value = part_val + 1, .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT}};
     wb_wait(cur_fence);
+    vk_sparse_lock();   // before the queue lock (vk_sparse.c: the lock order)
     vk_queue_lock();
     VkSparseOrder so = vk_sparse_order(cur_fence, 1);   // sparse binds made for it, behind every earlier submission
+    vk_sparse_unlock();
     VkSemaphoreSubmitInfo bw = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = so.wsem, .value = so.wait,
                                 .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT},
                           os = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = so.ssem, .value = so.signal,
@@ -600,9 +604,11 @@ uint64_t vk_sync_submit(const uint64_t *handles, int n) {
     if (ss) q1 = kern_now_ns(), ss_ns[SS_RECORD] += q1 - q0, q0 = q1, ss_ns[SS_RECORD_CPU] += thread_cpu_ns() - c0;
     // After the recording: the uploads it asked for (and every earlier one) precede it in queue order, behind the
     // sparse binds it made (the uploads may copy into the levels they bind).
+    vk_sparse_lock();   // before the queue lock (vk_sparse.c: the lock order)
     vk_queue_lock();
     vk_sparse_order(fence, 2);
     vk_queue_unlock();
+    vk_sparse_unlock();
     vk_upload_flush(0);
     if (ss) q1 = kern_now_ns(), ss_ns[SS_UPLOAD] += q1 - q0, q0 = q1;
     VkCommandBuffer pro = prologue(c, fence);
@@ -619,8 +625,10 @@ uint64_t vk_sync_submit(const uint64_t *handles, int n) {
                         .pCommandBufferInfos = pro ? cbi : cbi + 1, .signalSemaphoreInfoCount = 3,
                         .pSignalSemaphoreInfos = sig};
     wb_wait(fence);
+    vk_sparse_lock();   // before the queue lock (vk_sparse.c: the lock order)
     vk_queue_lock();
     VkSparseOrder so = vk_sparse_order(fence, 1);   // sparse binds made for it, behind every earlier submission
+    vk_sparse_unlock();
     VkSemaphoreSubmitInfo bw = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = so.wsem, .value = so.wait,
                                 .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
     sig[2] = (VkSemaphoreSubmitInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = so.ssem,

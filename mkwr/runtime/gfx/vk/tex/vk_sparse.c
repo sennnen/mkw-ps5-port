@@ -669,6 +669,15 @@ static int order_on(void) {
     return v;
 }
 
+// The sparse lock, taken before the queue lock (vk_sync.c, around vk_sparse_order with binds): slot_get takes cmd_lock
+// under sp_lock (sp -> cmd) and vk_upload_flush the queue lock under cmd_lock (cmd -> queue), so the queue lock held
+// while sp_lock was taken closed a cycle: run cr1/cr2 (D-077) stopped at a course load with the replay holding the
+// queue lock and waiting for sp_lock, a texture creation holding sp_lock and waiting for cmd_lock, and nvnSyncWait's
+// write-back holding cmd_lock and waiting for the queue lock.
+void vk_sparse_lock(void) { plat_mutex_lock(&sp_lock); }
+void vk_sparse_unlock(void) { plat_mutex_unlock(&sp_lock); }
+
+// binds != 0: sp_lock held (vk_sparse_lock, taken before the queue lock).
 VkSparseOrder vk_sparse_order(uint64_t fence, int binds) {
     VkCtx *c = vk_ctx();
     int on_ = order_on();
@@ -680,7 +689,6 @@ VkSparseOrder vk_sparse_order(uint64_t fence, int binds) {
         if (vkCreateSemaphore(c->device, &si, NULL, &order_tl) != VK_SUCCESS) rt_fatal("vk: sparse order semaphore");
     }
     if (!binds) return (VkSparseOrder){order_tl, order_tl, bind_val, ++order_val};
-    plat_mutex_lock(&sp_lock);
     if (fence) {
         for (int i = 0; i < ndying; i++) vk_completion_add(fence, slot_reap, dying[i]);
         ndying = 0;
@@ -750,12 +758,10 @@ VkSparseOrder vk_sparse_order(uint64_t fence, int binds) {
         free(mb);
     }
     if (binds == 2) {   // the binds only: no submission follows to take a value
-        plat_mutex_unlock(&sp_lock);
         return (VkSparseOrder){0};
     }
     VkSparseOrder o = {order_tl, order_tl, bind_val, ++order_val};
     if (!on_) o = (VkSparseOrder){binary_pending ? bind_sem : VK_NULL_HANDLE, VK_NULL_HANDLE, 0, 0}, binary_pending = 0;
-    plat_mutex_unlock(&sp_lock);
     return o;
 }
 
