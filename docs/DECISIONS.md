@@ -3098,3 +3098,16 @@ it was paused etaHEN's `enable_kstuff_on_close` did not run: every later fake-si
   the ASTC) on the uploading thread, and a race re-uploads 100-600 MiB of streamed textures every 5 s; the GPU ASTC
   decode costs 0.02-0.06 ms a frame. So `MKW_TEX_BAKED` stays 0 and the package builder keeps `--with-textures`
   optional (off). Revisit only with the work moved off the replay path and decoded results cached in RAM.
+
+## D-115: uploads staged without the texture lock (MKW_TEX_UP_UNLOCK, PS5 1) (2026-11-12)
+
+- st5 (lock profiler on the D-111 build): tex_lock holds after the unlocked hash in `refresh` (~3 s a run) were the
+  upload's deswizzle and staging allocation. The upload now copies the storage into its own staging buffer in the same
+  unlocked window and records only the GPU decode under the lock (rules and checks in PERF_60 (q)).
+- u1/u0 A/B on one build: holds in `refresh` halved, lock-path stall samples in long recordings -39%, frames over 25 ms
+  -26%; frame-rate differences within run-to-run variance. On by default on the PS5; `MKW_TEX_UP_UNLOCK=0` is the old way.
+- Correction of what I told the user: the texture lock is no longer behind most of the remaining 40-200 ms frames.
+  In long recordings the chunk threads mostly wait for one long chunk (u1: lock paths ~8% of stall samples). The many
+  short first-binding checks still cost ~24 s of spinning a run, spread over the chunk threads.
+- Test-run lesson: in the Bash tool's zsh an unquoted variable holding several KEY=VALUE settings is one argument; the
+  first u1/u0 pair ran without them (MKW_REPLAY_PAR missing, ~50 fps) and was thrown away.

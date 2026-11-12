@@ -1,6 +1,6 @@
 # State
 
-Last updated: 2026-11-12 (D-075 to D-114). Read this and DECISIONS.md first.
+Last updated: 2026-11-12 (D-075 to D-115). Read this and DECISIONS.md first.
 
 ## Where it stands (2026-11-12, 14:30)
 
@@ -65,6 +65,14 @@ Tested with a stand-in RomFS (the Mac has ~26 GiB free: the full one needs ~45 G
 A of docs/PS5_PKG.md tonight (split PPSA99204, env.txt pointing at the folder title's big files: install, the panel,
 the sandbox's /data, saves in /data/mkw/PPSA99204); (2) test B, the full package from an external drive; (3) then
 decide the release title id and move the saves.
+
+## Texture lock (D-115, 2026-11-12)
+
+Uploads of streamed ASTC textures are copied into staging without tex_lock (`MKW_TEX_UP_UNLOCK`, PS5 1): lock holds in
+the storage check halved, lock stalls in long frames -39%, fps within noise (u1/u0, PERF_60 (q)). Long frames are now
+mostly one long chunk with the other chunk threads idle. Next three steps: (1) what makes that chunk long (stall
+profile of the busy chunk, per-draw costs); (2) a lock-free first-binding check; (3) eyes-on ground fighting
+(`MKW_SPARSE_SKIP=0`, `MKW_ANISO=game`).
 
 ## Offline bakes on the console (D-114, 2026-11-12)
 

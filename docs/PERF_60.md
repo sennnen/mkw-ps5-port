@@ -828,6 +828,38 @@ Not done: per-draw costs (c0 refilled per draw ~0.7 us, a snapshot lookup per un
 over the chunk threads, not on one thread's path); per-entry texture locks (registrations no longer contend; the chunks'
 remaining lookups are short since D-109).
 
+## (q) The texture lock after D-109/D-111: uploads staged without it (st5, u1/u0, D-115)
+
+**st5** (the D-111 build, lock profiler and stall mode, race-vs-fresh): 58.4-59.8 fps, as kz1. tex_lock is still the
+lock threads wait on most: ~24-28 s of waits in the run (bind_resources ~12 s, sampled_sub ~6 s, vk_exec_target_view
+~4.8 s, vk_texture_get ~4.3 s), but mostly short: bind_resources ~240 k waits a minute at ~7 us, i.e. the 30 us spin of
+`lock_at` (ps5_sync.c), not sleeps. The holds that made others wait: `sampled_sub` ~4 s (lookups that reach the
+freshness check or create an entry) and `refresh` after its unlocked hash ~3 s (6.8 k a minute, ~90 us: the deswizzle
+of the upload into staging and the staging buffer's allocation, under tex_lock and the upload batch's cmd_lock). Per-draw
+stats (rc1/rc2): ~5.6 memo hits a draw, ~0.65 first-in-submission bindings, ~0.1 misses: the lock is taken mostly for
+the first binding's check.
+
+**`MKW_TEX_UP_UNLOCK`** (PS5 1, elsewhere 0; vk_tex_upload.c): when a check hashes without the lock (MKW_TEX_HASH_UNLOCK,
+16 KiB and up) and finds the storage changed, the same unlocked window plans the upload's pieces, allocates a staging
+buffer of its own (`vk_staging_try`, not fatal) and deswizzles the storage into it; after the lock is taken again the
+staging is handed to the open batch (`vk_upload_adopt`) and only the GPU decode is recorded. Only GPU-decoded ASTC of one
+staging chunk (the streamed course textures; not the bake, texpre, MKW_ASTC=check, the pad art, MKW_TRACE_ADDR). Used only
+if the entry is the one it was made for (tex_unlock_mod unchanged, same storage, image, shape and descriptor) and no other
+thread uploaded it meanwhile (n_up); otherwise the locked upload as before.
+
+**u1/u0** (the same new build, `MKW_TEX_UP_UNLOCK=1/0`, profiler as st5): 23 487 uploads staged without the lock in u1,
+0 fell back. Holds of tex_lock in `refresh` 2.8 s -> 1.5 s; stall-mode samples of the replay and chunk threads in
+lock/texture paths during recordings of 20 ms or more 180 -> 110 (st5, the old build: 431). Frames: u1 57.1/59.7/59.8/
+58.5/59.3 fps, 253 frames over 25 ms, 29 over 50 ms; u0 54.1/55.4/58.1/59.0/58.0, 344 and 38. The direction is the same
+in every measure but run-to-run variance is as large (st5 with the old build: 207 over 25 ms). Total waits on tex_lock
+did not move (~24 s): they are the many short first-binding checks, which this does not touch.
+
+**What the long recordings are now:** in u1 the chunk threads of a recording of 20 ms or more are idle in
+`take_chunks` in 1 030 of 1 149 samples (waiting for one long chunk), lock paths ~8%. The texture lock is no longer
+the main reason a frame is late; one long chunk of a submission is. Next: what makes that chunk long (per-draw costs,
+the chunk split), then a lock-free first-binding check (the write-watch snapshot answer without tex_lock when the entry
+is uploaded and clean).
+
 ## Ranked plan (expected ms a frame on the path, risk)
 
 1. **System-call cost** (section c; D-086 took ~6 fps of it in our code, section f; what is left: ~250 futex waits and

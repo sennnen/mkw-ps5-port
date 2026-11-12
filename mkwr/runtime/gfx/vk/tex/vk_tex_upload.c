@@ -176,42 +176,12 @@ void vk_glyphs_redo(void) {
 typedef struct { uint32_t lv, ly, y0, rows, w, h, sl; uint8_t band; VkDeviceSize bytes, off; } UpPiece;
 static uint64_t up_banded, up_bands, up_chunks;   // uploads with bands, the extra pieces, chunks of split uploads
 
-static void upload(Tex *e) {
-    static volatile int32_t n_bad, n_undecoded;
-    tex_lease_drop(e->pub.addr);   // MKW_TEX_LEASE: the hash interval starts again
-    if (tracing(e->pub.addr))
-        rt_log("vk: trace %#llx: upload %u of entry %p (%ux%u target %d), submit epoch %u", (unsigned long long)e->pub.addr,
-               e->n_up + 1, (void *)e, e->t.d.width, e->t.d.height, e->t.d.target, submit_epoch);
-    const tex_t *t = &e->t;
-    const nvn_texdesc *d = &t->d;
-    int bw, bh, bpb = nvn_fmt_bpb(d->format, &bw, &bh);
-    if (!bpb || !t->mem) return;
-    uint64_t p0 = perf_begin(), u0 = kern_now_ns();
-    int linear = nvn_tex_is_linear(d), is3d = d->target == NVN_TEXTURE_TARGET_3D, one_d = e->pub.type == VK_IMAGE_TYPE_1D;
-    uint32_t levels = linear ? 1 : e->pub.levels, layers = linear ? 1 : e->pub.layers;
-    int astc = e->f.astc_bw != 0, rgb = e->f.expand_rgb;
-    // MKW_ASTC=check stages a CPU decode beside the GPU one: textures over 16 MiB stay unchecked (a 357 MB staging
-    // buffer failed at a course load, vis22; 64 MiB still failed with the mip levels, vis24).
-    int agpu = astc && vk_astc_gpu(),
-        acheck = agpu && vk_astc_mode() == VK_ASTC_CHECK && (uint64_t)e->pub.width * e->pub.height * e->pub.layers * 4 <= (16ull << 20);
-    uint32_t n = levels * layers, k = 0;
-    // MKW_TEX_BAKED (D-103): the bake's BC7 / BC1 / RGBA8 of this storage straight into the image, no GPU decode
-    e->baked = 0;
-    if (agpu && !acheck && !linear && !pad_art_candidate(d->width, d->height, bw, bh, bpb) && vk_texbake_on() &&
-        vk_texbake_upload(e, levels, layers, up_hash_e == e ? &up_hash : NULL))
-        goto counted;
-    if (agpu && e->f.astc_bc7 == 1 && !acheck && !linear && !pad_art_candidate(d->width, d->height, bw, bh, bpb) &&
-        vk_texpre_on() && upload_texpre(e, levels, layers))
-        goto counted;
-    // The upload in pieces (ours, D-064): a whole level and layer, or, where MKW_STAGING_MAX_MIB says so and the level
-    // is larger than it (or its RGBA8 than one chunk of the ASTC decoder), bands of block rows of it. Pieces gather
-    // into chunks of at most that much staging, each recorded on its own with the batch sent in between when it is
-    // full, so one texture never needs its whole storage staged at once: an 8184x8168 BC6H texture of the Grand Prix
-    // courses asked for 89 MB of staging, the 4096x4096 ASTC ones for 71-88 MB of decoder scratch each (gpc2, PS5).
-    // 0 (elsewhere): one chunk of whole levels, as before. Bands: one slice deep, block-linear storage, raw copies
-    // and the GPU decoder.
-    VkDeviceSize smax = acheck ? 0 : vk_staging_max(), decoded = 0;
-    int can_band = smax && !linear && (agpu || (!astc && !rgb));
+// The pieces of an upload (below): levels and layers, or bands of block rows of them where smax says so.
+static UpPiece *plan_pieces(const nvn_texdesc *d, uint32_t levels, uint32_t layers, int bw, int bh, int bpb, int is3d,
+                            int one_d, int agpu, int astc, int rgb, int can_band, VkDeviceSize smax, uint32_t *np_out,
+                            VkDeviceSize *decoded_out) {
+    uint32_t n = levels * layers;
+    VkDeviceSize decoded = 0;
     uint32_t np = 0, pcap = n + 16;
     UpPiece *pc = malloc(pcap * sizeof *pc);
     if (!pc) rt_fatal("vk: out of memory (upload pieces)");
@@ -245,6 +215,172 @@ static void upload(Tex *e) {
                                      .band = band != 0, .bytes = (out + 15) & ~15ull};
             }
         }
+    *np_out = np, *decoded_out = decoded;
+    return pc;
+}
+
+// MKW_TEX_UP_UNLOCK (ours, D-115; PS5 1, elsewhere 0): an upload found by a storage check that hashes without tex_lock
+// (MKW_TEX_HASH_UNLOCK) copies the storage into its staging in the same unlocked window: st5's lock report had the
+// holds that made the draw threads sleep in `refresh` after the hash (6.8 k a minute, ~90 us each: the deswizzle and the
+// staging buffer's allocation) and in lookups that reached it. Only GPU-decoded ASTC uploads of one staging chunk (the
+// streamed course textures); the window reads guest memory and fills a buffer of our own, nothing of the cache. After
+// the lock is taken again the copy is used only if the entry is the one it was made for (no destroy or registration:
+// tex_unlock_mod; the same storage, image and shape) and no other thread uploaded it meanwhile (n_up); otherwise the
+// upload is made under the lock as before. Recording the decode stays under the lock, as before.
+typedef struct {
+    int want, ok, known;
+    uint64_t old_hash;
+    nvn_texdesc d;
+    const uint8_t *mem;
+    uint64_t size;
+    VkImage image;
+    VkImageAspectFlags aspect;
+    uint32_t n_up, levels, layers, astc_bw, astc_bh, astc_srgb, astc_bc7;
+    int bw, bh, bpb, is3d, one_d;
+    UpPiece *pc;
+    uint32_t np;
+    VkDeviceSize total;
+    VkAstcRegion *ar;
+    VkBuffer sb;
+    VmaAllocation sa;
+} UpPre;
+static int up_unlock = -1;
+static uint64_t upu_n, upu_fell;   // uploads staged without the lock / staged but made under it after all
+
+static int up_unlock_on(void) {
+    if (up_unlock < 0) {
+#ifdef __PROSPERO__
+        up_unlock = rt_knob("TEX_UP_UNLOCK", "1");
+#else
+        up_unlock = rt_knob("TEX_UP_UNLOCK", "0");
+#endif
+        if (up_unlock > 0) rt_log("vk: uploads found by a hash without the texture lock copy their storage without it too "
+                                  "(MKW_TEX_UP_UNLOCK)");
+    }
+    return up_unlock > 0;
+}
+
+// Under tex_lock: whether e's upload may be staged in the unlocked window, and what of e that needs.
+static void pre_plan(Tex *e, UpPre *p) {
+    if (!up_unlock_on() || trace_addr != 0) return;   // MKW_TRACE_ADDR (or not yet read): the locked path logs
+    const nvn_texdesc *d = &e->t.d;
+    int bw, bh, bpb = nvn_fmt_bpb(d->format, &bw, &bh);
+    if (!bpb || !e->t.mem || !e->f.astc_bw || nvn_tex_is_linear(d) || !vk_astc_gpu() || vk_astc_mode() == VK_ASTC_CHECK ||
+        pad_art_candidate(d->width, d->height, bw, bh, bpb) || vk_texbake_on() || (e->f.astc_bc7 == 1 && vk_texpre_on()))
+        return;
+    *p = (UpPre){.want = 1, .known = e->uploaded && e->hashed, .old_hash = e->hash, .d = *d, .mem = e->t.mem,
+                 .size = e->t.L.size, .image = e->pub.image, .aspect = e->pub.aspect, .n_up = e->n_up,
+                 .levels = e->pub.levels, .layers = e->pub.layers, .astc_bw = e->f.astc_bw, .astc_bh = e->f.astc_bh,
+                 .astc_srgb = e->f.astc_srgb, .astc_bc7 = e->f.astc_bc7, .bw = bw, .bh = bh, .bpb = bpb,
+                 .is3d = d->target == NVN_TEXTURE_TARGET_3D, .one_d = e->pub.type == VK_IMAGE_TYPE_1D};
+}
+
+// Without tex_lock: the pieces (as upload's), and the storage into a staging buffer of our own, as upload's GPU-decode
+// path does.
+static void pre_fill(UpPre *p) {
+    static volatile int32_t n_bad;
+    VkDeviceSize smax = vk_staging_max(), decoded, limit = smax ? smax : 32ull << 20;
+    p->pc = plan_pieces(&p->d, p->levels, p->layers, p->bw, p->bh, p->bpb, p->is3d, p->one_d, 1, 1, 0, smax != 0, smax,
+                        &p->np, &decoded);
+    p->total = 0;
+    for (uint32_t k = 0; k < p->np; k++) p->pc[k].off = p->total, p->total += p->pc[k].bytes;
+    if (p->total > limit) return;   // more than one chunk: the locked path sends batches in between
+    p->ar = calloc(p->np, sizeof *p->ar);
+    uint8_t *stg = p->ar ? vk_staging_try(p->total, &p->sb, &p->sa) : NULL;
+    if (!stg) { p->sb = VK_NULL_HANDLE; return; }
+    for (uint32_t k = 0; k < p->np; k++) {
+        const UpPiece *q = &p->pc[k];
+        uint32_t rb = (q->w + (uint32_t)p->bw - 1) / (uint32_t)p->bw * (uint32_t)p->bpb;
+        uint8_t *dst = stg + q->off;
+        int bad = q->band ? nvn_texels_box(&p->d, q->lv, q->ly, 0, q->y0, 0, rb, q->rows, (void *)(uintptr_t)p->mem, dst, rb, 1)
+                          : nvn_deswizzle(&p->d, q->lv, q->ly, p->mem, dst, rb);
+        if (bad) {
+            log_limited(&n_bad, "texture %#llx fmt %#x target %d: level %u layer %u has no CPU layout; uploaded as zeros",
+                        (unsigned long long)(uintptr_t)p->mem, p->d.format, p->d.target, q->lv, q->ly);
+            memset(dst, 0, (size_t)rb * q->rows * q->sl);
+        }
+        p->ar[k] = (VkAstcRegion){.src = q->off, .w = q->w, .h = q->h, .slices = q->sl, .level = q->lv, .layer = q->ly,
+                                  .offset = {0, (int32_t)(q->y0 * (uint32_t)p->bh), 0}};
+    }
+    p->ok = 1;
+}
+
+static void pre_drop(UpPre *p) {
+    if (p->sb) vmaDestroyBuffer(vk_ctx()->vma, p->sb, p->sa);   // never recorded: no GPU use to wait for
+    free(p->pc), free(p->ar);
+    memset(p, 0, sizeof *p);
+}
+
+// Under tex_lock: the staged upload recorded into e, when it still is the entry it was made for. 1 done.
+static int pre_commit(Tex *e, UpPre *p) {
+    static volatile int32_t n_undecoded;
+    if (!p || !p->ok) return 0;
+    if (e->t.mem != p->mem || e->t.L.size != p->size || e->pub.image != p->image || e->n_up != p->n_up ||
+        e->pub.levels != p->levels || e->pub.layers != p->layers || memcmp(&e->t.d, &p->d, sizeof p->d)) {
+        upu_fell++;
+        return 0;
+    }
+    vk_upload_flush_over(64ull << 20);   // as upload: before the batch is opened
+    VkCommandBuffer cb = vk_upload_begin();
+    vk_upload_adopt(p->sb, p->sa, p->total);
+    VkBuffer sb = p->sb;
+    p->sb = VK_NULL_HANDLE;   // the batch frees it now
+    barrier(cb, ALL_RW, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    uint64_t a0 = perf_begin();
+    int checked = vk_astc_record(cb, sb, p->total, p->ar, (int)p->np, p->astc_bw, p->astc_bh, p->astc_srgb, e->pub.image,
+                                 e->pub.aspect, p->astc_bc7, VK_NULL_HANDLE);
+    perf_end(PERF_ASTC, a0);
+    if (!checked)
+        log_limited(&n_undecoded, "ASTC texture %#llx (fmt %#x %ux%u) not decoded on the GPU: left as it was",
+                    (unsigned long long)e->pub.addr, p->d.format, p->d.width, p->d.height);
+    barrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, ALL_RW);
+    vk_upload_end();
+    upu_n++;
+    return 1;
+}
+
+static void upload_with(Tex *e, UpPre *pre);
+static void upload(Tex *e) { upload_with(e, NULL); }
+
+static void upload_with(Tex *e, UpPre *pre) {
+    static volatile int32_t n_bad, n_undecoded;
+    tex_lease_drop(e->pub.addr);   // MKW_TEX_LEASE: the hash interval starts again
+    if (tracing(e->pub.addr))
+        rt_log("vk: trace %#llx: upload %u of entry %p (%ux%u target %d), submit epoch %u", (unsigned long long)e->pub.addr,
+               e->n_up + 1, (void *)e, e->t.d.width, e->t.d.height, e->t.d.target, submit_epoch);
+    const tex_t *t = &e->t;
+    const nvn_texdesc *d = &t->d;
+    int bw, bh, bpb = nvn_fmt_bpb(d->format, &bw, &bh);
+    if (!bpb || !t->mem) return;
+    uint64_t p0 = perf_begin(), u0 = kern_now_ns();
+    int linear = nvn_tex_is_linear(d), is3d = d->target == NVN_TEXTURE_TARGET_3D, one_d = e->pub.type == VK_IMAGE_TYPE_1D;
+    uint32_t levels = linear ? 1 : e->pub.levels, layers = linear ? 1 : e->pub.layers;
+    int astc = e->f.astc_bw != 0, rgb = e->f.expand_rgb;
+    // MKW_ASTC=check stages a CPU decode beside the GPU one: textures over 16 MiB stay unchecked (a 357 MB staging
+    // buffer failed at a course load, vis22; 64 MiB still failed with the mip levels, vis24).
+    int agpu = astc && vk_astc_gpu(),
+        acheck = agpu && vk_astc_mode() == VK_ASTC_CHECK && (uint64_t)e->pub.width * e->pub.height * e->pub.layers * 4 <= (16ull << 20);
+    uint32_t n = levels * layers, k = 0;
+    // MKW_TEX_BAKED (D-103): the bake's BC7 / BC1 / RGBA8 of this storage straight into the image, no GPU decode
+    e->baked = 0;
+    if (pre && agpu && !acheck && pre_commit(e, pre)) goto counted;   // MKW_TEX_UP_UNLOCK: staged without the lock
+    if (agpu && !acheck && !linear && !pad_art_candidate(d->width, d->height, bw, bh, bpb) && vk_texbake_on() &&
+        vk_texbake_upload(e, levels, layers, up_hash_e == e ? &up_hash : NULL))
+        goto counted;
+    if (agpu && e->f.astc_bc7 == 1 && !acheck && !linear && !pad_art_candidate(d->width, d->height, bw, bh, bpb) &&
+        vk_texpre_on() && upload_texpre(e, levels, layers))
+        goto counted;
+    // The upload in pieces (ours, D-064): a whole level and layer, or, where MKW_STAGING_MAX_MIB says so and the level
+    // is larger than it (or its RGBA8 than one chunk of the ASTC decoder), bands of block rows of it. Pieces gather
+    // into chunks of at most that much staging, each recorded on its own with the batch sent in between when it is
+    // full, so one texture never needs its whole storage staged at once: an 8184x8168 BC6H texture of the Grand Prix
+    // courses asked for 89 MB of staging, the 4096x4096 ASTC ones for 71-88 MB of decoder scratch each (gpc2, PS5).
+    // 0 (elsewhere): one chunk of whole levels, as before. Bands: one slice deep, block-linear storage, raw copies
+    // and the GPU decoder.
+    VkDeviceSize smax = acheck ? 0 : vk_staging_max(), decoded = 0;
+    int can_band = smax && !linear && (agpu || (!astc && !rgb));
+    uint32_t np = 0;
+    UpPiece *pc = plan_pieces(d, levels, layers, bw, bh, bpb, is3d, one_d, agpu, astc, rgb, can_band, smax, &np, &decoded);
     VkBufferImageCopy *rg = calloc(np, sizeof *rg);
     VkAstcRegion *ar = agpu ? calloc(np, sizeof *ar) : NULL;
     if (!rg || (agpu && !ar)) rt_fatal("vk: out of memory (upload regions)");
@@ -583,8 +719,10 @@ static void hash_log(void) {
     if (H.log_ns) vk_texbake_log(), stale_log();
     if (H.log_ns && hu_n)
         rt_log("vk: texture hash: %llu hashes made without the texture lock, %llu lookups made again after one "
-               "(MKW_TEX_HASH_UNLOCK)", (unsigned long long)hu_n, (unsigned long long)hu_redo);
-    hu_n = hu_redo = 0;
+               "(MKW_TEX_HASH_UNLOCK); %llu uploads staged without it, %llu of them made under it after all "
+               "(MKW_TEX_UP_UNLOCK)", (unsigned long long)hu_n, (unsigned long long)hu_redo, (unsigned long long)upu_n,
+               (unsigned long long)upu_fell);
+    hu_n = hu_redo = upu_n = upu_fell = 0;
     uint64_t t = now;
     memset(&H, 0, sizeof H);
     H.log_ns = t;
@@ -619,7 +757,8 @@ static int hash_unlock_kib(void) {
 // cold: D-064's write-protection of the storage's whole units goes before the hash (a write from then on opens them
 // again); it is an mprotect when units were opened, so it goes into the unlocked window too (D-109: st3's holds of
 // tex_lock were these hashes and mprotects on the chunk threads).
-static uint64_t storage_hash(Tex *e, int may_unlock, int *gone, int cold) {
+// pre (MKW_TEX_UP_UNLOCK): when the hash runs unlocked and finds the storage changed, the upload is staged there too.
+static uint64_t storage_hash(Tex *e, int may_unlock, int *gone, int cold, UpPre *pre) {
     const void *mem = e->t.mem;
     uint64_t size = e->t.L.size;
     int k = may_unlock ? hash_unlock_kib() : 0;
@@ -628,9 +767,11 @@ static uint64_t storage_hash(Tex *e, int may_unlock, int *gone, int cold) {
         return vk_texpre_hash(mem, size);
     }
     uint64_t mod = tex_unlock_mod;
+    if (pre) pre_plan(e, pre);
     unlock();
     if (cold) ps5_mem_cold_begin(mem, size);
     uint64_t h = vk_texpre_hash(mem, size);
+    if (pre && pre->want && (!pre->known || h != pre->old_hash)) pre_fill(pre);
     lock();
     hu_n++;
     if (tex_unlock_mod != mod) *gone = 1, hu_redo++;
@@ -828,8 +969,12 @@ static int refresh(Tex *e, int ch) {
         }
     }
     int gone = 0;
-    uint64_t h = storage_hash(e, may_unlock, &gone, cold);   // before the upload reads the storage (cold: units protected first)
-    if (gone) return 1;
+    UpPre pre = {0};
+    uint64_t h = storage_hash(e, may_unlock, &gone, cold, &pre);   // before the upload reads the storage (cold: units protected first)
+    if (gone) {
+        pre_drop(&pre);
+        return 1;
+    }
     known = e->uploaded && e->hashed;      // (another thread may have checked it while the lock was dropped)
     H.bytes += e->t.L.size + en, H.ns += plat_now_ns() - t0;
     e->hash_n = 0, e->hash_t = t0, e->hash_now = 0;
@@ -848,10 +993,11 @@ static int refresh(Tex *e, int ch) {
             if (e->hash_exact) H.exact_up++;
         }
         up_hash_e = e, up_hash = h;
-        upload(e);
+        upload_with(e, &pre);
         up_hash_e = NULL;
         e->hash = h, e->hashed = 1;
     }
+    pre_drop(&pre);   // not used: the storage was the same, or the entry changed while the lock was dropped
     // The ends were hashed before the whole: a write to them since shows at the next check as a different end hash.
     if (cold) e->hash_edge = he, e->cold_id = ps5_mem_cold_commit(e->t.mem, e->t.L.size);
     hash_log();

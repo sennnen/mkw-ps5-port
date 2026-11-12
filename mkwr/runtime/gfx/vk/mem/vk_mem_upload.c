@@ -257,6 +257,16 @@ static void *staging(VkDeviceSize size, VkBuffer *buf, VmaAllocation *alloc, int
 }
 
 void *vk_staging(VkDeviceSize size, VkBuffer *buf, VmaAllocation *alloc) { return staging(size, buf, alloc, 1); }
+void *vk_staging_try(VkDeviceSize size, VkBuffer *buf, VmaAllocation *alloc) { return staging(size, buf, alloc, 0); }
+
+void vk_upload_adopt(VkBuffer buf, VmaAllocation alloc, VkDeviceSize size) {
+    plat_rmutex_lock(&cmd_lock);   // recursive: the caller's vk_upload_begin holds it
+    if (!open_active) rt_fatal("vk: staging adopted outside an upload batch");
+    if (open_b.nstg == open_b.cap) vk_mem_grow((void **)&open_b.stg, &open_b.cap, sizeof *open_b.stg);
+    open_b.stg[open_b.nstg++] = (Staging){buf, alloc};
+    open_b.stg_bytes += size;
+    plat_rmutex_unlock(&cmd_lock);
+}
 
 // Out of memory: released and idle textures go (vk_texture_trim), and, with no vk_upload_begin open (this thread's or
 // another's: the lock waits for it), the open batch is sent and waited for; then the GPU and the batches in flight are

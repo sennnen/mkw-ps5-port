@@ -323,6 +323,10 @@ VkCommandBuffer vk_upload_begin_staging(VkDeviceSize size, VkBuffer *buf, void *
 uint64_t vk_upload_flush(int wait);
 void vk_upload_flush_over(VkDeviceSize limit);   // sends the open batch once it holds that much staging or ASTC work
 void vk_upload_work(uint64_t texels);            // ASTC texels the open batch decodes (vk_upload_flush_over)
+// D-115: staging made and filled without any lock (vk_staging_try: NULL when out of memory, nothing fatal; the caller owns
+// buf/alloc), then handed to the open batch between vk_upload_begin and vk_upload_end, which frees it once complete
+void *vk_staging_try(VkDeviceSize size, VkBuffer *buf, VmaAllocation *alloc);
+void vk_upload_adopt(VkBuffer buf, VmaAllocation alloc, VkDeviceSize size);
 // Deferred destruction: freed once the upload batches recorded so far and the timeline value last noted have completed.
 void vk_defer_image(VkImage img, VmaAllocation alloc);   // alloc NULL: vkDestroyImage only
 void vk_defer_view(VkImageView view);
