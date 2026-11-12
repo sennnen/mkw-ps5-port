@@ -3069,3 +3069,22 @@ it was paused etaHEN's `enable_kstuff_on_close` did not run: every later fake-si
   SIGHUP), and pauses once the title logs `boot: guest starts` (`--kstuff-ready`); harness.sh's exit trap resumes too.
   Home-screen launches: etaHEN's own `pause_kstuff_on_open` (the user's setting); kstuffctl's watchdog does the resume.
 - Built, UNVERIFIED on the console. Offsets are for firmware 9.00-9.60 only; other firmware: read and write nothing.
+
+## D-113 (2026-11-12) D-112 verified on the console; kstuffctl's auto mode for home-screen launches
+
+- **D-112 on the console** (runs kz1-kz4): `kstuff status` read `active ... marks=0xdeb7,0xdeb7 fw=0x9000045` (the
+  loaded check holds for etaHEN 2.5B's kstuff). kz1 (60 fps race, `MKW_KSTUFF_PAUSE=1`): "kstuff paused for PPSA99203
+  (app id 0x2018)", a system call 22.10 us at start then 0.87 / 0.80 / 0.80 us, kernel CPU 0.43-0.49 cores (~1.4
+  before), 59.5-59.8 fps, 1% low 39-44, 99.3-99.6% of frames one vblank; resumed at the end. kz2, kz4: launches work.
+  kz3: tools killed with SIGKILL, kstuff stayed paused while the title ran; closing it through ps5vkctl gave "kstuff
+  resumed: PPSA99203 is no longer running" within a second. (Kill test tools by PID: `pkill -9 -f harness.sh` also
+  kills the shell whose own command line holds that text.)
+- **Auto mode**: `auto on TITLE[,TITLE...] [SECONDS]` / `auto off` (off when kstuffctl starts; up to 4 titles,
+  3-600 s, default 12): once a listed title has been the running application for SECONDS, kstuffctl pauses kstuff
+  through the same `pause` path (every D-112 rule holds: kstuff's marks, the running title, the watchdog's resume when
+  the application is gone). One try per run of the application: once any pause was seen during a run (auto,
+  run-title.py, etaHEN), a resume during that run is never undone by auto mode. 12 s: after the modules are loaded
+  (the user's etaHEN pause at 10 s worked). up.sh: `MKW_KSTUFF_AUTO=1` loads kstuffctl and turns auto on
+  (`MKW_KSTUFF_AUTO_TITLES`, default PPSA99203; `MKW_KSTUFF_AUTO_SECS`, default 12), `=0` turns it off, unset leaves
+  it. `status` shows `auto=`. Logic checked on the Mac with the kernel and launcher calls stubbed; auto mode
+  UNVERIFIED on the console. etaHEN's `pause_kstuff_on_open` is no longer needed for our title.

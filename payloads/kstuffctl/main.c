@@ -19,6 +19,9 @@
  *   status              kstuff's state, the running application, who paused it
  *   pause <TITLEID>     pause, only while <TITLEID> is the running application
  *   resume [reason]     resume now (any pause, ours or not), if kstuff is loaded
+ *   auto [on TITLEID[,TITLEID...] [SECONDS] | off]
+ *                       auto mode (D-113, off by default): pause by itself once a listed title has been the
+ *                       running application for SECONDS (default 12), once per run of it
  *   ping | quit         quit resumes first
  * Once a second the watchdog reads the state: a pause is tied to the application running when it was
  * made or first seen (etaHEN's "pause on open" too) and is undone as soon as that application is gone
@@ -219,6 +222,49 @@ static int pause_for(const char *title, char *detail, size_t size) {
     return 0;
 }
 
+// ---- auto mode (D-113): pause by itself once a listed title has run for auto_secs (home-screen launches). Off
+// unless asked ("auto on PPSA99203 12", up.sh with MKW_KSTUFF_AUTO=1). One pause per run of the application: once
+// any pause was seen for it (auto, run-title.py, etaHEN), a resume, by hand or not, is never undone for that run.
+#define AUTO_MAX 4
+static int auto_on, auto_n, auto_secs = 12;
+static char auto_titles[AUTO_MAX][10];
+static uint32_t seen_app = NO_APP, handled_app = NO_APP;   // the application being timed; the one already paused once
+static double seen_since;
+
+static int auto_listed(const char *title) {
+    for (int i = 0; i < auto_n; i++)
+        if (strncmp(auto_titles[i], title, 9) == 0) return 1;
+    return 0;
+}
+
+static void auto_describe(char *out, size_t size) {
+    if (!auto_on) {
+        snprintf(out, size, "off");
+        return;
+    }
+    int n = snprintf(out, size, "on(");
+    for (int i = 0; i < auto_n && n < (int)size; i++) n += snprintf(out + n, size - (size_t)n, "%s%s", i ? "," : "", auto_titles[i]);
+    if (n < (int)size) snprintf(out + n, size - (size_t)n, " after %ds)", auto_secs);
+}
+
+// Called by the watchdog with kstuff active.
+static void auto_tick(void) {
+    char running[16], detail[200];
+    uint32_t app = running_app(running);
+    if (app == NO_APP) handled_app = NO_APP;   // application ids come round again
+    if (app != seen_app) {
+        seen_app = app;
+        seen_since = now_s();
+        if (app != NO_APP && auto_listed(running) && app != handled_app)
+            say("auto: %s started (app id %#x): kstuff paused in %d s", running, app, auto_secs);
+    }
+    if (app == NO_APP || app == handled_app || !auto_listed(running)) return;
+    if (now_s() - seen_since < auto_secs) return;
+    handled_app = app;   // one try per run, whatever the result
+    if (pause_for(running, detail, sizeof detail) == 0) say("auto: %s", detail);
+    else say("auto: no pause for %s: %s", running, detail);
+}
+
 // ---- the watchdog
 static int last_state = -1;
 
@@ -230,11 +276,15 @@ static void watchdog_tick(void) {
         last_state = (int)st;
     }
     if (st != KS_PAUSED && st != KS_PARTIAL) {
-        if (st == KS_ACTIVE) owner_clear();
+        if (st == KS_ACTIVE) {
+            owner_clear();
+            if (auto_on) auto_tick();
+        }
         return;
     }
     char running[16], detail[200], reason[96];
     uint32_t app = running_app(running);
+    if (app != NO_APP) handled_app = app;   // paused during this run (by anyone): auto mode leaves this run alone
     if (owner_app != NO_APP) {
         if (app == owner_app) return;
         if (app == NO_APP)
@@ -293,9 +343,44 @@ static int handle(int c, char *line) {
         enum kstate st = kstate_read(&m);
         char running[16];
         uint32_t app = running_app(running);
-        reply(c, "ok kstuff %s app=%s owner=%s%s native=%#x ps4=%#x marks=%#x,%#x fw=%#x", kstate_name[st],
+        char au[96];
+        auto_describe(au, sizeof au);
+        reply(c, "ok kstuff %s app=%s owner=%s%s native=%#x ps4=%#x marks=%#x,%#x fw=%#x auto=%s", kstate_name[st],
               app == NO_APP ? "none" : running, owner_app == NO_APP ? "none" : owner_title,
-              owner_app == NO_APP ? "" : owner_ours ? "(ours)" : "(external)", m.native, m.ps4, m.xts, m.hmac, fw);
+              owner_app == NO_APP ? "" : owner_ours ? "(ours)" : "(external)", m.native, m.ps4, m.xts, m.hmac, fw, au);
+    } else if (strcmp(cmd, "auto") == 0) {
+        // auto | auto off | auto on TITLE[,TITLE...] [SECONDS]
+        char *a2 = NULL, *mode = arg ? strtok_r(arg, " \t", &a2) : NULL;
+        char au[96];
+        if (mode && strcmp(mode, "off") == 0) {
+            auto_on = 0;
+            say("auto: off");
+        } else if (mode && strcmp(mode, "on") == 0) {
+            char *list = strtok_r(NULL, " \t", &a2), *secs = strtok_r(NULL, " \t", &a2);
+            char titles[AUTO_MAX][10];
+            int n = 0, bad = !list;
+            for (char *s3 = NULL, *t = list ? strtok_r(list, ",", &s3) : NULL; t && !bad; t = strtok_r(NULL, ",", &s3)) {
+                if (strlen(t) != 9 || n == AUTO_MAX) bad = 1;
+                else snprintf(titles[n++], sizeof titles[0], "%s", t);
+            }
+            long sec = secs ? strtol(secs, NULL, 10) : auto_secs;
+            if (bad || n == 0 || sec < 3 || sec > 600) {
+                reply(c, "err usage: auto on TITLEID[,TITLEID...] [3-600 seconds] | auto off");
+                return 0;
+            }
+            memcpy(auto_titles, titles, sizeof titles);
+            auto_n = n;
+            auto_secs = (int)sec;
+            auto_on = 1;
+            seen_app = NO_APP;   // a listed title already running is timed from now
+            auto_describe(au, sizeof au);
+            say("auto: %s", au);
+        } else if (mode) {
+            reply(c, "err usage: auto on TITLEID[,TITLEID...] [3-600 seconds] | auto off");
+            return 0;
+        }
+        auto_describe(au, sizeof au);
+        reply(c, "ok kstuff auto %s", au);
     } else if (strcmp(cmd, "pause") == 0) {
         if (!arg || strlen(arg) != 9) reply(c, "err usage: pause <TITLEID>");
         else if (pause_for(arg, detail, sizeof detail) == 0) reply(c, "ok kstuff %s", detail);

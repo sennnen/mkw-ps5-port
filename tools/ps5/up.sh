@@ -54,9 +54,10 @@ if ! grep -q -i shadowmount <<< "$procs"; then
 else
     echo "ShadowMountPlus: running"
 fi
-# kstuffctl (D-112): kstuff paused while our title runs, resumed when it is gone. Loaded with MKW_KSTUFF_PAUSE=1.
+# kstuffctl (D-112): kstuff paused while our title runs, resumed when it is gone. Loaded with MKW_KSTUFF_PAUSE=1 or
+# MKW_KSTUFF_AUTO=1.
 KP=${PS5_KSTUFF_PORT:-9112}
-if [ "${MKW_KSTUFF_PAUSE:-0}" = 1 ]; then
+if [ "${MKW_KSTUFF_PAUSE:-0}" = 1 ] || [ "${MKW_KSTUFF_AUTO:-0}" = 1 ]; then
     if nc -z -G 2 "$H" "$KP" 2>/dev/null; then
         echo "kstuffctl: already listening on $KP"
     else
@@ -66,6 +67,13 @@ if [ "${MKW_KSTUFF_PAUSE:-0}" = 1 ]; then
         sleep 2
     fi
 fi
+# Auto mode (D-113): kstuffctl pauses by itself once a listed title has run MKW_KSTUFF_AUTO_SECS (12) seconds, so
+# home-screen launches get the pause too. MKW_KSTUFF_AUTO=1 on, =0 off, unset: left as it is (kstuffctl starts off).
+case "${MKW_KSTUFF_AUTO:-}" in
+    1) printf 'kstuff auto on %s %s\n' "${MKW_KSTUFF_AUTO_TITLES:-PPSA99203}" "${MKW_KSTUFF_AUTO_SECS:-12}" |
+           nc -w 10 "$H" "$KP" | sed 's/^/kstuffctl: /' || true ;;
+    0) printf 'kstuff auto off\n' | nc -w 10 "$H" "$KP" | sed 's/^/kstuffctl: /' || true ;;
+esac
 # A kstuff left paused with nothing running refuses every fake-signed launch (0x80020008): resume it.
 if nc -z -G 2 "$H" "$KP" 2>/dev/null; then
     ks=$(printf 'kstuff status\n' | nc -w 10 "$H" "$KP" || true)

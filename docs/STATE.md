@@ -42,18 +42,18 @@ user's decision: system calls cost 22-29 us each); native mesh shaders on the ne
 the console's control service drops now and then (the harness restarts it).
 Test scripts: `race-gp.txt` holds A between presses (a missed Auto-Accelerate toggle parked the kart in gq4, cr4).
 
-## kstuff paused while the title runs (D-112, 2026-11-12, built, NOT run on the console)
+## kstuff paused while the title runs (D-112 verified, D-113 auto mode built, 2026-11-12)
 
-kstuff makes every system call cost ~22-29 us (0.92 us paused, measured with etaHEN's pause on open). New payload
-`payloads/kstuffctl` (port 9112, `build/ps5/kstuffctl.elf`): `kstuff status | pause <TITLE> | resume [reason]`; it
-pauses only while that title runs and its watchdog resumes once the title is gone (any pause, also etaHEN's), with
-nothing written unless kstuff's own marks show it is loaded. Switch: `MKW_KSTUFF_PAUSE=1` for up.sh (loads it),
-run-title.py (resume before launch/kill, pause at `boot: guest starts`) and harness.sh. Default off until the console
-test passes (the plan is in D-112's report; manual recovery: `printf 'kstuff resume\n' | nc $PS5_HOST 9112`, or
-etaHEN's Kstuff menu "Pause Kstuff" toggle, re-injecting etaHEN last). Next three steps: (1) load it and check
-`kstuff status` reads `active` with marks 0xdeb7; (2) one harness run with `MKW_KSTUFF_PAUSE=1` and `MKW_LOG=verbose`:
-"a system call costs" under 2 us, then `active` after the kill and a second launch working; (3) an abrupt end
-(run-title.py killed, the title closed by hand): the watchdog's "kstuff resumed" line.
+kstuff made every system call cost ~22 us; paused, 0.80-0.87 us and the kernel's CPU 0.43-0.49 cores instead of ~1.4
+(kz1, 60 fps race 59.5-59.8 fps). `payloads/kstuffctl` (port 9112): `kstuff status | pause <TITLE> | resume [reason] |
+auto on TITLE[,..] [SECONDS] | auto off`; it pauses only while the title runs, and its watchdog resumes once the
+title is gone (verified kz3), writing nothing unless kstuff's own marks show it loaded. `MKW_KSTUFF_PAUSE=1` (set in
+config/local.env): up.sh loads it, run-title.py resumes before launch/kill and pauses at `boot: guest starts`.
+Auto mode (D-113, built, NOT run): `MKW_KSTUFF_AUTO=1 tools/ps5/up.sh` turns it on, kstuff paused 12 s after a
+home-screen launch of PPSA99203. Recovery: `printf 'kstuff resume\n' | nc $PS5_HOST 9112`; etaHEN's Kstuff menu
+"Pause Kstuff" toggle; re-injecting etaHEN last. Next three steps: (1) a home-screen launch with auto on: "auto:
+paused for PPSA99203" ~12 s in; (2) the user closes the game: "kstuff resumed"; (3) decide whether auto mode is the
+default (MKW_KSTUFF_AUTO=1 in config/local.env).
 
 ## One install (D-106, 2026-11-12, built and tested on the Mac, NOT run on the console)
 
