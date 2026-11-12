@@ -42,7 +42,7 @@ static int64_t cal_off;              // CLOCK_MONOTONIC ns = ticks * cal_period 
 static uint64_t cal_at;              // frame of the last calibration
 typedef struct { double v[T_N], busy, sub_last, interval, waits, cpu, rt[VK_TL_KINDS]; uint64_t n, g_n, w_n; } TlAcc;
 static TlAcc accs[2];   // with MKW_AB: the A and the B frames apart (rt_ab when the frame is read, TL_LAG presents late)
-static TlAcc split[2];  // D-083: frames whose first-submit interval was within 16.7 ms (0) or over it (1)
+static TlAcc split[2];  // D-084: frames whose first-submit interval was within 16.7 ms (0) or over it (1)
 static int64_t prev_s0;
 
 int vk_tl_on(void) {

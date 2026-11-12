@@ -1,6 +1,6 @@
 # State
 
-Last updated: 2026-11-12 06:15 (the night's console results; D-075 to D-083). Read this and DECISIONS.md first.
+Last updated: 2026-11-12 06:15 (the night's console results; D-075 to D-084). Read this and DECISIONS.md first.
 
 ## Where it stands (2026-11-12 morning)
 
@@ -12,7 +12,7 @@ Seen working on the console tonight:
   its PS button and the DUALSHOCK 4 over USB (`MKW_PS5_DS4=1`) are UNVERIFIED: they need the user's hands.
 - **60 fps mode** (`MKW_FPS=60 MKW_REPLAY_PAR=1 MKW_FRAME_STEP=1`): full game speed (0.99x) at 40-52 fps (q0b).
   The output is 59.94 Hz, so a frame is 16.7 or 33.3 ms: ~77% of race frames make one vsync. The GPU does 3-4 ms of
-  work a frame and the output size does not matter (2160 = 1080 = 720): the limit is the replay (D-083).
+  work a frame and the output size does not matter (2160 = 1080 = 720): the limit is the replay (D-084).
 - **RADV at PS5_Mesa 0f86253f674** (D-080), the purple menu backdrops gone (D-069), **video capture** to the Mac
   (`tools/ps5/record-video.sh`, D-079), the home screen's icon/background/name (appmeta, D-080), the lock-order
   fix for a boot deadlock (08b888b).
@@ -27,6 +27,19 @@ whether it changes the 3D size is UNVERIFIED; native mesh shaders on the new RAD
 try killed the console's shell); 120 Hz/VRR output (the display offered only 59.94 Hz modes with the TV off);
 pausing kstuff (the user's decision); the console's control service drops now and then (run gq6 lost its log
 stream; the harness restarts it).
+
+## Replay at 60 fps (D-084, 2026-11-12)
+
+A race frame is one submit of 1 700-2 600 draws plus four small ones; MKW_REPLAY_PAR records the big one in chunks.
+Its span was set by one long chunk (the planner never cut passes over one depth buffer). PS5 defaults since build 4:
+5 chunk threads, 256-draw chunks, cuts at target changes over a one-layer depth image (MKW_REPLAY_PAR_SAMEDEPTH) and
+in passes at one chunk size (MKW_REPLAY_PAR_INPASS_X), replay threads above the guest's priority (MKW_REPLAY_PRIO),
+texture hash without tex_lock (MKW_TEX_HASH_UNLOCK), repeat GPU-written marks skipped (MKW_TEX_WRITTEN_MEMO), frees and
+timestamp moves after the waiters wake (MKW_CB_LATE). Same-build A/B q0b/q3: 40.4/48.3/52.1 against 38.8/41.2/45.5 fps.
+Tools: MKW_REPLAY_CENSUS=1, the fence-wait split, `frametime:   frames by ms`, the within/over-16.7 ms timeline
+(MKW_TRACE_TL), `mkwr/tools/run/crit_path.py --sites ELF --base 400000`. Next: r0-r3 (build 5: histogram, DEPTH=0,
+CATCHUP=queued with shots, PRIO=normal); the remaining long chunk; the guest's ~15 ms of the critical path; read traps
+on the PS5 to drop the catch-up.
 
 ## Package builder (D-081, 2026-11-12)
 

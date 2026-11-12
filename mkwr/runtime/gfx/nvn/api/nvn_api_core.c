@@ -769,7 +769,7 @@ NVN_API(nvnQueueSubmitCommands) {
     // (memory_early.c, MKW_EARLY_READ=3, says the same of one page), and the game builds N+1 while N is replayed and
     // run. For hosts without read traps (the PS5, Windows), where the full wait is the default and puts every hand-off
     // of every submit on the frame's critical path. A held submit neither waits nor is waited for.
-    // MKW_SUBMIT_CATCHUP=queued (ours, D-083; a candidate, not the default): as prev, but the submit returns once the
+    // MKW_SUBMIT_CATCHUP=queued (ours, D-084; a candidate, not the default): as prev, but the submit returns once the
     // submit before it is recorded and on the GPU queue, not done: the console's GPU also may still run N-1 when the CPU
     // submits N. Run m0: of a ~5.7 ms wait, ~2.0-2.7 ms is "queued to seen done" (the GPU's tail, the kick thread's
     // suspend point, the completion thread's callbacks). What the game reads of N-1 right after the submit may then be

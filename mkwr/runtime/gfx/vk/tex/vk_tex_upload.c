@@ -578,7 +578,7 @@ static void hash_log(void) {
 
 // Uploads e when it has never been or when ch (the write watch: 1 written, 0 clean, -1 not tracked) says so; with
 // MKW_TEX_HASH an untracked answer goes through the storage hash first.
-// MKW_TEX_HASH_UNLOCK=<KiB> (ours, D-083; default 256 on the PS5, 0 = off elsewhere): a draw binding's storage check
+// MKW_TEX_HASH_UNLOCK=<KiB> (ours, D-084; default 256 on the PS5, 0 = off elsewhere): a draw binding's storage check
 // (make_fresh_snap) of at least that many KiB drops tex_lock while it hashes. The hash only reads guest memory; under
 // the lock it held every chunk thread of MKW_REPLAY_PAR that needed the lock (run m1: ~140 ms of tex_lock waits a
 // second, about the 136 ms a second the hash took, m0). After the hash the lock is taken again; if an entry was destroyed

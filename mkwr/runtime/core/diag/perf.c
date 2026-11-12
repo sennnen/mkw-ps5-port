@@ -133,7 +133,7 @@ static void ft_report(uint64_t now, const char *tag) {
         rt_log("frametime: %s: %llu frames in %.1f s, mean %.1f fps, 1%% low %.1f fps, over 25 ms %llu, 50 ms %llu, 100 ms %llu",
                tag, (unsigned long long)ft.frames, (now - ft.t0) / 1e9, ft.frames * 1e9 / ft.sum, low ? 1e9 / low : 0.0,
                (unsigned long long)ft.over25, (unsigned long long)ft.over50, (unsigned long long)ft.over100);
-        // Ours (D-083): the frame intervals in 1 ms bins from 10 to 40 ms (below 10 and from 40 counted at the ends),
+        // Ours (D-084): the frame intervals in 1 ms bins from 10 to 40 ms (below 10 and from 40 counted at the ends),
         // to tell how far over a vsync (16.7 ms at 59.94 Hz) the late frames are: a mean fps hides whether they are
         // 17-19 ms (small cuts convert them) or 25-33. Then the share of the frames within 16.7 ms.
         {

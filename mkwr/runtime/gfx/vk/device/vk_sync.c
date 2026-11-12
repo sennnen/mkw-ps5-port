@@ -217,7 +217,7 @@ static void cb_log(uint64_t values) {
 static int gpu_poll_us = -1, gpu_spin_us = -1;
 static volatile int fw_waiters;   // threads in fence_wait_impl whose value is not done yet
 static volatile uint64_t fw_n, fw_ns, fw_spun, fw_slept, cp_polls, cp_sleeps;   // counts for gpu_wait_log
-// Where a fence wait's time went (D-083): when each value's recording began (vk_sync_submit took sub_lock), when its
+// Where a fence wait's time went (D-084): when each value's recording began (vk_sync_submit took sub_lock), when its
 // last part went to the queue and when the completion thread saw it done, in a ring by value; a wait's span is cut at
 // those moments: the replay busy with earlier items, recording this one, GPU + completion latency, waking the waiter.
 #define FW_RING 1024
@@ -310,7 +310,7 @@ static uint64_t gpu_poll_wait(VkCtx *c, uint64_t want) {
     }
 }
 
-// MKW_CB_LATE (ours, D-083; PS5 default 1, elsewhere 0): callbacks of functions marked late (vk_completion_mark_late)
+// MKW_CB_LATE (ours, D-084; PS5 default 1, elsewhere 0): callbacks of functions marked late (vk_completion_mark_late)
 // run after the value's waiters are released. The completion thread ran every callback of a value first, then set done
 // and woke its waiters, as their side effects are what the game reads after its wait; on the PS5 that took ~1 ms a
 // frame (run m1's timeline: reached to released 0.9-1.1 ms), mostly the timestamp reports' GPU-time move (counter_cb,

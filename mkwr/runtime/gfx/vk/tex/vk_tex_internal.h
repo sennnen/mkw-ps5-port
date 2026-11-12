@@ -135,7 +135,7 @@ VkDeviceSize vk_staging_max(void);
 
 // vk_tex_upload.c: uploads and the freshness checks
 void make_fresh(Tex *e);
-// make_fresh_snap's answer: 0 done; 1 it hashed with tex_lock dropped (MKW_TEX_HASH_UNLOCK, D-083) and an entry was
+// make_fresh_snap's answer: 0 done; 1 it hashed with tex_lock dropped (MKW_TEX_HASH_UNLOCK, D-084) and an entry was
 // destroyed or a slot registered meanwhile: e may be gone, the caller looks the slot up again (the hash then stays
 // under the lock).
 int make_fresh_snap(Tex *e);

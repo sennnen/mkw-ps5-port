@@ -244,7 +244,7 @@ static void alias_push(Tex *e) {   // texture lock held
     }
 }
 
-// MKW_TEX_WRITTEN_MEMO (ours, D-083; default 1 on the PS5, 0 elsewhere): a render target ends ~137 passes a race frame
+// MKW_TEX_WRITTEN_MEMO (ours, D-084; default 1 on the PS5, 0 elsewhere): a render target ends ~137 passes a race frame
 // and each end marks its targets GPU-written under tex_lock, which the chunk threads of MKW_REPLAY_PAR share (run m1:
 // ~45 ms a second of waits from here). A repeat of the same texture in the same submission is a no-op for an entry that
 // is not mirrored (make_fresh returns at once once gpu_owned, wr_fence holds the fence already, alias_push runs only

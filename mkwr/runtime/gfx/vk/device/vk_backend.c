@@ -282,7 +282,7 @@ static void replay_core(void) {
     plat_thread_affinity(NULL, on ? own : all);
 }
 
-// MKW_REPLAY_PRIO=normal|above|highest (ours, D-083; PS5 default above, elsewhere normal): the scheduling priority of
+// MKW_REPLAY_PRIO=normal|above|highest (ours, D-084; PS5 default above, elsewhere normal): the scheduling priority of
 // the threads that make a frame's replay (the replay thread, MKW_REPLAY_PAR's chunk threads, the recorder, the submit
 // and completion threads). On the PS5 they ran at the normal level (700) beside ~95 guest threads, those of guest
 // priority 40 or less above it (650, kernel.c), while the replay paces the frame (crit1) and the guest spends ~6

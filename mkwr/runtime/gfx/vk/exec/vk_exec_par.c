@@ -112,8 +112,8 @@ static struct {
     uint64_t n_inpass;    // chunks cut inside a pass (at twice their draws without a target change)
     int inpass;           // MKW_REPLAY_PAR_INPASS (default 1): those cuts made
     int inpass_x;         // MKW_REPLAY_PAR_INPASS_X (default 2): a cut inside a pass at that many times the chunk's draws
-    int samedepth;        // MKW_REPLAY_PAR_SAMEDEPTH (D-083): a target change keeping a one-layer depth image may cut
-    // MKW_REPLAY_CENSUS (D-083), since the last census line: chunk recordings, their wall and CPU time and draws, the
+    int samedepth;        // MKW_REPLAY_PAR_SAMEDEPTH (D-084): a target change keeping a one-layer depth image may cut
+    // MKW_REPLAY_CENSUS (D-084), since the last census line: chunk recordings, their wall and CPU time and draws, the
     // delay from the job's start to each chunk's start, the replay thread's waits for chunks in send_ready, the span
     // from the job's start to its last chunk's end, and the same span had each chunk run alone at its own speed
     // (the critical chunk: the longest).
@@ -390,7 +390,7 @@ static void setup(void) {
     P.mode = rt_knob("REPLAY_PAR", "0");
     const char *e = cfg_get("MKW_REPLAY_WALK");
     P.walk_diag = e && atoi(e) > 0;
-    // MKW_REPLAY_PAR_DRAWS (384; PS5 256, D-083): run p3 (with 5 threads) against p0: 42.0/46.1/48.3 against
+    // MKW_REPLAY_PAR_DRAWS (384; PS5 256, D-084): run p3 (with 5 threads) against p0: 42.0/46.1/48.3 against
     // 39.1/42.3/45.7 fps in the race windows, the longest chunk 9.9 against 10.4-10.8 ms.
     e = cfg_get("MKW_REPLAY_PAR_DRAWS");
 #ifdef __PROSPERO__
@@ -408,7 +408,7 @@ static void setup(void) {
     // and load the pass's targets again behind a full barrier (pab3); with them the GPU went +1.6-1.9 ms a frame on the
     // 660M (cut2) and +3 on the GTX 1050 Ti (wpar1).
     P.inpass = rt_knob("REPLAY_PAR_INPASS", "1") != 0;
-    // MKW_REPLAY_PAR_INPASS_X (D-083; PS5 default 1, elsewhere 2): a cut inside a pass at that many times the chunk's
+    // MKW_REPLAY_PAR_INPASS_X (D-084; PS5 default 1, elsewhere 2): a cut inside a pass at that many times the chunk's
     // draws. Run p0: with the target-change cuts the longest chunk still held 640-680 draws of one pass (10.4-10.8 ms
     // of a 10.5-11 ms span; the others ~4 ms); the PS5's GPU is busy ~5 ms of a 24 ms frame, so the pass that a cut
     // ends and begins again (its targets stored and loaded) costs less there than the chunk's length.
@@ -418,7 +418,7 @@ static void setup(void) {
 #else
     P.inpass_x = e && atoi(e) > 0 ? atoi(e) : 2;
 #endif
-    // MKW_REPLAY_PAR_SAMEDEPTH (ours, D-083; PS5 default 1, elsewhere 0): a chunk may also end where the colour targets
+    // MKW_REPLAY_PAR_SAMEDEPTH (ours, D-084; PS5 default 1, elsewhere 0): a chunk may also end where the colour targets
     // change and the depth image stays, when that image has one layer. The rule against cutting while the depth image
     // stays is for the layered shadow map (its layers cleared at once within one chunk, dc_layered), but it held for
     // the race's main depth buffer too, which most of the scene's passes share: chunks then grew to the in-pass cut at
@@ -434,7 +434,7 @@ static void setup(void) {
     uint32_t cpus = plat_cpu_count();
     P.threads = e ? atoi(e) : cpus >= 8 ? 3 : cpus >= 4 ? 2 : 1;
 #ifdef __PROSPERO__
-    if (!e) P.threads = 5;   // D-083 (run p3, with MKW_REPLAY_PAR_DRAWS 256); pf2's 6 threads gained nothing at 384 draws
+    if (!e) P.threads = 5;   // D-084 (run p3, with MKW_REPLAY_PAR_DRAWS 256); pf2's 6 threads gained nothing at 384 draws
 #endif
     if (P.threads < 0) P.threads = 0;   // 0: the chunks in order on the replay thread (a check of the chunking alone)
     // MKW_REPLAY_PAR_DEPTH=0 (a measurement): as before 07/11/2026, chunks after the first clear depth layer by layer

@@ -13,7 +13,7 @@ counts whole. The sums per frame add up to the frame interval.
 
 Usage: uv run tools/run/crit_path.py <crit.bin> [--top N] [--sites ELF [--base HEX]]   (MKW_CRIT=w8-20 MKW_CRIT_OUT=...)
 
---sites (ours, D-083): the host-call time on the path by call site (the state's object is the return address of the
+--sites (ours, D-084): the host-call time on the path by call site (the state's object is the return address of the
 core hand-off, kernel_cores.c), named with llvm-symbolizer against the build's ELF; --base: what to subtract first
 (0x400000 on the PS5, where plat_exe_base reads 0).
 """
