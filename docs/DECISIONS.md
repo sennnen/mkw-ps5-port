@@ -1915,3 +1915,22 @@ The user after play session 1: text renders wrong now and then, "inconsistent". 
   CPU karts is in no shot set. The D-069 shaders are on the console since sh1.
 - UNVERIFIED on the console: all of it. Runs: tx1 (new defaults + MKW_USNAP_CMP=1, shots 600-3000:60) against tx0
   (the three switches off).
+
+## D-080 (2026-11-12) RADV at PS5_Mesa 0f86253f674; quiet settings; home-screen metadata
+
+- RADV rebuilt at PS5_Mesa `0f86253f674c425052948eb3cb116c81e646a734` (was `7b59ef27c1b`, 22 commits: large buffers
+  backed by several direct-memory ranges, a freed buffer keeps its memory until the GPU ran what was submitted before,
+  a cached pipeline that lost a stage is a miss, the mesh scratch ring at 128 MiB). Steps: fast-forward the fork,
+  `mesa_revision` in PS5_Vulkan's `tools/build-radv.sh`, rsync into the volume, `build-radv.sh release` (2 min: only
+  the changed files), `build-mkwr.sh --link-only`. The previous archive is kept in the volume as
+  `.deps/native/radv-release.7b59`. Run mp1: boots, a two-player Grand Prix reaches race 2 (the pipeline cache starts
+  empty: "written by another device or driver").
+- Test runs and the play settings (`tools/ps5/env-play.txt`, what game/env.txt holds between tests) carry
+  `MKW_RUMBLE_STRENGTH=0`, `MKW_RUMBLE_TRIGGERS=0`, `MKW_PS5_TRIGGERS=0`: the console runs unattended at night.
+  `MKW_RUMBLE=0` (no vibration devices) is not usable: the game then stalls at SequenceSetup (run gq4, first try).
+- The home screen showed a placeholder: `/user/appmeta/PPSA99203` held the icon of 2026-11-08 and no pic0/pic1.
+  The title's icon0/pic0/pic1 and param.json (titleName "Mario Kart World") were copied there over FTP (the old
+  files are in $MKW_WORK_DIR/console-backup). The name in the system's database changes only on a new registration.
+- Local multiplayer (D-076) seen working with a fake second pad: run mp1, split screen, both players racing.
+- Open: Grand Prix cup 4 hangs loading its first course on the build of 2026-11-11 evening (run gq4: speed 0.08x,
+  then no frames, CPU idle; a pre-rasterization library took 5.5 s just before).
