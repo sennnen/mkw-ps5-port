@@ -3271,3 +3271,14 @@ it was paused etaHEN's `enable_kstuff_on_close` did not run: every later fake-si
   HDR on, 58.9-59.4 fps. The picture is not yet judged by the user (UNVERIFIED by eye).
 - A newer module SDK (0x08000001) stopped the title from launching (hdr6a): kept at 0x02000009.
 
+## D-131: HDR follows the console (MKW_HDR=auto, the default); the peak from the user's HDR calibration (2026-11-13)
+
+- The user (hdr9a, MKW_HDR=1): "not washed"; no new HDR badge, as the PS5 menus already run HDR on that TV
+  ("RGB (HDR)").
+- `MKW_HDR` unset or auto: an HDR10 swapchain when `sceVideoOutGetOutputStatus` says the output is HDR now (word 0 2,
+  word 1 bit 0); 1 forces it, 0 SDR. Seen: TV attached with HDR on 2, 1; HDMI cable out 2, 2 (SDR chosen, nd2).
+- The game's peak: `sceSystemServiceGetHdrToneMapLuminance` (three floats, PS4 layout): the user's calibration reads
+  4135.4, 4135.4, 0.008 nits (nd3): peak 4135 (the game clamps to its own cap). `MKW_HDR_PEAK_NITS` overrides;
+  paper white stays 203 (`MKW_HDR_PAPER_WHITE`).
+- The game runs with the HDMI cable out (nd1-nd3): runs can go on with no display.
+

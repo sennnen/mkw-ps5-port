@@ -366,8 +366,20 @@ static int create_swapchain(void) {
     // D-130: HDR (MKW_HDR=1): the game's PQ output (its window stays RGBA8) into a 10-bit HDR10 swapchain; the blit
     // widens the values unchanged. When the surface or the output refuses it, SDR, and the game is told HDR is off.
     static int hdr_refused;
+    // MKW_HDR: 1 on, 0 off, unset or auto (D-131) on when the console's output is in HDR now (the PS5 port: VideoOut's
+    // output status; the TV and Settings > HDR decide)
     const char *he = cfg_get("MKW_HDR");
-    int want_hdr = he && atoi(he) > 0 && !hdr_refused;
+    int want_hdr = 0;
+    if (he && *he && strcmp(he, "auto")) want_hdr = atoi(he) > 0;
+#ifdef __PROSPERO__
+    else {
+        extern int gfx_window_hdr_output(void);
+        want_hdr = gfx_window_hdr_output();
+        rt_log("gfx: the console's output is %s: %s (MKW_HDR=auto)", want_hdr ? "HDR" : "SDR",
+               want_hdr ? "HDR10 swapchain" : "SDR swapchain");
+    }
+#endif
+    if (hdr_refused) want_hdr = 0;
     for (uint32_t i = 0; i < nf && !found && want_hdr; i++)
         if (fmts[i].format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 && fmts[i].colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT)
             sf = fmts[i], found = 1;

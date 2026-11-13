@@ -6,6 +6,7 @@
 //   nn::vi::*    display, layer and native window identities; the vsync event is bound here
 //   nvnBootstrapLoader   the end of --boot (rt_boot_event "nvn"); otherwise the synthetic address of an NVN proc (nvn_procs.c)
 #include <stdint.h>
+#include <stdlib.h>
 
 #include "cfg.h"
 #include "gfx.h"
@@ -118,13 +119,36 @@ static void ov_vsync_event(Cpu *c) {
 // ---- HDR (D-130): the game's frame manager asks every frame (main 0x700226ce40): QueryDisplayHdrStatus fills its "HDR
 // on" byte and a peak luminance (u16, nits; it keeps the smaller of that and its own cap), QueryDisplayHdrPaperWhite
 // the paper white (u16 nits, scaled by its float). MKW_HDR=1 answers on; MKW_HDR_PEAK_NITS (1000) and
-// MKW_HDR_PAPER_WHITE (203, BT.2408's graphics white) the levels. Off (the default): the answers SDR gives.
+// MKW_HDR_PAPER_WHITE (203, BT.2408's graphics white) the levels. On exactly when the swapchain is HDR10 (D-131).
 static int hdr_cfg(const char *k, int def) {
     const char *e = cfg_get(k);
     return e && *e ? atoi(e) : def;
 }
-int gfx_hdr_active(void);   // gfx_present.c: the swapchain is HDR10
-static int hdr_on(void) { return hdr_cfg("MKW_HDR", 0) > 0 && gfx_hdr_active(); }
+int gfx_hdr_active(void);   // gfx_present.c: the swapchain is HDR10 (MKW_HDR decided it)
+static int hdr_on(void) { return gfx_hdr_active(); }
+
+// D-131: the peak the user calibrated (Settings > Screen and Video > Adjust HDR): sceSystemServiceGetHdrToneMapLuminance
+// fills three floats (the PS4 layout: full-frame peak, peak, black level; 100/100/0 without HDR, AnyPS5's notes).
+// The larger of the first two, when it is a plausible peak; MKW_HDR_PEAK_NITS wins.
+#ifdef __PROSPERO__
+int sceSystemServiceGetHdrToneMapLuminance(void *out);
+#endif
+static int hdr_peak_nits(void) {
+    static int peak;
+    if (peak) return peak;
+    const char *e = cfg_get("MKW_HDR_PEAK_NITS");
+    if (e && *e && atoi(e) > 0) return peak = atoi(e);
+    peak = 1000;
+#ifdef __PROSPERO__
+    float f[16] = {0};
+    int r = sceSystemServiceGetHdrToneMapLuminance(f);
+    float m = f[0] > f[1] ? f[0] : f[1];
+    if (r == 0 && m >= 200 && m <= 10000) peak = (int)(m + 0.5f);
+    rt_log("vi: the console's HDR calibration (%d): %.1f, %.1f, %.3f nits: peak %d (MKW_HDR_PEAK_NITS overrides)", r,
+           f[0], f[1], f[2], peak);
+#endif
+    return peak;
+}
 
 // Result nn::vi::QueryDisplayHdrStatus(bool *on, HdrOutputFormat *format, u16 *peak_nits, const Display *display)
 static void ov_hdr_status(Cpu *c) {
@@ -134,10 +158,10 @@ static void ov_hdr_status(Cpu *c) {
     int h = hdr_on();
     if (on) *on = (uint8_t)h;
     if (fmt) *fmt = h ? 1u : 0u;   // the enum's values are not known; the frame manager drops it
-    if (peak) *peak = (uint16_t)(h ? hdr_cfg("MKW_HDR_PEAK_NITS", 1000) : 0);
+    if (peak) *peak = (uint16_t)(h ? hdr_peak_nits() : 0);
     static int logged;
     if (!logged++) rt_log("vi: QueryDisplayHdrStatus answered HDR %s, peak %u nits (MKW_HDR, D-130)", h ? "on" : "off",
-                          h ? (unsigned)hdr_cfg("MKW_HDR_PEAK_NITS", 1000) : 0u);
+                          h ? (unsigned)hdr_peak_nits() : 0u);
     ret_x(c, 0);
 }
 

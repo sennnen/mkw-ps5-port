@@ -306,6 +306,20 @@ static uint64_t vb_poll(int64_t after, int64_t *c, unsigned *calls) {
 // rate code, float screen inches, u16 flags; UNVERIFIED on the PS5, so the raw words are logged too). Read-only.
 int sceVideoOutGetResolutionStatus(int32_t handle, void *status);
 int sceVideoOutGetOutputStatus(int32_t handle, void *status);
+// D-131: the output is in HDR now: sceVideoOutGetOutputStatus word 0 the dynamic range (2 HDR), word 1 flags (bit 0
+// HDR); with the TV attached and its HDR on: 2, 1; with the HDMI cable out: 2, 2 (the layout AnyPS5 notes, seen here).
+// 0 when unknown (no handle yet).
+int gfx_window_hdr_output(void) {
+#ifdef MKW_RADV_VIDEOOUT_HANDLE
+    int h = vb_handle >= 0 ? vb_handle : wsi_videoout_handle();
+    uint32_t o[32] = {0};
+    if (h < 0 || sceVideoOutGetOutputStatus(h, o) != 0) return 0;
+    return o[0] == 2 && (o[1] & 1);
+#else
+    return 0;
+#endif
+}
+
 static void output_status_log(void) {
     {   // D-130: dynamic range (1 SDR, 2 HDR per AnyPS5's notes on SharpProspero; layout UNVERIFIED: raw words)
         uint32_t o[32] = {0};
