@@ -3154,3 +3154,15 @@ it was paused etaHEN's `enable_kstuff_on_close` did not run: every later fake-si
   The race intro's hitches (one ~80-120 ms frame at the fade-in, ~10 frames of 25-45 ms in the flyover) stay: four
   ways of moving the course's first-use work (pre-pass always, after bursts, idle warming, unlocked plain copies) did
   not reduce them.
+
+## D-120: the replay threads' CPU from call chains; lock fast paths (2026-11-13)
+
+- Profile with chains (stall mode at 1 ms) instead of the flat one (whose `__emutls_get_address` was a symbolizer
+  artefact). Kept: vk_mem_count only while reportable (-5.6 s a race), pipeline hits and checked texture slots under shared
+  locks (spinning -47%), thread-local pointers read once per function. Measured and off by default: MKW_UPLOAD_SEND_FREE.
+- Frame-time spikes unchanged within the spread: they are bursts of first-use texture work, not the steady costs.
+
+## D-121: textures of the game's files checked by a sample (MKW_TEX_ROMFS_STATIC, PS5 1) (2026-11-13)
+
+- tex-known.bin (tools/ps5/alpha-seed.py from texbake.pak's index; content-derived, staged, never committed): a texture
+  whose storage matches one and whose sample no other shares is checked by D-103's 4 KiB sample. Hashing -25%.

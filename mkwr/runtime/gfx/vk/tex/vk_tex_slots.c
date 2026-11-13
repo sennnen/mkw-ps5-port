@@ -362,6 +362,24 @@ static Tex *slot_resolve(TexSlot *s, view_t *view, int *has_view) {
 
 void vk_texture_lock(void) { lock(); }
 void vk_texture_unlock(void) { unlock(); }
+int vk_texture_shared_lock(void) {
+    if (!__atomic_load_n(&tex_ready, __ATOMIC_ACQUIRE)) return 0;
+    if (__atomic_load_n(&tex_lock.owner, __ATOMIC_RELAXED) == plat_thread_id() && tex_lock.depth) return 0;
+    plat_mutex_lock_shared(&tex_lock.m);
+    return 1;
+}
+void vk_texture_shared_unlock(void) { plat_mutex_unlock_shared(&tex_lock.m); }
+// The locked lookup's answer when it would change nothing: the slot's entry resolved at the current generation and its
+// check made in this submission (vk_texture_by_id_locked's s->cepoch), no MKW_GPU_GUARD notes, no MKW_REG_LATE check.
+const VkTexImage *vk_texture_by_id_peek(int id, view_t *view, int *has_view) {
+    if (id < 0 || id >= ntslots || !tslots[id].used || vk_guard_on() || vk_tex_reg_limit) return NULL;
+    const TexSlot *s = &tslots[id];
+    if (!s->ce || s->cgen != agen[sinfo[id] & 0xffff] || s->cepoch != submit_epoch || s->ce->seen != submit_epoch)
+        return NULL;
+    if (view) *view = has_view ? s->cview : s->v;
+    if (has_view) *has_view = view ? s->chas_view : s->has_view;
+    return &s->ce->pub;
+}
 uint32_t vk_texture_slots_gen(void) { return slots_gen; }
 
 uint64_t vk_texture_slot_token(int id) {

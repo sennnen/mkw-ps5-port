@@ -478,6 +478,11 @@ uint32_t vk_texture_slot_format(int id, uint64_t *addr);   // NVN format the gam
 void vk_texture_lock(void);
 void vk_texture_unlock(void);
 const VkTexImage *vk_texture_by_id_locked(int id, view_t *view, int *has_view);
+// D-120: tex_lock shared, for a lookup that changes nothing: a slot resolved and checked in this submission. peek gives
+// its image (NULL: take the locked lookup); shared_lock returns 0 when this thread holds tex_lock (no shared then).
+int vk_texture_shared_lock(void);
+void vk_texture_shared_unlock(void);
+const VkTexImage *vk_texture_by_id_peek(int id, view_t *view, int *has_view);
 VkSampler vk_sampler_by_id_locked(int id);
 // The slot's sampler with nearest filtering and no anisotropy: a depth texture read without a compare lands on one texel
 // on the Switch although the game binds a linear sampler, and MacNativeGames samples it the same way. VK_NULL_HANDLE

@@ -1,6 +1,6 @@
 # State
 
-Last updated: 2026-11-13 (D-075 to D-118). Read this and DECISIONS.md first.
+Last updated: 2026-11-13 (D-075 to D-121). Read this and DECISIONS.md first.
 
 ## Where it stands (2026-11-12, 14:30)
 
@@ -65,6 +65,12 @@ Tested with a stand-in RomFS (the Mac has ~26 GiB free: the full one needs ~45 G
 A of docs/PS5_PKG.md tonight (split PPSA99204, env.txt pointing at the folder title's big files: install, the panel,
 the sandbox's /data, saves in /data/mkw/PPSA99204); (2) test B, the full package from an external drive; (3) then
 decide the release title id and move the saves.
+
+## CPU of the replay threads (D-120, D-121, 2026-11-13)
+
+Call-chain profile of a race: texture storage hashing 25% of the drawing threads' CPU, lock spinning 20%. Cut: hashing
+-25% (game-file textures checked by a sample), spinning -47% (shared-lock fast paths), the traffic census off after frame
+1800. Lap frame figures unchanged (1% low 44-52, 11-23 frames a minute over 25 ms): the spikes are first-use bursts.
 
 ## Slow frames (D-116 to D-118, 2026-11-12/13)
 

@@ -378,7 +378,8 @@ static void seal_open(VkCtx *c) {   // cmd_lock held, open_active
     open_active = 0;
 }
 
-static void send_batch(VkCtx *c, Batch *b) {   // cmd_lock held; b sealed
+// The queue part of a sealed batch's send (no cmd_lock needed: the batch is no longer the open one).
+static void submit_batch(VkCtx *c, Batch *b) {
     VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &b->cb};
     vk_queue_lock();
     VkSparseOrder so = vk_sparse_order(0, 0);   // ordered with the sparse binds like every graphics-queue submission
@@ -396,10 +397,18 @@ static void send_batch(VkCtx *c, Batch *b) {   // cmd_lock held; b sealed
     vk_queue_unlock();
     if (r == VK_ERROR_DEVICE_LOST) vk_exec_recent_log();
     if (r != VK_SUCCESS) rt_fatal("vk: upload submit failed (%d)", (int)r);
+}
+
+static void inflight_add(const Batch *b) {   // cmd_lock held; in send order (= sequence order)
     if (ninflight == cap_inflight) vk_mem_grow((void **)&inflight, &cap_inflight, sizeof *inflight);
     inflight[ninflight++] = *b;
     stg_flight += b->stg_bytes;
     if (stg_flight > stg_peak) stg_peak = stg_flight;
+}
+
+static void send_batch(VkCtx *c, Batch *b) {   // cmd_lock held; b sealed
+    submit_batch(c, b);
+    inflight_add(b);
 }
 
 static int seal_on(void) {
@@ -449,15 +458,57 @@ void vk_upload_flush_over(VkDeviceSize limit) {
     plat_rmutex_unlock(&cmd_lock);
 }
 
+// MKW_UPLOAD_SEND_FREE (ours, D-120; default 0): the sealed batches go to the queue without cmd_lock held. A send
+// waits for the queue's sending lock, which vkQueuePresentKHR holds for up to a vblank: with cmd_lock held through that
+// wait, every thread recording an upload waited too, and a thread making a texture waited for cmd_lock with tex_lock
+// held, so every texture lookup waited behind it (rw*: cmd_lock waits of 2-15 ms from vk_upload_begin and
+// vk_upload_flush_over in the slow recordings, g_vkq waits of 3-12 ms from vk_upload_flush).
+// A sender takes the sealed batches under cmd_lock, puts them on the in-flight list at once (an unsent batch's fence
+// reads "not ready", so retire stops before it, and a wait for it ends once its sender has sent it) and takes a ticket;
+// it then sends them, without cmd_lock, when its ticket comes (tickets in the order the batches were taken = sequence
+// order on the queue). Nothing waiting for a ticket needs cmd_lock to send, so a caller that holds cmd_lock (inside a
+// vk_upload_begin) can wait for its ticket too.
+static PlatMutex tk_mx = PLAT_MUTEX_INIT;
+static PlatCond tk_cv = PLAT_COND_INIT;
+static uint64_t tk_next, tk_serving;   // tk_next: cmd_lock; tk_serving: tk_mx
+static int send_free(void) {
+    static int v = -1;
+    if (v < 0) {
+        v = rt_knob("UPLOAD_SEND_FREE", "0");   // default 0: sfa/sfb, on and off the same within the spread (D-120)
+        if (v > 0) rt_log("vk: upload batches are sent without the upload lock held (MKW_UPLOAD_SEND_FREE)");
+    }
+    return v > 0;
+}
+
 uint64_t vk_upload_flush(int wait) {
     plat_once(&cmd_once, cmd_init, NULL);
     plat_rmutex_lock(&cmd_lock);
     VkCtx *c = vk_ctx();
     uint64_t seq = next_seq;
     if (c && open_active) seal_open(c);
-    if (c && nsealed) {   // in sequence order: the sealed ones are older than the one just closed
+    if (c && nsealed && !send_free()) {   // as before: sent under cmd_lock
         for (int i = 0; i < nsealed; i++) send_batch(c, &sealed[i]);
         nsealed = 0, stg_sealed = 0;
+    } else if (c && nsealed) {
+        int n = nsealed;
+        Batch *b = malloc(sizeof *b * (size_t)n);
+        if (!b) rt_fatal("vk: out of memory (upload batches)");
+        memcpy(b, sealed, sizeof *b * (size_t)n);
+        for (int i = 0; i < n; i++) inflight_add(&b[i]);   // registered now, sent below
+        nsealed = 0, stg_sealed = 0;
+        uint64_t ticket = tk_next++;
+        int mine = cmd_lock.depth > 1;   // the caller's own vk_upload_begin: keep cmd_lock (nothing below needs it)
+        if (!mine) plat_rmutex_unlock(&cmd_lock);
+        plat_mutex_lock(&tk_mx);
+        while (tk_serving != ticket) plat_cond_wait(&tk_cv, &tk_mx);
+        plat_mutex_unlock(&tk_mx);
+        for (int i = 0; i < n; i++) submit_batch(c, &b[i]);   // the queue waits here, cmd_lock free
+        plat_mutex_lock(&tk_mx);
+        tk_serving++;
+        plat_cond_broadcast(&tk_cv);
+        plat_mutex_unlock(&tk_mx);
+        free(b);
+        if (!mine) plat_rmutex_lock(&cmd_lock);
     }
     if (c && wait) {
         while (ninflight && done_seq < seq) {

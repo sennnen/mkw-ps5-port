@@ -110,6 +110,7 @@ cp "$pad"/*.astc "$OUT/$title_id/game/padart/"
 # default place or the external drive's copy): every texture's BC1/BC7 answer, so no alpha is decoded on a fresh install.
 for pak in "${MKW_TEXBAKE_PAK:-}" "$MKW_WORK_DIR/texbake/texbake.pak" /Volumes/SSD/MKW/texbake/texbake.pak; do
     [ -n "$pak" ] && [ -f "$pak" ] && [ -f "$pak.done" -o -n "${MKW_TEXBAKE_PAK:-}" ] || continue
-    python3 "$MKW_ROOT/tools/ps5/alpha-seed.py" "$pak" "$OUT/$title_id/game/astc-alpha.seed.bin" || true
+    python3 "$MKW_ROOT/tools/ps5/alpha-seed.py" "$pak" "$OUT/$title_id/game/astc-alpha.seed.bin" \
+        "$OUT/$title_id/game/tex-known.bin" || true
     break
 done

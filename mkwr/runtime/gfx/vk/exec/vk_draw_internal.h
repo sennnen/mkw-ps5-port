@@ -69,7 +69,7 @@ typedef struct {
 } DrawB;
 extern _Thread_local DrawB *dtl_b DRAW_SHARED;   // vk_exec_draw.c
 extern int gp_on DRAW_SHARED;                     // MKW_GPU_PROFILE (vk_exec.c, diag/vk_gpuprof.c)
-#define B (*dtl_b)
+#define B (*b_l_)   // D-120: dtl_b read once per function (DrawB *const b_l_ = dtl_b;)
 
 // The draw or dispatch being bound (vk_exec_bind.c), set by the ops: its dispatch size and base instance, its compute
 // shader, and a generation every bind op that writes ex->prog, ubo, ssbo, tex or img bumps.
@@ -112,9 +112,10 @@ typedef struct {
     struct { uint64_t lo, hi; const uint8_t *data; } u[UPD_N];
 } DrawUPD;
 extern _Thread_local DrawUPD *dtl_upd DRAW_SHARED;   // vk_exec_ubuf.c
-#define UPD (*dtl_upd)
+#define UPD (*upd_l_)   // D-120: dtl_upd read once per function (DrawUPD *const upd_l_ = dtl_upd;)
 
 static inline void upd_note(const VkExec *ex, const p_update_ub *u) {
+    DrawUPD *const upd_l_ = dtl_upd;   // D-120: one thread-local lookup
     if (UPD.fence != ex->fence) UPD.fence = ex->fence, UPD.n = 0;
     UPD.u[UPD.n++ % UPD_N] = (typeof(UPD.u[0])){u->dst, u->dst + u->size, u->data};
 }
@@ -190,6 +191,7 @@ CbRes *cb_res_new(VkExec *ex);
 static inline CbRes *cb_res(VkExec *ex) { return cur && cur_fence == ex->fence ? cur : cb_res_new(ex); }
 
 static inline void bind_pipeline(VkExec *ex, VkPipelineBindPoint bp, VkPipeline p) {
+    DrawB *const b_l_ = dtl_b;   // D-120: one thread-local lookup
     int k = bp == VK_PIPELINE_BIND_POINT_COMPUTE;
     if (B.pipe[k] == p) {
         if (vk_guard_on() && vk_guard_test() == GUARD_TEST_BIND) vk_guard_test_bind(ex->cb, k);

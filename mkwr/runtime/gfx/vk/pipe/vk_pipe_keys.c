@@ -675,6 +675,19 @@ VkPipeline pipe_graphics(const VkPipeState *s, const VkPipeInfo **info, int asyn
     GKey k;
     gkey_fill(s, &k);
     uint64_t h = key_hash(&k, sizeof k);
+    // D-120: a hit on a finished pipeline under P.lock shared (pipe_find only reads): every draw of the recording threads
+    // took P.lock exclusively for it and they spun on each other (cha1: 1.3 s of spinning from here in a race). A miss,
+    // a build, a first use of a warmed key (use_note) take the exclusive path below as before.
+    plat_mutex_lock_shared(&P.lock);
+    Pipe *fp = pipe_find(&k, sizeof k, h);
+    if (fp && !fp->building && fp->info.pipeline && !(fp->rec && !fp->used)) {
+        VkPipeline fpipe = fp->info.pipeline;
+        plat_mutex_unlock_shared(&P.lock);
+        __atomic_add_fetch(&P.stats.hits, 1, __ATOMIC_RELAXED);
+        if (info) *info = &fp->info;
+        return fpipe;
+    }
+    plat_mutex_unlock_shared(&P.lock);
     plat_mutex_lock(&P.lock);
     Pipe *p = pipe_find(&k, sizeof k, h);
     int queued;

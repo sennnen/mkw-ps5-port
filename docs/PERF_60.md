@@ -965,6 +965,28 @@ laps within the spread). Default 0. The slow log now splits a chunk's texture cr
 the time and the rest is spread over creation, first uploads and the draws' own recording: no single part left that a
 change of lock scope removes.
 
+## (v) The replay threads' CPU, profiled with call chains (cpa1, cha1, chb1; D-120, D-121)
+
+`MKW_PS5_PROF=1000 MKW_PS5_PROF_STALL_MS=1` (stall mode at 1 ms: call chains for nearly all recording time) on the chunk
+and replay threads, read with tools/ps5/prof_chains.py. Busy samples of a race (cha1, ~37 s): XXH3 9.1 s (all from
+`refresh`, the texture storage checks: 25%), lock spinning 7.2 s (bind_resources 2.5, sampled_sub 1.9, pipe_graphics
+1.3, vk_exec_target_view 1.0), the walk `plan` 3.3 s, vk_exec_op_draw 3.1, vk_usnap_find 2.1, bind_resources 1.8,
+descriptor updates 1.6. A flat profile without chains (cpa1) put 15-19 s on `__emutls_get_address`: a symbolizer
+artefact (the PS5 lock wrappers' addresses); the chains show none.
+- `vk_mem_count` (the traffic census, adds from every chunk thread on shared counters): counted only while a census can
+  report (up to frame 1800, or with MKW_TRACE=perf): 5.8 s -> 0.2 s (cpb1).
+- `pipe_graphics`: a hit on a finished pipeline under P.lock shared (pipe_find only reads); `sampled_sub`: a slot already
+  checked in this submission looked up under tex_lock shared (`vk_texture_by_id_peek`). Spinning 7.2 s -> 3.8 s (chb1).
+- `MKW_TEX_ROMFS_STATIC` (PS5 1, D-121): a texture whose storage hashes to a texture of the game's files (tex-known.bin
+  from the bake's index, 57 058, 380 sharing their sample) is checked by its 4 KiB sample: hashing 4.6-4.8 -> 3.3-3.5 GB
+  per 5 s. The rest (2.7 GB) are the ~64 textures D-078 hashes at every check (CPU-rewritten or linear), rarely changed.
+- The per-thread blocks' macros (B, RS, DS, BRA, SM, PM, UPD) read their thread-local pointer once per function (an
+  emulated thread-local is a call on the PS5); native thread-locals would need a PT_TLS segment the build's linker script
+  and SELF converter do not have.
+- Frame figures unchanged within the spread (sha/shb, tla/tlb, rsa: laps 1% low 44-52, 11-23 frames a minute over 25 ms):
+  these costs are spread over every frame; the remaining spikes are bursts of first-use texture work.
+- `MKW_UPLOAD_SEND_FREE` (upload batches sent without cmd_lock, ordered by tickets): sfa/sfb on and off the same, default 0.
+
 ## Ranked plan (expected ms a frame on the path, risk)
 
 1. **System-call cost** (section c; D-086 took ~6 fps of it in our code, section f; what is left: ~250 futex waits and

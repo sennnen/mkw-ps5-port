@@ -72,12 +72,14 @@ void vk_c0_fill(uint8_t bank[VK_C0_BYTES], int stage, const p_bind_buf ssbo[16],
 _Thread_local DrawUPD *dtl_upd;
 
 void vk_exec_draw_upd_seed(const VkExec *ex, const void *const *upd, int n) {
+    DrawUPD *const upd_l_ = dtl_upd;   // D-120: one thread-local lookup
     UPD.fence = ex->fence, UPD.n = 0;
     for (int i = n > UPD_N ? n - UPD_N : 0; i < n; i++) upd_note(ex, upd[i]);
 }
 
 // 1 when an update of this submission supplied [a, a+n).
 static int upd_read(const VkExec *ex, uint64_t a, void *out, size_t n) {
+    DrawUPD *const upd_l_ = dtl_upd;   // D-120: one thread-local lookup
     if (UPD.fence != ex->fence) return 0;
     for (uint32_t i = UPD.n, end = UPD.n > UPD_N ? UPD.n - UPD_N : 0; i-- > end;) {
         const typeof(UPD.u[0]) *e = &UPD.u[i % UPD_N];

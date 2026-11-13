@@ -56,6 +56,7 @@ _Thread_local DrawB *dtl_b;
 _Thread_local int pd_on;
 
 void vk_exec_draw_new_cb(void) {
+    DrawB *const b_l_ = dtl_b;   // D-120: one thread-local lookup
     vk_exec_draw_thread();
     memset(&B, 0, sizeof B);
 }
@@ -63,6 +64,7 @@ void vk_exec_draw_new_cb(void) {
 // What is bound is not known any more (MKW_REUSE emitted packets of its own); the memos of this command buffer's
 // transient buffers (c0, support) still hold.
 void vk_exec_draw_forget(void) {
+    DrawB *const b_l_ = dtl_b;   // D-120: one thread-local lookup
     vk_exec_draw_thread();
     B.pipe[0] = B.pipe[1] = VK_NULL_HANDLE;
     B.st_valid = B.dyn_valid = B.vb_valid = B.res_valid = 0;
@@ -310,6 +312,12 @@ static _Thread_local FeedMemo *FM;   // FM_N per recording thread (vk_exec_draw_
 static SubRange sampled_sub(uint64_t h) {
     view_t v;
     int hv;
+    if (vk_texture_shared_lock()) {   // D-120: a slot already checked in this submission, under tex_lock shared
+        const VkTexImage *pimg = vk_texture_by_id_peek((int)(h & 0xfffff), &v, &hv);
+        SubRange pr = pimg ? sub_of(pimg, &v, hv) : (SubRange){0};
+        vk_texture_shared_unlock();
+        if (pimg) return pr;
+    }
     vk_texture_lock();
     const VkTexImage *img = vk_texture_by_id_locked((int)(h & 0xfffff), &v, &hv);
     SubRange r = img ? sub_of(img, &v, hv) : (SubRange){0};
@@ -445,7 +453,7 @@ typedef struct {
 } MemoKey;
 typedef struct { int on, valid, has_fs; MemoKey k; const GfxShader *vs, *fs; } DrawSM;
 static _Thread_local DrawSM *dtl_sm;
-#define SM (*dtl_sm)
+#define SM (*sm_l_)   // D-120: dtl_sm read once per function (DrawSM *const sm_l_ = dtl_sm;)
 
 static void memo_key(const VkExec *ex, MemoKey *k) {
     k->prog = ex->prog, k->serial = ex->prog->serial;
@@ -457,6 +465,7 @@ static int memo_match(const VkExec *ex, const MemoKey *k) {
 }
 
 static int shader_memo_on(void) {
+    DrawSM *const sm_l_ = dtl_sm;   // D-120: one thread-local lookup
     if (SM.on < 0) {
         const char *e = cfg_value("MKW_SHADER_MEMO");
         SM.on = !strcmp(e, "check") ? 2 : strcmp(e, "0") != 0;
@@ -466,9 +475,10 @@ static int shader_memo_on(void) {
 
 typedef struct { int on, valid; VkPipeState s; const VkPipeInfo *info; } DrawPM;
 static _Thread_local DrawPM *dtl_pm;
-#define PM (*dtl_pm)
+#define PM (*pm_l_)   // D-120: dtl_pm read once per function (DrawPM *const pm_l_ = dtl_pm;)
 
 static int pipe_memo_on(void) {
+    DrawPM *const pm_l_ = dtl_pm;   // D-120: one thread-local lookup
     if (PM.on < 0) PM.on = cfg_bool("MKW_PIPE_MEMO");
     return PM.on;
 }
@@ -499,6 +509,9 @@ _Thread_local uint64_t pd_tsc[PD_N], pd_n;
 #define PD_MARK(i) do { if (pd_on) { uint64_t t_ = __rdtsc(); pd_tsc[i] += t_ - pd_t; pd_t = t_; } } while (0)
 
 int prepare_draw_ex(VkExec *ex, int prim, int32_t count, int restart, int mesh) {
+    DrawB *const b_l_ = dtl_b;   // D-120: one thread-local lookup
+    DrawPM *const pm_l_ = dtl_pm;   // D-120: one thread-local lookup
+    DrawSM *const sm_l_ = dtl_sm;   // D-120: one thread-local lookup
     pd_on = (rt_trace & RT_TRACE_DRAW) != 0 || rcn_on;   // MKW_REUSE_CENSUS sums the stages of every thread
     if (pd_on) pd_t = __rdtsc(), pd_n++;
     if (ex->render_disabled) {

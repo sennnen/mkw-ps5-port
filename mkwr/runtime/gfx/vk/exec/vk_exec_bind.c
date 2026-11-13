@@ -30,7 +30,7 @@
 #define DS_SIG_BYTES (MAX_DESC * sizeof(VkDescSlot))
 typedef struct { uint32_t n[2], pn[2]; uint8_t sig[2][DS_SIG_BYTES], psig[2][DS_SIG_BYTES]; } DrawDS;
 static _Thread_local DrawDS *dtl_ds;
-#define DS (*dtl_ds)
+#define DS (*ds_l_)   // D-120: dtl_ds read once per function (DrawDS *const ds_l_ = dtl_ds;)
 
 _Thread_local DrawBS BS = {-1};
 
@@ -56,7 +56,7 @@ typedef struct {
     uint8_t ck[DS_SIG_BYTES];
 } DrawRS;
 static _Thread_local DrawRS *dtl_rs;
-#define RS (*dtl_rs)
+#define RS (*rs_l_)   // D-120: dtl_rs read once per function (DrawRS *const rs_l_ = dtl_rs;)
 
 // The bound-slot bytes of VkExec a pipeline's descriptors read, as ranges merged where they touch, built once per
 // pipeline info: c0's storage table, the uniform and storage ranges of the bound slots and the texture and image
@@ -89,6 +89,7 @@ static VkDescriptorBufferInfo zero_info(uint64_t max) {
 
 // vk_mem_count, also kept per (class, use) while a graphics build runs (RS).
 static void count_use(int cls, int use, uint64_t n) {
+    DrawRS *const rs_l_ = dtl_rs;   // D-120: one thread-local lookup
     vk_mem_count(cls, use, n);
     if (!RS.rec) return;
     for (int i = 0; i < RS.ncnt; i++)
@@ -105,6 +106,7 @@ static void count_use(int cls, int use, uint64_t n) {
 // written: the shader stores into it (a mirror's range goes back to guest memory at the end of the submission).
 static int bind_range(VkExec *ex, uint64_t addr, uint64_t size, uint64_t align, uint64_t max, int use, int written,
                       VkDescriptorBufferInfo *out) {
+    DrawRS *const rs_l_ = dtl_rs;   // D-120: one thread-local lookup
     VkMemSpan sp;
     if (!addr || !vk_mem_resolve(addr, 1, &sp)) return 0;
     uint64_t n = size && size < sp.avail ? size : sp.avail;
@@ -151,6 +153,7 @@ static int c0_on(void) {   // MKW_FIX_C0=0: c0 reads zeros instead of the driver
 
 // c0 from replay scratch; a bank equal to the stage's previous one reuses its range, so it costs no copy.
 static VkDescriptorBufferInfo c0_info(VkExec *ex, int st) {
+    DrawB *const b_l_ = dtl_b;   // D-120: one thread-local lookup
     int k = st == NVN_STAGE_VS ? 0 : st == NVN_STAGE_FS ? 1 : 2;
     // vk_c0_fill reads the storage slots, and the uniform slots and dispatch size for compute or the base instance for
     // graphics: equal inputs give the same bank, so neither the fill nor the 2 KiB compare is needed.
@@ -184,6 +187,7 @@ static VkDescriptorBufferInfo c0_info(VkExec *ex, int st) {
 // the one this command buffer last made for the slot reuses its range. The bytes are those the replay state holds at
 // this draw, so a push applies to the draws after it and to none before, in the serial replay and in a chunk alike.
 static VkDescriptorBufferInfo push_info(VkExec *ex, int k) {
+    DrawB *const b_l_ = dtl_b;   // D-120: one thread-local lookup
     if (!B.pc_valid[k] || memcmp(B.pc[k], ex->push[k], NVN_PUSH_BYTES)) {
         memcpy(scratch(ex, NVN_PUSH_BYTES, &B.pc_buf[k], &B.pc_off[k]), ex->push[k], NVN_PUSH_BYTES);
         memcpy(B.pc[k], ex->push[k], NVN_PUSH_BYTES);
@@ -391,22 +395,28 @@ static int lease_check(VkExec *ex, const GfxShaderRes *r, uint64_t h, int separa
 // locked: whether this thread holds the texture lock; taken here when a lookup needs it, released by the caller.
 static void tex_info(VkExec *ex, const GfxShaderRes *r, uint64_t h, int storage, int separate, VkDescriptorImageInfo *out,
                      int *locked) {
+    // D-120: this thread's thread-locals once (each access is a call to __emutls_get_address on the PS5: cpa1, 15 s of
+    // the chunk threads' CPU in a race; this function runs for every texture of every draw)
+    const int pdon = pd_on;
+    uint64_t *const ts = pdon ? td_stat : NULL;
+    RuCap *const rc = ru_cap;
     int td_on = td_mode();
     VkImage image;
     if (!h || storage || !td_on) {
         tex_lock_once(locked);
-        td_stat[3]++, tex_info_full(ex, r, h, storage, separate, out, &image);
+        (ts ? ts[3]++ : 0), tex_info_full(ex, r, h, storage, separate, out, &image);
         vk_exec_dc_read(image);
-        if (ru_cap) ru_note_tex(h, image, storage);
+        if (rc) ru_note_tex(h, image, storage);
         return;
     }
-    uint64_t th = pd_on ? __rdtsc() : 0;
+    uint64_t th = pdon ? __rdtsc() : 0;
     lease_log();
     uint32_t gen = vk_texture_slots_gen(), ep = vk_texture_epoch(), sg = vk_sampler_gen();   // before any lookup
-    typeof(TD[0]) *m = &TD[(h * 0x9E3779B97F4A7C15ull ^ (uint64_t)r->type << 7 ^ (uint64_t)separate) >> 51];
+    TexMemo *const tdm = TD;
+    typeof(tdm[0]) *m = &tdm[(h * 0x9E3779B97F4A7C15ull ^ (uint64_t)r->type << 7 ^ (uint64_t)separate) >> 51];
     if (m->valid && m->h == h && m->type == r->type && m->separate == separate && m->sgen == sg &&
         slot_still(&m->gen, m->tok, h, gen)) {
-        td_stat[0]++;
+        (ts ? ts[0]++ : 0);
         if (m->epoch != ep) {   // the slot's first binding in this submission: only its storage check is due
             // unless another thread (a chunk of MKW_REPLAY_PAR, lpc1) already made it in this submission;
             // MKW_TEX_CHECKED=0 takes the lock every time, to measure
@@ -428,11 +438,11 @@ static void tex_info(VkExec *ex, const GfxShaderRes *r, uint64_t h, int storage,
                 }
             }
             m->epoch = ep;
-            td_stat[1]++;
+            (ts ? ts[1]++ : 0);
         }
         *out = m->out;
         vk_exec_dc_read(m->image);
-        if (ru_cap) ru_note_tex(h, m->image, 0);
+        if (rc) ru_note_tex(h, m->image, 0);
         out->imageLayout = m->image && ex->nfbl && in_fbl(ex, m->image) ? VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
                                                                           : VK_IMAGE_LAYOUT_GENERAL;
         if (td_on == 2) {
@@ -443,17 +453,17 @@ static void tex_info(VkExec *ex, const GfxShaderRes *r, uint64_t h, int storage,
                 rt_fatal("vk_exec: texture descriptor memo of handle %#llx type %#x differs from a lookup",
                          (unsigned long long)h, r->type);
         }
-        if (pd_on) td_stat[5] += __rdtsc() - th;
+        if (ts) ts[5] += __rdtsc() - th;
         return;
     }
     uint64_t tok = token_of(h);   // before the lookup
-    td_stat[2]++;
-    uint64_t t0 = pd_on ? __rdtsc() : 0;
+    (ts ? ts[2]++ : 0);
+    uint64_t t0 = pdon ? __rdtsc() : 0;
     tex_lock_once(locked);
     tex_info_full(ex, r, h, storage, separate, out, &image);
     vk_exec_dc_read(image);
-    if (ru_cap) ru_note_tex(h, image, 0);
-    if (pd_on) td_stat[4] += __rdtsc() - t0;
+    if (rc) ru_note_tex(h, image, 0);
+    if (ts) ts[4] += __rdtsc() - t0;
     *m = (typeof(*m)){.h = h, .tok = tok, .gen = gen, .epoch = ep, .sgen = sg, .type = r->type,
                       .separate = (uint8_t)separate, .valid = 1, .image = image, .out = *out};
 }
@@ -469,6 +479,7 @@ static void support_fill(uint8_t *b, float w, float h, float point_size);
 // The support buffer for the bound viewport and point size: the last one of this command buffer when its inputs or
 // contents are the same, else a new one in scratch.
 static VkDescriptorBufferInfo support_info(VkExec *ex) {
+    DrawB *const b_l_ = dtl_b;   // D-120: one thread-local lookup
     float in[3];
     support_in(ex, in);
     if (!B.sup_valid || memcmp(in, B.sup_in, sizeof in)) {   // support_fill reads only these
@@ -556,6 +567,7 @@ static int push_skip_on(void) {   // MKW_PUSH_SKIP=0: every graphics draw pushes
 // MKW_BIND_SKIP=0 builds every draw; =check builds every draw and stops when a draw with equal inputs gets other
 // writes, census counts or descriptor commands.
 static int bind_skip_on(void) {
+    DrawRS *const rs_l_ = dtl_rs;   // D-120: one thread-local lookup
     if (RS.on < 0) {
         const char *e = cfg_value("MKW_BIND_SKIP");
         RS.on = !strcmp(e, "check") ? 2 : strcmp(e, "0") != 0;
@@ -637,6 +649,7 @@ static const RsList *rs_list(const VkExec *ex, const VkPipeInfo *info) {
 // are compared only when a bind op ran since they were stored or the pipeline changed: otherwise they are the same.
 // Check mode compares them anyway and stops when the bind op generation said they could not differ but they do.
 static int bind_sig(const VkExec *ex, const VkPipeInfo *info) {
+    DrawRS *const rs_l_ = dtl_rs;   // D-120: one thread-local lookup
     const RsList *l = rs_list(ex, info);
     if (!l->ok) return RS.hn = 0, RS.info = NULL, RS.why = 5, 0;
     uint64_t *h = RS.h, diff = 0;
@@ -734,7 +747,7 @@ static _Thread_local int br_on;
 
 typedef struct { VkWriteDescriptorSet w[MAX_BINDINGS]; VkDescSlot d[MAX_DESC]; VkBufferView bv[MAX_DESC]; } DrawBRA;
 static _Thread_local DrawBRA *dtl_bra;
-#define BRA (*dtl_bra)
+#define BRA (*bra_l_)   // D-120: dtl_bra read once per function (DrawBRA *const bra_l_ = dtl_bra;)
 
 typedef struct { const VkPipeInfo *info; uint32_t s; const VkDescSlot *d; VkWriteDescriptorSet *w; uint32_t i0, i1; } DcWrite;
 
@@ -759,6 +772,9 @@ static _Thread_local DcBound DCB;
 // offsets, in binding order.
 static VkDescriptorSet dc_bind(VkExec *ex, const VkPipeInfo *info, uint32_t s, VkDescSlot *ds, uint32_t n,
                                VkWriteDescriptorSet *w, uint32_t i0, uint32_t i1) {
+    DrawB *const b_l_ = dtl_b;   // D-120: one thread-local lookup
+    DrawBRA *const bra_l_ = dtl_bra;   // D-120: one thread-local lookup
+    DrawRS *const rs_l_ = dtl_rs;   // D-120: one thread-local lookup
     if (ru_cap) ru_note_set(info, s, ds, n, (uint32_t)(ds - BRA.d), i0, i1);
     VkBuffer ubuf[MAX_DESC];
     VkDeviceSize urange[MAX_DESC];
@@ -851,6 +867,7 @@ static int ubo_skip_on(void) {
 // bindings (bind_sig, RS.why 7: 46-49 % of the race's draws, bs3) rebinds the sets dc_bind bound last with the blocks'
 // new dynamic offsets, when each block lies in the same buffer with the same range; 0: nothing recorded, build.
 static int ubo_rebind(VkExec *ex, const VkPipeInfo *info) {
+    DrawB *const b_l_ = dtl_b;   // D-120: one thread-local lookup
     if (DCB.info != info || B.ds_layout != info->layout) return 0;
     uint32_t n_sets = info->n_sets ? info->n_sets : 1, nd[2] = {0, 0}, dyn[2][DC_DYN];
     int has[2] = {0, 0};
@@ -880,6 +897,10 @@ static int ubo_rebind(VkExec *ex, const VkPipeInfo *info) {
 }
 
 void bind_resources(VkExec *ex, const VkPipeInfo *info) {
+    DrawDS *const ds_l_ = dtl_ds;   // D-120: one thread-local lookup
+    DrawB *const b_l_ = dtl_b;   // D-120: one thread-local lookup
+    DrawBRA *const bra_l_ = dtl_bra;   // D-120: one thread-local lookup
+    DrawRS *const rs_l_ = dtl_rs;   // D-120: one thread-local lookup
     br_on = (rt_trace & RT_TRACE_DRAW) != 0 || rcn_on;
     if (br_on) br_t = __rdtsc();
     VkWriteDescriptorSet *w = BRA.w;
@@ -1160,6 +1181,8 @@ static uint64_t rs_mix(uint64_t h, uint64_t w) { return (h ^ w) * 0xBF58476D1CE4
 
 int ru_bind_set(VkExec *ex, const VkPipeInfo *info, uint32_t s, VkDescSlot *ds, uint32_t n, uint32_t i0, uint32_t i1,
                 const uint8_t *kind, const uint8_t *kst, const uint8_t *kslot, uint32_t c0_binst_, RuSetMemo *rs) {
+    DrawB *const b_l_ = dtl_b;   // D-120: one thread-local lookup
+    DrawRS *const rs_l_ = dtl_rs;   // D-120: one thread-local lookup
     if (!__atomic_load_n(&LIM.ubo_max, __ATOMIC_ACQUIRE)) limits_init();
     cb_res(ex);
     for (uint32_t j = 0; j < n; j++) {

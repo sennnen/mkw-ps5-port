@@ -17,7 +17,11 @@ static volatile int64_t traffic[VK_MCLS_N][VK_MUSE_N];
 
 // Every caller is the replay (vk_exec*, under vk_sync_submit's lock), about ten adds per draw: one writer at a time, so
 // a plain add, not a locked one. An add racing the census's reset may be lost.
+// D-120: since MKW_REPLAY_PAR the adds come from every recording thread at once, and the shared counters' cache lines
+// moved between them (cpa1: 4.2 s of the chunk threads' CPU in a race). Counted only while a census can still report
+// them: up to frame 1800, or every 1800 frames with MKW_TRACE=perf.
 void vk_mem_count(int cls, int use, uint64_t bytes) {
+    if (!(rt_trace & RT_TRACE_PERF) && __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) > 1800) return;
     if ((unsigned)cls < VK_MCLS_N && (unsigned)use < VK_MUSE_N)
         __atomic_store_n(&traffic[cls][use], __atomic_load_n(&traffic[cls][use], __ATOMIC_RELAXED) + (int64_t)bytes,
                          __ATOMIC_RELAXED);

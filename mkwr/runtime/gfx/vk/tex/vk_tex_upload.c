@@ -402,7 +402,7 @@ static void upload_with(Tex *e, UpPre *pre) {
         acheck = agpu && vk_astc_mode() == VK_ASTC_CHECK && (uint64_t)e->pub.width * e->pub.height * e->pub.layers * 4 <= (16ull << 20);
     uint32_t n = levels * layers, k = 0;
     // MKW_TEX_BAKED (D-103): the bake's BC7 / BC1 / RGBA8 of this storage straight into the image, no GPU decode
-    e->baked = 0;
+    e->baked = 0, e->romfs = 0;
     if (pre && pre->ok && (pre->raw ? !astc && !rgb && !linear : agpu && !acheck) && pre_commit(e, pre))
         goto counted;   // MKW_TEX_UP_UNLOCK: staged without the lock (D-119: plain copies too)
     if (agpu && !acheck && !linear && !pad_art_candidate(d->width, d->height, bw, bh, bpb) && vk_texbake_on() &&
@@ -900,6 +900,63 @@ static void stale_log(void) {
     nsrec = 0, s_missed = s_late = s_delay_sum = s_delay_max = s_lost = 0;
 }
 
+// MKW_TEX_ROMFS_STATIC (ours, D-121; PS5 1, elsewhere 0): a texture whose storage, at an upload, hashes to a texture of
+// the game's files (tex-known.bin, tools/ps5/alpha-seed.py from the texture bake's index) is checked by a 4 KiB sample of
+// 64 spread pieces at its due checks instead of a hash of all of it, as D-103's baked textures are: the storage checks
+// hashed ~1 GB of mostly unchanging course textures a second, 10-12 s of the replay threads' CPU in a race (cpa1). A
+// texture whose sample another file texture shares is left out (the index's flag), so does one the CPU writes (exact
+// hashing, WriteTexels); a take-back after a release (D-094) and any change the sample sees hash it all again.
+static nvn_hmap known_map = {.klen = 8};
+static int known_mode = -1;
+static uint64_t known_n, known_marked;
+static void known_load(void) {
+#ifdef __PROSPERO__
+    known_mode = rt_knob("TEX_ROMFS_STATIC", "1");
+#else
+    known_mode = rt_knob("TEX_ROMFS_STATIC", "0");
+#endif
+    if (known_mode <= 0) return;
+    const char *dirs[2] = {NULL, NULL};
+#ifdef __PROSPERO__
+    dirs[0] = "/app0/game";
+#endif
+    char own[PLAT_PATH_MAX + 32];
+    const char *pc = vk_pipeline_cache_file();
+    if (pc && *pc) {
+        snprintf(own, sizeof own, "%s", pc);
+        char *cut = plat_last_sep(own);
+        if (cut) *cut = 0, dirs[1] = own;
+    }
+    for (int i = 0; i < 2 && !known_n; i++) {
+        if (!dirs[i]) continue;
+        char p[PLAT_PATH_MAX + 64];
+        snprintf(p, sizeof p, "%s/tex-known.bin", dirs[i]);
+        uint64_t size = 0;
+        uint8_t *d = plat_file_read(p, &size);
+        if (d && size >= 8 && !memcmp(d, "MKWTKN01", 8))
+            for (uint64_t at = 8; at + 16 <= size; at += 16) {
+                uint64_t r[2];
+                memcpy(r, d + at, 16);
+                nvn_hm_put(&known_map, &r[0], (void *)(uintptr_t)(r[1] + 1)), known_n++;
+            }
+        free(d);
+        if (known_n) rt_log("vk: %llu textures of the game's files known (%s): checked by a sample (MKW_TEX_ROMFS_STATIC)",
+                            (unsigned long long)known_n, p);
+    }
+    if (!known_n) known_mode = 0;
+}
+// tex_lock held; h: the hash of e's storage just uploaded (or found the same as the upload's)
+static void known_mark(Tex *e, uint64_t h) {
+    if (known_mode < 0) known_load();
+    if (known_mode <= 0 || e->romfs || e->baked || !e->t.mem) return;
+    uint64_t k = h ^ e->t.L.size;
+    uintptr_t v = (uintptr_t)nvn_hm_get(&known_map, &k);
+    if (!v || ((v - 1) & 1)) return;   // not a file texture, or its sample is shared
+    e->romfs = 1;
+    e->bake_sample = vk_texbake_sample(e->t.mem, e->t.L.size);
+    known_marked++;
+}
+
 // 1: the hash ran without the lock and e may be gone (storage_hash): the caller looks it up again.
 static int refresh(Tex *e, int ch) {
     int may_unlock = tex_hash_may_unlock;   // for this check only: not for what an upload below may check
@@ -998,7 +1055,8 @@ static int refresh(Tex *e, int ch) {
     }
     // MKW_TEX_BAKED_STATIC (D-103, vk_texbake.c): storage that matched the bake at its last upload is the game's file
     // data; a due check compares a 4 KiB sample of it instead of hashing all of it (2: not even that).
-    int bst = known && e->baked == 1 && !e->wt_n && !e->hash_now && !(e->hash_exact && fits) ? vk_texbake_static() : 0;
+    int bst = known && (e->baked == 1 || e->romfs) && !e->wt_n && !e->hash_now && !(e->hash_exact && fits)
+                  ? (e->baked == 1 ? vk_texbake_static() : known_mode > 0) : 0;   // D-121: e->romfs
     if (bst) {
         if (!t0) t0 = plat_now_ns();
         int same = bst == 2 || vk_texbake_sample(e->t.mem, e->t.L.size) == e->bake_sample;
@@ -1045,6 +1103,7 @@ static int refresh(Tex *e, int ch) {
     if (known && h == e->hash) {
         H.same++;
         if (e->hash_same < 255) e->hash_same++;
+        if (!e->romfs) known_mark(e, h);   // D-121
     } else {
         H.uploads++;
         e->hash_same = 0;
@@ -1058,6 +1117,7 @@ static int refresh(Tex *e, int ch) {
         upload_with(e, &pre);
         up_hash_e = NULL;
         e->hash = h, e->hashed = 1;
+        known_mark(e, h);   // D-121
     }
     pre_drop(&pre);   // not used: the storage was the same, or the entry changed while the lock was dropped
     // The ends were hashed before the whole: a write to them since shows at the next check as a different end hash.

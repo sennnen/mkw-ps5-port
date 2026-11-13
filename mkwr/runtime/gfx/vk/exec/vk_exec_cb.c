@@ -78,6 +78,7 @@ static void cb_done(void *arg) {   // completion thread
 }
 
 CbRes *cb_res_new(VkExec *ex) {
+    DrawB *const b_l_ = dtl_b;   // D-120: one thread-local lookup
     cur = calloc(1, sizeof *cur);
     if (!cur) rt_fatal("vk: out of memory");
     cur_fence = ex->fence;
@@ -288,6 +289,7 @@ uint32_t vk_exec_streams(const VkExec *ex, const VkPipeInfo *info) {
 // streams: the ones the draw's attributes read (vk_exec_streams). The others get the zero buffer: they hold whatever an
 // earlier draw bound, which made two recordings of the same draw differ (MKW_REUSE check, ru15).
 void bind_vertex_buffers(VkExec *ex, uint32_t streams) {
+    DrawB *const b_l_ = dtl_b;   // D-120: one thread-local lookup
     VkBuffer vb[17];
     VkDeviceSize vo[17], vsz[17], vstr[17];
     int vcls[17] = {0};

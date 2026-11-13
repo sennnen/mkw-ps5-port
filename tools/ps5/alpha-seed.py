@@ -8,7 +8,11 @@ little-endian u64: key, answer + 1), which the title loads beside astc-alpha.bin
 whose alpha it has to decode. Only the footer and the index of the pack are read (~3 MB of a ~15 GB file).
 The output is derived from the game's data: it goes to the title's staging folder, never into the repository.
 
-  tools/ps5/alpha-seed.py PAK OUT
+  tools/ps5/alpha-seed.py PAK OUT [KNOWN]
+
+KNOWN (D-121): tex-known.bin, every texture of the index as "MKWTKN01" then pairs of u64: XXH3 of the storage xor its
+length, flags (1: another texture shares its storage sample, TEXBAKE_F_SAMPLE_AMBIGUOUS). The runtime checks a texture
+whose content is one of these by a 4 KiB sample instead of hashing all of it (MKW_TEX_ROMFS_STATIC).
 """
 import struct
 import sys
@@ -31,10 +35,13 @@ def main():
         f.seek(index_off)
         idx = f.read(index_bytes)
     recs = {}
+    known = {}
     skipped = 0
     for i in range(count):
-        (h, _off, _zb, _raw, storage, _nf, fmt, w, hgt, _d, _lv, _ly, kind, _tg, _fl, _pad) = \
+        (h, _off, _zb, _raw, storage, _nf, fmt, w, hgt, _d, _lv, _ly, kind, _tg, fl, _pad) = \
             struct.unpack_from("<QQIIIIHHHHHHBBBB", idx, i * 48)
+        kk = (h ^ storage) & M64
+        known[kk] = known.get(kk, 0) | (fl & 1)
         # the runtime asks only under 4096 a side (above that the image is BC7 without asking)
         if not 0x79 <= fmt <= 0x94 or kind not in (KIND_BC7, KIND_BC1) or w >= 4096 or hgt >= 4096:
             skipped += 1
@@ -48,6 +55,13 @@ def main():
             f.write(struct.pack("<QQ", k, v))
     print("alpha-seed: %d answers from %d index entries (%d not asked at runtime) -> %s (%d bytes)" %
           (len(recs), count, skipped, out, 8 + 16 * len(recs)))
+    if len(sys.argv) > 3:
+        with open(sys.argv[3], "wb") as f:
+            f.write(b"MKWTKN01")
+            for k, v in known.items():
+                f.write(struct.pack("<QQ", k, v))
+        print("alpha-seed: %d known textures (%d sharing their sample) -> %s" %
+              (len(known), sum(1 for v in known.values() if v & 1), sys.argv[3]))
 
 
 if __name__ == "__main__":

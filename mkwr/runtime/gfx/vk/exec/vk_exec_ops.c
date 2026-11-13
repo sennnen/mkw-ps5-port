@@ -298,6 +298,7 @@ static void op_dispatch(VkExec *ex, const p_dispatch *d) {
 // DispatchComputeIndirect: vkCmdDispatchIndirect from the pool buffer. The shader reads the group counts from c0 0x4,
 // so they are copied there on the GPU, into a c0 range no other dispatch uses, before the dispatch.
 static void op_dispatch_ind(VkExec *ex, const p_dispatch_ind *d) {
+    DrawB *const b_l_ = dtl_b;   // D-120: one thread-local lookup
     if (!ex->prog) return warn_once(W_PROGRAM, "a dispatch without a bound program is skipped");
     VkMemSpan ip;
     if (!vk_mem_resolve(d->ind, sizeof(VkDispatchIndirectCommand), &ip) || ip.offset % 4)
@@ -382,6 +383,7 @@ static void bind_handles(uint64_t *dst, int cap, const p_bind_handles *b) {
 #define MESH_CS_PRIMS 64
 
 static void op_draw_mesh_cs(VkExec *ex, const p_draw_mesh *d) {
+    DrawB *const b_l_ = dtl_b;   // D-120: one thread-local lookup
     if (d->count <= 0) return;
     int present;
     const GfxShader *msh = NULL, *first = mesh_stages(ex, &msh, &present);

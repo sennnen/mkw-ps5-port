@@ -56,7 +56,8 @@ typedef struct Tex {
     uint64_t use;                 // MKW_GPU_GUARD: newest submission part that looked it up (vk_guard_note)
     uint8_t baked;                // MKW_TEX_BAKED (D-103): the last upload came from the bake (vk_texbake.c); 2: one whose
                                   // sample another RomFS texture shares (no MKW_TEX_BAKED_STATIC)
-    uint64_t bake_sample;         // vk_texbake_sample of the storage at that upload (MKW_TEX_BAKED_STATIC)
+    uint64_t bake_sample;         // vk_texbake_sample of the storage at that upload (MKW_TEX_BAKED_STATIC, MKW_TEX_ROMFS_STATIC)
+    uint8_t romfs;                // D-121: the storage at the last upload is a RomFS texture (tex-known.bin): sample checks
     uint32_t stale_since;         // MKW_TEX_STALE_CMP (D-109): submit_epoch of the first check that skipped a changed
     uint8_t stale_why;            // storage (0: none pending), and why it skipped (1 interval, 2 backoff, 4 baked, 8 cold)
 } Tex;
