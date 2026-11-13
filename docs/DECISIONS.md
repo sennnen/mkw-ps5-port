@@ -3245,3 +3245,12 @@ it was paused etaHEN's `enable_kstuff_on_close` did not run: every later fake-si
 - Restored: attribute3 0x40040 on the console and as the build default. The TV's own VRR indicator is not yet
   confirmed by the user (UNVERIFIED by eye).
 
+## D-129: fixed 4K 120 Hz seen on the TV; VRR shows as 60 Hz there (2026-11-13)
+
+- attribute3 0x40 alone with `MKW_PS5_REFRESH=120` (fh120a): RADV keeps 119.88 Hz (vblank 8.34 ms), VideoOut code
+  13, the user's TV reads 120 Hz. Frames: 98.7-99.5% shown 2 vblanks (16.7 ms), late ones 3 (25 ms); 58.8-59.4 fps.
+- With 0x40040 (VRR) the same TV read "60 Hz, 60 fps": the refresh follows the game's 60 fps (vblanks 16.5-16.6 ms,
+  idle 48 Hz). Both modes show a late frame sooner than 60 Hz FIFO (25 ms or its own time, against 33.3).
+- The run name check: fx1 existed, the harness refused it and an old log was read by mistake; the fresh name fh120a
+  is the run.
+
