@@ -69,7 +69,9 @@ decide the release title id and move the saves.
 ## Slow frames (D-116 to D-118, 2026-11-12/13)
 
 The race's laps run at 59.7-59.9 fps, 1% low 43-51 (best runs 51-58), 7-25 frames a minute over 25 ms, 99.6-99.9% of
-frames one vblank on the display (fin1-fin3; at the start of the day 1% low 33-44 and 22-77 frames over 25 ms). What did it: the ASTC BC1/BC7 decision cached by content (D-116), kept in
+frames one vblank on the display (fin1-fin3; at the start of the day 1% low 33-44 and 22-77 frames over 25 ms).
+D-119: runs u0/u1, q0-q2, r1/r2 reused old profile names (another course): their numbers are void; the harness now
+refuses a name whose profile exists. What did it: the ASTC BC1/BC7 decision cached by content (D-116), kept in
 astc-alpha.bin and seeded for a fresh install from the texture bake's index (astc-alpha.seed.bin, D-117), and streamed
 textures' uploads staged outside the texture lock (D-115, D-117). `MKW_SLOW_REC_MS=20` logs any slow recording's
 anatomy. The sparse lock is off the recording path (D-118: binder thread, lock-free checks). The race start's hitches are

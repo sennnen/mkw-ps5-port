@@ -17,6 +17,12 @@ tmp=$(mktemp -d)
 # With MKW_KSTUFF_PAUSE=1 run-title.py pauses kstuff while the title runs and resumes it on its way out; the trap asks
 # again whatever happened to run-title.py (kstuffctl's watchdog is the last line, D-112).
 trap 'rm -rf "$tmp"; [ "${MKW_KSTUFF_PAUSE:-0}" != 1 ] || printf "kstuff resume harness.sh: run over\n" | nc -w 10 "$PS5_HOST" "${PS5_KSTUFF_PORT:-9112}" >/dev/null 2>&1 || true' EXIT
+# A name used before has a profile with the game's save in it (FTP cannot delete what the title wrote): the game then
+# skips its first-boot sequence and the script picks another course (u0/u1, q0-q2, r1/r2 on 13/11/2026, D-119). Refused.
+if curl -s "$ftp$game/" | awk '{print $NF}' | grep -qx "profile-$name"; then
+    echo "harness: profile-$name already exists on the console (an earlier run's save): pick a new run name" >&2
+    exit 2
+fi
 curl -s -Q "-MKD $game/profile-$name" "$ftp/" >/dev/null 2>&1 || true
 curl -s -Q "-MKD $game/shots-$name" "$ftp/" >/dev/null 2>&1 || true
 {

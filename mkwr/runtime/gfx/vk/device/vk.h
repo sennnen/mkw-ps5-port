@@ -336,7 +336,8 @@ int vk_slow_rec_ms(void);
 // (vk_pipeline.c's autosave thread); vk_pipeline_cache_file: that cache's path ("" when memory only)
 void vk_tex_alpha_save(void);
 const char *vk_pipeline_cache_file(void);
-extern _Thread_local uint64_t vk_tex_work_ns[3];   // [2]: the ASTC alpha decision at image creation (part of [0])
+extern _Thread_local uint64_t vk_tex_work_ns[5];   // [2]: the ASTC alpha decision at image creation, [3] the image and its
+                                                   // memory (vma_image), [4] its first layout (init_image): parts of [0]
 void vk_exec_par_slow_reset(void);
 // D-117 (MKW_TEX_PREPASS, vk_tex_slots.c): the slots of a submission whose entry is still to be made or never uploaded,
 // and one of them prepared as its first binding would (any thread)

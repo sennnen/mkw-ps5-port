@@ -3141,3 +3141,16 @@ it was paused etaHEN's `enable_kstuff_on_close` did not run: every later fake-si
   fade-in from black, a ~0.25 s run of 25-44 ms frames 1.4 s into the intro. Three ways of making the course's textures
   earlier (pre-pass always, after bursts, idle-thread warming) did not help; warming read unmapped storage and crashed,
   and is removed. `MKW_TEX_PREPASS=1` (bursts) stays as a switch, default 0.
+
+## D-119: runs that reused a profile name are void; the harness refuses them (2026-11-13)
+
+- FTP cannot delete what the title wrote, so a run name used before brings back that run's save: the game skips its
+  first-boot sequence and the scripted menu inputs pick another course. u1/u0 (D-115), q0-q2 (D-117) and r1/r2 did
+  that. Corrections: D-117's "1% low 51-58, 3-12 frames over 25 ms" were another course; on the usual course the final
+  defaults are fin1-fin3 (laps 1% low 43-51, 7-25 frames a minute over 25 ms), within the spread of pp0. The seed's own
+  effect (no alpha decodes) is measured directly and stands; the pre-pass verdict stands on pp1 against pp0.
+- tools/ps5/harness.sh now stops when profile-<name> already exists on the console.
+- (D-119) `MKW_TEX_UP_RAW` (BCn copies staged outside tex_lock) measured on four valid runs: no difference, default 0.
+  The race intro's hitches (one ~80-120 ms frame at the fade-in, ~10 frames of 25-45 ms in the flyover) stay: four
+  ways of moving the course's first-use work (pre-pass always, after bursts, idle warming, unlocked plain copies) did
+  not reduce them.

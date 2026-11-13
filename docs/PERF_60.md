@@ -847,7 +847,9 @@ staging chunk (the streamed course textures; not the bake, texpre, MKW_ASTC=chec
 if the entry is the one it was made for (tex_unlock_mod unchanged, same storage, image, shape and descriptor) and no other
 thread uploaded it meanwhile (n_up); otherwise the locked upload as before.
 
-**u1/u0** (the same new build, `MKW_TEX_UP_UNLOCK=1/0`, profiler as st5): 23 487 uploads staged without the lock in u1,
+**u1/u0** (the same new build, `MKW_TEX_UP_UNLOCK=1/0`, profiler as st5; CORRECTION 13/11: both runs reused old profile
+names, so the game loaded an old save, skipped its first-boot sequence and the script raced other courses: the frame
+numbers below compare two different races, the lock figures less so): 23 487 uploads staged without the lock in u1,
 0 fell back. Holds of tex_lock in `refresh` 2.8 s -> 1.5 s; stall-mode samples of the replay and chunk threads in
 lock/texture paths during recordings of 20 ms or more 180 -> 110 (st5, the old build: 431). Frames: u1 57.1/59.7/59.8/
 58.5/59.3 fps, 253 frames over 25 ms, 29 over 50 ms; u0 54.1/55.4/58.1/59.0/58.0, 344 and 38. The direction is the same
@@ -907,6 +909,10 @@ Built and measured on one build (race-vs-fresh, 60 fps, `MKW_SLOW_REC_MS=20`; mi
 - **`MKW_UPLOAD_SEAL`** (default 0): a full upload batch closed and queued for the next flush instead of sent by the
   recording thread under cmd_lock. q2 (on) and q0 (off) the same within noise. Kept as a switch.
 
+**CORRECTION (13/11, D-119): q0, q1 and q2 reused old profile names: the game loaded an old save, skipped its
+first-boot sequence and the script raced another course. Their figures below are not comparable with pp0 or with each
+other; the pre-pass verdict rests on pp1 against pp0 (both valid), and the final defaults' figures are fin1-fin3.**
+
 | race minutes 2-5 | q1 prepass + seal | q2 seal | q0 neither | pp0 (no seed, no unlocked first uploads) |
 |---|---|---|---|---|
 | mean fps | 58.9-59.4 | 59.9 | 59.8-59.9 | 59.3-59.8 |
@@ -948,6 +954,16 @@ thread issuing the queued binds (vkQueueBindSparse ~37 us a block, 12-24 ms with
   (w1: a read of storage the game had registered but not mapped yet killed the run; w1b no better; removed). What
   remains is the first use of the course's content (images, first uploads, views) as the intro shows it.
 - Screenshots (`MKW_SHOTS`) cost a 70-80 ms frame each: leave them out of timing runs.
+
+## (u) Plain copies staged outside the texture lock; creation timed (rwa*/rwb*, D-119)
+
+`MKW_TEX_UP_UNLOCK` covered GPU-decoded ASTC only; `MKW_TEX_UP_RAW=1` stages block-compressed (BCn) plain copies the
+same way (never render targets: a first version that took every plain format re-uploaded mirrored render targets over
+what the GPU drew). Four valid runs alternating: no difference (intro window 11/10 slow frames with it, 11/13 without;
+laps within the spread). Default 0. The slow log now splits a chunk's texture creation into the image and its memory
+(`img`, vma_image) and the first layout (init_image). In the intro's slow chunks the texture lock waits are about half
+the time and the rest is spread over creation, first uploads and the draws' own recording: no single part left that a
+change of lock scope removes.
 
 ## Ranked plan (expected ms a frame on the path, risk)
 

@@ -640,7 +640,9 @@ Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
     }
     if (!img) {
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+        uint64_t v0 = plat_wait_track ? plat_now_ns() : 0;   // MKW_SLOW_REC_MS
         VkResult r = vma_image(c, &ci, &ai, &img, &e->alloc);
+        if (v0) vk_tex_work_ns[3] += plat_now_ns() - v0;
         // Out of memory: released entries kept for a re-use go first, oldest first, then the retry (run115: 1 230
         // released entries held 596 MiB while new textures failed). Their images go to the deferred list; what the
         // GPU finished with is freed by vk_mem_collect.
@@ -711,8 +713,10 @@ Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
     p->fb_usage = (uint8_t)fb_usage;
 
     if (!defer_init) {
+        uint64_t i0 = plat_wait_track ? plat_now_ns() : 0;   // MKW_SLOW_REC_MS
         init_image(e, vk_upload_begin());
         vk_upload_end();
+        if (i0) vk_tex_work_ns[4] += plat_now_ns() - i0;
     }
     return e;
 }

@@ -59,7 +59,7 @@ typedef struct {
     uint64_t t0, t1, cpu;  // MKW_REPLAY_CENSUS: when its recording began and ended, its thread's CPU time meanwhile
     uint64_t lw, cw;       // MKW_SLOW_REC_MS: its thread's lock and condition waits meanwhile (plat_waited_ns)
     PlatWaitTop top;       // and its longest lock wait
-    uint64_t tr, tc, ta;   // and its texture resolves, storage checks and alpha decisions (vk_tex_work_ns)
+    uint64_t tr, tc, ta, tv, ti;   // and its texture resolves, storage checks, alpha decisions, images, first layouts
     int thread, draws;
     int d0;                // the submission's draws before it (the walk's count: MKW_REPLAY_PAR_COST)
 } Chunk;
@@ -343,7 +343,8 @@ static void chunk_record(int k, int t, int again) {
     if (vk_census_on || slow) c->t0 = kern_now_ns(), c->cpu = plat_self_cpu_ns(), c->thread = t;
     else if (P.cost_on) c->t0 = kern_now_ns();
     PlatWaitTop top0 = plat_wait_top;
-    if (slow) c->lw = plat_waited_ns[0], c->cw = plat_waited_ns[1], plat_wait_top = (PlatWaitTop){0}, c->tr = vk_tex_work_ns[0], c->tc = vk_tex_work_ns[1], c->ta = vk_tex_work_ns[2];
+    if (slow) c->lw = plat_waited_ns[0], c->cw = plat_waited_ns[1], plat_wait_top = (PlatWaitTop){0}, c->tr = vk_tex_work_ns[0], c->tc = vk_tex_work_ns[1], c->ta = vk_tex_work_ns[2],
+                 c->tv = vk_tex_work_ns[3], c->ti = vk_tex_work_ns[4];
     VkExec *ex = c->ex;
     if (again) *ex = *c->ex0, memset(&c->counters, 0, sizeof c->counters);   // the first recording is not submitted
     else *c->ex0 = *ex;
@@ -387,6 +388,7 @@ static void chunk_record(int k, int t, int again) {
     if (slow) {
         c->lw = plat_waited_ns[0] - c->lw, c->cw = plat_waited_ns[1] - c->cw, c->top = plat_wait_top;
         c->tr = vk_tex_work_ns[0] - c->tr, c->tc = vk_tex_work_ns[1] - c->tc, c->ta = vk_tex_work_ns[2] - c->ta;
+        c->tv = vk_tex_work_ns[3] - c->tv, c->ti = vk_tex_work_ns[4] - c->ti;
         if (top0.ns > plat_wait_top.ns) plat_wait_top = top0;   // the thread's own longest, for its recording's line
     }
 }
@@ -406,9 +408,9 @@ static void slow_add(uint64_t t0, uint64_t tp, uint64_t t1, uint64_t t2) {
                   (t2 - t1) / 1e6, (t2 - slow_t0) / 1e6);
     for (int i = 0; i < P.nch && k < cap - 96; i++) {
         const Chunk *c = &P.ch[i];
-        k += snprintf(slow_buf + k, (size_t)(cap - k), " | %d(t%d,%d: %.1f+%.1f %.1f %.1f %.1f tex %.1f %.1f %.1f", i,
+        k += snprintf(slow_buf + k, (size_t)(cap - k), " | %d(t%d,%d: %.1f+%.1f %.1f %.1f %.1f tex %.1f %.1f %.1f img %.1f %.1f", i,
                       c->thread, c->draws, c->t0 > t1 ? (c->t0 - t1) / 1e6 : 0.0, (c->t1 - c->t0) / 1e6, c->cpu / 1e6,
-                      c->lw / 1e6, c->cw / 1e6, c->tr / 1e6, c->tc / 1e6, c->ta / 1e6);
+                      c->lw / 1e6, c->cw / 1e6, c->tr / 1e6, c->tc / 1e6, c->ta / 1e6, c->tv / 1e6, c->ti / 1e6);
         if (c->top.ns >= 500000 && k < cap - 64)
             k += snprintf(slow_buf + k, (size_t)(cap - k), " %.1f exe+%#lx@exe+%#lx", c->top.ns / 1e6,
                           (unsigned long)(c->top.lk - plat_exe_base()), (unsigned long)(c->top.ra - plat_exe_base()));

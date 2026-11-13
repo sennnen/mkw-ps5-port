@@ -237,6 +237,9 @@ typedef struct {
     VkImageAspectFlags aspect;
     uint32_t n_up, levels, layers, astc_bw, astc_bh, astc_srgb, astc_bc7;
     int bw, bh, bpb, is3d, one_d;
+    int raw;                      // D-119: a plain copy (no ASTC decode): BCn and the other block-linear formats
+    uint64_t addr;                // the entry's address: the glyph sheet (glyphs_apply)
+    VkBufferImageCopy *rg;        // raw: the copies
     UpPiece *pc;
     uint32_t np;
     VkDeviceSize total;
@@ -265,28 +268,43 @@ static void pre_plan(Tex *e, UpPre *p) {
     if (!up_unlock_on() || trace_addr != 0) return;   // MKW_TRACE_ADDR (or not yet read): the locked path logs
     const nvn_texdesc *d = &e->t.d;
     int bw, bh, bpb = nvn_fmt_bpb(d->format, &bw, &bh);
-    if (!bpb || !e->t.mem || !e->f.astc_bw || nvn_tex_is_linear(d) || !vk_astc_gpu() || vk_astc_mode() == VK_ASTC_CHECK ||
-        pad_art_candidate(d->width, d->height, bw, bh, bpb) || vk_texbake_on() || (e->f.astc_bc7 == 1 && vk_texpre_on()))
-        return;
+    if (!bpb || !e->t.mem || nvn_tex_is_linear(d) || pad_art_candidate(d->width, d->height, bw, bh, bpb)) return;
+    int raw = 0;
+    if (e->f.astc_bw) {   // GPU-decoded ASTC, as before
+        if (!vk_astc_gpu() || vk_astc_mode() == VK_ASTC_CHECK || vk_texbake_on() || (e->f.astc_bc7 == 1 && vk_texpre_on()))
+            return;
+    } else {              // D-119: a plain copy of block-compressed storage (BCn): never a render target, so no GPU write
+        // can reach the image while the lock is dropped (r1: plain formats too re-uploaded render targets over what the
+        // GPU drew, 48 000 uploads and another run of the game)
+        static int raw_on = -1;
+        // D-119, default 0: rwa1/rwb1 against rwa0/rwb0 the same (intro 11 and 10 slow frames against 11 and 13, laps
+        // within the spread); 1 stages BCn copies outside tex_lock too
+        if (raw_on < 0) raw_on = rt_knob("TEX_UP_RAW", "0");
+        if (raw_on <= 0 || e->f.expand_rgb || bw < 4 || bh < 4 || e->gpu_dirty || e->pub.gpu_owned) return;
+        raw = 1;
+    }
     *p = (UpPre){.want = 1, .known = e->uploaded && e->hashed, .old_hash = e->hash, .d = *d, .mem = e->t.mem,
                  .size = e->t.L.size, .image = e->pub.image, .aspect = e->pub.aspect, .n_up = e->n_up,
                  .levels = e->pub.levels, .layers = e->pub.layers, .astc_bw = e->f.astc_bw, .astc_bh = e->f.astc_bh,
                  .astc_srgb = e->f.astc_srgb, .astc_bc7 = e->f.astc_bc7, .bw = bw, .bh = bh, .bpb = bpb,
-                 .is3d = d->target == NVN_TEXTURE_TARGET_3D, .one_d = e->pub.type == VK_IMAGE_TYPE_1D};
+                 .is3d = d->target == NVN_TEXTURE_TARGET_3D, .one_d = e->pub.type == VK_IMAGE_TYPE_1D, .raw = raw,
+                 .addr = e->pub.addr};
 }
 
 // Without tex_lock: the pieces (as upload's), and the storage into a staging buffer of our own, as upload's GPU-decode
-// path does.
+// path (or, raw, its plain-copy path) does.
 static void pre_fill(UpPre *p) {
     static volatile int32_t n_bad;
     VkDeviceSize smax = vk_staging_max(), decoded, limit = smax ? smax : 32ull << 20;
-    p->pc = plan_pieces(&p->d, p->levels, p->layers, p->bw, p->bh, p->bpb, p->is3d, p->one_d, 1, 1, 0, smax != 0, smax,
-                        &p->np, &decoded);
+    int agpu = !p->raw;
+    p->pc = plan_pieces(&p->d, p->levels, p->layers, p->bw, p->bh, p->bpb, p->is3d, p->one_d, agpu, agpu, 0, smax != 0,
+                        smax, &p->np, &decoded);
     p->total = 0;
     for (uint32_t k = 0; k < p->np; k++) p->pc[k].off = p->total, p->total += p->pc[k].bytes;
     if (p->total > limit) return;   // more than one chunk: the locked path sends batches in between
-    p->ar = calloc(p->np, sizeof *p->ar);
-    uint8_t *stg = p->ar ? vk_staging_try(p->total, &p->sb, &p->sa) : NULL;
+    if (p->raw) p->rg = calloc(p->np, sizeof *p->rg);
+    else p->ar = calloc(p->np, sizeof *p->ar);
+    uint8_t *stg = (p->raw ? (void *)p->rg : (void *)p->ar) ? vk_staging_try(p->total, &p->sb, &p->sa) : NULL;
     if (!stg) { p->sb = VK_NULL_HANDLE; return; }
     for (uint32_t k = 0; k < p->np; k++) {
         const UpPiece *q = &p->pc[k];
@@ -296,18 +314,33 @@ static void pre_fill(UpPre *p) {
                           : nvn_deswizzle(&p->d, q->lv, q->ly, p->mem, dst, rb);
         if (bad) {
             log_limited(&n_bad, "texture %#llx fmt %#x target %d: level %u layer %u has no CPU layout; uploaded as zeros",
-                        (unsigned long long)(uintptr_t)p->mem, p->d.format, p->d.target, q->lv, q->ly);
+                        (unsigned long long)p->addr, p->d.format, p->d.target, q->lv, q->ly);
             memset(dst, 0, (size_t)rb * q->rows * q->sl);
         }
-        p->ar[k] = (VkAstcRegion){.src = q->off, .w = q->w, .h = q->h, .slices = q->sl, .level = q->lv, .layer = q->ly,
-                                  .offset = {0, (int32_t)(q->y0 * (uint32_t)p->bh), 0}};
+        if (!p->raw) {
+            p->ar[k] = (VkAstcRegion){.src = q->off, .w = q->w, .h = q->h, .slices = q->sl, .level = q->lv, .layer = q->ly,
+                                      .offset = {0, (int32_t)(q->y0 * (uint32_t)p->bh), 0}};
+            continue;
+        }
+        p->rg[k] = (VkBufferImageCopy){.bufferOffset = q->off, .bufferRowLength = rb / (uint32_t)p->bpb * (uint32_t)p->bw,
+                                       .bufferImageHeight = q->rows * (uint32_t)p->bh,
+                                       .imageSubresource = {p->aspect, q->lv, q->ly, 1},
+                                       .imageOffset = {0, (int32_t)(q->y0 * (uint32_t)p->bh), 0},
+                                       .imageExtent = {q->w, q->h, q->sl}};
+        // the button icon sheet, as upload's plain path (vk_glyphs_due)
+        if (!bad && !q->band && q->lv == 0 && q->ly == 0 && q->sl == 1 &&
+            glyphs_apply(p->addr, p->d.format, q->w, q->h, dst, rb)) {
+            g_glyph_addr = p->addr;
+            g_glyph_gen = glyphs_generation();
+            __atomic_store_n(&g_glyph_known, 1, __ATOMIC_RELEASE);
+        }
     }
     p->ok = 1;
 }
 
 static void pre_drop(UpPre *p) {
     if (p->sb) vmaDestroyBuffer(vk_ctx()->vma, p->sb, p->sa);   // never recorded: no GPU use to wait for
-    free(p->pc), free(p->ar);
+    free(p->pc), free(p->ar), free(p->rg);
     memset(p, 0, sizeof *p);
 }
 
@@ -326,6 +359,13 @@ static int pre_commit(Tex *e, UpPre *p) {
     VkBuffer sb = p->sb;
     p->sb = VK_NULL_HANDLE;   // the batch frees it now
     barrier(cb, ALL_RW, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    if (p->raw) {   // D-119: a plain copy
+        vkCmdCopyBufferToImage(cb, sb, e->pub.image, VK_IMAGE_LAYOUT_GENERAL, p->np, p->rg);
+        barrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, ALL_RW);
+        vk_upload_end();
+        upu_n++;
+        return 1;
+    }
     uint64_t a0 = perf_begin();
     int checked = vk_astc_record(cb, sb, p->total, p->ar, (int)p->np, p->astc_bw, p->astc_bh, p->astc_srgb, e->pub.image,
                                  e->pub.aspect, p->astc_bc7, VK_NULL_HANDLE);
@@ -363,7 +403,8 @@ static void upload_with(Tex *e, UpPre *pre) {
     uint32_t n = levels * layers, k = 0;
     // MKW_TEX_BAKED (D-103): the bake's BC7 / BC1 / RGBA8 of this storage straight into the image, no GPU decode
     e->baked = 0;
-    if (pre && agpu && !acheck && pre_commit(e, pre)) goto counted;   // MKW_TEX_UP_UNLOCK: staged without the lock
+    if (pre && pre->ok && (pre->raw ? !astc && !rgb && !linear : agpu && !acheck) && pre_commit(e, pre))
+        goto counted;   // MKW_TEX_UP_UNLOCK: staged without the lock (D-119: plain copies too)
     if (agpu && !acheck && !linear && !pad_art_candidate(d->width, d->height, bw, bh, bpb) && vk_texbake_on() &&
         vk_texbake_upload(e, levels, layers, up_hash_e == e ? &up_hash : NULL))
         goto counted;
