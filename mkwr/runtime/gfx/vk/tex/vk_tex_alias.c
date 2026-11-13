@@ -126,6 +126,7 @@ Tex *entry_of(const tex_t *t) {
         }
         if (!(e = create_tex(t, &k, tex_alias))) return NULL;
         perf_count(PERF_CNT_TEX_NEW);
+        __atomic_add_fetch(&vk_tex_created, 1, __ATOMIC_RELAXED);   // D-118: MKW_TEX_PREPASS's bursts
         // released entries of another descriptor at this address are replaced by the new one; a live one holding
         // GPU-written content is the alias source, preferring the one that differs only in swizzle (same_but_swizzle)
         // D-094: with no live entry there, a released one whose own image alone holds what the GPU rendered (the

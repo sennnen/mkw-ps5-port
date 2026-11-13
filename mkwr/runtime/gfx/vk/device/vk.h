@@ -342,6 +342,7 @@ void vk_exec_par_slow_reset(void);
 // and one of them prepared as its first binding would (any thread)
 int vk_texture_new_slots(const uint64_t *handles, int n, int *ids, int cap);
 void vk_texture_prepare_slot(int id);
+extern uint64_t vk_tex_created;   // D-118: texture entries made so far (entry_of), for MKW_TEX_PREPASS=1's bursts
 const char *vk_exec_par_slow(void);
 // Deferred destruction: freed once the upload batches recorded so far and the timeline value last noted have completed.
 void vk_defer_image(VkImage img, VmaAllocation alloc);   // alloc NULL: vkDestroyImage only

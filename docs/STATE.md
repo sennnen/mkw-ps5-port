@@ -1,6 +1,6 @@
 # State
 
-Last updated: 2026-11-12 (D-075 to D-117). Read this and DECISIONS.md first.
+Last updated: 2026-11-13 (D-075 to D-118). Read this and DECISIONS.md first.
 
 ## Where it stands (2026-11-12, 14:30)
 
@@ -66,14 +66,15 @@ A of docs/PS5_PKG.md tonight (split PPSA99204, env.txt pointing at the folder ti
 the sandbox's /data, saves in /data/mkw/PPSA99204); (2) test B, the full package from an external drive; (3) then
 decide the release title id and move the saves.
 
-## Slow frames (D-116, D-117, 2026-11-12)
+## Slow frames (D-116 to D-118, 2026-11-12/13)
 
 The race's laps run at 59.7-59.9 fps, 1% low 43-51 (best runs 51-58), 7-25 frames a minute over 25 ms, 99.6-99.9% of
 frames one vblank on the display (fin1-fin3; at the start of the day 1% low 33-44 and 22-77 frames over 25 ms). What did it: the ASTC BC1/BC7 decision cached by content (D-116), kept in
 astc-alpha.bin and seeded for a fresh install from the texture bake's index (astc-alpha.seed.bin, D-117), and streamed
 textures' uploads staged outside the texture lock (D-115, D-117). `MKW_SLOW_REC_MS=20` logs any slow recording's
-anatomy. Next three steps: (1) the course load and race start (35-44 frames over 25 ms in that minute) and sp_lock in
-vk_sparse_written (14 ms waits);
+anatomy. The sparse lock is off the recording path (D-118: binder thread, lock-free checks). The race start's hitches are
+located (PERF_60 (t)): the game's loading on the pre-race screen, the fade-in's first frame, a 0.25 s run in the intro.
+Next three steps: (1) the intro's first-use work (image creation outside tex_lock would let a pre-pass pay);
 (2) entry creation outside tex_lock (would make MKW_TEX_PREPASS pay); (3) eyes-on ground fighting (`MKW_SPARSE_SKIP=0`,
 `MKW_ANISO=game`).
 

@@ -383,6 +383,25 @@ static void tail_binds(const SparseImg *s, VkSparseImageMemoryBindInfo *ib, VkSp
 static void tail_free(void *arg) { vmaFreeMemory(vk_ctx()->vma, arg); }
 
 static int order_on(void);
+static void binder_kick(void);   // D-118
+
+// D-118: the live sparse images' handles, read without sp_lock by vk_sparse_is (texture lookups and copies on the
+// recording threads waited on sp_lock behind the binds). Written under sp_lock; a removed one leaves a null slot, so a
+// reader scanning meanwhile never misses a live image that moved.
+#define LIVE_IMGS 256
+static VkImage live_imgs[LIVE_IMGS];
+static int n_live_imgs, live_full;   // slots in use (high-water mark); 1: an image did not fit (lookups take the lock)
+static void live_add(VkImage img) {
+    for (int i = 0; i < n_live_imgs; i++)
+        if (!__atomic_load_n(&live_imgs[i], __ATOMIC_RELAXED)) { __atomic_store_n(&live_imgs[i], img, __ATOMIC_RELEASE); return; }
+    if (n_live_imgs == LIVE_IMGS) { live_full = 1; return; }
+    __atomic_store_n(&live_imgs[n_live_imgs], img, __ATOMIC_RELEASE);
+    __atomic_store_n(&n_live_imgs, n_live_imgs + 1, __ATOMIC_RELEASE);
+}
+static void live_del(VkImage img) {
+    for (int i = 0; i < n_live_imgs; i++)
+        if (__atomic_load_n(&live_imgs[i], __ATOMIC_RELAXED) == img) __atomic_store_n(&live_imgs[i], VK_NULL_HANDLE, __ATOMIC_RELEASE);
+}
 
 // Binds s's levels outside the tiles now, on the timeline every graphics-queue submission waits on (vk_sparse_order):
 // the game copies into them right after creating the array, and a copy recorded in the upload batch (ASTC decoded
@@ -556,6 +575,7 @@ int vk_sparse_create(const VkImageCreateInfo *ci0, const nvn_texdesc *d, uint64_
     tail_bind_now(c, s);
     plat_mutex_lock(&sp_lock);
     s->next = images, images = s;
+    live_add(s->img);   // D-118
     if (s->tail_pending) ntail_pending++;
     n_images++;
     // Coarse levels first, so a full budget leaves fine detail out rather than whole layers.
@@ -565,6 +585,7 @@ int vk_sparse_create(const VkImageCreateInfo *ci0, const nvn_texdesc *d, uint64_
             bind_range(c, s, lo, lo + (uint64_t)s->tiles_x[l] * s->tiles_y[l] * PAGE);
         }
     int64_t ni = n_images, ns = n_slots;
+    binder_kick();   // D-118
     plat_mutex_unlock(&sp_lock);
     if (ni <= 16 || !(ni & (ni - 1)))
         rt_log("vk: sparse image %lld: %#llx %ux%u layers %u VkFormat %d, NVN tile %ux%u (%u levels, %u pages a layer), "
@@ -585,6 +606,7 @@ uint64_t vk_sparse_destroy(VkImage img) {
     SparseImg *s = *pp;
     if (s) {
         *pp = s->next;
+        live_del(s->img);   // D-118
         bind_fence = s->bind_fence;
         for (size_t i = 0; i < (size_t)s->layers * s->nblk; i++)
             if (s->bound[i]) slot_unref(s->bound[i]);
@@ -609,6 +631,13 @@ uint64_t vk_sparse_destroy(VkImage img) {
 }
 
 int vk_sparse_is(VkImage img) {
+    if (!img) return 0;
+    if (!__atomic_load_n(&live_full, __ATOMIC_ACQUIRE)) {   // D-118: without sp_lock
+        int n = __atomic_load_n(&n_live_imgs, __ATOMIC_ACQUIRE);
+        for (int i = 0; i < n; i++)
+            if (__atomic_load_n(&live_imgs[i], __ATOMIC_ACQUIRE) == img) return 1;
+        return 0;
+    }
     plat_mutex_lock(&sp_lock);
     const SparseImg *s = images;
     while (s && s->img != img) s = s->next;
@@ -616,11 +645,116 @@ int vk_sparse_is(VkImage img) {
     return s != NULL;
 }
 
+// ---- MKW_SPARSE_BINDER (ours, D-118; PS5 1, elsewhere 0): the binds the game's page mappings queue are issued by a
+// thread of their own, at most MKW_SPARSE_BIND_MAX (32) blocks a call, soon after the mapping. Issued by the replay
+// before its next submission (vk_sparse_order), a course's streamed ground arrays cost the replay thread 12-24 ms of
+// vkQueueBindSparse (~37 us a block on the PS5) with sp_lock and both queue locks held, while the chunk threads waited
+// on sp_lock (fin3, q2, pp0: 12-20 ms waits). Here sp_lock and the order lock are let go before the call; only the
+// sending lock stays through it, and for at most one bounded call. Queue order as vk_sparse_order's: each call waits
+// for the order value before it and signals its own; a submission ordered after it waits for it (bind_val).
+static PlatEvent bind_ev;
+static PlatOnce binder_once = PLAT_ONCE_INIT;
+static int binder_on = -1, bind_max;
+static uint64_t binder_calls, binder_blocks, binder_ns;
+
+static int bind_some(VkCtx *c) {   // 1: issued some, more may be pending
+    plat_mutex_lock(&sp_lock);
+    if (!ndirty || !order_tl) {
+        plat_mutex_unlock(&sp_lock);
+        return 0;
+    }
+    int nimg = 0;
+    for (SparseImg *s = images; s; s = s->next) nimg += s->ndl > 0;
+    VkSparseImageMemoryBindInfo *ib = malloc(sizeof *ib * (size_t)(nimg ? nimg : 1));
+    VkSparseImageMemoryBind *bb = malloc(sizeof *bb * (size_t)bind_max);
+    if (!ib || !bb) rt_fatal("vk: out of memory (sparse binds)");
+    vk_queue_lock();   // sp -> queue, as vk_sync.c takes them
+    int ni = 0, nb = 0;
+    uint64_t bf = vk_sync_issued() + 2;   // as tail_bind_now: the submission being recorded may have its wait already
+    for (SparseImg *s = images; s && nb < bind_max; s = s->next) {
+        if (!s->ndl) continue;
+        int k = s->ndl < bind_max - nb ? s->ndl : bind_max - nb;
+        ib[ni++] = (VkSparseImageMemoryBindInfo){.image = s->img, .bindCount = (uint32_t)k, .pBinds = bb + nb};
+        for (int j = 0; j < k; j++) bb[nb++] = make_bind(s, s->dl[j]), s->dirty[s->dl[j]] = 0;
+        memmove(s->dl, s->dl + k, sizeof *s->dl * (size_t)(s->ndl - k));
+        s->ndl -= k;
+        if (!s->ndl) ndirty--;
+        s->bind_fence = bf;
+    }
+    uint64_t wait = order_val, sig = ++order_val;
+    bind_val = sig;
+    int more = ndirty > 0;
+    vk_queue_check_order(0, sig, "sparse binds (binder)");
+    vk_queue_order_done();   // the order lock goes: later submissions take their place behind this bind meanwhile
+    plat_mutex_unlock(&sp_lock);
+    VkTimelineSemaphoreSubmitInfo tl = {.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+                                        .waitSemaphoreValueCount = wait ? 1u : 0u, .pWaitSemaphoreValues = &wait,
+                                        .signalSemaphoreValueCount = 1, .pSignalSemaphoreValues = &sig};
+    VkBindSparseInfo bi = {.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, .pNext = &tl,
+                           .waitSemaphoreCount = wait ? 1u : 0u, .pWaitSemaphores = &order_tl,
+                           .imageBindCount = (uint32_t)ni, .pImageBinds = ib,
+                           .signalSemaphoreCount = 1, .pSignalSemaphores = &order_tl};
+    uint64_t t0 = plat_now_ns();
+    VkResult r = vkQueueBindSparse(c->gfx_queue, 1, &bi, VK_NULL_HANDLE);
+    uint64_t dt = plat_now_ns() - t0;
+    vk_queue_unlock();
+    if (r != VK_SUCCESS) {
+        if (r == VK_ERROR_DEVICE_LOST) vk_exec_recent_log();
+        rt_fatal("vk: vkQueueBindSparse of %d binds failed (%d, binder)", nb, (int)r);
+    }
+    free(ib), free(bb);
+    __atomic_add_fetch(&n_binds, nb, __ATOMIC_RELAXED);
+    uint64_t calls = ++binder_calls;
+    binder_blocks += (uint64_t)nb, binder_ns += dt;
+    if (calls <= 2 || !(calls & (calls - 1)))
+        rt_log("vk: sparse binder: %llu calls, %llu blocks, %.1f ms in vkQueueBindSparse so far (last %d blocks, %.2f ms; "
+               "MKW_SPARSE_BINDER)", (unsigned long long)calls, (unsigned long long)binder_blocks, binder_ns / 1e6, nb,
+               dt / 1e6);
+    return more;
+}
+
+static void binder_main(void *arg) {
+    (void)arg;
+    VkCtx *c = vk_ctx();
+    for (;;) {
+        plat_event_wait(&bind_ev);
+        while (bind_some(c)) {}
+    }
+}
+
+static void binder_start(void *arg) {
+    (void)arg;
+    plat_event_init(&bind_ev, 0, 0);
+    if (!plat_thread_spawn(binder_main, NULL, "vk binder", 0)) {
+        rt_log("vk: cannot start the sparse binder thread: binds go with the next submission");
+        binder_on = 0;
+    }
+}
+
+// sp_lock held: binds were queued; the binder takes them (when it runs).
+static void binder_kick(void) {
+    if (binder_on < 0) {
+#ifdef __PROSPERO__
+        binder_on = rt_knob("SPARSE_BINDER", "1");
+#else
+        binder_on = rt_knob("SPARSE_BINDER", "0");
+#endif
+        const char *e = cfg_get("MKW_SPARSE_BIND_MAX");
+        bind_max = e && atoi(e) > 0 ? atoi(e) : 32;
+        if (binder_on > 0 && !order_on()) binder_on = 0;   // MKW_SPARSE_ORDER=0: the old order has no values to take
+        if (binder_on > 0) rt_log("vk: sparse binds issued by a thread of their own, %d blocks a call (MKW_SPARSE_BINDER)", bind_max);
+    }
+    if (binder_on <= 0 || !ndirty) return;
+    plat_once(&binder_once, binder_start, NULL);
+    if (binder_on > 0) plat_event_set(&bind_ev);
+}
+
 void vk_sparse_remap(uint64_t lo, uint64_t size) {
     plat_mutex_lock(&sp_lock);
     VkCtx *c = vk_ctx();
     for (SparseImg *s = images; s; s = s->next)
         if (lo < s->addr + s->size && s->addr < lo + size) bind_range(c, s, lo, lo + size);
+    binder_kick();   // D-118
     plat_mutex_unlock(&sp_lock);
 }
 
@@ -629,6 +763,14 @@ void vk_sparse_remap(uint64_t lo, uint64_t size) {
 // whole level.
 void vk_sparse_written(VkImage img, uint32_t level, uint32_t layer0, uint32_t layers, int32_t x, int32_t y, uint32_t w,
                        uint32_t h) {
+    // D-118: only for a capture (vk_sparse_dump saves the written slots) or MKW_SPARSE_WRITTEN=1 (the measurement): each
+    // write into a sparse image took sp_lock, and the recording threads waited there behind the binds (12-20 ms)
+    static int on = -1;
+    if (on < 0) {
+        const char *cap = cfg_get("MKW_CAPTURE"), *w = cfg_get("MKW_SPARSE_WRITTEN");
+        on = (cap && *cap && strcmp(cap, "0")) || (w && atoi(w) > 0);
+    }
+    if (!on) return;
     plat_mutex_lock(&sp_lock);
     SparseImg *s = images;
     while (s && s->img != img) s = s->next;

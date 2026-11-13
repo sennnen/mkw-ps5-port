@@ -108,6 +108,8 @@ static struct {
     int newids[4096], nnew, prepass;
     uint64_t new_next;    // as next: generation, next slot
     uint64_t pp_subs, pp_slots, pp_walk_ns, pp_ns, pp_max_ns;
+    int pp_burst, pp_left;   // MKW_TEX_PREPASS=1: entries made that start a burst; submissions left in it
+    uint64_t pp_created;     // vk_tex_created at the previous parallel submission
     int ready[MAX_CHUNKS]; // chunk recorded (its thread is done with it)
     int sent;             // chunks sent to the queue, in order
     VkExec *ex;           // the replay thread's state: its command buffer takes the first send's part before the chunks
@@ -570,9 +572,13 @@ static void setup(void) {
     // sends each one to the queue the moment it is recorded. Recording one itself, it sent the chunks ready meanwhile
     // only once its own was done, and a send is slow on the PS5 (queue lock, the submit thread's wake, the next
     // buffer: system calls of ~22 us with kstuff). Meant for MKW_REPLAY_PAR_THREADS of 4 or more.
-    // Default 0 (q1 vs q2, D-117): the new slots' preparation before the chunks delayed every chunk (the entries are
-    // made under tex_lock, one thread at a time): race 1% low 34-39 against 52-56 without it.
+    // 2: every submission (q1, D-117: the preparation before the chunks delayed every chunk, race 1% low 34-39 against
+    // 52-56 without it). 1 (D-118): only after a burst, MKW_TEX_PREPASS_BURST (24) or more texture entries made since the
+    // previous parallel submission, and for the 20 submissions after it (~4 frames): b1/b1b against b0/b0b, the race
+    // intro's slow frames 11 and 18 against 12 and 11, laps no better. 0 (default): off.
     P.prepass = rt_knob("TEX_PREPASS", "0");
+    e = cfg_get("MKW_TEX_PREPASS_BURST");
+    P.pp_burst = e && atoi(e) > 0 ? atoi(e) : 24;
     e = cfg_get("MKW_REPLAY_PAR_SENDER");
     P.sender = e && atoi(e) > 0 && P.threads > 0;
     if (P.walk_diag) rt_log("vk: light walk of each submission before its replay (MKW_REPLAY_WALK, a measurement)");
@@ -650,7 +656,11 @@ int vk_exec_par(VkExec *ex, const uint64_t *handles, int n, int diag) {
     uint64_t tp = kern_now_ns();   // MKW_SLOW_REC_MS: the walk ends, the pre-check starts
     vk_texture_precheck(handles, n);
     P.nnew = 0;
-    if (P.prepass && P.threads) {   // MKW_TEX_PREPASS (D-117)
+    uint64_t made = __atomic_load_n(&vk_tex_created, __ATOMIC_RELAXED);
+    if (made - P.pp_created >= (uint64_t)P.pp_burst) P.pp_left = 20;   // D-118: a burst of new textures
+    P.pp_created = made;
+    if (P.prepass && P.threads && (P.prepass == 2 || P.pp_left > 0)) {   // MKW_TEX_PREPASS (D-117, D-118)
+        if (P.pp_left > 0) P.pp_left--;
         uint64_t w0 = kern_now_ns();
         P.nnew = vk_texture_new_slots(handles, n, P.newids, (int)(sizeof P.newids / sizeof P.newids[0]));
         P.pp_walk_ns += kern_now_ns() - w0, P.pp_slots += (uint64_t)P.nnew, P.pp_subs++;

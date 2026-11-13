@@ -921,6 +921,34 @@ more are ~11, two of them 50-92 ms (a chunk's texture checks 14-35 ms). New in i
 vk_sparse_written (the streamed ground arrays' binds).
 
 
+## (t) The sparse lock off the recording path; the race start, measured frame by frame (sp1, w*, b*, D-118)
+
+**sp_lock.** The chunk threads' 12-20 ms waits on sp_lock (pp0, q2, fin3) came from `vk_sparse_written`, a
+measurement (which slots a copy or pass writes) taken on every write into a sparse image, waiting behind the replay
+thread issuing the queued binds (vkQueueBindSparse ~37 us a block, 12-24 ms with sp_lock and both queue locks held).
+- `vk_sparse_written` runs only with `MKW_CAPTURE` (a capture saves the written slots) or `MKW_SPARSE_WRITTEN=1`.
+- `vk_sparse_is` reads a lock-free table of the live sparse images (null slots on removal, so a scan never misses one).
+- **`MKW_SPARSE_BINDER`** (PS5 1): the binds the game's page mappings queue are issued by a thread of their own, at most
+  `MKW_SPARSE_BIND_MAX` (32) blocks a call, soon after the mapping; sp_lock and the order lock go before the call, the
+  sending lock stays for one bounded call (0.7-1.7 ms). Queue order as before (each call waits for the order value before
+  it and signals its own; later submissions wait for bind_val). The replay still issues what is pending when it records
+  a submission (copies into freshly mapped tiles must land after their bind): ~2 recordings a race, when a big remap
+  arrives just before.
+- sp1: no sp_lock waits left in the slow recordings (fin3: 55 ms of them); 512 binder calls, 11 844 blocks in a race.
+  Lap frame statistics unchanged within the run-to-run spread (w0/w0b: 1% low 43-48, 12-23 frames a minute over 25 ms).
+
+**The race start** (`MKW_TRACE=perf MKW_PERF_SLOW_MS=25`, frames against the sequence; b0/b0b):
+- ReadyRace (the pre-race screen while the course loads): 6-8 frames over 25 ms, the game's own threads (no texture,
+  pipeline or fence part).
+- The first frame of the fade-in from black (CallFader): ~81 ms (texture 5-7 ms on the replay thread, the rest the
+  chunks' first-use work).
+- ~1.4 s into the intro flyover: a run of ~8 frames of 25-44 ms (0.25 s), then 1-2 at the countdown.
+- Tried, none better: the new-slot pre-pass on every submission (q1, worse), after bursts only (`MKW_TEX_PREPASS=1`,
+  b1/b1b: intro 11 and 18 slow frames against 12 and 11), and idle threads making registered ASTC textures ahead
+  (w1: a read of storage the game had registered but not mapped yet killed the run; w1b no better; removed). What
+  remains is the first use of the course's content (images, first uploads, views) as the intro shows it.
+- Screenshots (`MKW_SHOTS`) cost a 70-80 ms frame each: leave them out of timing runs.
+
 ## Ranked plan (expected ms a frame on the path, risk)
 
 1. **System-call cost** (section c; D-086 took ~6 fps of it in our code, section f; what is left: ~250 futex waits and

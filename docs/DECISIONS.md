@@ -3131,3 +3131,13 @@ it was paused etaHEN's `enable_kstuff_on_close` did not run: every later fake-si
 - Tried and left off by default (measured worse or equal): `MKW_TEX_PREPASS` (new slots prepared by all threads
   before the chunks: entry creation is serial under tex_lock, so it delayed every chunk) and `MKW_UPLOAD_SEAL`.
 - Result (q0/q2): race at 59.8-59.9 fps, 1% low 51-58, 3-12 frames a minute over 25 ms (was 16-39, 1% low 38-48).
+
+## D-118: the sparse lock off the recording path; the race start's hitches located (2026-11-13)
+
+- `vk_sparse_written` only for captures or `MKW_SPARSE_WRITTEN=1`; `vk_sparse_is` lock-free; `MKW_SPARSE_BINDER`
+  (PS5 1) issues the mapping binds on their own thread in calls of at most 32 blocks. sp1: the chunks' sp_lock waits
+  (12-20 ms) are gone.
+- The race start: ~7 frames of the game's own loading on the pre-race screen, one ~81 ms frame at the start of the
+  fade-in from black, a ~0.25 s run of 25-44 ms frames 1.4 s into the intro. Three ways of making the course's textures
+  earlier (pre-pass always, after bursts, idle-thread warming) did not help; warming read unmapped storage and crashed,
+  and is removed. `MKW_TEX_PREPASS=1` (bursts) stays as a switch, default 0.
