@@ -121,6 +121,7 @@ static struct {
     uint64_t t0, frames, sum, over25, over50, over100;
     uint32_t cause[FT_C_N];    // frames over 50 ms by where most of the frame went (ours, PS5 port)
     uint64_t cause_ns[FT_C_N]; // and the time of those frames
+    uint32_t cause25[FT_C_N];  // D-122: the same for the frames of 25-50 ms
     uint64_t part_sum[PERF_N], rep_sum;   // every frame's waits and replay time, for the mean line
     uint64_t log_sum;                     // every frame's log time (plat_log_spent_ns), for the mean line
     uint32_t hist[FT_BINS];
@@ -173,6 +174,10 @@ static void ft_report(uint64_t now, const char *tag) {
                    ft.cause[FT_C_PIPE], ft.cause_ns[FT_C_PIPE] / 1e6, ft.cause[FT_C_ASTC], ft.cause_ns[FT_C_ASTC] / 1e6,
                    ft.cause[FT_C_TEX], ft.cause_ns[FT_C_TEX] / 1e6, ft.cause[FT_C_REPLAY], ft.cause_ns[FT_C_REPLAY] / 1e6,
                    ft.cause[FT_C_FENCE], ft.cause_ns[FT_C_FENCE] / 1e6, ft.cause[FT_C_OTHER], ft.cause_ns[FT_C_OTHER] / 1e6);
+        if (ft.over25 > ft.over50)   // D-122: the 25-50 ms frames, the most of the late ones
+            rt_log("frametime:   frames of 25-50 ms by their largest part: pipeline build %u, astc %u, other texture upload "
+                   "%u, replay %u, fence/present wait %u, none of these %u", ft.cause25[FT_C_PIPE], ft.cause25[FT_C_ASTC],
+                   ft.cause25[FT_C_TEX], ft.cause25[FT_C_REPLAY], ft.cause25[FT_C_FENCE], ft.cause25[FT_C_OTHER]);
         // Ours (PS5 port): where the average frame went, not only the slow ones (the replay and the waits of the
         // render/replay threads, ms per frame; they overlap with each other and with the game's threads).
         double nf = (double)ft.frames;
@@ -223,7 +228,7 @@ static uint64_t ft_frame(uint64_t frame, uint64_t now, uint64_t d) {
     if (d > 25000000ull) ft.over25++;
     if (d > 50000000ull) ft.over50++;
     if (d > 100000000ull) ft.over100++;
-    if (d > 50000000ull) {
+    if (d > 25000000ull) {
         // The part that explains at least a third of the frame, the most specific first: a pipeline build and a
         // texture upload happen inside the replay, so the replay counts only for what they leave.
         uint64_t pipe = frame_ns[PERF_PIPE], astc = frame_ns[PERF_ASTC];
@@ -234,7 +239,8 @@ static uint64_t ft_frame(uint64_t frame, uint64_t now, uint64_t d) {
         int c = FT_C_OTHER;
         for (int i = 0; i < FT_C_OTHER; i++)
             if (part[i] * 3 >= d && (c == FT_C_OTHER || part[i] > part[c])) c = i;
-        ft.cause[c]++, ft.cause_ns[c] += d;
+        if (d > 50000000ull) ft.cause[c]++, ft.cause_ns[c] += d;
+        else ft.cause25[c]++;   // D-122
     }
     if (d > 25000000ull && (ft.nworst < FT_WORST || d > ft.worst[FT_WORST - 1].ns)) {
         int i = ft.nworst < FT_WORST ? ft.nworst++ : FT_WORST - 1;

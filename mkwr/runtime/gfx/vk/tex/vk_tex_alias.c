@@ -115,10 +115,19 @@ static int alias_copy(Tex *e, const Tex *src) {
 // The entries at a storage address, chained by next_at (ui/glyphs/glyphs.c re-uploads all of them). Texture lock held.
 Tex *entries_at(uint64_t addr) { return nvn_hm_get(&by_addr, &addr); }
 
+_Thread_local Tex *tex_premade;   // vk_tex_internal.h (D-122)
+
 Tex *entry_of(const tex_t *t) {
     TexKey k;
     make_key(t, &k);
     Tex *e = nvn_hm_get(&by_key, &k);
+    if (!e && tex_premade && !memcmp(&tex_premade->key, &k, sizeof k)) {   // D-122: made without the lock
+        e = tex_premade, tex_premade = NULL;
+        perf_count(PERF_CNT_TEX_NEW);
+        __atomic_add_fetch(&vk_tex_created, 1, __ATOMIC_RELAXED);
+        lost_note_create(&k);
+        goto made;
+    }
     if (!e) {
         if (tex_alias < 0) {
             tex_alias = cfg_bool("MKW_TEX_ALIAS");
@@ -133,6 +142,7 @@ Tex *entry_of(const tex_t *t) {
         // newest such) is the source instead and goes after the copy: the console's memory keeps those bytes, and the
         // game initializes a texture of another descriptor over them (a view of the same render target).
         lost_note_create(&k);
+    made:;
         int alias = 0;
         Tex *src = NULL, *rsrc = NULL;
         for (Tex *p = nvn_hm_get(&by_addr, &k.addr), *nx; p; p = nx) {

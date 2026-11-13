@@ -198,6 +198,7 @@ int vk_texture_new_slots(const uint64_t *handles, int n, int *ids, int cap) {
     return m;
 }
 
+static uint64_t premade_used, premade_unused;   // D-122
 // One of them, as its first binding would: the entry made and its storage checked (uploaded), once per submission.
 void vk_texture_prepare_slot(int id) {
     tex_t t;
@@ -207,10 +208,34 @@ void vk_texture_prepare_slot(int id) {
         (!tslots[id].ce || tslots[id].cgen != agen[sinfo[id] & 0xffff]))
         t = tslots[id].t, warm = 1;
     unlock();
-    if (warm) vk_tex_alpha_warm(&t);   // the BC1 decision's reads, without the lock
+    Tex *pre = NULL;
+    if (warm) {
+        vk_tex_alpha_warm(&t);   // the BC1 decision's reads, without the lock
+        // D-122: the entry and its image made here too, without the lock (entry_of adopts it under it), when no entry
+        // of this descriptor exists yet: the image's memory and creation ran one thread at a time under tex_lock
+        TexKey k;
+        make_key(&t, &k);
+        lock();
+        int need = t.mem && !nvn_hm_get(&by_key, &k) && tex_alias >= 0;
+        unlock();
+        if (need && (pre = create_tex_dry(&t, &k, tex_alias))) tex_premade = pre;
+    }
     lock();
     if (id >= 0 && id < ntslots && tslots[id].used) vk_texture_by_id_locked(id, NULL, NULL);
+    Tex *left = tex_premade;
+    tex_premade = NULL;
     unlock();
+    if (left) {   // another thread made it meanwhile, or the slot resolved elsewhere: never used, freed after the batch
+        vk_defer_image(left->pub.image, left->alloc);
+        free(left);
+        premade_unused++;
+    } else if (pre) {
+        premade_used++;
+    }
+    uint64_t pu = premade_used;
+    if (pre && pu && !(pu & (pu - 1)) && pu >= 64)
+        rt_log("vk: %llu texture entries made without the texture lock and taken, %llu made and not needed (MKW_TEX_PREPASS)",
+               (unsigned long long)pu, (unsigned long long)premade_unused);
 }
 
 void vk_texture_precheck(const uint64_t *handles, int n) {

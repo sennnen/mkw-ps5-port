@@ -3166,3 +3166,12 @@ it was paused etaHEN's `enable_kstuff_on_close` did not run: every later fake-si
 
 - tex-known.bin (tools/ps5/alpha-seed.py from texbake.pak's index; content-derived, staged, never committed): a texture
   whose storage matches one and whose sample no other shares is checked by D-103's 4 KiB sample. Hashing -25%.
+
+## D-122: the late lap frames are the replay's first-use texture bursts; four more ways of spreading them measured (2026-11-13)
+
+- New: the 25-50 ms frames' cause line, and hash/fill/upload parts in the slow log. Measured, none better, all off by
+  default: smaller chunks after a burst (MKW_REPLAY_PAR_BURST_DRAWS), the burst pre-pass with entries made without
+  tex_lock (create_tex_dry). The user declined texture pop-in (a placeholder for a frame or two), the one remaining
+  design that removes the bursts from the frame.
+- Laps on the usual course: 59.7-59.9 fps, 1% low 44-50, 13-22 frames a minute over 25 ms (11-18 of them the replay),
+  99.6-99.9% of frames one vblank on the display.

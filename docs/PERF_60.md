@@ -987,6 +987,22 @@ artefact (the PS5 lock wrappers' addresses); the chains show none.
   these costs are spread over every frame; the remaining spikes are bursts of first-use texture work.
 - `MKW_UPLOAD_SEND_FREE` (upload batches sent without cmd_lock, ordered by tickets): sfa/sfb on and off the same, default 0.
 
+## (w) What the late lap frames are, and the last ways of spreading a burst (tma1, bd*, cza1, pmb*; D-122)
+
+- `frametime: frames of 25-50 ms by their largest part` (new, perf.c): in the laps 11-18 a minute are the replay, 0-2 the
+  fence or present, 0-4 the game's own threads: the late frames are ours.
+- The slow log now splits a chunk's first-use texture work: storage hashes, staging fills, upload recording. In the longest
+  chunk of each slow recording (tma1, 83 recordings, 1 302 ms in all): CPU 956, lock waits 434, texture resolve 325
+  (image 99, alpha 56), checks 468 (hashes 56, fills 126, upload recording 166); ~60% texture work spread over many small
+  parts, the rest the draws themselves.
+- `MKW_REPLAY_PAR_BURST_DRAWS` (chunks of 96 draws for 20 submissions after a burst of new textures): bda/bdb, intro 9/11
+  slow frames against 12/8, laps the same. Default 0.
+- Entries made without tex_lock for the pre-pass (`create_tex_dry`, adopted by entry_of under it, D-122): works (pmb1:
+  16 384 made and taken, 41 not needed), but the burst pre-pass is still worse in the laps (21-37 frames a minute over 25
+  ms against 16-22) and no better at the intro (10 against 12). MKW_TEX_PREPASS stays 0.
+- Not tried, and why: texture pop-in (the user declined it, 13/11); recording submissions in parallel with each other (the
+  frame waits for all of its submissions, so a 20 ms chunk would still make a late frame).
+
 ## Ranked plan (expected ms a frame on the path, risk)
 
 1. **System-call cost** (section c; D-086 took ~6 fps of it in our code, section f; what is left: ~250 futex waits and

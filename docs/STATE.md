@@ -1,6 +1,6 @@
 # State
 
-Last updated: 2026-11-13 (D-075 to D-121). Read this and DECISIONS.md first.
+Last updated: 2026-11-13 (D-075 to D-122). Read this and DECISIONS.md first.
 
 ## Where it stands (2026-11-12, 14:30)
 
@@ -65,6 +65,15 @@ Tested with a stand-in RomFS (the Mac has ~26 GiB free: the full one needs ~45 G
 A of docs/PS5_PKG.md tonight (split PPSA99204, env.txt pointing at the folder title's big files: install, the panel,
 the sandbox's /data, saves in /data/mkw/PPSA99204); (2) test B, the full package from an external drive; (3) then
 decide the release title id and move the saves.
+
+## Where the stutter work ends (D-122, 2026-11-13)
+
+The late lap frames (13-22 a minute over 25 ms, 1% low 44-50; 99.6-99.9% of frames one vblank on the display) are the
+replay's bursts of first-use texture work for textures the game streams in. Every way of spreading or moving that work
+tried so far (unlocked uploads, unlocked creation, pre-passes, smaller chunks, idle warming) was measured and none moved
+the figures; texture pop-in would, and the user declined it. The Mac's disk: `colima ssh -- sudo fstrim -av` after a day
+of builds (memory note). Next three steps: (1) eyes-on ground fighting (`MKW_SPARSE_SKIP=0`, `MKW_ANISO=game`);
+(2) package test A (PPSA99204); (3) the 120 Hz/VRR plan.
 
 ## CPU of the replay threads (D-120, D-121, 2026-11-13)
 

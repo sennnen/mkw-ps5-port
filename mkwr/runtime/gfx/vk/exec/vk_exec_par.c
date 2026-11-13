@@ -59,7 +59,8 @@ typedef struct {
     uint64_t t0, t1, cpu;  // MKW_REPLAY_CENSUS: when its recording began and ended, its thread's CPU time meanwhile
     uint64_t lw, cw;       // MKW_SLOW_REC_MS: its thread's lock and condition waits meanwhile (plat_waited_ns)
     PlatWaitTop top;       // and its longest lock wait
-    uint64_t tr, tc, ta, tv, ti;   // and its texture resolves, storage checks, alpha decisions, images, first layouts
+    uint64_t tr, tc, ta, tv, ti, th, tf, tu;   // and its texture resolves, storage checks, alpha decisions, images, first
+                                            // layouts, hashes, staging fills, upload recordings (vk_tex_work_ns)
     int thread, draws;
     int d0;                // the submission's draws before it (the walk's count: MKW_REPLAY_PAR_COST)
 } Chunk;
@@ -109,6 +110,8 @@ static struct {
     uint64_t new_next;    // as next: generation, next slot
     uint64_t pp_subs, pp_slots, pp_walk_ns, pp_ns, pp_max_ns;
     int pp_burst, pp_left;   // MKW_TEX_PREPASS=1: entries made that start a burst; submissions left in it
+    int burst_draws, bd_left;   // D-122 MKW_REPLAY_PAR_BURST_DRAWS: chunk size in a burst; submissions left in it
+    uint64_t bd_created, n_burst_subs;
     uint64_t pp_created;     // vk_tex_created at the previous parallel submission
     int ready[MAX_CHUNKS]; // chunk recorded (its thread is done with it)
     int sent;             // chunks sent to the queue, in order
@@ -344,7 +347,8 @@ static void chunk_record(int k, int t, int again) {
     else if (P.cost_on) c->t0 = kern_now_ns();
     PlatWaitTop top0 = plat_wait_top;
     if (slow) c->lw = plat_waited_ns[0], c->cw = plat_waited_ns[1], plat_wait_top = (PlatWaitTop){0}, c->tr = vk_tex_work_ns[0], c->tc = vk_tex_work_ns[1], c->ta = vk_tex_work_ns[2],
-                 c->tv = vk_tex_work_ns[3], c->ti = vk_tex_work_ns[4];
+                 c->tv = vk_tex_work_ns[3], c->ti = vk_tex_work_ns[4], c->th = vk_tex_work_ns[5], c->tf = vk_tex_work_ns[6],
+                 c->tu = vk_tex_work_ns[7];
     VkExec *ex = c->ex;
     if (again) *ex = *c->ex0, memset(&c->counters, 0, sizeof c->counters);   // the first recording is not submitted
     else *c->ex0 = *ex;
@@ -388,7 +392,8 @@ static void chunk_record(int k, int t, int again) {
     if (slow) {
         c->lw = plat_waited_ns[0] - c->lw, c->cw = plat_waited_ns[1] - c->cw, c->top = plat_wait_top;
         c->tr = vk_tex_work_ns[0] - c->tr, c->tc = vk_tex_work_ns[1] - c->tc, c->ta = vk_tex_work_ns[2] - c->ta;
-        c->tv = vk_tex_work_ns[3] - c->tv, c->ti = vk_tex_work_ns[4] - c->ti;
+        c->tv = vk_tex_work_ns[3] - c->tv, c->ti = vk_tex_work_ns[4] - c->ti, c->th = vk_tex_work_ns[5] - c->th;
+        c->tf = vk_tex_work_ns[6] - c->tf, c->tu = vk_tex_work_ns[7] - c->tu;
         if (top0.ns > plat_wait_top.ns) plat_wait_top = top0;   // the thread's own longest, for its recording's line
     }
 }
@@ -408,9 +413,10 @@ static void slow_add(uint64_t t0, uint64_t tp, uint64_t t1, uint64_t t2) {
                   (t2 - t1) / 1e6, (t2 - slow_t0) / 1e6);
     for (int i = 0; i < P.nch && k < cap - 96; i++) {
         const Chunk *c = &P.ch[i];
-        k += snprintf(slow_buf + k, (size_t)(cap - k), " | %d(t%d,%d: %.1f+%.1f %.1f %.1f %.1f tex %.1f %.1f %.1f img %.1f %.1f", i,
+        k += snprintf(slow_buf + k, (size_t)(cap - k),  " | %d(t%d,%d: %.1f+%.1f %.1f %.1f %.1f tex %.1f %.1f %.1f img %.1f %.1f up %.1f %.1f %.1f", i,
                       c->thread, c->draws, c->t0 > t1 ? (c->t0 - t1) / 1e6 : 0.0, (c->t1 - c->t0) / 1e6, c->cpu / 1e6,
-                      c->lw / 1e6, c->cw / 1e6, c->tr / 1e6, c->tc / 1e6, c->ta / 1e6, c->tv / 1e6, c->ti / 1e6);
+                      c->lw / 1e6, c->cw / 1e6, c->tr / 1e6, c->tc / 1e6, c->ta / 1e6, c->tv / 1e6, c->ti / 1e6,
+                      c->th / 1e6, c->tf / 1e6, c->tu / 1e6);
         if (c->top.ns >= 500000 && k < cap - 64)
             k += snprintf(slow_buf + k, (size_t)(cap - k), " %.1f exe+%#lx@exe+%#lx", c->top.ns / 1e6,
                           (unsigned long)(c->top.lk - plat_exe_base()), (unsigned long)(c->top.ra - plat_exe_base()));
@@ -579,6 +585,12 @@ static void setup(void) {
     // previous parallel submission, and for the 20 submissions after it (~4 frames): b1/b1b against b0/b0b, the race
     // intro's slow frames 11 and 18 against 12 and 11, laps no better. 0 (default): off.
     P.prepass = rt_knob("TEX_PREPASS", "0");
+    // MKW_REPLAY_PAR_BURST_DRAWS (ours, D-122; default 0 = off): after a burst of new texture entries (MKW_TEX_PREPASS_BURST,
+    // 24, since the previous parallel submission), the next 20 submissions are cut in chunks of this many draws instead
+    // of MKW_REPLAY_PAR_DRAWS: their first-use texture work (creation, first uploads: ~60% of a slow chunk, tma1) is in
+    // the draws that bind the new textures, which 256-draw chunks left to two or three threads while the others waited.
+    e = cfg_get("MKW_REPLAY_PAR_BURST_DRAWS");
+    P.burst_draws = e ? atoi(e) : 0;   // default 0: bda/bdb at 96 against 0 the same within the spread (D-122)
     e = cfg_get("MKW_TEX_PREPASS_BURST");
     P.pp_burst = e && atoi(e) > 0 ? atoi(e) : 24;
     e = cfg_get("MKW_REPLAY_PAR_SENDER");
@@ -653,7 +665,12 @@ int vk_exec_par(VkExec *ex, const uint64_t *handles, int n, int diag) {
     if (!P.mode || !RT_KNOB_ON(P.mode) || diag || (vk_dump_armed && P.threads) || P.subs <= (uint64_t)P.warm) return 0;
     if (vk_exec_oq_busy()) return P.n_serial[WHY_BUSY]++, 0;
     uint64_t t0 = kern_now_ns();
-    if (!plan(ex, handles, n, P.chunk_draws)) return 0;
+    uint64_t made0 = __atomic_load_n(&vk_tex_created, __ATOMIC_RELAXED);   // D-122: a burst of new textures
+    if (P.burst_draws > 0 && made0 - P.bd_created >= (uint64_t)P.pp_burst) P.bd_left = 20;
+    P.bd_created = made0;
+    int C = P.burst_draws > 0 && P.bd_left > 0 ? P.burst_draws : P.chunk_draws;
+    if (P.bd_left > 0) P.bd_left--, P.n_burst_subs++;
+    if (!plan(ex, handles, n, C)) return 0;
     if (P.nch < 2) return P.n_serial[WHY_FEW]++, 0;
     uint64_t tp = kern_now_ns();   // MKW_SLOW_REC_MS: the walk ends, the pre-check starts
     vk_texture_precheck(handles, n);

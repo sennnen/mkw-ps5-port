@@ -428,7 +428,15 @@ static VkDeviceSize image_bytes(VkCtx *c, const VkImageCreateInfo *ci) {
     return mr.size;
 }
 
-Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
+// D-122 dry: made without tex_lock by vk_texture_prepare_slot (MKW_TEX_PREPASS), for entry_of to adopt under it: no
+// sparse or GPU-pool image (their state is shared), no memory relief (NULL instead), nothing entered anywhere.
+static Tex *create_tex_ex(const tex_t *t, const TexKey *k, int defer_init, int dry);
+Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) { return create_tex_ex(t, k, defer_init, 0); }
+Tex *create_tex_dry(const tex_t *t, const TexKey *k, int defer_init) {
+    if ((t->d.flags & NVN_TEXTURE_FLAGS_SPARSE) || nvn_gpu_only(k->addr)) return NULL;
+    return create_tex_ex(t, k, defer_init, 1);
+}
+static Tex *create_tex_ex(const tex_t *t, const TexKey *k, int defer_init, int dry) {
     static volatile int32_t n_unmapped, n_unsupported, n_failed, n_unbound;
     VkCtx *c = vk_ctx();
     const nvn_texdesc *d = &t->d;
@@ -643,6 +651,10 @@ Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
         uint64_t v0 = plat_wait_track ? plat_now_ns() : 0;   // MKW_SLOW_REC_MS
         VkResult r = vma_image(c, &ci, &ai, &img, &e->alloc);
         if (v0) vk_tex_work_ns[3] += plat_now_ns() - v0;
+        if (dry && r != VK_SUCCESS) {   // D-122: the locked path makes it, with its memory relief
+            free(e);
+            return NULL;
+        }
         // Out of memory: released entries kept for a re-use go first, oldest first, then the retry (run115: 1 230
         // released entries held 596 MiB while new textures failed). Their images go to the deferred list; what the
         // GPU finished with is freed by vk_mem_collect.

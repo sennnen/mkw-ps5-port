@@ -293,7 +293,13 @@ static void pre_plan(Tex *e, UpPre *p) {
 
 // Without tex_lock: the pieces (as upload's), and the storage into a staging buffer of our own, as upload's GPU-decode
 // path (or, raw, its plain-copy path) does.
-static void pre_fill(UpPre *p) {
+static void pre_fill_body(UpPre *p);
+static void pre_fill(UpPre *p) {   // D-122: timed for MKW_SLOW_REC_MS
+    uint64_t f0 = plat_wait_track ? plat_now_ns() : 0;
+    pre_fill_body(p);
+    if (f0) vk_tex_work_ns[6] += plat_now_ns() - f0;
+}
+static void pre_fill_body(UpPre *p) {
     static volatile int32_t n_bad;
     VkDeviceSize smax = vk_staging_max(), decoded, limit = smax ? smax : 32ull << 20;
     int agpu = !p->raw;
@@ -382,7 +388,13 @@ static int pre_commit(Tex *e, UpPre *p) {
 static void upload_with(Tex *e, UpPre *pre);
 static void upload(Tex *e) { upload_with(e, NULL); }
 
-static void upload_with(Tex *e, UpPre *pre) {
+static void upload_with_body(Tex *e, UpPre *pre);
+static void upload_with(Tex *e, UpPre *pre) {   // D-122: timed for MKW_SLOW_REC_MS
+    uint64_t u0 = plat_wait_track ? plat_now_ns() : 0;
+    upload_with_body(e, pre);
+    if (u0) vk_tex_work_ns[7] += plat_now_ns() - u0;
+}
+static void upload_with_body(Tex *e, UpPre *pre) {
     static volatile int32_t n_bad, n_undecoded;
     tex_lease_drop(e->pub.addr);   // MKW_TEX_LEASE: the hash interval starts again
     if (tracing(e->pub.addr))
@@ -805,13 +817,18 @@ static uint64_t storage_hash(Tex *e, int may_unlock, int *gone, int cold, UpPre 
     int k = may_unlock ? hash_unlock_kib() : 0;
     if (!k || size < (uint64_t)k << 10 || tex_lock.depth != 1 || tex_lock.owner != plat_thread_id()) {
         if (cold) ps5_mem_cold_begin(mem, size);
-        return vk_texpre_hash(mem, size);
+        uint64_t hx0 = plat_wait_track ? plat_now_ns() : 0;
+        uint64_t hx = vk_texpre_hash(mem, size);
+        if (hx0) vk_tex_work_ns[5] += plat_now_ns() - hx0;   // D-122
+        return hx;
     }
     uint64_t mod = tex_unlock_mod;
     if (pre) pre_plan(e, pre);
     unlock();
     if (cold) ps5_mem_cold_begin(mem, size);
+    uint64_t hx0 = plat_wait_track ? plat_now_ns() : 0;
     uint64_t h = vk_texpre_hash(mem, size);
+    if (hx0) vk_tex_work_ns[5] += plat_now_ns() - hx0;   // D-122
     if (pre && pre->want && (!pre->known || h != pre->old_hash)) pre_fill(pre);
     lock();
     hu_n++;
