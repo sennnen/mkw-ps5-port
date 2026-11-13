@@ -68,8 +68,8 @@ decide the release title id and move the saves.
 
 ## Output on the new TV (D-126, 2026-11-13)
 
-The console is on a 4K 120 Hz VRR TV. The title now outputs 3840x2160 at 119.88 Hz with VRR, chosen by itself
-(`MKW_PS5_REFRESH=auto`), at 59.5-60 fps; late frames show at ~25 ms instead of 33. Needs our RADV patch (WSI took VRR
+The console is on a 4K 120 Hz VRR TV. NOT WORKING (D-127): asking for 120 Hz blanks the signal and the TV stays at
+4K60; the param is back to 0 (plain 4K60). D-126's VRR reading came from vblank timing, not the TV. Needs our RADV patch (WSI took VRR
 idling for a refusal). Not done: HDR (WSI is SDR only; a lead in D-126), the fixed 120 Hz path untested. Next three
 steps: (1) the user's eyes on VRR; (2) HDR: a WSI 10-bit/PQ format and the game's HDR path; (3) per-texture locking
 for the remaining stutter (tex_lock waits).

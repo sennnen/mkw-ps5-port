@@ -5,8 +5,8 @@
 # container as build-mkw.sh does. The title keeps PPSA99203's id, so its folder on the console (the game's exefs/
 # and romfs.img in game/) stays. Output (game-derived, outside the repository): $MKW_WORK_DIR/mkwr/ps5-title/PPSA99203.
 #   tools/ps5/build-mkwr.sh [--link-only] [--jobs N]
-# MKW_PARAM_120HZ (docs/OUTPUT_MODES.md, D-089; default vrr since D-126): 0 copies titles/mkw/param.json as it is
-# (attribute3 0, the 59.94 Hz output); 1 sets attribute3 bit 0x40 in the title's copy (RADV then asks VideoOut for its 119.88 Hz mode);
+# MKW_PARAM_120HZ (docs/OUTPUT_MODES.md, D-089, D-127): unset or 0 copies titles/mkw/param.json as it is (attribute3 0,
+# the 59.94 Hz output); 1 sets attribute3 bit 0x40 in the title's copy (RADV then asks VideoOut for its 119.88 Hz mode);
 # vrr sets 0x40040 (0x40 and 0x40000, the bits PS5_Mesa notes retail VRR titles carry: UNVERIFIED); a number sets that
 # value. Never 0x80000 (PS5_Mesa 12d03913d06: a 120 Hz mode that requires VRR, which turned the system's VRR off).
 set -euo pipefail
@@ -41,7 +41,7 @@ art=()   # home-screen art from tools/ps5/make-art.sh (game-derived, in $MKW_WOR
 # The home screen's name: MKW_TITLE_NAME, else the dump's control data, else param.json's neutral default (D-104)
 title_name=$(python3 -I "$MKW_ROOT/tools/pkgbuilder/title_name.py" "${MKW_DUMP_DIR:-}")
 docker run --rm -v "$MKW_VOLUME:/work" -v "$MKW_ROOT:/mkw:ro" -v "$OBJ:$OBJ:ro" -v "$DEPS:/deps:ro" -v "$OUT:/out" ${art[@]+"${art[@]}"} \
-    -e OBJ="$OBJ" -e MKW_PARAM_120HZ="${MKW_PARAM_120HZ:-vrr}" -e MKW_TITLE_NAME="$title_name" -w /work/PS5_Vulkan "$MKW_IMAGE" bash -euo pipefail -c '
+    -e OBJ="$OBJ" -e MKW_PARAM_120HZ="${MKW_PARAM_120HZ:-0}" -e MKW_TITLE_NAME="$title_name" -w /work/PS5_Vulkan "$MKW_IMAGE" bash -euo pipefail -c '
 root=$PWD
 sdk_root=$root/.deps/native/ps5-payload-sdk
 native=$root/tooling/native

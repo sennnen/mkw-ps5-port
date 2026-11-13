@@ -3224,3 +3224,13 @@ it was paused etaHEN's `enable_kstuff_on_close` did not run: every later fake-si
 - HDR not done: PS5_Mesa's WSI offers SRGB_NONLINEAR only; another homebrew reports VideoOut HDR from 10-bit buffers
   (pixel format 0x8100070422000000, UNVERIFIED) and the game asks nn::vi::QueryDisplayHdrStatus (not overridden).
 
+## D-127: D-126 was wrong: the TV stayed at 4K60 (2026-11-13)
+
+- The user watched the TV: each launch with attribute3 0x40040 blanked the HDMI signal and came back at 4K 60 Hz; no
+  120 Hz, no VRR. D-126's evidence was the vblank counter (44-48 Hz before the first flip, 16.54-16.61 ms periods),
+  which is what a re-syncing 60 Hz link also gives; nothing read the console's own output status or the TV.
+- Undone: param attribute3 back to 0 on the console (`/app0` and `/user/appmeta` copies) and as the build default.
+  Kept, harmless at 60 Hz: `MKW_PS5_REFRESH=auto` (no 119.88 Hz mode listed → 60), VRR grid pacing, the WSI patch.
+- Rule: an output mode is verified by the TV's own readout and `sceVideoOutGetResolutionStatus`, never by vblank
+  timing alone.
+
