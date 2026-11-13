@@ -13,11 +13,13 @@
 // (game.c frame_step_pace_content, docs/OUTPUT_MODES.md). MKW_PS5_FLIP_RATE=0|1|2 (sceVideoOutSetFlipRate: a flip
 // shows for at least rate + 1 vblanks): default 1 on a 119.88 Hz output (a frame of the game's 60 Hz steps never shows
 // for one 8.3 ms vblank), 0 otherwise and under vrr. Ours (D-089).
+#include <fcntl.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "cfg.h"
 #include "gfx.h"
@@ -42,7 +44,104 @@ void gfx_window_apply_settings(void) {}
 void gfx_window_request_close(void) { gfx_window_closed(); }
 
 // The display's mode, from the first physical device (there is one GPU).
+// Why RADV listed no 119.88 Hz mode (its own reasons go to stderr, which the log does not get): the attribute3 its WSI
+// reads from /app0/sce_sys/param.json, and VideoOut's answer for mode 15 on RADV's handle (read-only: nothing is
+// configured here).
+int sceVideoOutIsOutputSupported(int32_t handle, uint32_t mode, const void *a, const void *b, const void *c);
+int sceVideoOutConfigureOutput(int32_t handle, uint32_t mode, const void *a, const void *b, const void *c);
+int sceVideoOutGetVblankStatus(int32_t handle, void *status);
+#ifdef MKW_RADV_VIDEOOUT_HANDLE
+int wsi_videoout_handle(void);
+#endif
+static void why_no_120(void) {
+    char buf[4096];
+    long a3 = -1;
+    FILE *f = fopen("/app0/sce_sys/param.json", "rb");
+    size_t n = f ? fread(buf, 1, sizeof buf - 1, f) : 0;
+    if (f) fclose(f);
+    buf[n] = 0;
+    const char *at = n ? strstr(buf, "\"attribute3\"") : NULL;
+    if (at && (at = strchr(at, ':'))) a3 = strtol(at + 1, NULL, 0);
+    int h = -1, sup = -999;
+#ifdef MKW_RADV_VIDEOOUT_HANDLE
+    h = wsi_videoout_handle();
+    if (h >= 0) sup = sceVideoOutIsOutputSupported(h, 15, NULL, NULL, NULL);
+#endif
+#ifdef MKW_RADV_VIDEOOUT_HANDLE
+    // MKW_PS5_120_TRY=1: what RADV does, done here to see its answers: configure mode 15, count vblanks over 300 ms,
+    // restore mode 1 (RADV restores it too when the rate stays at 60)
+    if (sup > 0 && cfg_get("MKW_PS5_120_TRY") && atoi(cfg_get("MKW_PS5_120_TRY")) > 0) {
+        uint64_t st[64] = {0}, st2[64] = {0};
+        int cfg = sceVideoOutConfigureOutput(h, 15, NULL, NULL, NULL);
+        char rates[512];
+        int at = 0, r1 = 0, r2 = 0;
+        uint64_t tc = plat_now_ns();
+        for (int i = 0; i < 12; i++) {   // 12 windows of 250 ms: the rate as the TV settles
+            r1 = sceVideoOutGetVblankStatus(h, st);
+            uint64_t t0 = plat_now_ns();
+            plat_sleep_ns(250000000ull);
+            r2 = sceVideoOutGetVblankStatus(h, st2);
+            double hz = (double)(st2[0] - st[0]) * 1e9 / (double)(plat_now_ns() - t0);
+            at += snprintf(rates + at, sizeof rates - at, " %.0f@%.2fs", hz, (t0 - tc) / 1e9);
+        }
+        int back = sceVideoOutConfigureOutput(h, 1, NULL, NULL, NULL);
+        rt_log("gfx: 120 Hz try: configure mode 15 returned %d; vblank rate after it (Hz@s):%s (status %d %d); mode 1 "
+               "restored (%d)", cfg, rates, r1, r2, back);
+    }
+#endif
+    rt_log("gfx: 120 Hz check: /app0/sce_sys/param.json %s, attribute3 0x%lx (the WSI needs 0x40); VideoOut handle %d "
+           "says mode 15 (119.88 Hz) %s (%d)", f ? "read" : "not readable", a3, h,
+           sup > 0 ? "supported: RADV's configure or its vblank timing refused it" : sup == 0 ?
+           "not supported on the console's present output (Settings: 120 Hz Output, the TV's port and mode)" :
+           "not asked", sup);
+}
+
+// MKW_PS5_WSI_STDERR=<file>: RADV's stderr into that file while the display is opened, its wsi/ lines then copied into
+// the log (the 120 Hz decision's own reasons)
+static void wsi_stderr_log(const char *path) {
+    fflush(stderr);
+    rt_log("gfx: reading RADV's stderr back");
+    FILE *f = fopen(path, "rb");
+    if (!f) { rt_log("gfx: MKW_PS5_WSI_STDERR: %s not readable", path); return; }
+    char line[512];
+    int n = 0;
+    while (fgets(line, sizeof line, f) && n < 40) {
+        line[strcspn(line, "\n")] = 0;
+        if (*line) rt_log("gfx: RADV said: %s", line), n++;
+    }
+    fclose(f);
+    if (!n) rt_log("gfx: RADV said nothing on stderr while the display was opened");
+}
+
+// D-126: with a 119.88 Hz output, VRR or not. RADV has configured the output and nothing has flipped yet: a VRR display
+// then idles at the bottom of its range (48 Hz measured on the user's TV), a fixed one runs at 119.88. 300 ms of the
+// vblank count on RADV's handle; under 90 Hz is VRR. No handle (a RADV without wsi_videoout_handle): not VRR.
+static int idle_rate_says_vrr(void) {
+#ifdef MKW_RADV_VIDEOOUT_HANDLE
+    int h = wsi_videoout_handle();
+    uint64_t a[64] = {0}, b[64] = {0};
+    if (h < 0 || sceVideoOutGetVblankStatus(h, a) != 0) return 0;
+    uint64_t t0 = plat_now_ns();
+    plat_sleep_ns(300000000ull);
+    if (sceVideoOutGetVblankStatus(h, b) != 0) return 0;
+    double hz = (double)(b[0] - a[0]) * 1e9 / (double)(plat_now_ns() - t0);
+    int vrr = hz > 30 && hz < 90;
+    rt_log("gfx: before the first flip the output refreshes at %.1f Hz: %s (MKW_PS5_REFRESH=auto)", hz,
+           vrr ? "VRR (it idles at the bottom of its range)" : "fixed 119.88 Hz");
+    return vrr;
+#else
+    return 0;
+#endif
+}
+
 static int display_mode(VkInstance inst, VkPhysicalDevice *pd_out) {
+    const char *wsi_err = cfg_get("MKW_PS5_WSI_STDERR");
+    if (wsi_err && *wsi_err) {   // fd 2 onto the file (freopen hung the payload libc)
+        rt_log("gfx: RADV's stderr to %s while the display is opened (MKW_PS5_WSI_STDERR)", wsi_err);
+        int fd = open(wsi_err, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0 || dup2(fd, 2) < 0) { rt_log("gfx: MKW_PS5_WSI_STDERR: cannot open %s", wsi_err); wsi_err = NULL; }
+        if (fd > 2) close(fd);
+    }
     uint32_t n = 1;
     VkPhysicalDevice pd;
     if (vkEnumeratePhysicalDevices(inst, &n, &pd) < 0 || !n) return 0;
@@ -55,6 +154,7 @@ static int display_mode(VkInstance inst, VkPhysicalDevice *pd_out) {
     VkDisplayModePropertiesKHR modes[16];
     uint32_t nm = 16;
     vkGetDisplayModePropertiesKHR(pd, disp.display, &nm, modes);
+    if (wsi_err && *wsi_err) wsi_stderr_log(wsi_err);
     if (!nm) {
         rt_log("gfx: the display has no modes");
         return 0;
@@ -63,12 +163,15 @@ static int display_mode(VkInstance inst, VkPhysicalDevice *pd_out) {
         rt_log("gfx: display mode %u: %ux%u at %.2f Hz", i, modes[i].parameters.visibleRegion.width,
                modes[i].parameters.visibleRegion.height, modes[i].parameters.refreshRate / 1000.0);
     const char *want = cfg_get("MKW_PS5_REFRESH");
-    int vrr = want && !strcmp(want, "vrr");
-    g_vrr = vrr;
+    if (!want || !*want) want = "auto";
     uint32_t pick = 0, fast = 0;
     for (uint32_t i = 1; i < nm; i++)
         if (modes[i].parameters.refreshRate > modes[fast].parameters.refreshRate) fast = i;
-    if (!want || !*want || !strcmp(want, "60")) {
+    if (!strcmp(want, "auto"))   // D-126: what the output turned out to be, measured
+        want = modes[fast].parameters.refreshRate < 100000 ? "60" : idle_rate_says_vrr() ? "vrr" : "120";
+    int vrr = !strcmp(want, "vrr");
+    g_vrr = vrr;
+    if (!strcmp(want, "60")) {
         for (uint32_t i = 1; i < nm; i++) {
             long d = labs((long)modes[i].parameters.refreshRate - 60000), b = labs((long)modes[pick].parameters.refreshRate - 60000);
             if (d < b) pick = i;
@@ -82,21 +185,25 @@ static int display_mode(VkInstance inst, VkPhysicalDevice *pd_out) {
     g_hz = modes[pick].parameters.refreshRate / 1000.0;
     g_out_hz = modes[fast].parameters.refreshRate / 1000.0;
     int high = g_out_hz > 100;
-    rt_log("gfx: display mode %u taken (MKW_PS5_REFRESH=%s)", pick, want && *want ? want : "60");
+    rt_log("gfx: display mode %u taken (MKW_PS5_REFRESH=%s)", pick, want);
     rt_log("gfx: display %s %ux%u, using %ux%u at %.2f Hz", disp.displayName ? disp.displayName : "?",
            disp.physicalResolution.width, disp.physicalResolution.height, g_extent.width, g_extent.height, g_hz);
     // The output's rate and how frames are paced on it: one line that says which of docs/OUTPUT_MODES.md's cases ran.
-    int content = frame_step_pace_content(vrr);   // MKW_PRESENT_PACE=grid|content overrides
+    // D-126: VRR too is paced by the 60 Hz grid: content pacing held the game at 30 fps on a VRR TV (vr1: a two-step
+    // frame held 33 ms made the next late, so it took two steps again); MKW_PRESENT_PACE=content still turns it on
+    int content = frame_step_pace_content(0);
     const char *fr = cfg_get("MKW_PS5_FLIP_RATE");
     g_flip_rate = fr && *fr ? atoi(fr) : high && !vrr ? 1 : 0;
     if (g_flip_rate < 0 || g_flip_rate > 2) g_flip_rate = 0;
     if (high)
         rt_log("gfx: output 119.88 Hz (RADV took VideoOut mode 15: param.json attribute3 0x40 and the TV takes 120 Hz)%s",
                g_hz < 100 ? "; the 59.94 Hz mode taken still flips on the 119.88 Hz output" : "");
-    else
+    else {
         rt_log("gfx: output 59.94 Hz (no 119.88 Hz mode listed: param.json attribute3 without 0x40, or the console's "
-               "output or the TV does not take 120 Hz)%s", want && (!strcmp(want, "120") || vrr) ? ": MKW_PS5_REFRESH="
+               "output or the TV does not take 120 Hz)%s", !strcmp(want, "120") || vrr ? ": MKW_PS5_REFRESH="
                "120/vrr cannot take one" : "");
+        if (!strcmp(want, "120") || vrr) why_no_120();
+    }
     rt_log("gfx: output mode %s: %.2f Hz output, flip rate %d (each frame shown >= %d vblanks = %.1f ms), present paced "
            "by %s", vrr ? "VRR" : high ? "120 Hz FIFO" : "60 Hz FIFO", g_out_hz, g_flip_rate, g_flip_rate + 1,
            (g_flip_rate + 1) * 1000.0 / g_out_hz, content ? "the game's content clock (each frame held for its steps)" :

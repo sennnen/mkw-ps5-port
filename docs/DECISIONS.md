@@ -3203,3 +3203,24 @@ it was paused etaHEN's `enable_kstuff_on_close` did not run: every later fake-si
   hash, the submit's copy, after a hash) and their time: the next routing target.
 - Measured, no gain, left off: the release drain by blit (rdb/rdc, 2x2: lap late presents 43-55 either way).
 
+## D-126: 4K at 120 Hz with VRR on the user's TV, chosen automatically (2026-11-13)
+
+- The new TV (4K, 120 Hz, VRR) listed only 59.94 Hz modes with attribute3 0x40040 in both param.json copies (`/app0`
+  and `/user/appmeta`, the latter updated by hand). VideoOut answered mode 15 supported (1) and configured it (0); the
+  output then idled at 44-48 Hz before the first flip: VRR's floor. RADV's WSI measures the period right after the
+  configure, saw 20.8 ms, judged "the display stayed at 60 Hz" and restored mode 1.
+- PS5_Mesa `75d6eec06e4` (local, `tools/ps5/patches/ps5_mesa-videoout-vrr-idle.patch`): with attribute3 0x40000 a
+  period of 17.5-25 ms after the configure is VRR idling and 119.88 Hz is kept. RADV rebuilt with its build id kept
+  at `cc0d2bd7994` (PS5_Vulkan `build-radv.sh` `radv_build_id`, written to PROVENANCE as `build id:`; only the WSI
+  changed), so pipeline caches and the seed stay valid; `pipeline-seed.sh` reads the build id.
+- `MKW_PS5_REFRESH=auto` (the default now): 119.88 Hz listed and the idle rate under 90 Hz → vrr; 119.88 Hz at a fixed
+  rate → 120 (FIFO, flip rate 1); else 60. `MKW_PARAM_120HZ` defaults to vrr (0x40040).
+- VRR is paced by the 60 Hz grid. Content pacing (vr1) locked the game at 30 fps: a two-step frame was held 33 ms, the
+  next started late, took two steps again. Grid under VRR (vr2, au1): 59.5-60.0 fps, laps 99.6-99.8% one refresh,
+  late frames shown at ~25 ms instead of 33.3; the measured refresh period drifts 16.54-16.61 ms with the frame
+  rate: VRR active. The 120 Hz FIFO path (a fixed 120 Hz TV) is not tested: this TV has VRR.
+- Stutter (D-125's counter, inl2): every upload left on the recording threads is the re-upload after a hash found a
+  change, 150-1350 per 5 s, 20-80 ms; the slow chunks' time is mostly tex_lock waits.
+- HDR not done: PS5_Mesa's WSI offers SRGB_NONLINEAR only; another homebrew reports VideoOut HDR from 10-bit buffers
+  (pixel format 0x8100070422000000, UNVERIFIED) and the game asks nn::vi::QueryDisplayHdrStatus (not overridden).
+

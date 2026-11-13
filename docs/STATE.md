@@ -1,6 +1,6 @@
 # State
 
-Last updated: 2026-11-13 (D-075 to D-125). Read this and DECISIONS.md first.
+Last updated: 2026-11-13 (D-075 to D-126). Read this and DECISIONS.md first.
 
 ## Where it stands (2026-11-12, 14:30)
 
@@ -65,6 +65,14 @@ Tested with a stand-in RomFS (the Mac has ~26 GiB free: the full one needs ~45 G
 A of docs/PS5_PKG.md tonight (split PPSA99204, env.txt pointing at the folder title's big files: install, the panel,
 the sandbox's /data, saves in /data/mkw/PPSA99204); (2) test B, the full package from an external drive; (3) then
 decide the release title id and move the saves.
+
+## Output on the new TV (D-126, 2026-11-13)
+
+The console is on a 4K 120 Hz VRR TV. The title now outputs 3840x2160 at 119.88 Hz with VRR, chosen by itself
+(`MKW_PS5_REFRESH=auto`), at 59.5-60 fps; late frames show at ~25 ms instead of 33. Needs our RADV patch (WSI took VRR
+idling for a refusal). Not done: HDR (WSI is SDR only; a lead in D-126), the fixed 120 Hz path untested. Next three
+steps: (1) the user's eyes on VRR; (2) HDR: a WSI 10-bit/PQ format and the game's HDR path; (3) per-texture locking
+for the remaining stutter (tex_lock waits).
 
 ## Where the stutter work ends (D-122, 2026-11-13)
 

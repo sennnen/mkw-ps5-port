@@ -34,11 +34,13 @@ rev() {
     if [ -n "${MKW_RADV_REVISION:-}" ]; then echo "$MKW_RADV_REVISION"; return; fi
     local r=""
     if command -v docker >/dev/null && colima status >/dev/null 2>&1; then
+        # the driver UUID comes from the build id (build-radv.sh's radv_build_id, else the revision)
         r=$(docker run --rm -v "$MKW_VOLUME:/work" "$MKW_IMAGE" cat /work/PS5_Vulkan/.deps/native/radv-release/PROVENANCE.txt \
-            2>/dev/null | awk '/^revision:/ {print $2}') || true
+            2>/dev/null | awk '/^build id:/ {b=$3} /^revision:/ {r=$2} END {print b ? b : r}') || true
     fi
     if [ -z "$r" ] && [ -f "${PS5_VULKAN_DIR:-}/tools/build-radv.sh" ]; then
-        r=$(sed -n 's/^mesa_revision=\([0-9a-f]*\).*/\1/p' "$PS5_VULKAN_DIR/tools/build-radv.sh" | head -1)
+        r=$(sed -n 's/^radv_build_id=\([0-9a-f]*\).*/\1/p' "$PS5_VULKAN_DIR/tools/build-radv.sh" | head -1)
+        [ -n "$r" ] || r=$(sed -n 's/^mesa_revision=\([0-9a-f]*\).*/\1/p' "$PS5_VULKAN_DIR/tools/build-radv.sh" | head -1)
         [ -n "$r" ] && say "RADV revision from build-radv.sh ($r): the build volume was not read (Colima stopped?)"
     fi
     [ -n "$r" ] || { say "cannot tell the RADV revision (set MKW_RADV_REVISION)"; return 1; }

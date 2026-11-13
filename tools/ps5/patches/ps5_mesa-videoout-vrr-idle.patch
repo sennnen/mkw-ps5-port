@@ -1,0 +1,82 @@
+From 75d6eec06e44ac7d77e9779e1960b3041a050f5f Mon Sep 17 00:00:00 2001
+From: Sennen Aldwinckle-Carr <sennen@Sennens-MacBook-Air.local>
+Date: Fri, 13 Nov 2026 21:18:06 +0000
+Subject: [PATCH] wsi/videoout: a VRR title's 119.88 Hz kept when the display
+ idles in its VRR range before the first flip (MKW port, local)
+
+---
+ src/vulkan/wsi/wsi_common_videoout.c | 34 +++++++++++++++++++++-------
+ 1 file changed, 26 insertions(+), 8 deletions(-)
+
+diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_videoout.c
+index d8dc6bf4f6c..4c886ea5eed 100644
+--- a/src/vulkan/wsi/wsi_common_videoout.c
++++ b/src/vulkan/wsi/wsi_common_videoout.c
+@@ -78,6 +78,14 @@
+  * (a 120 Hz mode that requires VRR), which turns the system's VRR off; retail titles with VRR
+  * declare 0x40 with 0x40000. VideoOut itself grants mode 15 or refuses it. */
+ #define VIDEOOUT_ATTRIBUTE3_HIGH_FRAME_RATE 0x40u
++/* attribute3 bit retail VRR titles carry with 0x40 (PS5_Mesa 12d03913d06's note). Under VRR the
++ * display refreshes when a flip comes: with no flips yet (the period is measured before the first
++ * present) it idles at the bottom of its range, 48 Hz (20.8 ms; MKW port, 2026-11-13, a VRR TV).
++ * A period in this window after mode 15 was granted to such a title is VRR idling, not a display
++ * left at 60 Hz (16.7 ms). */
++#define VIDEOOUT_ATTRIBUTE3_VRR 0x40000u
++#define VIDEOOUT_VRR_IDLE_MIN_NS UINT64_C(17500000)
++#define VIDEOOUT_VRR_IDLE_MAX_NS UINT64_C(25000000)
+ 
+ #if !defined(__PROSPERO__)
+ /* The host model: flips show at once and a vblank comes every millisecond,
+@@ -315,23 +323,28 @@ struct wsi_videoout {
+ /* --- VideoOut ------------------------------------------------------------ */
+ 
+ /* The title's param.json: /app0's, or the one PS5_VIDEOOUT_PARAM_JSON names, for a title
+- * without /app0 (an elevated process does not see it). */
+-static bool
+-videoout_title_declares_high_frame_rate(void)
++ * without /app0 (an elevated process does not see it). Its attribute3, 0 when unread. */
++static unsigned long
++videoout_title_attribute3(void)
+ {
+    const char *const path = getenv("PS5_VIDEOOUT_PARAM_JSON");
+    FILE *const file = fopen(path != NULL && path[0] != '\0' ? path : "/app0/sce_sys/param.json", "rb");
+    if (file == NULL)
+-      return false;
++      return 0;
+    char text[16384];
+    const size_t length = fread(text, 1, sizeof(text) - 1, file);
+    fclose(file);
+    text[length] = '\0';
+    const char *at = strstr(text, "\"attribute3\"");
+    if (at == NULL || (at = strchr(at, ':')) == NULL)
+-      return false;
+-   const unsigned long value = strtoul(at + 1, NULL, 0);
+-   return (value & VIDEOOUT_ATTRIBUTE3_HIGH_FRAME_RATE) == VIDEOOUT_ATTRIBUTE3_HIGH_FRAME_RATE;
++      return 0;
++   return strtoul(at + 1, NULL, 0);
++}
++
++static bool
++videoout_title_declares_high_frame_rate(void)
++{
++   return (videoout_title_attribute3() & VIDEOOUT_ATTRIBUTE3_HIGH_FRAME_RATE) == VIDEOOUT_ATTRIBUTE3_HIGH_FRAME_RATE;
+ }
+ 
+ /* The refresh period: the median of a few intervals between vblank waits,
+@@ -390,7 +403,12 @@ videoout_open_locked(void)
+       if (out->high_frame_rate) {
+          /* A period of 0 is a failed wait: never taken for 119.88 Hz */
+          const uint64_t period = videoout_vblank_period_ns(out->handle);
+-         if (period == 0 || period > VIDEOOUT_HIGH_REFRESH_LIMIT_NS) {
++         const bool vrr_idle = (videoout_title_attribute3() & VIDEOOUT_ATTRIBUTE3_VRR) != 0 &&
++                               period >= VIDEOOUT_VRR_IDLE_MIN_NS && period <= VIDEOOUT_VRR_IDLE_MAX_NS;
++         if (vrr_idle)
++            fprintf(stderr, "wsi/videoout: 119.88 Hz accepted; a vblank every %.3f ms before any flip: VRR idling\n",
++                    (double)period / 1e6);
++         if (!vrr_idle && (period == 0 || period > VIDEOOUT_HIGH_REFRESH_LIMIT_NS)) {
+             sceVideoOutConfigureOutput(out->handle, PS5_VIDEO_OUT_MODE_RESTORE, NULL, NULL, NULL);
+             out->high_frame_rate = false;
+             if (period == 0)
+-- 
+2.55.0
+

@@ -1,5 +1,10 @@
 # Output modes: 60 Hz, 120 Hz, VRR (D-089)
 
+**Now (D-126):** `MKW_PS5_REFRESH=auto` by default and param attribute3 0x40040 by default. On the user's 4K 120 Hz VRR
+TV the game measures the output idling at ~47 Hz before its first flip, takes VRR, and paces by the 60 Hz grid
+(content pacing, section 3, locked the game at 30 fps there: off unless `MKW_PRESENT_PACE=content`). RADV needs
+`tools/ps5/patches/ps5_mesa-videoout-vrr-idle.patch`, else its WSI takes VRR idling for a refused 120 Hz mode.
+
 Where we are: `MKW_FPS=60 MKW_REPLAY_PAR=1 MKW_FRAME_STEP=1` renders ~57.5 fps at full game speed on a 59.94 Hz
 output; ~96% of frames make one vsync, ~4% take two (33.3 ms on screen), most frames' work is 16-19 ms. The game's
 simulation steps a fixed 1/60 s; the host's frame step (game.c, D-071) hands it 1 or 2 steps a frame from real time.
