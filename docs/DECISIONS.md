@@ -3254,3 +3254,20 @@ it was paused etaHEN's `enable_kstuff_on_close` did not run: every later fake-si
 - The run name check: fx1 existed, the harness refused it and an old log was read by mistake; the fresh name fh120a
   is the run.
 
+## D-130: HDR10 output (MKW_HDR=1; off by default until the user has looked) (2026-11-13)
+
+- The game asks `nn::vi::QueryDisplayHdrStatus` and `QueryDisplayHdrPaperWhite` every frame (frame manager, main
+  0x700226ce40). Overridden (ov_gfx.c): HDR on when `MKW_HDR=1` and the swapchain is HDR10; peak
+  `MKW_HDR_PEAK_NITS` (1000), paper white `MKW_HDR_PAPER_WHITE` (203). The game then sends HDR metadata (203, 1000)
+  and writes PQ into its window, which stays RGBA8 (NVN format 37): on an SDR swapchain it looked washed out.
+- PS5_Mesa WSI (local, `tools/ps5/patches/ps5_mesa-videoout-vrr-hdr.patch`, six commits from `cc0d2bd7994`): surface
+  format A2B10G10R10_UNORM_PACK32 in HDR10_ST2084; the set is registered SDR then changed in place to VideoOut pixel
+  format 0x8100070422000000 (`sceVideoOutSubmitChangeBufferAttribute2`); messages kept for `wsi_videoout_messages()`.
+  Our present picks that format under MKW_HDR and falls back to SDR when refused.
+- VideoOut refused every 10-bit format (0x80290003: registered or changed, six codes tried) until param.json
+  `attribute` carried 0x62000000, the HDR-capable title flags the Kodi PS5 port and ProsperoLight declare (GPL
+  projects: the flag and call order learnt, no code taken). Now a build default (`MKW_PARAM_HDR`, 1).
+- `sceVideoOutGetOutputStatus` reads 2, 1, 0x0d in play (HDR output, flag, 119.88 Hz). hdr9a: HDR10 swapchain, game
+  HDR on, 58.9-59.4 fps. The picture is not yet judged by the user (UNVERIFIED by eye).
+- A newer module SDK (0x08000001) stopped the title from launching (hdr6a): kept at 0x02000009.
+

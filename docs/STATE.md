@@ -70,7 +70,7 @@ decide the release title id and move the saves.
 
 The console is on a 4K 120 Hz VRR TV. VideoOut reports 3840x2160 at 119.88 Hz with the param (D-128; D-127's
 retraction was wrong); the refresh follows the 60 fps frames (VRR). The TV's VRR indicator is not yet confirmed by eye. Needs our RADV patch (WSI took VRR
-idling for a refusal). Not done: HDR (WSI is SDR only; a lead in D-126), the fixed 120 Hz path untested. Next three
+idling for a refusal). HDR10 (D-130): built, `MKW_HDR=1`, the TV takes it; the picture not yet judged by the user. Next three
 steps: (1) the user's eyes on VRR; (2) HDR: a WSI 10-bit/PQ format and the game's HDR path; (3) per-texture locking
 for the remaining stutter (tex_lock waits).
 

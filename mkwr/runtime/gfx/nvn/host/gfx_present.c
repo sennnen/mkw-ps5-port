@@ -13,6 +13,7 @@
 // The in-game menu (ui/menu/menu.h) draws over the game image in the present's command buffer, after the blit. The window's
 // size and fullscreen state are the settings MKW_WINDOW_SIZE and MKW_FULLSCREEN, which the back end applies at start
 // and whenever a cfg_set changes them (window_settings_live -> gfx_window_apply_settings).
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -157,6 +158,8 @@ void gfx_window_set_refresh(double hz) {
 static PlatRMutex g_pl;
 static VkSwapchainKHR g_sc;
 static VkFormat g_sc_fmt;
+static _Atomic int g_hdr_active;   // D-130: the swapchain is HDR10
+int gfx_hdr_active(void) { return g_hdr_active; }
 static VkExtent2D g_sc_ext;
 static int g_scaler;                        // the last present: 0 the game image 1:1, 1 scaled by the blit, 2 by FSR
 static uint32_t g_sc_n;
@@ -360,6 +363,15 @@ static int create_swapchain(void) {
     // UNORM: the blit writes the bytes the game wrote (no sRGB encode).
     VkSurfaceFormatKHR sf = fmts[0];
     int found = 0;
+    // D-130: HDR (MKW_HDR=1): the game's PQ output (its window stays RGBA8) into a 10-bit HDR10 swapchain; the blit
+    // widens the values unchanged. When the surface or the output refuses it, SDR, and the game is told HDR is off.
+    static int hdr_refused;
+    const char *he = cfg_get("MKW_HDR");
+    int want_hdr = he && atoi(he) > 0 && !hdr_refused;
+    for (uint32_t i = 0; i < nf && !found && want_hdr; i++)
+        if (fmts[i].format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 && fmts[i].colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT)
+            sf = fmts[i], found = 1;
+    if (want_hdr && !found) rt_log("gfx: MKW_HDR: the surface offers no HDR10 format: SDR");
     for (uint32_t i = 0; i < nf && !found; i++)
         if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { sf = fmts[i]; found = 1; }
     for (uint32_t i = 0; i < nf && !found; i++)
@@ -380,6 +392,24 @@ static int create_swapchain(void) {
         .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = pick_present_mode(c->phys), .clipped = VK_TRUE,
         .oldSwapchain = old};
     VkResult r = vkCreateSwapchainKHR(c->device, &ci, NULL, &g_sc);
+    if (r != VK_SUCCESS && sf.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT) {   // the output did not take HDR10
+        rt_log("gfx: the HDR10 swapchain was refused (%d): SDR", (int)r);
+#if defined(__PROSPERO__) && defined(MKW_RADV_VIDEOOUT_HANDLE)
+        {
+            extern const char *wsi_videoout_messages(void);
+            extern int wsi_videoout_last_error(void);
+            rt_log("gfx: VideoOut's last refusal 0x%08x; RADV said: %s", (unsigned)wsi_videoout_last_error(),
+                   wsi_videoout_messages());
+        }
+#endif
+        hdr_refused = 1;
+        for (uint32_t i = 0; i < nf; i++)
+            if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) sf = fmts[i];
+        ci.imageFormat = sf.format, ci.imageColorSpace = sf.colorSpace;
+        r = vkCreateSwapchainKHR(c->device, &ci, NULL, &g_sc);
+    }
+    g_hdr_active = r == VK_SUCCESS && sf.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT;
+    if (g_hdr_active) rt_log("gfx: HDR10 swapchain (A2B10G10R10, ST 2084): the game is told HDR is on (MKW_HDR)");
     if (r != VK_SUCCESS) {
         rt_log("gfx: vkCreateSwapchainKHR failed (%d)", (int)r);
         g_sc = old;

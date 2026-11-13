@@ -7,6 +7,7 @@
 //   nvnBootstrapLoader   the end of --boot (rt_boot_event "nvn"); otherwise the synthetic address of an NVN proc (nvn_procs.c)
 #include <stdint.h>
 
+#include "cfg.h"
 #include "gfx.h"
 #include "host.h"
 #include "ov.h"
@@ -114,6 +115,51 @@ static void ov_vsync_event(Cpu *c) {
     ret_x(c, 0);
 }
 
+// ---- HDR (D-130): the game's frame manager asks every frame (main 0x700226ce40): QueryDisplayHdrStatus fills its "HDR
+// on" byte and a peak luminance (u16, nits; it keeps the smaller of that and its own cap), QueryDisplayHdrPaperWhite
+// the paper white (u16 nits, scaled by its float). MKW_HDR=1 answers on; MKW_HDR_PEAK_NITS (1000) and
+// MKW_HDR_PAPER_WHITE (203, BT.2408's graphics white) the levels. Off (the default): the answers SDR gives.
+static int hdr_cfg(const char *k, int def) {
+    const char *e = cfg_get(k);
+    return e && *e ? atoi(e) : def;
+}
+int gfx_hdr_active(void);   // gfx_present.c: the swapchain is HDR10
+static int hdr_on(void) { return hdr_cfg("MKW_HDR", 0) > 0 && gfx_hdr_active(); }
+
+// Result nn::vi::QueryDisplayHdrStatus(bool *on, HdrOutputFormat *format, u16 *peak_nits, const Display *display)
+static void ov_hdr_status(Cpu *c) {
+    uint8_t *on = arg_p(c, 0);
+    uint32_t *fmt = arg_p(c, 1);
+    uint16_t *peak = arg_p(c, 2);
+    int h = hdr_on();
+    if (on) *on = (uint8_t)h;
+    if (fmt) *fmt = h ? 1u : 0u;   // the enum's values are not known; the frame manager drops it
+    if (peak) *peak = (uint16_t)(h ? hdr_cfg("MKW_HDR_PEAK_NITS", 1000) : 0);
+    static int logged;
+    if (!logged++) rt_log("vi: QueryDisplayHdrStatus answered HDR %s, peak %u nits (MKW_HDR, D-130)", h ? "on" : "off",
+                          h ? (unsigned)hdr_cfg("MKW_HDR_PEAK_NITS", 1000) : 0u);
+    ret_x(c, 0);
+}
+
+// Result nn::vi::QueryDisplayHdrPaperWhite(u16 *nits, const Display *display)
+static void ov_hdr_paper_white(Cpu *c) {
+    uint16_t *pw = arg_p(c, 0);
+    if (pw) *pw = (uint16_t)hdr_cfg("MKW_HDR_PAPER_WHITE", 203);
+    ret_x(c, 0);
+}
+
+// Result nn::vi::SetLayerNextHdr{Standard,Extended}ContentLuminanceRangeMetadata(Layer *, u16, u16): logged once
+static void ov_hdr_meta_std(Cpu *c) {
+    static int n;
+    if (n++ < 2) rt_log("vi: HDR standard content luminance %u..%u", (unsigned)(uint16_t)arg_x(c, 1), (unsigned)(uint16_t)arg_x(c, 2));
+    ret_x(c, 0);
+}
+static void ov_hdr_meta_ext(Cpu *c) {
+    static int n;
+    if (n++ < 2) rt_log("vi: HDR extended content luminance %u..%u", (unsigned)(uint16_t)arg_x(c, 1), (unsigned)(uint16_t)arg_x(c, 2));
+    ret_x(c, 0);
+}
+
 // void *nvnBootstrapLoader(const char *name): the first NVN call
 static void ov_nvn_bootstrap(Cpu *c) {
     const char *name = arg_p(c, 0);
@@ -138,3 +184,7 @@ HOST_OVERRIDE("_ZN2nn2vi11CreateLayerEPPNS0_5LayerEPNS0_7DisplayE", ov_create_la
 HOST_OVERRIDE("_ZN2nn2vi15GetNativeWindowEPPvPNS0_5LayerE", ov_native_window);
 HOST_OVERRIDE("_ZN2nn2vi20GetDisplayVsyncEventEPNS_2os15SystemEventTypeEPNS0_7DisplayE", ov_vsync_event);
 HOST_OVERRIDE("nvnBootstrapLoader", ov_nvn_bootstrap);
+HOST_OVERRIDE("_ZN2nn2vi21QueryDisplayHdrStatusEPbPNS0_15HdrOutputFormatEPtPKNS0_7DisplayE", ov_hdr_status);
+HOST_OVERRIDE("_ZN2nn2vi25QueryDisplayHdrPaperWhiteEPtPKNS0_7DisplayE", ov_hdr_paper_white);
+HOST_OVERRIDE("_ZN2nn2vi52SetLayerNextHdrStandardContentLuminanceRangeMetadataEPNS0_5LayerEtt", ov_hdr_meta_std);
+HOST_OVERRIDE("_ZN2nn2vi52SetLayerNextHdrExtendedContentLuminanceRangeMetadataEPNS0_5LayerEtt", ov_hdr_meta_ext);

@@ -586,6 +586,10 @@ NVN_API(nvnWindowBuilderSetTextures) {
     if (n < 0 || n > 4 || (n && !t)) rt_fatal("nvn: WindowBuilderSetTextures with %d textures at %p", n, (const void *)t);
     b->ntex = n;
     for (int i = 0; i < n; i++) b->tex[i] = t[i];
+    if (n) {   // D-130: the window's format says whether the game presents SDR or its HDR output
+        const tex_t *t0 = (const tex_t *)t[0];
+        rt_log("nvn: window textures: %d of %ux%u, NVN format %u", n, t0->d.width, t0->d.height, (unsigned)t0->d.format);
+    }
 }
 // TotK sets two active images; the limit bounds what WindowAcquireTexture hands out. No prototype in nvn.h.
 NVN_API(nvnWindowBuilderSetNumActiveTextures) {

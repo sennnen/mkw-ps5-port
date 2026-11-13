@@ -41,7 +41,7 @@ art=()   # home-screen art from tools/ps5/make-art.sh (game-derived, in $MKW_WOR
 # The home screen's name: MKW_TITLE_NAME, else the dump's control data, else param.json's neutral default (D-104)
 title_name=$(python3 -I "$MKW_ROOT/tools/pkgbuilder/title_name.py" "${MKW_DUMP_DIR:-}")
 docker run --rm -v "$MKW_VOLUME:/work" -v "$MKW_ROOT:/mkw:ro" -v "$OBJ:$OBJ:ro" -v "$DEPS:/deps:ro" -v "$OUT:/out" ${art[@]+"${art[@]}"} \
-    -e OBJ="$OBJ" -e MKW_PARAM_120HZ="${MKW_PARAM_120HZ:-vrr}" -e MKW_TITLE_NAME="$title_name" -w /work/PS5_Vulkan "$MKW_IMAGE" bash -euo pipefail -c '
+    -e OBJ="$OBJ" -e MKW_PARAM_120HZ="${MKW_PARAM_120HZ:-vrr}" -e MKW_MODULE_SDK="${MKW_MODULE_SDK:-0x02000009}" -e MKW_PARAM_HDR="${MKW_PARAM_HDR:-1}" -e MKW_TITLE_NAME="$title_name" -w /work/PS5_Vulkan "$MKW_IMAGE" bash -euo pipefail -c '
 root=$PWD
 sdk_root=$root/.deps/native/ps5-payload-sdk
 native=$root/tooling/native
@@ -72,7 +72,7 @@ mapfile -t objs < "$OBJ/link.txt"
     --as-needed "$sdk_root"/target/lib/*.so
 "$tool" link --in "$work/llvm-pie.elf" --out "$work/eboot.elf" --stub-dir "$sdk_root/target/lib" \
     --stub "$work/stubs/libSceAgc.so" --stub "$work/stubs/libSceAgcDriver.so" \
-    --module-sdk 0x02000009 --companion-sdk 0x08050001 --file-name eboot.elf
+    --module-sdk "$MKW_MODULE_SDK" --companion-sdk 0x08050001 --file-name eboot.elf
 app=/out/$title_id
 rm -rf "$app"; mkdir -p "$app/sce_sys" "$app/sce_module"
 "$tool" self --sign --in "$work/eboot.elf" --out "$app/eboot.bin" --magic 0x1D3D154F
@@ -83,6 +83,12 @@ case "$MKW_PARAM_120HZ" in 0|"") a3= ;; 1) a3=0x40 ;; vrr) a3=0x40040 ;; *) a3=$
 if [ -n "$a3" ]; then
     python3 -c "import json,sys; p=sys.argv[1]; d=json.load(open(p)); d[\"attribute3\"]=int(sys.argv[2],0); json.dump(d,open(p,\"w\"),indent=2)" "$app/sce_sys/param.json" "$a3"
     echo "param.json attribute3 = $a3 (MKW_PARAM_120HZ=$MKW_PARAM_120HZ)"
+fi
+# D-130: attribute 0x62000000, the HDR-capable title flags (the Kodi PS5 port and ProsperoLight declare them; without them
+# VideoOut refused every 10-bit scanout format, 0x80290003). MKW_PARAM_HDR=0 leaves them out.
+if [ "$MKW_PARAM_HDR" != 0 ]; then
+    python3 -c "import json,sys; p=sys.argv[1]; d=json.load(open(p)); d[\"attribute\"]=int(d.get(\"attribute\",0))|0x62000000; json.dump(d,open(p,\"w\"),indent=2)" "$app/sce_sys/param.json"
+    echo "param.json attribute |= 0x62000000 (HDR-capable title, MKW_PARAM_HDR)"
 fi
 cp "$root/sce_sys/icon0.png" "$app/sce_sys/" 2>/dev/null || true
 for f in icon0.png pic0.png pic1.png save_data.png; do [ ! -f "/art/$f" ] || cp "/art/$f" "$app/sce_sys/"; done

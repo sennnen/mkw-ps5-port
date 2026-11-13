@@ -305,7 +305,19 @@ static uint64_t vb_poll(int64_t after, int64_t *c, unsigned *calls) {
 // D-127: what VideoOut says the output is (PS4 layout of SceVideoOutResolutionStatus: full w/h, pane w/h, u64 refresh
 // rate code, float screen inches, u16 flags; UNVERIFIED on the PS5, so the raw words are logged too). Read-only.
 int sceVideoOutGetResolutionStatus(int32_t handle, void *status);
+int sceVideoOutGetOutputStatus(int32_t handle, void *status);
 static void output_status_log(void) {
+    {   // D-130: dynamic range (1 SDR, 2 HDR per AnyPS5's notes on SharpProspero; layout UNVERIFIED: raw words)
+        uint32_t o[32] = {0};
+        int ro = sceVideoOutGetOutputStatus(vb_handle, o);
+        static uint32_t last[12];
+        static int said;
+        if (!said || memcmp(last, o, sizeof last)) {
+            said = 1, memcpy(last, o, sizeof last);
+            rt_log("display: VideoOut output status (%d): %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x", ro,
+                   o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7], o[8], o[9], o[10], o[11]);
+        }
+    }
     uint32_t w[32] = {0};
     int r = sceVideoOutGetResolutionStatus(vb_handle, w);
     uint64_t rate;
@@ -477,6 +489,7 @@ int gfx_window_vk_extensions(const char **out, int max) {
     int k = 0;
     if (k < max) out[k++] = "VK_KHR_surface";
     if (k < max) out[k++] = "VK_KHR_display";
+    if (k < max) out[k++] = "VK_EXT_swapchain_colorspace";   // D-130: the HDR10 surface format (RADV has it)
     return k;
 }
 
