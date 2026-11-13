@@ -1,6 +1,6 @@
 # State
 
-Last updated: 2026-11-13 (D-075 to D-122). Read this and DECISIONS.md first.
+Last updated: 2026-11-13 (D-075 to D-123). Read this and DECISIONS.md first.
 
 ## Where it stands (2026-11-12, 14:30)
 
@@ -68,7 +68,8 @@ decide the release title id and move the saves.
 
 ## Where the stutter work ends (D-122, 2026-11-13)
 
-The late lap frames (13-22 a minute over 25 ms, 1% low 44-50; 99.6-99.9% of frames one vblank on the display) are the
+On screen (D-123): the laps show 2-7 repeated frames a minute (0.0-0.2% held two vblanks), the minute of the course load
+and intro 0.6-0.9%. The game-side late frames (13-22 a minute over 25 ms, 1% low 44-50) are the
 replay's bursts of first-use texture work for textures the game streams in. Every way of spreading or moving that work
 tried so far (unlocked uploads, unlocked creation, pre-passes, smaller chunks, idle warming) was measured and none moved
 the figures; texture pop-in would, and the user declined it. The Mac's disk: `colima ssh -- sudo fstrim -av` after a day

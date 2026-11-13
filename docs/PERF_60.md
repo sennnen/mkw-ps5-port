@@ -1003,6 +1003,23 @@ artefact (the PS5 lock wrappers' addresses); the chains show none.
 - Not tried, and why: texture pop-in (the user declined it, 13/11); recording submissions in parallel with each other (the
   frame waits for all of its submissions, so a 20 ms chunk would still make a late frame).
 
+## (x) What reaches the screen; the pacing modes re-measured (lva, lvb, lvc, ffa; D-123)
+
+The `frametime:` counts are the game's frame intervals. The `display:` lines (the vblank clock, D-097) say what the
+screen showed: in today's plain runs (pmb0, cza1, sha, shb) the laps hold 0.0-0.2% of frames for two vblanks (2-7 a
+minute) and the race-start minute 0.6-0.9%: the queue and pacing absorb most of the 13-22 intervals over 25 ms.
+Re-measured now that most late frames are 25-35 ms (dv6 was at 52-57 fps):
+
+| shown for two vblanks | laps | race-start minute |
+|---|---|---|
+| grid (default) | 0.0-0.2% | 0.6-0.9% |
+| `MKW_PRESENT_PACE=vblank`, slack auto (settled at 2 ms) | 0.2-0.5% | 0.9-1.1% |
+| `MKW_PRESENT_PACE=vblank MKW_PACE_SLACK_MS=12` | 0.1-0.2% | 0.7% |
+| `MKW_PRESENT_PACE=fifo` | 0.1-0.2% | 0.8% |
+
+The grid stays the default. What is left on screen: 2-7 repeated frames a minute in the laps, ~20-35 in the minute of
+the course load, the intro and lap 1.
+
 ## Ranked plan (expected ms a frame on the path, risk)
 
 1. **System-call cost** (section c; D-086 took ~6 fps of it in our code, section f; what is left: ~250 futex waits and

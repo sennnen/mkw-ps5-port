@@ -3175,3 +3175,8 @@ it was paused etaHEN's `enable_kstuff_on_close` did not run: every later fake-si
   design that removes the bursts from the frame.
 - Laps on the usual course: 59.7-59.9 fps, 1% low 44-50, 13-22 frames a minute over 25 ms (11-18 of them the replay),
   99.6-99.9% of frames one vblank on the display.
+
+## D-123: the stutter as the screen shows it; pacing modes re-measured, the grid stays (2026-11-13)
+
+- `display:` lines: laps 0.0-0.2% of frames shown for two vblanks (2-7 a minute), the race-start minute 0.6-0.9%. The
+  vblank lock (auto slack or 12 ms) and FIFO queueing are no better (lva, lvb, lvc, ffa).
