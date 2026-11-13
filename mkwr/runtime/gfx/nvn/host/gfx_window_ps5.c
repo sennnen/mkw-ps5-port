@@ -302,6 +302,21 @@ static uint64_t vb_poll(int64_t after, int64_t *c, unsigned *calls) {
     }
 }
 
+// D-127: what VideoOut says the output is (PS4 layout of SceVideoOutResolutionStatus: full w/h, pane w/h, u64 refresh
+// rate code, float screen inches, u16 flags; UNVERIFIED on the PS5, so the raw words are logged too). Read-only.
+int sceVideoOutGetResolutionStatus(int32_t handle, void *status);
+static void output_status_log(void) {
+    uint32_t w[32] = {0};
+    int r = sceVideoOutGetResolutionStatus(vb_handle, w);
+    uint64_t rate;
+    memcpy(&rate, &w[4], 8);
+    const char *name = rate == 3 ? "59.94 Hz" : rate == 13 ? "119.88 Hz" : rate == 2 ? "50 Hz" : rate == 1 ? "23.98 Hz" :
+                       rate == 35 ? "89.91 Hz" : "unknown code";
+    rt_log("display: VideoOut says (%d) %ux%u (pane %ux%u), refresh code %llu (%s, PS4 codes), flags 0x%x; words %08x %08x "
+           "%08x %08x %08x %08x %08x %08x %08x %08x", r, w[0], w[1], w[2], w[3], (unsigned long long)rate, name,
+           w[7] & 0xffff, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9]);
+}
+
 static void vblank_main(void *arg) {
     (void)arg;
     plat_thread_priority(PLAT_PRIO_HIGHEST);
@@ -400,6 +415,11 @@ static void vblank_main(void *arg) {
             cur = a, since = c, seen_ok = 1;
         }
         uint64_t tn = kern_now_ns();
+        static uint64_t rs_t;   // D-127: the console's own report of the output, every 10 s (MKW_DISPLAY_LOG)
+        if (tn - rs_t >= 10000000000ull) {
+            rs_t = tn;
+            output_status_log();
+        }
         if (tn - lt0 >= 60000000000ull) {
             double f = nfr ? 100.0 / (double)nfr : 0;
             rt_log("display: %llu frames shown over %llu vblanks in %.1f s (vblank %.4f ms, %s): on screen 1 vblank %.1f%%, "

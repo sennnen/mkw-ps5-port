@@ -3234,3 +3234,14 @@ it was paused etaHEN's `enable_kstuff_on_close` did not run: every later fake-si
 - Rule: an output mode is verified by the TV's own readout and `sceVideoOutGetResolutionStatus`, never by vblank
   timing alone.
 
+## D-128: D-127 was wrong, D-126 stands: VideoOut reports 4K at 119.88 Hz (2026-11-13)
+
+- `display: VideoOut says` (sceVideoOutGetResolutionStatus every 10 s, read-only): with attribute3 0x40040 (rs1)
+  3840x2160, refresh code 13 for the whole race; with 0 (rs0) code 3. In the PS4 codes 13 is 119.88 Hz and 3 is
+  59.94 Hz; the PS5's numbers match that split (word 6, 60.0 in both, is not the rate). The vblank period in play
+  follows the frames (16.54-16.61 ms; a fixed 119.88 Hz output would give 8.34): VRR at the game's 60 fps.
+- The TV's "60" is VRR following 60 fps; the blank at launch is the switch to the 120 Hz mode, as retail titles do.
+  The game simulates at 60 fps: 120 Hz output does not make 120 fps.
+- Restored: attribute3 0x40040 on the console and as the build default. The TV's own VRR indicator is not yet
+  confirmed by the user (UNVERIFIED by eye).
+

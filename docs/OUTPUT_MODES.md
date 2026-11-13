@@ -1,7 +1,7 @@
 # Output modes: 60 Hz, 120 Hz, VRR (D-089)
 
-**D-127: D-126's VRR claim was wrong** (the TV blanked and stayed at 4K60); param attribute3 is 0 again by default.
-**D-126 as written:** `MKW_PS5_REFRESH=auto` by default and param attribute3 0x40040 by default. On the user's 4K 120 Hz VRR
+**D-128:** VideoOut's own report (refresh code 13) confirms 4K 119.88 Hz with the param; D-127's retraction was wrong.
+**D-126:** `MKW_PS5_REFRESH=auto` by default and param attribute3 0x40040 by default. On the user's 4K 120 Hz VRR
 TV the game measures the output idling at ~47 Hz before its first flip, takes VRR, and paces by the 60 Hz grid
 (content pacing, section 3, locked the game at 30 fps there: off unless `MKW_PRESENT_PACE=content`). RADV needs
 `tools/ps5/patches/ps5_mesa-videoout-vrr-idle.patch`, else its WSI takes VRR idling for a refused 120 Hz mode.
