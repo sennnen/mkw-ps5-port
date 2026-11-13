@@ -661,6 +661,7 @@ VkCommandBuffer vk_sync_split_with(const VkCommandBuffer *extra, int nextra) {
     if (full) vk_queue_unlock();
     else vk_queue_order_unlock();
     vk_sparse_unlock();
+    vk_tex_upjobs_wait();   // D-124: first texture uploads queued to the workers, into the batch first
     vk_upload_flush(0);   // the uploads this part asked for precede it in queue order
     VkCommandBuffer pro = prologue(c, cur_fence);
     if (ss) q1 = kern_now_ns(), ss_ns[SS_SPLIT_PRO] += q1 - q0, q0 = q1;
@@ -807,6 +808,7 @@ uint64_t vk_sync_submit(const uint64_t *handles, int n) {
     if (full) vk_queue_unlock();
     else vk_queue_order_unlock();
     vk_sparse_unlock();
+    vk_tex_upjobs_wait();   // D-124
     vk_upload_flush(0);
     if (ss) q1 = kern_now_ns(), ss_ns[SS_UPLOAD] += q1 - q0, q0 = q1;
     VkCommandBuffer pro = prologue(c, fence);

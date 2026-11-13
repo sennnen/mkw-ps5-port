@@ -343,6 +343,10 @@ void vk_exec_par_slow_reset(void);
 // and one of them prepared as its first binding would (any thread)
 int vk_texture_new_slots(const uint64_t *handles, int n, int *ids, int cap);
 void vk_texture_prepare_slot(int id);
+// D-124 (MKW_TEX_UPJOB): waits until every queued first texture upload is in the upload batch; nothing when the caller
+// holds tex_lock (the workers need it) or is a worker
+void vk_tex_upjobs_wait(void);
+int vk_mem_is_recording(void);   // D-124: this thread records a submission now (vk_mem_recording)
 extern uint64_t vk_tex_created;   // D-118: texture entries made so far (entry_of), for MKW_TEX_PREPASS=1's bursts
 const char *vk_exec_par_slow(void);
 // Deferred destruction: freed once the upload batches recorded so far and the timeline value last noted have completed.

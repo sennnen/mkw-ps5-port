@@ -264,6 +264,7 @@ static int up_unlock_on(void) {
 }
 
 // Under tex_lock: whether e's upload may be staged in the unlocked window, and what of e that needs.
+static _Thread_local int plan_raw_job;   // D-124: pre_plan for an upload job takes BCn plain copies too
 static void pre_plan(Tex *e, UpPre *p) {
     if (!up_unlock_on() || trace_addr != 0) return;   // MKW_TRACE_ADDR (or not yet read): the locked path logs
     const nvn_texdesc *d = &e->t.d;
@@ -280,7 +281,7 @@ static void pre_plan(Tex *e, UpPre *p) {
         // D-119, default 0: rwa1/rwb1 against rwa0/rwb0 the same (intro 11 and 10 slow frames against 11 and 13, laps
         // within the spread); 1 stages BCn copies outside tex_lock too
         if (raw_on < 0) raw_on = rt_knob("TEX_UP_RAW", "0");
-        if (raw_on <= 0 || e->f.expand_rgb || bw < 4 || bh < 4 || e->gpu_dirty || e->pub.gpu_owned) return;
+        if ((raw_on <= 0 && !plan_raw_job) || e->f.expand_rgb || bw < 4 || bh < 4 || e->gpu_dirty || e->pub.gpu_owned) return;
         raw = 1;
     }
     *p = (UpPre){.want = 1, .known = e->uploaded && e->hashed, .old_hash = e->hash, .d = *d, .mem = e->t.mem,
@@ -756,6 +757,14 @@ static int edge_hash(const uint8_t *mem, uint64_t size, uint64_t *h, uint64_t *n
 
 static uint64_t hu_n, hu_redo;   // tex_lock: hashes made without the lock, and those whose lookup was made again
 static void stale_log(void);   // MKW_TEX_STALE_CMP (below)
+// D-125 (MKW_SLOW_REC_MS): uploads made inline on a recording thread, by refresh's site: 0 no hash, 1 at the submit's
+// copy, 2 after a hash; count and ns (tex_lock)
+static uint64_t inl_n[3], inl_ns[3];
+static void inl_note(int site, uint64_t t0) {
+    if (!t0 || !vk_mem_is_recording()) return;
+    inl_n[site]++, inl_ns[site] += plat_now_ns() - t0;
+}
+
 static void hash_log(void) {
     uint64_t now = plat_now_ns();
     if (now - H.log_ns < 5000000000ull) return;
@@ -776,6 +785,11 @@ static void hash_log(void) {
                "(MKW_TEX_UP_UNLOCK)", (unsigned long long)hu_n, (unsigned long long)hu_redo, (unsigned long long)upu_n,
                (unsigned long long)upu_fell);
     hu_n = hu_redo = upu_n = upu_fell = 0;
+    if (H.log_ns && (inl_n[0] | inl_n[1] | inl_n[2]))
+        rt_log("vk: inline uploads on recording threads in 5 s: no hash %llu (%.1f ms), at the submit's copy %llu (%.1f ms), "
+               "after a hash %llu (%.1f ms) (D-125)", (unsigned long long)inl_n[0], inl_ns[0] / 1e6,
+               (unsigned long long)inl_n[1], inl_ns[1] / 1e6, (unsigned long long)inl_n[2], inl_ns[2] / 1e6);
+    memset(inl_n, 0, sizeof inl_n), memset(inl_ns, 0, sizeof inl_ns);
     uint64_t t = now;
     memset(&H, 0, sizeof H);
     H.log_ns = t;
@@ -975,11 +989,244 @@ static void known_mark(Tex *e, uint64_t h) {
 }
 
 // 1: the hash ran without the lock and e may be gone (storage_hash): the caller looks it up again.
+// ---- MKW_TEX_UPJOB (ours, D-124; PS5 1, elsewhere 0): a texture's first upload, met at a draw binding, goes to upload
+// worker threads instead of being made by the recording thread that met it. The draw needs only the image (its
+// descriptor), not its content; the content must be in the upload batch before the part with the draw reaches the
+// queue, so every part's send (vk_sync.c) first waits for the queued uploads (vk_tex_upjobs_wait). The first-use work of
+// the textures the game streams in (hash, deswizzle into staging, recording the decode: ~60% of a slow chunk, tma1)
+// then runs on the workers while the recording threads go on with the draws; nothing is shown before its upload.
+// GPU-decoded ASTC of one staging chunk only (pre_plan), never uploaded before, met with the lock to drop.
+typedef struct UpJob { Tex *e; UpPre pre; int hash, again, have_h, check; uint64_t h0; const uint8_t *mem; uint64_t size; struct UpJob *next; } UpJob;   // again: taken back (hash_now); have_h: hashed by the caller (h0)
+static PlatMutex uj_mx = PLAT_MUTEX_INIT;
+static PlatCond uj_cv = PLAT_COND_INIT, uj_done = PLAT_COND_INIT;
+static UpJob *uj_head, *uj_tail;
+static int64_t uj_pending;   // queued or running (uj_mx)
+static int uj_mode = -1;
+static uint64_t uj_n, uj_cancelled, uj_wait_ns, uj_waits;
+static _Thread_local int uj_worker;
+
+// A storage check on a worker (D-124): the hash without the lock, then what refresh does with it: nothing when the same,
+// else the upload (its copy into staging without the lock when pre_plan takes it) and the new hash.
+static void check_job(UpJob *j) {
+    uint64_t t0 = plat_now_ns();
+    uint64_t h = vk_texpre_hash(j->mem, j->size);
+    uint64_t dt = plat_now_ns() - t0;
+    lock();
+    Tex *e = j->e;
+    if (!e) {
+        uj_cancelled++;
+        unlock();
+        free(j);
+        return;
+    }
+    H.bytes += j->size, H.ns += dt;
+    e->hash_n = 0, e->hash_t = t0, e->hash_now = 0;
+    int known = e->uploaded && e->hashed;
+    if (known && h == e->hash) {
+        H.same++;
+        if (e->hash_same < 255) e->hash_same++;
+        if (!e->romfs) known_mark(e, h);
+    } else {
+        H.uploads++;
+        e->hash_same = 0;
+        if (known) {
+            int xk = hash_exact_kib();
+            if (e->hash_changes < 0xffff) e->hash_changes++;
+            if (xk && e->t.L.size <= (uint64_t)xk << 10) exact_take(e, 1);
+        }
+        UpPre pre = {0};
+        plan_raw_job = 1;
+        pre_plan(e, &pre);
+        plan_raw_job = 0;
+        if (pre.want) {   // the copy into staging without the lock; e->upjob stays set, so a destroy cancels
+            unlock();
+            pre_fill(&pre);
+            lock();
+            e = j->e;
+        }
+        if (e) {
+            upload_with(e, &pre);
+            e->hash = h, e->hashed = 1;
+            known_mark(e, h);
+        } else {
+            uj_cancelled++;
+        }
+        pre_drop(&pre);
+    }
+    if (e) e->upjob = NULL;
+    unlock();
+    free(j);
+}
+
+static void uj_worker_main(void *arg) {
+    (void)arg;
+    uj_worker = 1;
+    vk_replay_prio();
+    for (;;) {
+        plat_mutex_lock(&uj_mx);
+        while (!uj_head) plat_cond_wait(&uj_cv, &uj_mx);
+        UpJob *j = uj_head;
+        uj_head = j->next;
+        if (!uj_head) uj_tail = NULL;
+        plat_mutex_unlock(&uj_mx);
+        if (j->check) {   // D-124: a due storage check of an uploaded texture
+            check_job(j);
+            plat_mutex_lock(&uj_mx);
+            if (--uj_pending == 0) plat_cond_broadcast(&uj_done);
+            plat_mutex_unlock(&uj_mx);
+            continue;
+        }
+        uint64_t h = j->h0;
+        if (j->hash && !j->have_h) h = vk_texpre_hash(j->pre.mem, j->pre.size);   // the storage the fill below reads
+        if (!j->pre.ok) pre_fill(&j->pre);
+        lock();
+        Tex *e = j->e;
+        if (e) {
+            e->upjob = NULL;
+            if (j->again && e->hashed && h == e->hash) {   // taken back with the same content: nothing to upload
+                e->hash_now = 0, e->hash_n = 0, e->hash_t = plat_now_ns();
+            } else {
+                upload_with(e, &j->pre);   // the staged copy, or (e changed) the locked upload as before
+                if (j->hash || j->have_h) e->hash = h, e->hashed = 1, e->hash_now = 0, known_mark(e, h);
+            }
+        } else {
+            uj_cancelled++;
+        }
+        unlock();
+        pre_drop(&j->pre);
+        free(j);
+        plat_mutex_lock(&uj_mx);
+        if (--uj_pending == 0) plat_cond_broadcast(&uj_done);
+        plat_mutex_unlock(&uj_mx);
+    }
+}
+
+static void uj_start(void *arg) {
+    (void)arg;
+    const char *e = cfg_get("MKW_TEX_UPJOB_THREADS");
+    int n = e && atoi(e) > 0 ? atoi(e) : 3;
+    if (n > 8) n = 8;
+    for (int i = 0; i < n; i++)
+        if (!plat_thread_spawn(uj_worker_main, NULL, "vk upjob", 0)) { if (!i) uj_mode = 0; break; }
+    if (uj_mode > 0) rt_log("vk: first texture uploads made by %d upload workers, joined before each part is sent (MKW_TEX_UPJOB)", n);
+}
+
+static int upjob_on(void) {
+    static PlatOnce once = PLAT_ONCE_INIT;
+    if (uj_mode < 0) {
+#ifdef __PROSPERO__
+        uj_mode = rt_knob("TEX_UPJOB", "1");
+#else
+        uj_mode = rt_knob("TEX_UPJOB", "0");
+#endif
+    }
+    if (uj_mode > 0) plat_once(&once, uj_start, NULL);
+    return uj_mode > 0;
+}
+
+// tex_lock held: e's first upload queued (1) or not eligible (0, the caller uploads as before)
+// written: the write watch says its storage was written since its upload (no hash: upload)
+static int upjob_queue(Tex *e, int may_unlock, int hash, int written) {
+    int again = e->uploaded && e->hash_now && hash;   // taken back after a release (D-094): likely another texture's data
+    if (!may_unlock && !vk_mem_is_recording()) return 0;   // a draw binding, or anything a recording looks up
+    if (uj_worker || (e->uploaded && !again && !written) || e->upjob || !upjob_on()) return 0;
+    if (written && (e->wt_n || e->gpu_dirty || e->hash_exact)) return 0;   // WriteTexels, GPU content, exact: as before
+    int k = hash_unlock_kib();
+    if (!k || e->t.L.size < (uint64_t)k << 10) return 0;
+    UpJob *j = calloc(1, sizeof *j);
+    if (!j) return 0;
+    plan_raw_job = 1;
+    pre_plan(e, &j->pre);
+    plan_raw_job = 0;
+    if (!j->pre.want) { free(j); return 0; }
+    j->e = e, j->hash = hash, j->again = again;
+    e->upjob = j;
+    plat_mutex_lock(&uj_mx);
+    if (uj_tail) uj_tail->next = j;
+    else uj_head = j;
+    uj_tail = j;
+    uj_pending++;
+    plat_cond_signal(&uj_cv);
+    plat_mutex_unlock(&uj_mx);
+    uint64_t n = ++uj_n;
+    if (!(n & (n - 1)) && n >= 64)
+        rt_log("vk: %llu first texture uploads queued to the upload workers, %llu dropped with their texture; parts waited "
+               "for them %llu times, %.1f ms in all (MKW_TEX_UPJOB)", (unsigned long long)n,
+               (unsigned long long)uj_cancelled, (unsigned long long)uj_waits, uj_wait_ns / 1e6);
+    return 1;
+}
+
+// tex_lock held, from the hash path: e's storage hashed (h) and found changed; pre: what storage_hash staged (taken over).
+// 1 queued: the worker makes the upload and stores h; 0 the caller uploads as before.
+static int upjob_queue_hashed(Tex *e, int may_unlock, UpPre *pre, uint64_t h) {
+    if (!may_unlock && !vk_mem_is_recording()) return 0;
+    if (uj_worker || e->upjob || e->wt_n || e->gpu_dirty || !upjob_on()) return 0;
+    int k = hash_unlock_kib();
+    if (!k || e->t.L.size < (uint64_t)k << 10) return 0;
+    UpJob *j = calloc(1, sizeof *j);
+    if (!j) return 0;
+    if (pre->want && pre->ok) j->pre = *pre, memset(pre, 0, sizeof *pre);   // staged already: the worker commits it
+    else {
+        plan_raw_job = 1;
+        pre_plan(e, &j->pre);
+        plan_raw_job = 0;
+        if (!j->pre.want) { free(j); return 0; }
+    }
+    j->e = e, j->have_h = 1, j->h0 = h;
+    e->upjob = j;
+    plat_mutex_lock(&uj_mx);
+    if (uj_tail) uj_tail->next = j;
+    else uj_head = j;
+    uj_tail = j;
+    uj_pending++;
+    plat_cond_signal(&uj_cv);
+    plat_mutex_unlock(&uj_mx);
+    uj_n++;
+    return 1;
+}
+
+// tex_lock held, a due hash check of an uploaded texture (refresh's hash path): queued (1) or made here (0).
+static int checkjob_queue(Tex *e, int may_unlock) {
+    if (!may_unlock && !vk_mem_is_recording()) return 0;
+    if (uj_worker || e->upjob || e->wt_n || e->gpu_dirty || !e->uploaded || !e->t.mem || !upjob_on()) return 0;
+    int k = hash_unlock_kib();
+    if (!k || e->t.L.size < (uint64_t)k << 10) return 0;
+    UpJob *j = calloc(1, sizeof *j);
+    if (!j) return 0;
+    j->e = e, j->check = 1, j->mem = e->t.mem, j->size = e->t.L.size;
+    e->upjob = j;
+    plat_mutex_lock(&uj_mx);
+    if (uj_tail) uj_tail->next = j;
+    else uj_head = j;
+    uj_tail = j;
+    uj_pending++;
+    plat_cond_signal(&uj_cv);
+    plat_mutex_unlock(&uj_mx);
+    return 1;
+}
+
+void tex_upjob_cancel(Tex *e) { ((UpJob *)e->upjob)->e = NULL, e->upjob = NULL; }   // tex_lock held
+
+// Before a part of the replay goes to the queue (vk_sync.c): every queued first upload is in the upload batch.
+void vk_tex_upjobs_wait(void) {
+    if (uj_mode <= 0 || uj_worker) return;
+    if (__atomic_load_n(&tex_lock.owner, __ATOMIC_RELAXED) == plat_thread_id() && tex_lock.depth) return;
+    plat_mutex_lock(&uj_mx);
+    if (uj_pending) {
+        uint64_t t0 = plat_now_ns();
+        while (uj_pending) plat_cond_wait(&uj_done, &uj_mx);
+        uj_wait_ns += plat_now_ns() - t0, uj_waits++;
+    }
+    plat_mutex_unlock(&uj_mx);
+}
+
 static int refresh(Tex *e, int ch) {
     int may_unlock = tex_hash_may_unlock;   // for this check only: not for what an upload below may check
     tex_hash_may_unlock = 0;
     int n = ch < 0 && e->t.mem ? hash_every() : 0;
+    if (e->upjob) return 0;   // D-124: its first upload is queued
     if (!n) {
+        if ((!e->uploaded || ch > 0) && upjob_queue(e, may_unlock, 0, ch > 0 && e->uploaded)) return 0;   // D-124
         if (ch || !e->uploaded) {
             // D-117: no hash, but the upload's copy into staging still without the lock (as MKW_TEX_UP_UNLOCK after a
             // hash): the first upload of a texture the game streamed in, made by whichever thread meets it
@@ -999,7 +1246,9 @@ static int refresh(Tex *e, int ch) {
                     }
                 }
             }
+            uint64_t it0 = plat_wait_track ? plat_now_ns() : 0;
             upload_with(e, &pre);
+            inl_note(0, it0);
             pre_drop(&pre);
         }
         return 0;
@@ -1034,7 +1283,9 @@ static int refresh(Tex *e, int ch) {
             uint8_t *live = e->t.mem;
             e->t.mem = (uint8_t *)(uintptr_t)src;   // upload() reads the storage through t.mem only
             up_hash_e = e, up_hash = sh;
+            uint64_t it1 = plat_wait_track ? plat_now_ns() : 0;
             upload(e);
+            inl_note(1, it1);
             up_hash_e = NULL;
             e->t.mem = live;
             e->hash = sh, e->hashed = 1;
@@ -1088,6 +1339,17 @@ static int refresh(Tex *e, int ch) {
             return 0;
         }
     }
+    int cold_cand = ps5_mem_swap_on() && e->t.L.size >= COLD_UNIT;
+    if (e->uploaded && !e->hash_now && !cold_cand && checkjob_queue(e, may_unlock)) {   // D-124: the hash on a worker
+        // (uploaded but never hashed, after a write-watch upload, too: the worker uploads it again and keeps the hash)
+        H.checks--;   // counted by the worker's check instead (same, uploads)
+        hash_log();
+        return 0;
+    }
+    if ((!known || e->hash_now) && !cold_cand && upjob_queue(e, may_unlock, 1, 0)) {   // D-124
+        hash_log();
+        return 0;
+    }
     // D-064: storage with whole 64 KiB units inside, when the platform pages cold memory out (MKW_PS5_SWAP)
     uint64_t en = 0, he = 0;
     if (!t0) t0 = plat_now_ns();
@@ -1130,8 +1392,15 @@ static int refresh(Tex *e, int ch) {
             if (e->hash_exact && fits) vk_tex_at_submit_heat((uint64_t)(uintptr_t)e->t.mem, e->t.L.size);   // D-109
             if (e->hash_exact) H.exact_up++;
         }
+        if (!cold && upjob_queue_hashed(e, may_unlock, &pre, h)) {   // D-124: the upload on a worker
+            pre_drop(&pre);
+            hash_log();
+            return 0;
+        }
         up_hash_e = e, up_hash = h;
+        uint64_t it2 = plat_wait_track ? plat_now_ns() : 0;
         upload_with(e, &pre);
+        inl_note(2, it2);
         up_hash_e = NULL;
         e->hash = h, e->hashed = 1;
         known_mark(e, h);   // D-121

@@ -3180,3 +3180,26 @@ it was paused etaHEN's `enable_kstuff_on_close` did not run: every later fake-si
 
 - `display:` lines: laps 0.0-0.2% of frames shown for two vblanks (2-7 a minute), the race-start minute 0.6-0.9%. The
   vblank lock (auto slack or 12 ms) and FIFO queueing are no better (lva, lvb, lvc, ffa).
+
+## D-124: first uploads and due checks of streamed textures on upload workers (MKW_TEX_UPJOB, PS5 1) (2026-11-13)
+
+- Three `vk upjob` threads (MKW_TEX_UPJOB_THREADS) take a texture's first upload, a taken-back or write-watched
+  texture's upload, and the due hash check of an uploaded texture (check jobs: hash unlocked, upload again only if it
+  changed) off the recording threads. A part joins the workers (`vk_tex_upjobs_wait`) before it is sent, so the GPU
+  never samples a texture whose upload is still queued: no visual change. Eligible: 16 KiB or more, recording or unlocked
+  context, not cold, not GPU-written, not watched.
+- Measured (ujc/ujd, 2x2 with fresh names): lap frames over 25 ms 14-23 a minute either way, the display 99.1-100% one
+  vblank either way: within run-to-run noise. Slow recordings (MKW_SLOW_REC_MS) 60-83 a race before, 37 after (rla3).
+  Kept on: less work on the recording threads, no loss.
+- Correction to D-122: the record said the user declined texture pop-in. The user does not remember declining it; it
+  came from a button answer. The user's rule now: any approach that works and looks good, pop-in included.
+
+## D-125: the late frame's anatomy (MKW_REPLAY_LATE_MS) and inline uploads by site (2026-11-13)
+
+- `MKW_REPLAY_LATE_MS=<ms>` logs, for each frame the replay finishes late, the replay thread's idle time, its
+  submissions (the longest one's recording time), releases and register work. In the laps each late frame has one
+  submission recording 21-57 ms, about the lag: idle, releases and registers are negligible.
+- With MKW_SLOW_REC_MS, a 5-second line counts uploads still made inline on a recording thread by refresh's site (no
+  hash, the submit's copy, after a hash) and their time: the next routing target.
+- Measured, no gain, left off: the release drain by blit (rdb/rdc, 2x2: lap late presents 43-55 either way).
+

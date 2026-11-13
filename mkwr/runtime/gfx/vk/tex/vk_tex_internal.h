@@ -58,6 +58,7 @@ typedef struct Tex {
                                   // sample another RomFS texture shares (no MKW_TEX_BAKED_STATIC)
     uint64_t bake_sample;         // vk_texbake_sample of the storage at that upload (MKW_TEX_BAKED_STATIC, MKW_TEX_ROMFS_STATIC)
     uint8_t romfs;                // D-121: the storage at the last upload is a RomFS texture (tex-known.bin): sample checks
+    void *upjob;                  // D-124: its first upload queued to the upload workers (MKW_TEX_UPJOB), not made yet
     uint32_t stale_since;         // MKW_TEX_STALE_CMP (D-109): submit_epoch of the first check that skipped a changed
     uint8_t stale_why;            // storage (0: none pending), and why it skipped (1 interval, 2 backoff, 4 baked, 8 cold)
 } Tex;
@@ -110,6 +111,7 @@ static inline int tex_lease_live(const struct Tex *e) {   // a lease covers this
     return e->seen_until && (int32_t)(e->seen_until - submit_epoch) >= 0;
 }
 void tex_init(void *p);
+void tex_upjob_cancel(Tex *e);   // D-124: tex_lock held, e going: its queued upload is dropped
 void tex_storage_log(void);   // vk_texture.c: guest storage and images by encoding, one line (D-064)
 uint32_t agen_idx(uint64_t addr);
 void tex_gen_bump(uint64_t addr);

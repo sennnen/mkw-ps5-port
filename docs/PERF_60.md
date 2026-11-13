@@ -1020,6 +1020,25 @@ Re-measured now that most late frames are 25-35 ms (dv6 was at 52-57 fps):
 The grid stays the default. What is left on screen: 2-7 repeated frames a minute in the laps, ~20-35 in the minute of
 the course load, the intro and lap 1.
 
+## (y) Upload workers and the late frame's anatomy (ujc/ujd, ujs*, rla*, rdb/rdc, inl1; D-124, D-125)
+
+`MKW_REPLAY_LATE_MS=20` (rla1-rla3): every late lap frame is one submission whose recording took 21-57 ms; the replay
+thread itself is not idle-bound. Inside the longest chunks of those recordings (rla3, ms summed over the race's slow
+recordings): resolve 207 (image creation 64, ASTC alpha 41), checks 310 (hash 34, fill 80, upload 118), tex_lock waits
+344. Upload workers (D-124) took the first uploads and then the due checks off the chunks: slow recordings 60-83 to 37.
+Frame counts and the display did not move beyond noise:
+
+| run | upjob | laps over 25 ms a minute | display one vblank (race start; laps) |
+|---|---|---|---|
+| ujc1 | 1 | 17, 14, 23 | 99.2%; 99.1, 99.9, 99.8% |
+| ujc0 | 0 | 20, 19, 23 | 99.1%; 98.7, 99.2, 99.9% |
+| ujd1 | 1 | 18, 15, 18 | 99.0%; 99.9, 99.9, 99.8% |
+| ujd0 | 0 | 10, 14, 19 | 99.2%; 100.0, 99.9, 99.8% |
+
+The release drain by blit (rdb1/rdc1 against flip rdb0/rdc0): 55/55 lap late presents against 43/51: no gain.
+Next: the inline-upload line (D-125) names which refresh sites still upload on the chunks; then image creation and the
+remaining tex_lock waits. A stand-in texture for a frame (pop-in) is allowed if it looks clean (D-124).
+
 ## Ranked plan (expected ms a frame on the path, risk)
 
 1. **System-call cost** (section c; D-086 took ~6 fps of it in our code, section f; what is left: ~250 futex waits and

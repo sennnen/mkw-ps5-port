@@ -1,6 +1,6 @@
 # State
 
-Last updated: 2026-11-13 (D-075 to D-123). Read this and DECISIONS.md first.
+Last updated: 2026-11-13 (D-075 to D-125). Read this and DECISIONS.md first.
 
 ## Where it stands (2026-11-12, 14:30)
 
@@ -71,10 +71,10 @@ decide the release title id and move the saves.
 On screen (D-123): the laps show 2-7 repeated frames a minute (0.0-0.2% held two vblanks), the minute of the course load
 and intro 0.6-0.9%. The game-side late frames (13-22 a minute over 25 ms, 1% low 44-50) are the
 replay's bursts of first-use texture work for textures the game streams in. Every way of spreading or moving that work
-tried so far (unlocked uploads, unlocked creation, pre-passes, smaller chunks, idle warming) was measured and none moved
-the figures; texture pop-in would, and the user declined it. The Mac's disk: `colima ssh -- sudo fstrim -av` after a day
-of builds (memory note). Next three steps: (1) eyes-on ground fighting (`MKW_SPARSE_SKIP=0`, `MKW_ANISO=game`);
-(2) package test A (PPSA99204); (3) the 120 Hz/VRR plan.
+tried so far (unlocked uploads, unlocked creation, pre-passes, smaller chunks, idle warming, upload workers D-124)
+was measured and none moved the figures beyond noise. Pop-in is allowed if it looks clean (D-124 corrects D-122). The Mac's disk: `colima ssh -- sudo fstrim -av` after a day
+of builds (memory note). Next three steps: (1) run inl1 (D-125's inline-upload line) and route what it names to the upload workers;
+(2) image creation and the ASTC alpha off the chunks, or a clean stand-in; (3) eyes-on ground fighting, package test A.
 
 ## CPU of the replay threads (D-120, D-121, 2026-11-13)
 

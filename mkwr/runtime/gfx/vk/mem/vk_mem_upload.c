@@ -481,6 +481,10 @@ static int send_free(void) {
 }
 
 uint64_t vk_upload_flush(int wait) {
+    // D-124: a wait means a read follows: queued first uploads in the batch first (not inside an upload of this thread:
+    // the workers need cmd_lock)
+    if (wait && !(__atomic_load_n(&cmd_lock.owner, __ATOMIC_RELAXED) == plat_thread_id() && cmd_lock.depth))
+        vk_tex_upjobs_wait();
     plat_once(&cmd_once, cmd_init, NULL);
     plat_rmutex_lock(&cmd_lock);
     VkCtx *c = vk_ctx();
@@ -532,6 +536,7 @@ static _Thread_local uint64_t defer_use;
 static _Thread_local uint64_t defer_fence;   // vk_mem_defer_fence: the submission the object waits for, whatever the rest
 
 void vk_mem_recording(uint64_t fence) { rec_fence = fence; }
+int vk_mem_is_recording(void) { return rec_fence != 0; }   // D-124
 void vk_mem_defer_idle(int on) { idle_defer += on ? 1 : -1; }
 void vk_mem_defer_use(uint64_t use) { defer_use = vk_guard_on() ? use : 0; }
 uint64_t vk_mem_defer_fence(uint64_t fence) {

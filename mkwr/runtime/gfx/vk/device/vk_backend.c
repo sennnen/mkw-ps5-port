@@ -441,12 +441,20 @@ static void replay_main(void *arg) {
     const char *de = cfg_get("MKW_REPLAY_DELAY_US");
     uint64_t delay_ns = de ? strtoull(de, NULL, 10) * 1000 : 0;
     if (delay_ns) rt_log("vk: the replay waits %llu us before each submission (MKW_REPLAY_DELAY_US)", (unsigned long long)(delay_ns / 1000));
+    // MKW_REPLAY_LATE_MS=N (diagnosis, D-125): a frame whose present reaches the replay N ms or more after the game
+    // queued it gets a line with what the replay thread did since the previous present: waiting for work, recording
+    // submissions (how many, the longest), texture releases (their present drains), registrations
+    const char *le = cfg_get("MKW_REPLAY_LATE_MS");
+    int64_t late_ns = le && atoi(le) > 0 ? (int64_t)atoi(le) * 1000000 : 0;
+    int64_t a_idle = 0, a_sub = 0, a_rel = 0, a_reg = 0, a_max = 0;
+    int a_nsub = 0, a_nrel = 0;
     plat_mutex_lock(&rl);
     for (;;) {
-        int64_t w0 = vk_tl_on() > 0 ? (int64_t)plat_now_ns() : 0;
+        int64_t w0 = vk_tl_on() > 0 || late_ns ? (int64_t)plat_now_ns() : 0;
         while (!rq_n) plat_cond_wait(&rcv, &rl);
         int64_t w1 = w0 ? (int64_t)plat_now_ns() : 0;
-        if (w0) vk_tl_replay_time(VK_TL_IDLE, w1 - w0);
+        if (late_ns) a_idle += w1 - w0;
+        if (w0 && vk_tl_on() > 0) vk_tl_replay_time(VK_TL_IDLE, w1 - w0);
         ReplayItem it = rq[rq_head];
         rq_head = (rq_head + 1) % RQ_CAP;
         rq_n--;
@@ -489,8 +497,25 @@ static void replay_main(void *arg) {
             present_image(it.tex, it.has_crop ? it.crop : NULL, it.at, it.queued, frame, it.value, it.n, it.vbt, it.slip);
             vk_tl_present(it.value, frame);
         }
-        if (w0) vk_tl_replay_time(it.kind == RI_SUBMIT ? VK_TL_SUBMIT : it.kind == RI_RELEASE ? VK_TL_RELEASE
-                                  : it.kind == RI_PRESENT ? VK_TL_PRESENT : VK_TL_REG, (int64_t)plat_now_ns() - w1);
+        if (w0 && vk_tl_on() > 0)
+            vk_tl_replay_time(it.kind == RI_SUBMIT ? VK_TL_SUBMIT : it.kind == RI_RELEASE ? VK_TL_RELEASE
+                              : it.kind == RI_PRESENT ? VK_TL_PRESENT : VK_TL_REG, (int64_t)plat_now_ns() - w1);
+        if (late_ns) {   // D-125
+            int64_t now = (int64_t)plat_now_ns(), d = now - w1;
+            if (it.kind == RI_SUBMIT) a_sub += d, a_nsub++, a_max = d > a_max ? d : a_max;
+            else if (it.kind == RI_RELEASE) a_rel += d, a_nrel++;
+            else if (it.kind != RI_PRESENT) a_reg += d;
+            else {
+                int64_t lag = (int64_t)(w1 - (int64_t)it.queued);
+                if (lag >= late_ns)
+                    rt_log("vk: replay late: frame %llu reached the replay %.1f ms after the game presented it; since the "
+                           "previous present: idle %.1f, %d submissions %.1f (longest %.1f), %d releases %.1f, registrations "
+                           "%.1f, this present %.1f ms (MKW_REPLAY_LATE_MS)",
+                           (unsigned long long)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), lag / 1e6,
+                           a_idle / 1e6, a_nsub, a_sub / 1e6, a_max / 1e6, a_nrel, a_rel / 1e6, a_reg / 1e6, d / 1e6);
+                a_idle = a_sub = a_rel = a_reg = a_max = 0, a_nsub = a_nrel = 0;
+            }
+        }
         plat_mutex_lock(&rl);
         // Only presents count: a release counted as one let the frame bound (vk_be_present) pass while the replay was
         // still a frame or more behind (a frame queues up to a few hundred releases).

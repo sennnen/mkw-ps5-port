@@ -489,7 +489,7 @@ restart:
     // replay race the GPU read on hardware too). After one check an entry is either uploaded or never uploads (not
     // mirrored, GPU-owned or no CPU layout), so a slot that checked its entry in this submit has nothing left to do.
     if (e && s->cepoch != submit_epoch) {
-        if (!e->uploaded || e->checked != submit_epoch) {
+        if ((!e->uploaded && !e->upjob) || e->checked != submit_epoch) {   // D-124: a queued first upload counts as made
             tex_hash_may_unlock = !again;
             tex_lease_want = tex_lease_mode > 0, tex_lease_k = 0;   // MKW_TEX_LEASE: whether the check could be skipped
             uint64_t w1 = plat_wait_track ? plat_now_ns() : 0;   // MKW_SLOW_REC_MS

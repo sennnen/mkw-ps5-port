@@ -333,6 +333,7 @@ void rel_unlink(Tex *e) {
 }
 
 void destroy_tex(Tex *e) {
+    if (e->upjob) tex_upjob_cancel(e);   // D-124
     tex_unlock_mod++;   // a storage hash made without the lock may have held e (MKW_TEX_HASH_UNLOCK)
     own_remove(e);
     tex_gen_bump(e->key.addr);
