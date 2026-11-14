@@ -32,7 +32,10 @@ the package with `tree_extract` but sends every `game/` file over 16 MiB through
 needs no second copy either. Disk at `--out`: ~45 GB (the package + romfs.img); the Mac's internal disk has ~26 GiB
 free, so `--out` must be an external drive. Kraken level `fast` for the full layout (`PS5UPLOAD_FPKG_LEVEL` overrides;
 on a stand-in, balanced took 3.7x the CPU for 2 % less). Time, estimated from the stand-in (400 MB in 12 s with
-`fast`, 4.3 cores): romfs.img ~5-10 min, the package ~10-15 min, the check ~10 min: **not yet run at full size**.
+`fast`, 4.3 cores): romfs.img ~5-10 min, the package ~10-15 min, the check ~10 min. **Run at full size on 2026-11-14
+(D-137)** to a USB 2 drive: romfs.img 23.3 GB in ~12 min, the package 23.25 GB (22 172 MiB) in ~30 min, the round trip
+~45 min (romfs.img, spirv.pak, exefs/main and the seed matched): ~76 min in all; then copied to the console as
+`/data/pkg/mkw-full.pkg`.
 Memory: fpkg_build streams (its writer reads source blocks as it goes).
 
 Tested on the Mac (2026-11-12): `pack-spirv.py` on the real `spirv/` (23 149 entries, 359 MB into 93 MB, 40 s; its
@@ -209,7 +212,7 @@ touches firmware; installing a fake package is what etaHEN/kstuff are for. `F=ft
 8. The folder title still works: start PPSA99203 as usual (`run-title.py ... --no-upload` or the harness).
 
 **Test B, when there is room (full package, one install):** on the Mac, an external drive with ~50 GB free:
-`./build-ps5-pkg.sh --format pkg --layout full --title-id PPSA99204 --out /Volumes/<drive>/mkw` (~30-40 min, not yet
+`./build-ps5-pkg.sh --format pkg --layout full --title-id PPSA99204 --out /Volumes/<drive>/mkw` (~76 min on a USB 2 drive, D-137; not yet
 run at full size). The console needs ~24 GB free for the installed title (+24 GB while a copy sits in `/data/pkg`;
 from an exFAT USB drive's root no copy is needed). Remove `/data/mkw/PPSA99204/env.txt` (`curl -Q 'DELE
 /data/mkw/PPSA99204/env.txt' $F/`), install the big package over the small one, start: no panel; klog `gfx_shader:

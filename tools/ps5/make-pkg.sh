@@ -374,8 +374,15 @@ else
     "$fpkg/fpkg_build" "$stage" "$out" --content-id "$content_id" --name "$content_id" 2>&1 | sed 's/^/make-pkg:   /' \
         || die "fpkg_build failed"
     [ -f "$image" ] || die "fpkg_build wrote no $image"
-    echo "make-pkg: verifying $image"
-    "$fpkg/fpkg_verify" "$image" | sed 's/^/make-pkg:   /' || die "the package does not verify"
+    # fpkg_build ran the same checks before keeping it (its "N checks, verified" line); the second, independent pass is
+    # for packages under 4 GiB or MKW_PKG_VERIFY=1: on the full layout (22 GiB) it was killed for memory on an 8 GB Mac
+    # after 17 min (D-137). The round trip below decodes every file either way.
+    if [ "$(stat -f %z "$image")" -lt 4294967296 ] || [ "${MKW_PKG_VERIFY:-0}" = 1 ]; then
+        echo "make-pkg: verifying $image"
+        "$fpkg/fpkg_verify" "$image" | sed 's/^/make-pkg:   /' || die "the package does not verify"
+    else
+        echo "make-pkg: $image: fpkg_build's own checks stand (fpkg_verify again: MKW_PKG_VERIFY=1)"
+    fi
     # Round trip: what the package mounts as /app0 must hold the staged tree, file for file (sce_sys art may be
     # converted or moved into the container, so only param.json is compared there).
     # game/ files over 16 MiB (romfs.img, spirv.pak, texbake.pak) come out through named pipes and are hashed on the

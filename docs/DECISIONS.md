@@ -3362,3 +3362,16 @@ it was paused etaHEN's `enable_kstuff_on_close` did not run: every later fake-si
     itself (pc2: correct), so it went too, and the bind-check line no longer names it.
 - Kept: the diagnostics (`MKW_SLOW_REC_MS`, `MKW_REPLAY_LATE_MS`, `MKW_TEX_STALE_CMP`, the hold log). The slow-recording
   line's parallel-submission part lost its two always-zero fields (new texture slots, pre-checks).
+
+## D-137: the full package built at full size; the PS5 settings menu checked on the console (2026-11-14)
+
+- Test B's build ran for the first time at full size (`build-ps5-pkg.sh --format pkg --layout full --title-id PPSA99204
+  --out /Volumes/SSD/MKW/pkg`, the USB 2 drive): romfs.img 23.3 GB written in ~12 min, the package 22 172 MiB in
+  ~45 min, fpkg_build's 49 checks passed. Two fixes: the builder counted the package's 48 GB against the Mac's work dir
+  although it goes to `--out` (it refused to start); make-pkg's second `fpkg_verify` pass was killed for memory after
+  17 min (8 GB Mac) and the package deleted: it now runs only under 4 GiB or with `MKW_PKG_VERIFY=1` (fpkg_build's
+  checks and the extract-and-compare round trip still run). Not installed on the console (D-133).
+- `MKW_MENU_TEST` on the console (mt1a): every tab of the merged settings menu renders with its strings (upstream's
+  i18n catalogs and our PS5 strings). The Presentation row (VideoOut is FIFO only) and the Windows timer row are now
+  hidden on the PS5. Turbo's description still names F2 (a keyboard key).
+
