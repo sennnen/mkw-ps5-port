@@ -458,7 +458,7 @@ static Tex *create_tex_ex(const tex_t *t, const TexKey *k, int defer_init);
 Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
     uint64_t ph0 = tex_phase_begin();
     Tex *e = create_tex_ex(t, k, defer_init);
-    tex_phase_end("create", ph0);
+    if (ph0 && !tex_hold_phase_ns) tex_phase_end("create", ph0);   // its parts (below) name it when one was timed
     return e;
 }
 static Tex *create_tex_ex(const tex_t *t, const TexKey *k, int defer_init) {
@@ -688,16 +688,22 @@ static Tex *create_tex_ex(const tex_t *t, const TexKey *k, int defer_init) {
     e->pub.addr = k->addr;
     VkImage img = VK_NULL_HANDLE;
     uint32_t lskip = 0;   // MKW_SPARSE_SKIP: the image is lskip levels down (vk_sparse.c)
+    uint64_t cs0 = tex_phase_begin();   // D-132: the parts of a creation that holds tex_lock long
     if (vk_sparse_create(&ci, d, k->addr, L.size, &img, &lskip)) e->sparse = 1;
-    else if (nvn_gpu_only(k->addr)) {   // storage in a physical or virtual pool: alias the pool memory (section 3.2)
+    tex_phase_end("create sparse", cs0);
+    uint64_t cp0 = tex_phase_begin();
+    if (img) {
+    } else if (nvn_gpu_only(k->addr)) {   // storage in a physical or virtual pool: alias the pool memory (section 3.2)
         if (vkCreateImage(c->device, &ci, NULL, &img) == VK_SUCCESS && !bind_pool_memory(c, e, img)) {
             vkDestroyImage(c->device, img, NULL);
             img = VK_NULL_HANDLE;
             log_limited(&n_unbound, "texture %#llx (%ux%u fmt %#x, %u levels, %u layers) cannot alias its pool memory; "
                         "own memory instead", (unsigned long long)k->addr, w, h, d->format, ci.mipLevels, ci.arrayLayers);
         }
+        tex_phase_end("create pool alias", cp0);
     }
     if (!img) {
+        uint64_t cv0 = tex_phase_begin();
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
         uint64_t v0 = plat_wait_track ? plat_now_ns() : 0;   // MKW_SLOW_REC_MS
         VkResult r = vma_image(c, &ci, &ai, &img, &e->alloc);
@@ -735,6 +741,7 @@ static Tex *create_tex_ex(const tex_t *t, const TexKey *k, int defer_init) {
             free(e);
             return NULL;
         }
+        tex_phase_end("create memory", cv0);
     }
     if (e->alloc) {
         VmaAllocationInfo vi;
@@ -773,10 +780,11 @@ static Tex *create_tex_ex(const tex_t *t, const TexKey *k, int defer_init) {
     p->fb_usage = (uint8_t)fb_usage;
 
     if (!defer_init) {
-        uint64_t i0 = plat_wait_track ? plat_now_ns() : 0;   // MKW_SLOW_REC_MS
+        uint64_t i0 = plat_wait_track ? plat_now_ns() : 0, ci0 = tex_phase_begin();   // MKW_SLOW_REC_MS
         init_image(e, vk_upload_begin());
         vk_upload_end();
         if (i0) vk_tex_work_ns[4] += plat_now_ns() - i0;
+        tex_phase_end("create init", ci0);
     }
     return e;
 }
