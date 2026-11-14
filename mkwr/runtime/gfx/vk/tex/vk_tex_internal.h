@@ -123,11 +123,41 @@ void barrier(VkCommandBuffer cb, VkPipelineStageFlags2 src, VkAccessFlags2 sa, V
              VkAccessFlags2 da);
 #define ALL_RW VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT
 
-static inline void lock(void) {
+// D-132 (MKW_SLOW_REC_MS): who holds tex_lock long. The outermost hold's start and taker (the function, and for
+// vk_texture_lock its caller's address) are kept while plat_wait_track is set; holds over 1 ms are summed by taker and
+// logged every 5 s (vk_tex_hold_log, from hash_log).
+extern uint64_t tex_hold_t0;
+extern const char *tex_hold_fn;
+extern const void *tex_hold_ra;
+// D-132: within a long hold, the longest timed part (an upload, an image made, the alpha decision, a write-back, a hash
+// under the lock): tex_phase_end keeps the longest of the hold, logged with its taker
+extern const char *tex_hold_phase;
+extern uint64_t tex_hold_phase_ns;
+static inline uint64_t tex_phase_begin(void) {
+    return plat_wait_track && tex_lock.depth && tex_lock.owner == plat_thread_id() ? plat_now_ns() : 0;
+}
+static inline void tex_phase_end(const char *name, uint64_t t0) {
+    if (!t0) return;
+    uint64_t d = plat_now_ns() - t0;
+    if (d > tex_hold_phase_ns) tex_hold_phase_ns = d, tex_hold_phase = name;
+}
+void tex_hold_note(uint64_t ns);   // tex_lock held
+void vk_tex_hold_log(void);       // tex_lock held
+static inline void lock_at(const char *fn, const void *ra) {
     if (!__atomic_load_n(&tex_ready, __ATOMIC_ACQUIRE)) plat_once(&tex_once, tex_init, NULL);
     plat_rmutex_lock(&tex_lock);
+    if (plat_wait_track && tex_lock.depth == 1)
+        tex_hold_t0 = plat_now_ns(), tex_hold_fn = fn, tex_hold_ra = ra, tex_hold_phase = NULL, tex_hold_phase_ns = 0;
 }
-static inline void unlock(void) { plat_rmutex_unlock(&tex_lock); }
+static inline void unlock(void) {
+    if (plat_wait_track && tex_lock.depth == 1 && tex_hold_t0) {
+        uint64_t d = plat_now_ns() - tex_hold_t0;
+        tex_hold_t0 = 0;
+        if (d > 1000000) tex_hold_note(d);
+    }
+    plat_rmutex_unlock(&tex_lock);
+}
+#define lock() lock_at(__func__, NULL)
 
 static inline uint32_t umax(uint32_t a, uint32_t b) { return a > b ? a : b; }
 static inline uint32_t mip(uint32_t v, unsigned lv) { return umax(v >> lv, 1); }

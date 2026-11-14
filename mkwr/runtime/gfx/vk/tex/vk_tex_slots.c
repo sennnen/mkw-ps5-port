@@ -385,7 +385,7 @@ static Tex *slot_resolve(TexSlot *s, view_t *view, int *has_view) {
     return e;
 }
 
-void vk_texture_lock(void) { lock(); }
+void vk_texture_lock(void) { lock_at("vk_texture_lock", __builtin_return_address(0)); }
 void vk_texture_unlock(void) { unlock(); }
 int vk_texture_shared_lock(void) {
     if (!__atomic_load_n(&tex_ready, __ATOMIC_ACQUIRE)) return 0;
@@ -751,3 +751,45 @@ int vk_sampler_params(int id, samp_par *out) {
     return ok;
 }
 
+
+// ---------------------------------------------------------------- D-132: long tex_lock holds by taker
+uint64_t tex_hold_t0;
+const char *tex_hold_fn;
+const void *tex_hold_ra;
+const char *tex_hold_phase;
+uint64_t tex_hold_phase_ns;
+static struct { const char *fn, *ph; const void *ra; uint64_t n, ns, max, ph_ns; } holds[32];
+void tex_hold_note(uint64_t ns) {   // tex_lock held
+    int i = 0;
+    const char *ph = tex_hold_phase ? tex_hold_phase : "-";
+    for (; i < 32 && holds[i].fn && (holds[i].fn != tex_hold_fn || holds[i].ra != tex_hold_ra || holds[i].ph != ph); i++) {}
+    if (i == 32) return;
+    holds[i].fn = tex_hold_fn, holds[i].ra = tex_hold_ra, holds[i].ph = ph;
+    holds[i].n++, holds[i].ns += ns, holds[i].ph_ns += tex_hold_phase_ns;
+    if (ns > holds[i].max) holds[i].max = ns;
+}
+void vk_tex_hold_log(void) {   // tex_lock held
+    if (!holds[0].fn) return;
+    char line[1536];
+    int at = snprintf(line, sizeof line, "vk: tex_lock holds over 1 ms in 5 s (taker/longest part: count, ms, max ms, part ms):");
+    for (int k = 0; k < 8; k++) {   // the eight largest totals
+        int b = -1;
+        for (int i = 0; i < 32 && holds[i].fn; i++)
+            if (holds[i].n && (b < 0 || holds[i].ns > holds[b].ns)) b = i;
+        if (b < 0) break;
+        uintptr_t ra = (uintptr_t)holds[b].ra;
+        at += snprintf(line + at, sizeof line - at, " %s%s%llx/%s: %llu, %.1f, %.1f, %.1f;", holds[b].fn,
+                       ra ? "@exe+0x" : "", ra ? (unsigned long long)(ra - plat_exe_base()) : 0ull, holds[b].ph,
+                       (unsigned long long)holds[b].n, holds[b].ns / 1e6, holds[b].max / 1e6, holds[b].ph_ns / 1e6);
+        if (at >= (int)sizeof line - 80) break;
+        holds[b].n = 0;
+    }
+    rt_log("%s", line);
+    memset(holds, 0, sizeof holds);
+    extern uint64_t ujh_refused[8];
+    rt_log("vk: changed textures uploaded inline, not by a worker, in 5 s: context %llu, on a worker %llu, queued %llu, "
+           "WriteTexels %llu, GPU-written %llu, small %llu, workers off %llu", (unsigned long long)ujh_refused[0],
+           (unsigned long long)ujh_refused[1], (unsigned long long)ujh_refused[2], (unsigned long long)ujh_refused[3],
+           (unsigned long long)ujh_refused[4], (unsigned long long)ujh_refused[5], (unsigned long long)ujh_refused[6]);
+    memset(ujh_refused, 0, sizeof ujh_refused);
+}

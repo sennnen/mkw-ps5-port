@@ -1,6 +1,6 @@
 # State
 
-Last updated: 2026-11-13 (D-075 to D-126). Read this and DECISIONS.md first.
+Last updated: 2026-11-14 (D-075 to D-132). Read this and DECISIONS.md first.
 
 ## Where it stands (2026-11-12, 14:30)
 
@@ -71,9 +71,9 @@ decide the release title id and move the saves.
 The console is on a 4K 120 Hz VRR TV. VideoOut reports 3840x2160 at 119.88 Hz with the param (D-128; D-127's
 retraction was wrong); the refresh follows the 60 fps frames (VRR). The TV's VRR indicator is not yet confirmed by eye. Needs our RADV patch (WSI took VRR
 idling for a refusal). HDR10 (D-130, D-131): automatic when the console outputs HDR, peak from the user's calibration (4135 nits); the user
-saw it "not washed". Next three
-steps: (1) the user's eyes on VRR; (2) HDR: a WSI 10-bit/PQ format and the game's HDR path; (3) per-texture locking
-for the remaining stutter (tex_lock waits).
+saw it "not washed". Stutter (D-132): tex_lock holders logged; the batch send no longer runs
+under the lock (-16% lap frames over 25 ms). Next three steps: (1) the user's eyes on HDR (auto) and VRR; (2) the
+workers' commits and image creation off tex_lock (per-entry locking); (3) the race-start hang seen once (csa1).
 
 ## Where the stutter work ends (D-122, 2026-11-13)
 

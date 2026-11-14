@@ -352,6 +352,20 @@ static void pre_drop(UpPre *p) {
 }
 
 // Under tex_lock: the staged upload recorded into e, when it still is the entry it was made for. 1 done.
+// D-132 (MKW_SLOW_REC_MS): a commit over 5 ms says where it went: the batch sent at 64 MiB, the batch's lock
+// (vk_upload_begin), the recording (the copy or the ASTC decode). Sums every 5 s with the hold line.
+static uint64_t cm_n, cm_flush, cm_begin, cm_rec, cm_max, uj_cold_n;
+static void commit_note(uint64_t c0, uint64_t c1, uint64_t c2, int astc, uint64_t bytes) {
+    if (!c0) return;
+    uint64_t c3 = plat_now_ns(), tot = c3 - c0;
+    if (tot < 1000000) return;
+    cm_n++, cm_flush += c1 - c0, cm_begin += c2 - c1, cm_rec += c3 - c2;
+    if (tot > cm_max) cm_max = tot;
+    static int nl;
+    if (tot >= 5000000 && nl++ < 24)
+        rt_log("vk: slow upload commit %.1f ms: batch sent %.1f, batch lock %.1f, recording %.1f (%s, %.1f MiB)", tot / 1e6,
+               (c1 - c0) / 1e6, (c2 - c1) / 1e6, (c3 - c2) / 1e6, astc ? "ASTC decode" : "copy", bytes / 1048576.0);
+}
 static int pre_commit(Tex *e, UpPre *p) {
     static volatile int32_t n_undecoded;
     if (!p || !p->ok) return 0;
@@ -360,8 +374,19 @@ static int pre_commit(Tex *e, UpPre *p) {
         upu_fell++;
         return 0;
     }
-    vk_upload_flush_over(64ull << 20);   // as upload: before the batch is opened
+    uint64_t c0 = plat_wait_track ? plat_now_ns() : 0, c1 = 0, c2 = 0;   // D-132: where a long commit waits
+    // D-132: under tex_lock the batch is not sent here (lk5a: every commit over 5 ms was this send, 5-44 ms, waiting
+    // for the queue's lock while every chunk thread waited for tex_lock); the staging is allocated already, and the batch
+    // goes out with the part's send (vk_upload_flush in split_with / submit). MKW_TEX_COMMIT_SEND=1: as before.
+    static int commit_send = -1;
+    if (commit_send < 0) {
+        const char *cs = cfg_get("MKW_TEX_COMMIT_SEND");
+        commit_send = cs && *cs ? atoi(cs) : 0;
+    }
+    if (commit_send || tex_lock.owner != plat_thread_id() || !tex_lock.depth) vk_upload_flush_over(64ull << 20);
+    if (c0) c1 = plat_now_ns();
     VkCommandBuffer cb = vk_upload_begin();
+    if (c0) c2 = plat_now_ns();
     vk_upload_adopt(p->sb, p->sa, p->total);
     VkBuffer sb = p->sb;
     p->sb = VK_NULL_HANDLE;   // the batch frees it now
@@ -370,6 +395,7 @@ static int pre_commit(Tex *e, UpPre *p) {
         vkCmdCopyBufferToImage(cb, sb, e->pub.image, VK_IMAGE_LAYOUT_GENERAL, p->np, p->rg);
         barrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, ALL_RW);
         vk_upload_end();
+        commit_note(c0, c1, c2, 0, p->total);
         upu_n++;
         return 1;
     }
@@ -382,6 +408,7 @@ static int pre_commit(Tex *e, UpPre *p) {
                     (unsigned long long)e->pub.addr, p->d.format, p->d.width, p->d.height);
     barrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, ALL_RW);
     vk_upload_end();
+    commit_note(c0, c1, c2, 1, p->total);
     upu_n++;
     return 1;
 }
@@ -390,9 +417,15 @@ static void upload_with(Tex *e, UpPre *pre);
 static void upload(Tex *e) { upload_with(e, NULL); }
 
 static void upload_with_body(Tex *e, UpPre *pre);
+static int up_path;   // D-132: how upload_with_body went (tex_lock): 1 staged commit, 2 bake, 3 pre-decoded, 4 in pieces
 static void upload_with(Tex *e, UpPre *pre) {   // D-122: timed for MKW_SLOW_REC_MS
-    uint64_t u0 = plat_wait_track ? plat_now_ns() : 0;
+    uint64_t u0 = plat_wait_track ? plat_now_ns() : 0, ph0 = tex_phase_begin();
+    up_path = 0;
     upload_with_body(e, pre);
+    static const char *const names[2][5] = {
+        {"upload-?", "upload-commit", "upload-bake", "upload-predecoded", "upload-pieces"},
+        {"staged-upload-?", "staged-upload-commit", "staged-upload-bake", "staged-upload-predecoded", "staged-upload-pieces"}};
+    tex_phase_end(names[pre != NULL][up_path & 7 ? (up_path < 5 ? up_path : 0) : 0], ph0);
     if (u0) vk_tex_work_ns[7] += plat_now_ns() - u0;
 }
 static void upload_with_body(Tex *e, UpPre *pre) {
@@ -416,14 +449,21 @@ static void upload_with_body(Tex *e, UpPre *pre) {
     uint32_t n = levels * layers, k = 0;
     // MKW_TEX_BAKED (D-103): the bake's BC7 / BC1 / RGBA8 of this storage straight into the image, no GPU decode
     e->baked = 0, e->romfs = 0;
-    if (pre && pre->ok && (pre->raw ? !astc && !rgb && !linear : agpu && !acheck) && pre_commit(e, pre))
+    if (pre && pre->ok && (pre->raw ? !astc && !rgb && !linear : agpu && !acheck) && pre_commit(e, pre)) {
+        up_path = 1;
         goto counted;   // MKW_TEX_UP_UNLOCK: staged without the lock (D-119: plain copies too)
+    }
     if (agpu && !acheck && !linear && !pad_art_candidate(d->width, d->height, bw, bh, bpb) && vk_texbake_on() &&
-        vk_texbake_upload(e, levels, layers, up_hash_e == e ? &up_hash : NULL))
+        vk_texbake_upload(e, levels, layers, up_hash_e == e ? &up_hash : NULL)) {
+        up_path = 2;
         goto counted;
+    }
     if (agpu && e->f.astc_bc7 == 1 && !acheck && !linear && !pad_art_candidate(d->width, d->height, bw, bh, bpb) &&
-        vk_texpre_on() && upload_texpre(e, levels, layers))
+        vk_texpre_on() && upload_texpre(e, levels, layers)) {
+        up_path = 3;
         goto counted;
+    }
+    up_path = 4;
     // The upload in pieces (ours, D-064): a whole level and layer, or, where MKW_STAGING_MAX_MIB says so and the level
     // is larger than it (or its RGBA8 than one chunk of the ASTC decoder), bands of block rows of it. Pieces gather
     // into chunks of at most that much staging, each recorded on its own with the batch sent in between when it is
@@ -778,7 +818,12 @@ static void hash_log(void) {
                (unsigned long long)H.cold, (unsigned long long)H.paged, (unsigned long long)H.backed,
                (unsigned long long)H.exact, H.exact_bytes / 1048576.0, (unsigned long long)H.exact_up,
                (unsigned long long)H.baked);
-    if (H.log_ns) vk_texbake_log(), stale_log();
+    if (H.log_ns) vk_texbake_log(), stale_log(), vk_tex_hold_log();
+    if (H.log_ns && (cm_n || uj_cold_n))
+        rt_log("vk: upload commits over 1 ms in 5 s: %llu (batch sent %.1f ms, batch lock %.1f, recording %.1f, max %.1f); "
+               "cold storage uploaded by a worker %llu (D-132)", (unsigned long long)cm_n, cm_flush / 1e6, cm_begin / 1e6,
+               cm_rec / 1e6, cm_max / 1e6, (unsigned long long)uj_cold_n);
+    cm_n = cm_flush = cm_begin = cm_rec = cm_max = uj_cold_n = 0;
     if (H.log_ns && hu_n)
         rt_log("vk: texture hash: %llu hashes made without the texture lock, %llu lookups made again after one "
                "(MKW_TEX_HASH_UNLOCK); %llu uploads staged without it, %llu of them made under it after all "
@@ -830,10 +875,12 @@ static uint64_t storage_hash(Tex *e, int may_unlock, int *gone, int cold, UpPre 
     uint64_t size = e->t.L.size;
     int k = may_unlock ? hash_unlock_kib() : 0;
     if (!k || size < (uint64_t)k << 10 || tex_lock.depth != 1 || tex_lock.owner != plat_thread_id()) {
+        uint64_t ph0 = tex_phase_begin();
         if (cold) ps5_mem_cold_begin(mem, size);
         uint64_t hx0 = plat_wait_track ? plat_now_ns() : 0;
         uint64_t hx = vk_texpre_hash(mem, size);
         if (hx0) vk_tex_work_ns[5] += plat_now_ns() - hx0;   // D-122
+        tex_phase_end("hash locked", ph0);
         return hx;
     }
     uint64_t mod = tex_unlock_mod;
@@ -1158,11 +1205,18 @@ static int upjob_queue(Tex *e, int may_unlock, int hash, int written) {
 
 // tex_lock held, from the hash path: e's storage hashed (h) and found changed; pre: what storage_hash staged (taken over).
 // 1 queued: the worker makes the upload and stores h; 0 the caller uploads as before.
+// D-132: why a changed texture was not queued (MKW_SLOW_REC_MS: logged with the hold line): context, worker, queued,
+// WriteTexels, GPU-written, small, other
+uint64_t ujh_refused[8];
 static int upjob_queue_hashed(Tex *e, int may_unlock, UpPre *pre, uint64_t h) {
-    if (!may_unlock && !vk_mem_is_recording()) return 0;
-    if (uj_worker || e->upjob || e->wt_n || e->gpu_dirty || !upjob_on()) return 0;
+    if (!may_unlock && !vk_mem_is_recording()) return ujh_refused[0]++, 0;
+    if (uj_worker) return ujh_refused[1]++, 0;
+    if (e->upjob) return ujh_refused[2]++, 0;
+    if (e->wt_n) return ujh_refused[3]++, 0;
+    if (e->gpu_dirty) return ujh_refused[4]++, 0;
+    if (!upjob_on()) return ujh_refused[6]++, 0;
     int k = hash_unlock_kib();
-    if (!k || e->t.L.size < (uint64_t)k << 10) return 0;
+    if (!k || e->t.L.size < (uint64_t)k << 10) return ujh_refused[5]++, 0;
     UpJob *j = calloc(1, sizeof *j);
     if (!j) return 0;
     if (pre->want && pre->ok) j->pre = *pre, memset(pre, 0, sizeof *pre);   // staged already: the worker commits it
@@ -1392,7 +1446,16 @@ static int refresh(Tex *e, int ch) {
             if (e->hash_exact && fits) vk_tex_at_submit_heat((uint64_t)(uintptr_t)e->t.mem, e->t.L.size);   // D-109
             if (e->hash_exact) H.exact_up++;
         }
-        if (!cold && upjob_queue_hashed(e, may_unlock, &pre, h)) {   // D-124: the upload on a worker
+        // D-124: the upload on a worker. D-132: cold storage too (lk7a: its uploads in pieces under tex_lock, up to 45 ms,
+        // deswizzle and all): the cold stamp is not committed for this upload (cold_id 0: the next check hashes it all
+        // again, its units stay protected until written) with MKW_TEX_UPJOB_COLD=1; 0 (default) inline as before
+        static int uj_cold = -1;
+        if (uj_cold < 0) {
+            const char *uc = cfg_get("MKW_TEX_UPJOB_COLD");
+            uj_cold = uc && *uc ? atoi(uc) : 0;   // default 0: cla/clb no gain in frames, and fewer units page out
+        }
+        if ((!cold || uj_cold) && upjob_queue_hashed(e, may_unlock, &pre, h)) {
+            if (cold) e->cold_id = 0, uj_cold_n++;
             pre_drop(&pre);
             hash_log();
             return 0;

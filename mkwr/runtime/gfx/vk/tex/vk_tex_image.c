@@ -322,13 +322,15 @@ static int alpha_one_cached(const uint8_t *mem, uint64_t size, int bw, int bh) {
     static int on = -1;
     if (on < 0) on = !cfg_get("MKW_ASTC_ALPHA_CACHE") || atoi(cfg_get("MKW_ASTC_ALPHA_CACHE")) != 0;
     if (!on) return astc_alpha_one(mem, size, bw, bh);
+    uint64_t ph0 = tex_phase_begin();
     uint64_t h = vk_texpre_hash(mem, size) ^ (uint64_t)bw << 56 ^ (uint64_t)bh << 48 ^ size;
     plat_mutex_lock(&ac_lock);
     if (!ac_loaded) ac_load();
     uintptr_t v = (uintptr_t)nvn_hm_get(&ac_map, &h);
     plat_mutex_unlock(&ac_lock);
-    if (v) return __atomic_add_fetch(&ac_hit, 1, __ATOMIC_RELAXED), (int)(v - 1);
+    if (v) return tex_phase_end("alpha hashed", ph0), __atomic_add_fetch(&ac_hit, 1, __ATOMIC_RELAXED), (int)(v - 1);
     int a = astc_alpha_one(mem, size, bw, bh);
+    tex_phase_end("alpha decoded", ph0);
     plat_mutex_lock(&ac_lock);
     ac_put(h, (uintptr_t)(a + 1), 1);
     plat_mutex_unlock(&ac_lock);
@@ -431,7 +433,12 @@ static VkDeviceSize image_bytes(VkCtx *c, const VkImageCreateInfo *ci) {
 // D-122 dry: made without tex_lock by vk_texture_prepare_slot (MKW_TEX_PREPASS), for entry_of to adopt under it: no
 // sparse or GPU-pool image (their state is shared), no memory relief (NULL instead), nothing entered anywhere.
 static Tex *create_tex_ex(const tex_t *t, const TexKey *k, int defer_init, int dry);
-Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) { return create_tex_ex(t, k, defer_init, 0); }
+Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
+    uint64_t ph0 = tex_phase_begin();
+    Tex *e = create_tex_ex(t, k, defer_init, 0);
+    tex_phase_end("create", ph0);
+    return e;
+}
 Tex *create_tex_dry(const tex_t *t, const TexKey *k, int defer_init) {
     if ((t->d.flags & NVN_TEXTURE_FLAGS_SPARSE) || nvn_gpu_only(k->addr)) return NULL;
     return create_tex_ex(t, k, defer_init, 1);

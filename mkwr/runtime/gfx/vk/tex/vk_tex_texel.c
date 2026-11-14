@@ -341,7 +341,9 @@ void vk_texture_write_back(uint64_t addr, uint64_t size) {
             Tex *x = hit[j];
             hit[j] = hit[j - 1], hit[j - 1] = x;
         }
+    uint64_t ph0 = tex_phase_begin();
     for (int i = 0; i < k; i++) write_back(hit[i]);
+    tex_phase_end("write-back", ph0);
     for (int i = 0; i < k; i++) perf_count(PERF_CNT_WB);
     for (int i = k; i < n; i++) perf_count(PERF_CNT_WB_SKIP);
     free(hit);

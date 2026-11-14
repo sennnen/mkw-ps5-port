@@ -3282,3 +3282,24 @@ it was paused etaHEN's `enable_kstuff_on_close` did not run: every later fake-si
   paper white stays 203 (`MKW_HDR_PAPER_WHITE`).
 - The game runs with the HDMI cable out (nd1-nd3): runs can go on with no display.
 
+## D-132: who holds tex_lock long, and the batch send taken out of the locked commit (2026-11-14)
+
+- `MKW_SLOW_REC_MS` now logs tex_lock holds over 1 ms every 5 s by taker (the function that took the outermost lock;
+  for vk_texture_lock its caller) and the longest timed part inside (upload by path, create, alpha, write-back, a
+  locked hash). lk2a-lk4a: most hold time was storage_hash's re-lock followed by the upload's commit (387 holds, 931 ms
+  a race, max 115 ms), then image creation (vk_texture_get, max 70-111 ms, the course load), write_back_small (max
+  16-25 ms).
+- A slow commit (lk5a) was all the batch send at 64 MiB (`vk_upload_flush_over`: 5-44 ms waiting for the queue's lock)
+  under tex_lock. Not sent there any more when the committer holds tex_lock (`MKW_TEX_COMMIT_SEND=1` restores it); the
+  batch goes out with the part's send. lk6a: the longest commit hold 38 -> 9 ms. A/B, laps over 25 ms a minute:
+  new 13-25 (4 races, mean 19.3, 1% low ~45.7), old 14-28 (3 races, mean 23.0, 1% low ~44.2). Kept.
+- Cold storage (MKW_PS5_SWAP units) was never handed to the upload workers: its uploads ran in pieces under tex_lock
+  (57 holds, max 45 ms, lk7a). Now queued (`MKW_TEX_UPJOB_COLD=1`) with its cold stamp left uncommitted (cold_id 0:
+  hashed in full at the next check). lk8a: 77-481 such uploads per 5 s on the workers, locked pieces 57 -> 16. A/B
+  (cla/clb): laps over 25 ms 20.8 against 20.3 a minute: no gain; off by default (it also keeps units from paging).
+  The workers' commits still hold tex_lock (ASTC decode recording 1-2.6 ms for many-layer textures).
+- Bounding the binding loop's hold (`MKW_TEX_HOLD_US`, off): no gain (hla/hlb), the loops rarely ran long.
+- Textures under 16 KiB stay inline by design (7817 a race, lk7a).
+- One hang at race start (csa1, the old commit path, `MKW_TEX_COMMIT_SEND=1`): frames stopped ~1 s into the race;
+  not seen in 12 other races of the night. UNEXPLAINED.
+

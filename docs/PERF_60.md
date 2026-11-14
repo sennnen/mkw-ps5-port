@@ -1039,6 +1039,15 @@ The release drain by blit (rdb1/rdc1 against flip rdb0/rdc0): 55/55 lap late pre
 Next: the inline-upload line (D-125) names which refresh sites still upload on the chunks; then image creation and the
 remaining tex_lock waits. A stand-in texture for a frame (pop-in) is allowed if it looks clean (D-124).
 
+## (z) tex_lock holds by taker (lk2a-lk8a, hla/hlb, csa-csd, cla/clb; D-132)
+
+The waits were known (D-108); the holders were not. The hold log (MKW_SLOW_REC_MS) names them: storage_hash's
+re-lock carrying the upload commit, whose batch send at 64 MiB waited 5-44 ms for the queue lock with every chunk
+thread asleep; cold storage uploaded in pieces under the lock; image creation at the course load. The send is now
+deferred to the part's send (-16% laps over 25 ms, 4 vs 3 races); cold storage on the upload workers measured no
+gain (MKW_TEX_UPJOB_COLD, off).
+What is left under the lock: the workers' commits (ASTC recording), image creation, write_back_small.
+
 ## Ranked plan (expected ms a frame on the path, risk)
 
 1. **System-call cost** (section c; D-086 took ~6 fps of it in our code, section f; what is left: ~250 futex waits and
