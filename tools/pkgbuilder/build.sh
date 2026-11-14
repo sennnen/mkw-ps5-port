@@ -467,7 +467,12 @@ for s in $STAGES; do
     elif [ "$dry" = 0 ] && { [ "$s" = title ] || [ "$s" = package ]; }; then take_shared; st=$(status "$s"); drop_shared
     else st=$(status "$s"); fi
     if [ "${st%% *}" = run ]; then
-        plan_run="$plan_run $s"; need=$((need + $(disk_of "$s")))
+        plan_run="$plan_run $s"
+        # the package (and a full layout's romfs.img) is written to --out: counted there when --out is another drive
+        # (make-pkg.sh checks that drive itself), not in the work dir
+        if [ "$s" = package ] && [ -n "${out:-}" ] && [ "$(df -P "$(dirname "$out/x")" 2>/dev/null | awk 'NR == 2 {print $1}')" != \
+             "$(df -P "$W" 2>/dev/null | awk 'NR == 2 {print $1}')" ]; then :
+        else need=$((need + $(disk_of "$s"))); fi
     fi
     [ "$dry" = 1 ] && printf "[%d/$NST] %-10s %s: %s\n" "$i" "$s" "$( [ "${st%% *}" = ok ] && echo "up to date" || echo "would run, $(time_of "$s"), ~$(disk_of "$s") MiB")" "${st#* }"
 done
