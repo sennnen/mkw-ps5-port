@@ -23,19 +23,21 @@ plat=(); [ -n "${MKW_BAKE_PLATFORM:-}" ] && plat=(--platform "$MKW_BAKE_PLATFORM
 docker run --rm ${plat[@]+"${plat[@]}"} -v "$MKW_VOLUME:/work" -v "$MKW_ROOT:/mkw:ro" -e FORCE=$force "$MKW_IMAGE" bash -euo pipefail -c '
 v=/work/PS5_Vulkan
 rev=$(awk "/^revision:/ {print \$2}" $v/.deps/native/radv-release/PROVENANCE.txt)
+# the driver UUID the console archive carries (build-radv.sh radv_build_id, D-133; the revision when not recorded)
+bid=$(awk "/^build id:/ {print \$3}" $v/.deps/native/radv-release/PROVENANCE.txt); bid=${bid:-$rev}
 src=$v/.deps/work/radv-src
 out=/work/mkw-build/radv-host-$(uname -m)
 build=$out/build
 [ -n "$rev" ] || { echo "no RADV release archive in the volume (tools/ps5/container-setup.sh)" >&2; exit 1; }
 [ "$(cat $src/.revision)" = "$rev" ] || { echo "the RADV source tree is at $(cat $src/.revision), the archive at $rev" >&2; exit 1; }
 # A copy of the console build'"'"'s tree, with tools/ps5/patches/ps5_mesa-host-model-portable.patch on a non-x86 host
-# (x86 instructions in code the host model shares; the x86-64 code is untouched, so the build id stays the revision).
+# (x86 instructions in code the host model shares; the x86-64 code is untouched, so the build id stays the archive one).
 hsrc=/work/mkw-build/radv-host-src
 mkdir -p $hsrc
 rsync -rlp --checksum --delete --exclude=/subprojects/packagecache/ $src/ $hsrc/
 [ "$(uname -m)" = x86_64 ] || patch -s -p1 -d $hsrc < /mkw/tools/ps5/patches/ps5_mesa-host-model-portable.patch
 src=$hsrc
-if [ "$FORCE" = 0 ] && grep -qs "^revision: $rev$" $out/PROVENANCE.txt &&
+if [ "$FORCE" = 0 ] && grep -qs "^revision: $rev$" $out/PROVENANCE.txt && grep -qs "^build id: $bid$" $out/PROVENANCE.txt &&
     grep -qs "^patch: $(sha256sum /mkw/tools/ps5/patches/ps5_mesa-host-model-portable.patch | cut -c1-16)$" $out/PROVENANCE.txt; then
     echo "==> host RADV at ${rev:0:12} already built"; cat $out/PROVENANCE.txt; exit 0
 fi
@@ -50,7 +52,7 @@ options=(-Dvulkan-drivers=amd -Dgallium-drivers= -Dplatforms= -Dradv-winsys=ps5
     -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled
     -Dvalgrind=disabled -Dlibunwind=disabled -Dzstd=disabled -Dzlib=enabled --force-fallback-for=zlib
     -Dexpat=disabled -Dxmlconfig=disabled -Dshader-cache=enabled -Dbuild-tests=false -Dvulkan-layers= -Dtools=
-    -Dmesa-clc=system -Ddefault_library=static -Dradv-build-id=$rev)
+    -Dmesa-clc=system -Ddefault_library=static -Dradv-build-id=$bid)
 mkdir -p $out
 if [ ! -f $build/build.ninja ] || [ "$(cat $out/.options 2>/dev/null)" != "$src ${options[*]}" ]; then
     wipe=(); [ -f $build/build.ninja ] && wipe=(--wipe)
@@ -62,7 +64,7 @@ cp $build/src/amd/vulkan/libvulkan_radeon.a $out/libvulkan_radeon.a
 cat > $out/PROVENANCE.txt <<PROV
 RADV, PS5 winsys host model, for the offline pipeline bake (tools/ps5/build-radv-host.sh)
 revision: $rev
-build id: $rev
+build id: $bid
 patch: $(sha256sum /mkw/tools/ps5/patches/ps5_mesa-host-model-portable.patch | cut -c1-16)
 host: $(uname -m) $(clang --version | head -1)
 archive sha256: $(sha256sum $out/libvulkan_radeon.a | cut -d" " -f1)

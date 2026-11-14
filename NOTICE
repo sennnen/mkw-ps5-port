@@ -1,0 +1,10 @@
+mkw-ps5-port
+Copyright (C) 2026 the mkw-ps5-port authors
+
+The code and documents of this repository are licensed under the GNU General Public License,
+version 3 or (at your option) any later version (LICENSE). mkwr/ contains mkw-recomp, MIT
+(mkwr/LICENSE), with the port's changes under GPL-3.0-or-later as listed in mkwr/UPSTREAM.md.
+Third-party files keep their own licences, next to them, in their headers or in
+mkwr/THIRD_PARTY_NOTICES. Details: docs/LICENSING.md.
+
+This repository holds no game files, keys or anything derived from the game (docs/CLEAN_REPO.md).

@@ -6,8 +6,10 @@ Copied whole, minus its virtual environment and two launcher screenshots. The us
 base of the port on 2026-11-10 (D-054): it is a static recompilation of the same Mario Kart World
 1.0.0 binary, with NVN2 over Vulkan, that reaches races on RADV.
 
-What this repository adds lives beside upstream's files so updates stay mergeable (all ours, MIT
-like the rest of the repository, except volk):
+What this repository adds lives beside upstream's files so updates stay mergeable (all ours, except volk).
+Upstream's files stay MIT (`LICENSE`); the port's files below and its changes to upstream's files listed further
+down are GPL-3.0-or-later like the rest of the repository (`../LICENSE`, D-138, `../docs/LICENSING.md`); code taken
+from other MIT projects keeps its notice (`THIRD_PARTY_NOTICES`, or the licence file beside it):
 
 | File | What it is |
 |---|---|

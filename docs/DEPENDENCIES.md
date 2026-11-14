@@ -12,6 +12,11 @@ with their licences); paths are configured in `config/local.env`.
 | zstd (Homebrew) | 1.5.7 | BSD-3-Clause | `textool` and `tools/ps5/bake-textures.c` (D-103, with xxHash 0.8.3's header from `$MKW_WORK_DIR/ps5-deps`) read the RomFS's `.zs` archives; `tests/ps5_mem` links it statically (with xxHash's header from `$MKW_WORK_DIR/ps5-deps`) | No (tool and test only) |
 | ps5-payload-dev/sdk (as installed by the PS5_PayloadSDK fork) | v0.42 base, fork `b83202be` | **GPL-3.0-or-later** | Toolchain for payloads and titles (CRT, libc stubs, headers) | **Yes**: payloads and titles |
 | mihawk-99/PS5_Vulkan | `5b5e4fc2d80` | **GPL-3.0-or-later** | Title link recipe, app CRT, packaging/signing tool, `libc.prx` (D-007) | **Yes**: titles |
+| PS5 platform layer `libps5platform.a` (the PS5_PayloadSDK fork's `platform/`) | as the fork's install | **GPL-3.0-or-later** (SPDX lines in `platform/src/*.c`) | libc functions no system module exports (heap, threads' stacks, locale, directories), bound by PS5_Vulkan's `tools/radv-link.sh` | **Yes**: titles |
+| PS5_Vulkan `tooling/native/app_crt.cpp`, `app_cpp_runtime.cpp` | `5b5e4fc2d80` | **GPL-3.0-or-later** (SPDX lines; BlackBearReloaded, Mihawk-99) | The title's start-up code and C++ runtime glue, the first objects of the link (`tools/ps5/build-mkwr.sh`) | **Yes**: titles |
+| PS5_Vulkan `runtime/libc.prx` | `5b5e4fc2d80` | **GPL-3.0-or-later** (`runtime/README.md`: generated stubs and loader metadata, no Sony code) | The C library companion module the console's loader expects | Shipped beside the title (`sce_module/`) |
+| libunwind (from the payload SDK), Clang builtins `libclang_rt.builtins-x86_64.a` (the build container's Clang) | as in the SDK / container | Apache-2.0 WITH LLVM-exception | Unwinding for RADV's ACO (C++); `__emutls_get_address` (`radv-link.sh`) | Yes: titles |
+| zlib (Mesa's meson subproject, inside the RADV archive) | 1.3.2 | zlib | RADV's shader cache compression (PS5_Vulkan `tools/build-radv.sh`: `-Dzlib=enabled --force-fallback-for=zlib`) | Yes: titles |
 | mihawk-99/PS5_Mesa (RADV, PS5 winsys) | `7b59ef27c1b` (Mesa 26.2.0) | MIT | The Vulkan driver, linked into titles | Yes: titles |
 | Vulkan headers (from PS5_Mesa) | 1.4.354 | Apache-2.0 OR MIT | Headers for capdump; parsed by `capdump_decode.py` | Headers only |
 | Debian trixie packages (container image) | trixie | various (GPL/LGPL/MIT toolchain packages) | Build environment for titles only | No |
@@ -25,6 +30,10 @@ with their licences); paths are configured in `config/local.env`.
 | DocumentSASS, nvsass-disassembler (inside mkw-recomp's `sm86/`) | as vendored upstream | MIT (`LICENSE.DocumentSASS`, `LICENSE.nvsass-disassembler`) | Parts of the offline SM86 decoder and spec builder (`mkwr/sm86`, build time only) | No (tools) |
 | Item ids of `mkwr/runtime/core/hacks/unlock_ids.c` (Ca1nM/mario-kart-world-save-editor `mkw_ids.py` at `b12cbe6`) | b12cbe6 | MIT (as upstream cites it; no licence file kept beside it: see docs/CLEAN_REPO.md) | The "unlock everything" setting | Yes: the title |
 | e7d/gamepad-viewer DualSense template (read as data, `tools/ps5/LICENSE.gamepad-viewer`) | `5635529` | MIT | Outlines traced into `tools/ps5/pad_art.swift` (numbers only) | No (our drawing) |
+| stb_image (nothings/stb, `mkwr/runtime/third_party/stb`, inside mkw-recomp) | 2.30 @ `048d2aa5` | MIT or public domain (the end of `stb_image.h`) | Decodes the Mods page's preview pictures (JPEG, PNG) on the start screen | Linux/Windows start screen; the PS5 has none (`launcher_ps5.c`) |
+| NXFormat reader (fab918/nxformat, `mkwr/runtime/third_party/nxformat`, inside mkw-recomp) | `208b815` | MIT (`LICENSE`) | Reads `.nx` dump archives (`sdk/fs/nx.cpp`) | Yes: the title |
+| Frame generation from NotRexed/SkyboundTotk (`mkwr/runtime/gfx/vk/device/vk_framegen.c`, `mkwr/runtime/shaders/fg_*.comp`, inside mkw-recomp) | `a4495f9` | MIT (`mkwr/THIRD_PARTY_NOTICES`) | `MKW_FRAMEGEN` (off on the PS5, D-135) | Yes: the title |
+| Code ported inside mkw-recomp from LAS Recomp, MacNativeGames, d2r-mobile, SavageWindRecomp, nxnative, mkw-neo, Ryujinx.Audio, switch2-mod-merger, AMD display-library | as each file's header gives | MIT (`mkwr/THIRD_PARTY_NOTICES`) | Lifter, runtime, audio, NVN, menu, input; each file names its source | Yes: the title (the mod merger and ADL declarations are not in the PS5 build) |
 | Dear ImGui, bc7enc (inside mkw-recomp) | as vendored upstream | MIT | The in-game menu; BC7 encoding; bc7enc also in the texture baker (`tools/ps5/bake-textures-bc.cpp` includes `bc7enc.cpp` for its encoder and tables, D-103) | Yes: the title; the baker (a Mac tool, not distributed) |
 | Vulkan Memory Allocator | 3.4.0 (`$MKW_WORK_DIR/mkwr/vma`) | MIT | mkw-recomp's GPU memory | Yes: the title (header-only) |
 | Vulkan headers (`$MKW_WORK_DIR/vk-include`) | 1.4.357 | Apache-2.0 OR MIT | mkw-recomp's runtime on the PS5 | Headers only |
@@ -45,18 +54,20 @@ with their licences); paths are configured in `config/local.env`.
 | Docker image `python:3.14-slim` (+ Debian gcc) | 3.14 | PSF, GPL (toolchain packages) | `tools/pkgbuilder/build.sh` stage spec: runs `sm86/spec/spec.py` (nvdisasm) under x86-64 emulation | No |
 | Vulkan-Headers (KhronosGroup) fetched to `$MKW_WORK_DIR/vk-include` | v1.4.357 | Apache-2.0 OR MIT | the deps stage fetches it when missing (same headers as the row above) | Headers only |
 
-## Licence flag (needs your decision)
+## Licence (decided, D-138)
 
 The PS5 payload SDK and PS5_Vulkan are GPL-3.0-or-later, and both are linked into every binary
-we build for the console. For a personal build that is never distributed, the GPL imposes no
-obligation. It does constrain this repository's own licence if the repository is ever published:
-our code must be GPL-compatible (MIT, BSD, Apache-2.0 or GPL-3.0 itself). Recommendation:
-license this repository GPL-3.0-or-later for simplicity, or MIT if you want the lifter reusable
-elsewhere. No licence file is in the repository until you choose.
+we build for the console, so a binary given to anyone would be GPL-3.0 as a whole. The repository's
+own code is GPL-3.0-or-later (`LICENSE`, D-138); every dependency above is GPL-3.0-compatible
+(MIT, BSD, zlib, ISC, Apache-2.0, public domain; zstd used under BSD). The inventory and the
+reasoning: `docs/LICENSING.md`.
 
 ## Not copied
 
 No code from Eden, Eglantine, EglantinePS5, Ryujinx/yuzu, LASRecomp, EoWRecomp, N64Recomp,
-nxnative or OunceCake is in this repository (mkw-recomp's own borrowings keep their licences
-inside `mkwr/`). GPL projects are read and learnt from (REFERENCES.md); copying GPL code would
-make the port GPL, so that is asked first (CLAUDE.md).
+nxnative or OunceCake is in this repository outside `mkwr/` (mkw-recomp's own borrowings keep their
+licences inside `mkwr/`, in `mkwr/THIRD_PARTY_NOTICES` or beside the code). Since D-138, code under
+a GPL-3.0-compatible licence (GPL-3.0, GPL-2.0-or-later, LGPL, MIT, BSD, zlib, Apache-2.0, ...) may
+be taken with its copyright notice and licence kept and a REFERENCES.md line; GPL-2.0-only code,
+code without a licence or "all rights reserved", and anything from Nintendo, Sony or NVIDIA never
+(CLAUDE.md).

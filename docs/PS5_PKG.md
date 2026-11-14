@@ -173,10 +173,10 @@ AppInstUtil ABI as ps5upload documents it, MetaInfo with its zeroed tail), on fi
 | `file:///data/pkg/mkw-test.pkg` | same | 0x80B21106 |
 | `http://127.0.0.1:<port>/mkw-test.pkg` (our own server on the console, which answered the Mac's HEAD and ranges) | same; then escalated as ps5upload's daemon is (uid 0, root and jail dir, all caps, system-install authid) with and without the ShellCore swap | 0x80B22404, and no request ever reached the server |
 
-So the installer refused before fetching anything; what it checks is not known. The payload code was removed again
-(no half-working tools in the repository). Ways that remain: etaHEN's own installer (`DPI=1` or `DPI_v2=1` in
-`/data/etaHEN/config.ini`, off on this console: a lasting change of the user's setup, so left to the user), or the
-home screen's package installer by hand. The package is still at `/data/pkg/mkw-test.pkg` for that.
+Solved the next day (D-139): the system's installer sees the console's data folder as `/user/data`, so the form it
+takes is `/user/data/pkg/<name>` with ShellCore's authid, from a fully escalated payload. `tools/ps5/install-pkg.sh
+PKG` copies the package to `/data/pkg/` and installs it; test A's package installed that way. The installed title then
+stops at its start (`mDBG: Waiting for debug suspend`, D-139): open, needs a look at the TV.
 
 ## Installing the .pkg: the safe console test (for the main session; UNVERIFIED)
 

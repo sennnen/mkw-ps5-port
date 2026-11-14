@@ -24,6 +24,11 @@ $(OUT)/kstuffctl.elf: kstuffctl/main.c
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) -o $@ $< -lkernel_sys -lSceSystemService
 
+# pkginst: one package installed from a payload (D-138); the path in /data/pkg/pkginst.txt; answers in the klog.
+$(OUT)/pkginst.elf: pkginst/main.c
+	@mkdir -p $(OUT)
+	$(CC) $(CFLAGS) -o $@ $< -lkernel_sys -lSceSystemService -lSceUserService -lSceIpmi -lSceAppInstUtil   # SceIpmi first
+
 $(OUT)/df.elf: df/main.c
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) -o $@ $< -lkernel_sys

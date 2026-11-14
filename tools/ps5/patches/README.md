@@ -15,3 +15,12 @@ Order for a fresh PS5_Mesa checkout: `git checkout 0f86253f674`, then `git am` t
 PS5_Vulkan: `git am ps5_vulkan-build-radv.patch` (its `mesa_revision` must then be the resulting commit: edit it if the
 hashes differ). Then `tools/ps5/container-setup.sh` copies both trees into the build volume and
 `bash tools/build-radv.sh release` builds RADV there (docs/BUILD.md).
+
+## Licences
+
+- `ps5_vulkan-build-radv.patch` changes PS5_Vulkan's `tools/build-radv.sh` (Copyright (C) 2026 Mihawk-99,
+  GPL-3.0-or-later) and carries lines of it: it is GPL-3.0-or-later, as that file is and as this repository is
+  (`LICENSE`, D-138).
+- The three `ps5_mesa-*.patch` files change MIT files of PS5_Mesa (`SPDX-License-Identifier: MIT` in
+  `src/vulkan/wsi/wsi_common_videoout.c` and `src/amd/vulkan/winsys/ps5/`). Copyright (C) 2026 the mkw-ps5-port
+  authors; they are offered under the MIT licence, like the files they change, so that they can go to PS5_Mesa.

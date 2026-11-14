@@ -3375,3 +3375,52 @@ it was paused etaHEN's `enable_kstuff_on_close` did not run: every later fake-si
   i18n catalogs and our PS5 strings). The Presentation row (VideoOut is FIFO only) and the Windows timer row are now
   hidden on the PS5. Turbo's description still names F2 (a keyboard key).
 
+
+## D-138: the repository's own code is GPL-3.0-or-later (2026-11-14)
+
+- The owner chose a copyleft licence after the research in `docs/LICENSING.md`. `LICENSE` is the GPL-3.0 text,
+  verbatim (sha256 `3972dc97...36986`, the same as PS5_Vulkan's, the payload SDK fork's and GNU packages' COPYING);
+  `NOTICE` and the README's "Licences" say: Copyright (C) 2026 the mkw-ps5-port authors, GPL-3.0-or-later; `mkwr/`'s
+  upstream files stay MIT; third-party files keep their licences.
+- Why: every console binary already links GPL-3.0-or-later code with no linking exception (the payload SDK and its
+  platform layer, PS5_Vulkan's start-up code and `libc.prx`), so a shared binary is GPL-3.0 anyway; the tree already
+  held GPL-3.0-derived material (`tools/ps5/patches/ps5_vulkan-build-radv.patch`); everything linked is
+  GPL-3.0-compatible (no GPL-2.0-only code linked or copied). Cost: MIT projects such as mkw-recomp cannot copy from
+  this repository; the authors can still offer their own changes upstream under MIT.
+- No per-file SPDX headers: the root `LICENSE` covers the directories `docs/LICENSING.md` lists as ours.
+- The rule in CLAUDE.md changes: GPL-3.0-compatible code may be taken with its notice kept; GPL-2.0-only, unlicensed
+  or "all rights reserved" code and anything from Nintendo, Sony or NVIDIA never. The licence is no substitute for the
+  clean-repository rule (D-104).
+- Gaps closed: `mkwr/THIRD_PARTY_NOTICES` holds the MIT texts of the projects mkw-recomp took code from whose headers
+  cite only a copyright line (LAS Recomp, MacNativeGames, d2r-mobile, SavageWindRecomp, nxnative, mkw-neo,
+  SkyboundTotk, Ryujinx, switch2-mod-merger, AMD display-library); `docs/DEPENDENCIES.md` gains the GPL parts linked
+  through PS5_Vulkan's recipe, libunwind, the Clang builtins, RADV's zlib, stb_image, NXFormat and the ported MIT code.
+  The Mesa patches in `tools/ps5/patches` are offered under MIT; the PS5_Vulkan patch is GPL-3.0-or-later.
+
+## D-139: packages install from the Mac; the installed title stops at its start (2026-11-14)
+
+- `tools/ps5/install-pkg.sh PKG` (payloads/pkginst): FTP to /data/pkg/, then the escalated payload (uid 0, root and
+  jail dir, all caps, system-install authid) calls sceAppInstUtilInstallByPackage with the system's own path,
+  `/user/data/pkg/<name>`, and ShellCore's authid: 0, and /user/app/PPSA99204/app.pkg appeared with the home-screen art
+  (`/data/pkg/...`: 0x80B2150F; file://: 0x80B21106; http: 0x80B22404, D-133). etaHEN's DPI is not needed.
+- Launched (ps5vkctl, lncUtilApp), the installed test title (PPSA99204) is created and then held: the klog says
+  `mDBG: Waiting for debug suspend`, the process stays STOP at 96 MB and logs nothing; SIGCONT does not release it.
+  The folder title, launched the same way, runs (no such line). UNVERIFIED cause: a debugger-held start of installed
+  titles (etaHEN's game options for installed games is the first suspect) that waits for something on the screen.
+  Next: start it from the home screen with the TV on and see what shows.
+
+
+## D-140: the merged translator's shaders: rendering fine, their seed needs a harvest (2026-11-14)
+
+- The shaders translated again with the merged translator (4 493 of 11 587 programs change; pack 94.6 MB) render the
+  title screen as before (screenshots of the same frames). From a seed baked from the recorded keys alone they stall:
+  34 draws waited for their pipeline (some ~1 s each, compiled at first use) and the run never reached the race;
+  the proven shaders from the same empty start: 8 waits, race at 59 fps (fresh1). The keys miss what only a harvest
+  brings (compute variants and the rest), and some new pipelines take ~1 s to build.
+- The bake needed two fixes: `pipebake_stubs.c` stubs for vk_tex_alpha_save and vk_mesh_cs_on (the console's default,
+  mesh as compute), and the host RADV built with the console archive's build id (`build-radv-host.sh` reads `build id:`
+  from PROVENANCE; it used the revision, so the baked cache's UUID differed and was not shipped).
+- `harvest-tour.sh --set KEY=VALUE --harvest-from DIR`: a shader set on trial is toured from its own pack, seed and
+  cache folder on the console (`spirv-new.pak`, `seed-new/`, `pc-new/`), leaving play's files alone. The full tour
+  (~7 h) runs tonight; the proven shaders and seed stay what builds ship until the new seed is checked.
+

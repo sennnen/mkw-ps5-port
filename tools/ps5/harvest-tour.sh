@@ -6,7 +6,9 @@
 # the RADV the seed is for (the one the next build links). Unattended: no vibration (harness.sh), fresh profiles.
 #
 #   tools/ps5/harvest-tour.sh [--cups "0 1 2 3 4 5 6 7"] [--only gp,ko,free,vs,mp2,pause,bake] [--prefix hv]
-#                             [--no-harvest] [--dry-run]
+#                             [--no-harvest] [--dry-run] [--set KEY=VALUE]... [--harvest-from DIR]
+# --set: a setting every run gets (e.g. MKW_SPIRV=/app0/game/spirv-new.pak MKW_PIPE_SEED=... MKW_PIPELINE_CACHE=... for a
+# shader set on trial, D-139); --harvest-from: the console folder harvest-pipelines.sh pulls from (that cache's folder)
 #
 # Runs (name, script, seconds): <prefix>gp<k> race-gp.txt with cup k (2100 s each; MKW_UNLOCK_ALL=1), <prefix>ko
 # race-ko-fresh.txt (1500), <prefix>fr race-free.txt (1620), <prefix>vs race-vs-fresh.txt (900), <prefix>mp
@@ -15,13 +17,15 @@
 # recorded is built in the background, as players get it). Summary: logs/<prefix>-tour.txt.
 set -euo pipefail
 . "$(dirname "$0")/env.sh"
-cups="0 1 2 3 4 5 6 7" only="gp,ko,free,vs,mp2,pause,bake" prefix=hv harvest=1 dry=0
+cups="0 1 2 3 4 5 6 7" only="gp,ko,free,vs,mp2,pause,bake" prefix=hv harvest=1 dry=0 sets=() from=()
 while [ $# -gt 0 ]; do
     case "$1" in
     --cups) cups="$2"; shift ;;
     --only) only="$2"; shift ;;
     --prefix) prefix="$2"; shift ;;
     --no-harvest) harvest=0 ;;
+    --set) sets+=("$2"); shift ;;
+    --harvest-from) from=(--from "$2"); shift ;;
     --dry-run) dry=1 ;;
     -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
@@ -33,7 +37,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 sum="$MKW_LOGS/$prefix-tour.txt"
 has() { case ",$only," in *",$1,"*) return 0 ;; esac; return 1; }
-common=(MKW_PIPE_WARM=1 MKW_RUMBLE_STRENGTH=0)
+common=(MKW_PIPE_WARM=1 MKW_RUMBLE_STRENGTH=0 ${sets[@]+"${sets[@]}"})
 
 # race-gp.txt with cup k: k RIGHT presses on the cup list (every 45 ticks from +90), the list's later presses 45*k
 # ticks later; the "#CUP" line marks where (gp-cup<k> scripts of the GP sweeps, D-077's runs, did the same).
@@ -75,6 +79,6 @@ if has bake; then   # the title screen, untouched, while every record is built (
     run "${prefix}bk" "$tmp/idle.txt" 1800 MKW_PIPE_WARM=bake MKW_PIPE_WARM_MS=16.7
 fi
 if [ "$harvest" = 1 ] && [ "$dry" = 0 ]; then
-    "$T/harvest-pipelines.sh" 2>&1 | tee -a "$sum"
+    "$T/harvest-pipelines.sh" ${from[@]+"${from[@]}"} 2>&1 | tee -a "$sum"
 fi
 echo "== $(date) done" | tee -a "$sum"

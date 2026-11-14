@@ -47,8 +47,10 @@ recomp/ runtime/ gfx/ shaders/   our own earlier lifter and runtime, superseded 
 
 ## Licences
 
-mkw-recomp in `mkwr/` is MIT; its parts from other projects keep their own licence files there. Other code taken
-keeps its licence file and is listed in `docs/REFERENCES.md`; dependencies and their licences are in
-`docs/DEPENDENCIES.md`. The PS5 payload SDK and PS5_Vulkan (GPL-3.0) are linked into the console binaries and are not
-vendored here. The repository's own code has no licence file yet: the choice is open in `docs/DEPENDENCIES.md`
-("Licence flag").
+Copyright (C) 2026 the mkw-ps5-port authors. The code and documents of this repository are licensed under the GNU
+General Public License, version 3 or (at your option) any later version ([LICENSE](LICENSE)). `mkwr/` contains
+mkw-recomp, MIT (`mkwr/LICENSE`), with the port's changes under GPL-3.0-or-later as listed in `mkwr/UPSTREAM.md`.
+Third-party files keep their own licences, next to them, in their headers or in `mkwr/THIRD_PARTY_NOTICES`.
+Which files are whose, the licences linked into the console binaries (the PS5 payload SDK and PS5_Vulkan, both
+GPL-3.0-or-later, not vendored here) and why this licence: [docs/LICENSING.md](docs/LICENSING.md). Dependencies are in
+`docs/DEPENDENCIES.md`, sources read or taken in `docs/REFERENCES.md`.

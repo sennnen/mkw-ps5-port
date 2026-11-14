@@ -75,3 +75,9 @@ NODRAW(rc_vkCmdSetPrimitiveRestartEnable) NODRAW(rc_vkCmdSetPrimitiveTopology) N
 NODRAW(rc_vkCmdSetStencilOp) NODRAW(rc_vkCmdSetStencilTestEnable) NODRAW(rec_blend_enable) NODRAW(rec_blend_equation)
 NODRAW(rec_bool) NODRAW(rec_polygon_mode) NODRAW(rec_vertex_input) NODRAW(rec_write_mask)
 
+
+// The ASTC alpha cache (vk_tex_image.c) is saved at shutdown: no textures here
+void vk_tex_alpha_save(void) {}
+// Task/mesh draws as compute passes: what the console runs (ps5_sys.c's default MKW_MESH_COMPUTE=1), so the baked
+// pipelines are the ones it asks for (vk_mesh_cs.c is not part of the bake)
+int vk_mesh_cs_on(void) { return 1; }

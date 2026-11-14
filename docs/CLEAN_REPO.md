@@ -19,8 +19,8 @@ pictures, audio, video, archives, executables or databases are tracked, now or i
 
 | Part | What | Whose |
 |---|---|---|
-| `recomp/`, `runtime/`, `gfx/`, `platform/`, `payloads/`, `titles/`, `tools/`, `tests/`, `docs/`, `config/local.env.example`, `CMakeLists.txt`, `build-ps5-pkg.sh` | the first lifter and runtime, the shader and texture libraries, the PS5 platform, test titles, the console loop, the package builder, documents | ours |
-| `mkwr/` | adriadam10/mkw-recomp at `e3f3b99` (`mkwr/UPSTREAM.md`), MIT (`mkwr/LICENSE`), plus our PS5 files listed in `UPSTREAM.md` | upstream (MIT) and ours |
+| `recomp/`, `runtime/`, `gfx/`, `platform/`, `payloads/`, `titles/`, `tools/`, `tests/`, `docs/`, `config/local.env.example`, `CMakeLists.txt`, `build-ps5-pkg.sh` | the first lifter and runtime, the shader and texture libraries, the PS5 platform, test titles, the console loop, the package builder, documents | ours, GPL-3.0-or-later (`LICENSE`, D-138) |
+| `mkwr/` | adriadam10/mkw-recomp at `e3f3b99` (`mkwr/UPSTREAM.md`), MIT (`mkwr/LICENSE`), plus our PS5 files listed in `UPSTREAM.md` | upstream (MIT) and ours (GPL-3.0-or-later); code upstream took from other MIT projects: `mkwr/THIRD_PARTY_NOTICES` |
 | `mkwr/recomp/LICENSE.totk-pc-recomp`, `mkwr/runtime/LICENSE.totk-pc-recomp` | parts upstream took from totk-pc-recomp | MIT, notice kept |
 | `mkwr/runtime/third_party/imgui`, `volk`, `bc7enc` | Dear ImGui 1.91.9, volk `b8f91c0`, bc7enc_rdo `b9438627` | MIT, each with its licence file |
 | `mkwr/runtime/shaders/ffx` | AMD FidelityFX FSR 1 | MIT (`LICENSE.txt`) |
@@ -72,9 +72,14 @@ The `.gitignore` and `tools/pkgbuilder/check-clean.sh` keep all of it out of com
 
 ## Third-party licences in short
 
-- MIT, BSD, zlib, Apache-2.0: the code in `mkwr/` (mkw-recomp and what it took from others), with the notices above.
+The repository's own code is GPL-3.0-or-later (`LICENSE`, D-138); the inventory and the reasoning are in
+`docs/LICENSING.md`.
+
+- MIT, BSD, zlib, Apache-2.0: the code in `mkwr/` (mkw-recomp and what it took from others), with the notices above
+  and in `mkwr/THIRD_PARTY_NOTICES`.
 - GPL-3.0, **linked** into the PS5 title: the PS5 payload SDK and mihawk-99/PS5_Vulkan (toolchain, CRT, link recipe).
-  This matters only if a built title is ever given to anyone (`docs/DEPENDENCIES.md`, "Licence flag").
+  This matters only if a built title is ever given to anyone; our own code is GPL-3.0-or-later to match
+  (`docs/LICENSING.md`). `tools/ps5/patches/ps5_vulkan-build-radv.patch` is GPL-3.0-or-later as PS5_Vulkan's.
 - GPL and LGPL tools **run as separate programs**, not linked and not copied: ps5upload's package crates, FFmpeg, 7-Zip,
   the console-side homebrew (elfldr, ftpsrv, klogsrv, ps5vkctl).
 - NVIDIA's EULA: `nvdisasm`, fetched at build time on the owner's machine, never distributed.
