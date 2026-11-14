@@ -108,8 +108,10 @@ What the PS5 needed after it:
   `plat_mem_lazy_hook`, `plat_gpu_vram_mib`), `gfx_window_shape`, the launcher's path setters as no-ops, no SDL message
   box, no `switch2_start`, no window icon (`build.py`), volk set up before the instance's extension query.
 - The game code was generated again with the merged recompiler (`recomp/gen.py ... --patches recomp/patches-mkw.txt`,
-  46 s; 35 of 357 files changed). Not translated again: the shaders (the translator's changes would invalidate the
-  pipeline cache seed; see below for how to translate again).
+  46 s; 35 of 357 files changed). Not translated again: the shaders. The merged translator changes 4 493 of the
+  11 587 programs (39 %; translated into a side folder and compared on 2026-11-14, then deleted): their pipelines
+  would miss the seed and build at first use until a new seed is baked, and the rendering changes are not yet looked
+  at on the TV. The command to translate again is below.
 - Left out: upstream's launcher screenshots (`docs/images/`) and `tools/romfs/` scripts we had removed.
 - Console check: mg1a, mg2a, df1a (race, no errors, 59.2-59.5 fps; df1a with the regenerated code and nothing set).
 
