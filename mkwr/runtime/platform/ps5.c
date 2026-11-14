@@ -270,6 +270,28 @@ static void stacks_main(void *arg) {
     }
 }
 
+// Every registered thread's stack now, once (the stall watch, gfx_window_ps5.c, D-141): the same lines as the report.
+void ps5_stacks_dump(const char *why) {
+    static int ready;
+    if (!ready) {
+        title_text();
+        struct sigaction sa = {.sa_sigaction = stack_handler, .sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK};
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGUSR1, &sa, NULL);
+        ready = 1;
+    }
+    char line[200];
+    snprintf(line, sizeof line, "stacks: dump (%s)", why);
+    ps5_log(line);
+    plat_mutex_lock(&reg_lock);
+    for (int i = 0; i < REG_MAX; i++)
+        if (reg[i].live && !pthread_equal(reg[i].t, pthread_self())) {
+            pthread_kill(reg[i].t, SIGUSR1);
+            plat_sleep_ns(2000000);
+        }
+    plat_mutex_unlock(&reg_lock);
+}
+
 void ps5_stacks_start(void) {
     const char *e = getenv("MKW_PS5_STACKS");
     unsigned period = e ? (unsigned)atoi(e) : 0;

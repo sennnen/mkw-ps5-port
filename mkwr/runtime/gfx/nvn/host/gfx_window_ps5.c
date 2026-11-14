@@ -174,6 +174,7 @@ static PlatMutex vb_lock = PLAT_MUTEX_INIT;
 static struct { int64_t c; uint64_t t, p; int ok; } vb_grid;   // a vblank (count, time) and the period, under vb_lock
 static int vb_handle = -1;
 static void vblank_start(void);
+static void stall_watch_start(void);
 static _Atomic uint32_t flip_n;                // our successful presents (= RADV's flip arguments)
 static _Atomic uint8_t flip_steps[256];        // the content steps of present n % 256 (0 unknown)
 static _Atomic int64_t pace_slip;              // vblanks the presents slipped past their targets, in all
@@ -183,7 +184,7 @@ static _Atomic uint64_t vb_alive;              // kern_now_ns at the vblank thre
 void gfx_flip_record(int steps) {
     uint32_t n = atomic_fetch_add_explicit(&flip_n, 1, memory_order_relaxed) + 1;
     atomic_store_explicit(&flip_steps[n & 255], (uint8_t)(steps > 0 && steps < 255 ? steps : 0), memory_order_relaxed);
-    if (n == 2) vblank_start();   // RADV has registered its buffers and flipped: the handle answers
+    if (n == 2) vblank_start(), stall_watch_start();   // RADV has registered its buffers and flipped: the handle answers
 }
 
 // 1 with the display's grid: *c a vblank's count, *t its time (kern_now_ns clock), *p the period, all in ns.
@@ -419,6 +420,32 @@ static void vblank_main(void *arg) {
 
 // After the swapchain exists (RADV has opened VideoOut): find the handle and start the thread. MKW_DISPLAY_LOG=0 and
 // MKW_PRESENT_PACE other than vblank: no thread when both are off.
+// ---- the stall watch (D-141): a race of csa1 (D-132) stopped presenting ~1 s after its start and nothing said where it
+// was. When no frame is presented for MKW_STALL_STACKS_S seconds (5; 0 off) after the first 600, every thread's stack
+// is logged once (ps5_stacks_dump, the stack report's lines; resolve with tools/ps5/prof_chains.py against llvm-pie.elf)
+// and the watch re-arms when frames come again. One thread asleep 1 s at a time.
+#include "nvn_api.h"
+void ps5_stacks_dump(const char *why);
+static void stall_main(void *arg) {
+    int secs = (int)(intptr_t)arg, still = 0, dumped = 0;
+    uint64_t last = 0;
+    for (;;) {
+        plat_sleep_ns(1000000000ull);
+        uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+        if (f != last) { last = f, still = 0, dumped = 0; continue; }
+        if (f < 600 || dumped || ++still < secs) continue;
+        rt_log("stall: no frame presented for %d s at frame %llu: every thread's stack follows (MKW_STALL_STACKS_S)", secs,
+               (unsigned long long)f);
+        ps5_stacks_dump("no frame presented");
+        dumped = 1;
+    }
+}
+static void stall_watch_start(void) {
+    const char *e = cfg_get("MKW_STALL_STACKS_S");
+    int secs = e && *e ? atoi(e) : 5;
+    if (secs > 0) plat_thread_spawn(stall_main, (void *)(intptr_t)secs, "stall watch", 0);
+}
+
 static void vblank_start(void) {
     static int started;
     if (started++) return;
