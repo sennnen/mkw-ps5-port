@@ -176,7 +176,11 @@ AppInstUtil ABI as ps5upload documents it, MetaInfo with its zeroed tail), on fi
 Solved the next day (D-139): the system's installer sees the console's data folder as `/user/data`, so the form it
 takes is `/user/data/pkg/<name>` with ShellCore's authid, from a fully escalated payload. `tools/ps5/install-pkg.sh
 PKG` copies the package to `/data/pkg/` and installs it; test A's package installed that way. The installed title then
-stops at its start (`mDBG: Waiting for debug suspend`, D-139): open, needs a look at the TV.
+stops at its start (`mDBG: Waiting for debug suspend`, D-139): open, needs a look at the TV. The first suspect is
+etaHEN's game options (`etaHEN_Game_Options=1` in `/data/etaHEN/config.ini` on this console): with it on, etaHEN
+holds an installed game at its start while it shows its options on the screen, which nobody saw. etaHEN's logs say
+nothing of it (its play-time counter ran for PPSA99204 the whole time). UNVERIFIED; the user's setting is left as it is.
+To check: start PPSA99204 from the home screen with the TV on.
 
 ## Installing the .pkg: the safe console test (for the main session; UNVERIFIED)
 

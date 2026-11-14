@@ -419,15 +419,28 @@ static void upload(Tex *e) { upload_with(e, NULL); }
 
 static void upload_with_body(Tex *e, UpPre *pre);
 static int up_path;   // D-132: how upload_with_body went (tex_lock): 1 staged commit, 2 bake, 3 pre-decoded, 4 in pieces
+static _Thread_local uint64_t pz_flush, pz_begin, pz_fill;   // MKW_SLOW_REC_MS: the pieces path's parts (ns)
 static void upload_with(Tex *e, UpPre *pre) {   // D-122: timed for MKW_SLOW_REC_MS
     uint64_t u0 = plat_wait_track ? plat_now_ns() : 0, ph0 = tex_phase_begin();
-    up_path = 0;
+    up_path = 0, pz_flush = pz_begin = pz_fill = 0;
     upload_with_body(e, pre);
     static const char *const names[2][5] = {
         {"upload-?", "upload-commit", "upload-bake", "upload-predecoded", "upload-pieces"},
         {"staged-upload-?", "staged-upload-commit", "staged-upload-bake", "staged-upload-predecoded", "staged-upload-pieces"}};
     tex_phase_end(names[pre != NULL][up_path & 7 ? (up_path < 5 ? up_path : 0) : 0], ph0);
-    if (u0) vk_tex_work_ns[7] += plat_now_ns() - u0;
+    if (u0) {
+        uint64_t took = plat_now_ns() - u0;
+        vk_tex_work_ns[7] += took;
+        static int nl;   // MKW_SLOW_REC_MS: which uploads take the long locked path in pieces, and why not staged
+        if (up_path == 4 && took >= 5000000 && nl++ < 40)
+            rt_log("vk: upload in pieces under the lock %.1f ms: %#llx %ux%ux%u fmt %#x levels %u layers %u, %s%s, staged "
+                   "%s (planned %d, filled %d, %llu bytes); batch sent %.1f ms, batch lock and staging %.1f, storage copied %.1f",
+                   took / 1e6, (unsigned long long)e->pub.addr, e->t.d.width, e->t.d.height, e->t.d.depth, e->t.d.format,
+                   e->pub.levels, e->pub.layers, e->f.astc_bw ? "ASTC" : e->f.expand_rgb ? "RGB" : "plain",
+                   nvn_tex_is_linear(&e->t.d) ? " linear" : "", pre ? "offered" : "not offered", pre ? pre->want : 0,
+                   pre ? pre->ok : 0, pre ? (unsigned long long)pre->total : 0ull, pz_flush / 1e6, pz_begin / 1e6,
+                   pz_fill / 1e6);
+    }
 }
 static void upload_with_body(Tex *e, UpPre *pre) {
     static volatile int32_t n_bad, n_undecoded;
@@ -484,11 +497,14 @@ static void upload_with_body(Tex *e, UpPre *pre) {
         VkDeviceSize total = 0;
         for (i1 = i0; i1 < np && (i1 == i0 || !smax || total + pc[i1].bytes <= smax); i1++)
             pc[i1].off = total, total += pc[i1].bytes;
+        uint64_t z0 = plat_wait_track ? plat_now_ns() : 0;
         vk_upload_flush_over(64ull << 20);   // as vk_tex_texel.c: the load of a capture sent its textures in one batch
+        uint64_t z1 = z0 ? plat_now_ns() : 0;
         VkBuffer sb, rbuf = VK_NULL_HANDLE;
         VmaAllocation ralloc = NULL;
         uint8_t *stg;
         VkCommandBuffer cb = vk_upload_begin_staging(total, &sb, (void **)&stg);
+        if (z0) pz_flush += z1 - z0, pz_begin += plat_now_ns() - z1, z0 = plat_now_ns();
         uint8_t *rmap = acheck ? vk_staging(decoded, &rbuf, &ralloc) : NULL;   // acheck: one chunk (smax 0)
         for (k = i0; k < i1; k++) {
             const UpPiece *p = &pc[k];
@@ -531,6 +547,7 @@ static void upload_with_body(Tex *e, UpPre *pre) {
             }
             free(tmp);
         }
+        if (z0) pz_fill += plat_now_ns() - z0;
         uint8_t *raw_copy = acheck ? malloc(total) : NULL;
         if (raw_copy) memcpy(raw_copy, stg, total);
         barrier(cb, ALL_RW, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);

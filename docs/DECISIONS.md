@@ -3424,3 +3424,40 @@ it was paused etaHEN's `enable_kstuff_on_close` did not run: every later fake-si
   cache folder on the console (`spirv-new.pak`, `seed-new/`, `pc-new/`), leaving play's files alone. The full tour
   (~7 h) runs tonight; the proven shaders and seed stay what builds ship until the new seed is checked.
 
+
+## D-141: the stall watch: every thread's stack when frames stop (2026-11-14)
+
+- csa1's race stopped presenting ~1 s after its start (D-132) and nothing said where the threads were. Now, once 600
+  frames were presented, a thread checks the present count every second; when it has not moved for
+  `MKW_STALL_STACKS_S` seconds (default 5; 0 turns the watch off) it logs "stall: no frame presented for N s" and every
+  registered thread's stack once (`ps5_stacks_dump`, the crash report's SIGUSR1 handler), then again only after frames
+  moved. Loads present frames, so a normal run does not trip it (sw1a: a 150 s race, no line).
+
+## D-142: what still holds tex_lock long, and the fence write-back's wait taken out of it: no gain, not kept (2026-11-14)
+
+- `MKW_SLOW_REC_MS` now also logs an upload made in pieces under tex_lock that took 5 ms or more: the texture, why
+  it was not staged without the lock, and its parts (batch sent, batch lock and staging, storage copied). pc1a/pc2a:
+  the long ones (42-103 ms) are at boot, the title screen and character select, and their time is the storage copy
+  itself (a 1024x1024 RGBA8 level in 42 ms, ~100 MB/s): guest storage paged in as it is read, not the batch. In the
+  race these holds stay under ~9 ms. Not changed: the reading thread needs the texture either way.
+- In the race the longest holds were the write-back at a fence (`vk_texture_write_back_small`, 5-23 ms): the GPU waited
+  for under the lock. Tried: the image reads of every hit recorded into one batch, sent and waited for without
+  tex_lock, each hit then checked (still in the owned list, same storage, image and render) before its storage was
+  written. It worked (about 300 write-backs every 5 s waited without the lock, none lost; screenshots fine) and the
+  holds fell by about a third (the longest 27 -> 17 ms, the rest waiting for the upload batch's lock while recording),
+  but the lap frames did not move: three A/B pairs (wb, wc, wd; 150 s each), 26.4 slow lap frames a minute without
+  it against 26.8 with it. Taken out again (as D-119's rule); kept: a write-back waits once per texture instead of
+  once per level and layer, and `image_texels` has its read in two halves (record, then finish after the wait).
+- The stall watch (D-141) with a 1 s threshold through a 150 s race (sw2a): no line, so no gap of a second after the
+  first 600 frames in a normal race. The dump itself (the crash report's stack handler) is not exercised by it.
+
+## D-143: the PS5 settings speak of the TV and the controller, not of a window or keys (2026-11-14)
+
+- Turbo offers Off/On on the PS5 (its Hold and Toggle need F2, which the console does not have:
+  `input_ps5.c input_hack_key`), with its own text; the freeze keys row (F3/F4) is left out. The overlay's text drops
+  "F10 cycles the modes"; "Scaling to the window" is "Scaling to the TV"; HDR's text names the console's HDR setting
+  instead of Windows'. The aspect ratio and picture shape rows are left out: the PS5's output is always 16:9.
+- The frame rate and resolution help were out of date (they said 60 was not reached and 2160 might run out of
+  memory): now 60 is the console's rate, 2160 a 4K TV's own size. New ids `UI_MENU_*_PS5*` (ui_text.h), strings in
+  `i18n/mkw.pot`, the languages updated (`tools/i18n/catalog.py update`: shown in English until translated).
+- Checked on the console with `MKW_MENU_TEST` (mt2a, mt3a): every tab renders with the new texts.
