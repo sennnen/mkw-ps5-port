@@ -1,6 +1,6 @@
 # State
 
-Last updated: 2026-11-14 (after D-137). Read this and DECISIONS.md first. The earlier dated status log, including
+Last updated: 2026-11-14 afternoon (after D-143). Read this and DECISIONS.md first. The earlier dated status log, including
 our own lifter's history before mkw-recomp, is in [STATE_HISTORY.md](STATE_HISTORY.md).
 
 ## Summary
@@ -9,9 +9,10 @@ The port is mkw-recomp (MIT, `mkwr/`, D-054) with a PS5 platform layer of ours, 
 (firmware 9.00, etaHEN 2.5B). The game plays from boot through VS, Grand Prix, Knockout Tour, Free Roam and time
 trial; in 60 fps mode a VS race runs at 59.2-59.9 fps. Output is 4K at 119.88 Hz with VRR, and HDR10 follows what
 the console outputs, both chosen automatically. Upstream mkw-recomp was merged on 2026-11-14 (D-133, 314 commits) and the merged build
-races on the console (mg1a, mg2a: no errors, 59.2-59.5 fps). What is left: a few late frames a minute in the laps,
-the merged HDR path not yet seen on the TV, the package not yet installed on the console, and one unexplained hang at
-race start seen once.
+races on the console (mg1a, mg2a: no errors, 59.2-59.5 fps). The repository's own code is GPL-3.0-or-later (D-138).
+Packages install on the console from the Mac (D-139). What is left: a few late frames a minute in the laps, things only
+the TV can show (the merged HDR path, the installed title held at its start), the retranslated shaders' seed (tonight's
+harvest tour), and one unexplained hang at race start seen once (a stall watch now takes the stacks, D-141).
 
 ## How to build and run
 
@@ -77,29 +78,35 @@ Package and build
 - `build-ps5-pkg.sh` runs the whole pipeline from a decrypted dump (no decryption, no keys: D-104).
 - Both test packages (PPSA99204) are built and verified on the Mac and copied to the console's `/data/pkg/`: the split one
   (`mkw-test.pkg`, 128 MB) and the full one-install one (`mkw-full.pkg`, 23.25 GB, built at full size for the first
-  time, round trip matched: D-137). Not installed yet: see Known problems.
+  time, round trip matched: D-137).
+- `tools/ps5/install-pkg.sh PKG` installs a package from the Mac (payloads/pkginst, `/user/data/pkg/<name>` with
+  ShellCore's authid, D-139); the test package installed that way (`/user/app/PPSA99204`, home-screen art shown).
+- Settings menu on the PS5: rows and texts for a console and a TV (no window, keyboard or hack keys, D-143).
 
 ## Known problems and open items
 
-- **Package not installed on the console.** Installing from a payload was refused on 9.00 in every form tried
-  (PS5_PKG.md, "Remote install"); the code was removed. The package waits in `/data/pkg/mkw-test.pkg` for etaHEN's
-  installer (`DPI=1` in `/data/etaHEN/config.ini`, a change to the user's setup: the user's call) or the home screen's
-  package installer by hand; `/data/pkg/mkw-full.pkg` is test B's full package. An installed title's sandbox and
-  `/data` access are UNVERIFIED.
+- **The installed title stops at its start** (`mDBG: Waiting for debug suspend`, D-139). First suspect: etaHEN's game
+  options (`etaHEN_Game_Options=1` on this console) holding an installed game while it shows its options on the
+  screen. UNVERIFIED: start PPSA99204 from the home screen with the TV on. An installed title's sandbox and `/data`
+  access are UNVERIFIED until then; test B (`mkw-full.pkg`) waits behind it.
 - **One hang at race start** (csa1, D-132): frames stopped ~1 s into the race, on the old commit path
-  (`MKW_TEX_COMMIT_SEND=1`); not seen in 12 other races. UNEXPLAINED.
-- **Late lap frames**: the replay's first-use texture bursts for textures the game streams in (D-122). The upload
-  workers' commits and image creation still hold tex_lock (D-132). Many ways of spreading the work measured no gain
-  (D-117 to D-125, D-132). Texture pop-in is allowed if it looks clean (D-124).
+  (`MKW_TEX_COMMIT_SEND=1`); not seen in the ~30 races since. UNEXPLAINED. If it comes back, the stall watch (D-141,
+  `MKW_STALL_STACKS_S`, 5 s) logs every thread's stack.
+- **Late lap frames**: the replay's first-use texture bursts for textures the game streams in (D-122). What still
+  holds tex_lock long: in the race, the upload commits and the fence write-back (taking the write-back's GPU wait out
+  of the lock measured no gain, D-142); at boot and in menus, uploads in pieces whose storage is paged in as it is
+  read (42-103 ms, D-142); sparse image creation. Many ways of spreading the work measured no gain (D-117 to D-125,
+  D-132, D-142). Texture pop-in is allowed if it looks clean (D-124).
 - **Not seen by eye**: the merged HDR path, the TV's own VRR indicator (D-128), ground "fighting" in motion with
   `MKW_SPARSE_SKIP=0` and `MKW_ANISO=game` (D-109), the DualSense light bar colour.
 - **Not seen on the console**: a second real DualSense joining, a DUALSHOCK 4 over USB (`MKW_PS5_DS4`), the PS5
   keyboard (`MKW_PS5_IME`), PS5 system save data (`MKW_PS5_SAVEDATA`), kstuffctl's auto mode for home-screen
   launches (`MKW_KSTUFF_AUTO`, D-113).
 - **Frame generation** (upstream's `MKW_FRAMEGEN`) runs on the PS5 but costs the game 9-11 fps (D-135): off.
-- **Shaders not translated again** with the merge: the merged translator changes 39 % of the programs, whose
-  pipelines would then build at first use until a new seed is baked, and their rendering is not yet looked at
-  (D-133, mkwr/UPSTREAM.md says how to do it). The user's call.
+- **Retranslated shaders not shipped yet**: the merged translator's set (4 493 of 11 587 programs change) renders as
+  before, but its seed baked from the recorded keys alone left pipelines building at first use (D-140). Tonight's
+  harvest tour (from 00:30 when the console is idle) tours it from its own pack, seed and cache folder and bakes
+  `pipelines-new`; then: a short race and screenshots with it, and if they are clean, it becomes what builds ship.
 - No network on the PS5 port: Online Play returns to the title menu, Wireless Play's error is dismissed; upstream's
   LAN play (merged) is not tried on the PS5.
 - Native mesh shaders hang the GPU (`MKW_MESH_COMPUTE=1` runs them as compute). The 8192x8192x68 material arrays
@@ -127,15 +134,15 @@ On by default on the PS5 (switch to the old way in parentheses where useful):
   `MKW_MESH_COMPUTE=1`.
 - Off: `MKW_TEX_BAKED`, `MKW_PS5_SAVEDATA`, `MKW_PS5_IME`, `MKW_FRAMEGEN`.
 
-Diagnostics: `MKW_SLOW_REC_MS` (slow recordings, tex_lock holders), `MKW_REPLAY_LATE_MS` (late frame anatomy),
+Diagnostics: `MKW_STALL_STACKS_S` (on, 5 s: every thread's stack when frames stop, D-141), `MKW_SLOW_REC_MS` (slow recordings, tex_lock holders, slow uploads in pieces), `MKW_REPLAY_LATE_MS` (late frame anatomy),
 `MKW_TRACE=perf MKW_PERF_SLOW_MS=25` (slow frames for race_stats.py), `MKW_PS5_PROF` (profiler).
 
 ## Next three steps
 
-1. The user's eyes on the TV with the merged build: HDR (auto) and the VRR indicator. Then the package: the user
-   picks the install route (etaHEN `DPI=1` or the home screen's installer) for tests A and B of PS5_PKG.md
-   (both packages are in `/data/pkg/`).
-2. Stutter: take the upload workers' commits and image creation off tex_lock (per-entry locking, D-132), measured
-   with `tools/ps5/ab.sh`.
-3. The race-start hang (csa1): keep `race_stats.py` flagging stopped runs; if it comes back, take the stacks of the
-   stopped threads before anything else.
+1. Tonight's harvest tour for the retranslated shaders (`logs/tonight-start.txt`, `logs/tonight-harvest-*.txt`): check
+   `pipelines-new`, race with the new pack and seed (`tools/ps5/ab.sh` against the proven set, screenshots), then
+   swap `spirv`/`pipelines` in `$MKW_WORK_DIR/mkwr` and rebuild.
+2. The user's eyes on the TV: HDR (auto) on the merged path, the VRR indicator, PPSA99204 started from the home screen
+   (etaHEN's game options?), then test B (`mkw-full.pkg`, PS5_PKG.md).
+3. Stutter: the upload commits and sparse creation under tex_lock in the race (per-entry locking), measured with
+   `tools/ps5/ab.sh`; the race-start hang if the stall watch catches it.
