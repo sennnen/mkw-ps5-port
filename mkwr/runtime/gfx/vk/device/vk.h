@@ -375,15 +375,10 @@ const char *vk_pipeline_cache_file(void);
 extern _Thread_local uint64_t vk_tex_work_ns[8];   // D-122: [5] storage hashes, [6] staging fills, [7] uploads' recording (upload_with)   // [2]: the ASTC alpha decision at image creation, [3] the image and its
                                                    // memory (vma_image), [4] its first layout (init_image): parts of [0]
 void vk_exec_par_slow_reset(void);
-// D-117 (MKW_TEX_PREPASS, vk_tex_slots.c): the slots of a submission whose entry is still to be made or never uploaded,
-// and one of them prepared as its first binding would (any thread)
-int vk_texture_new_slots(const uint64_t *handles, int n, int *ids, int cap);
-void vk_texture_prepare_slot(int id);
 // D-124 (MKW_TEX_UPJOB): waits until every queued first texture upload is in the upload batch; nothing when the caller
 // holds tex_lock (the workers need it) or is a worker
 void vk_tex_upjobs_wait(void);
 int vk_mem_is_recording(void);   // D-124: this thread records a submission now (vk_mem_recording)
-extern uint64_t vk_tex_created;   // D-118: texture entries made so far (entry_of), for MKW_TEX_PREPASS=1's bursts
 const char *vk_exec_par_slow(void);
 // Deferred destruction: freed once the upload batches recorded so far and the timeline value last noted have completed.
 void vk_defer_image(VkImage img, VmaAllocation alloc);   // alloc NULL: vkDestroyImage only
@@ -540,8 +535,6 @@ int vk_texture_checked(int id, uint32_t ep);   // unlocked: slot id's check in s
 int vk_texture_leased(int id, uint32_t ep);
 int vk_texture_lease_mode(void);
 int vk_texture_lease_verify(int id);
-int vk_texture_precheck_mode(void);                          // MKW_TEX_PRECHECK (vk_tex_slots.c, D-109): 0 off, 1 on, 2 verified
-void vk_texture_precheck(const uint64_t *handles, int n);    // the replay thread, before a submission's chunks start
 // What vk_texture_by_id(id) returns can change only when this does: the slot is registered again, or a texture entry at
 // its storage address is created, dropped, released or taken back into use. Unlocked; read it before the lookup it
 // guards (a lookup may create an entry). 0 when the slot was never registered: nothing is kept under 0.

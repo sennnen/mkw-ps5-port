@@ -279,12 +279,10 @@ static void pre_plan(Tex *e, UpPre *p) {
             return;
     } else {              // D-119: a plain copy of block-compressed storage (BCn): never a render target, so no GPU write
         // can reach the image while the lock is dropped (r1: plain formats too re-uploaded render targets over what the
-        // GPU drew, 48 000 uploads and another run of the game)
-        static int raw_on = -1;
-        // D-119, default 0: rwa1/rwb1 against rwa0/rwb0 the same (intro 11 and 10 slow frames against 11 and 13, laps
-        // within the spread); 1 stages BCn copies outside tex_lock too
-        if (raw_on < 0) raw_on = rt_knob("TEX_UP_RAW", "0");
-        if ((raw_on <= 0 && !plan_raw_job) || e->f.expand_rgb || bw < 4 || bh < 4 || e->gpu_dirty || e->pub.gpu_owned) return;
+        // GPU drew, 48 000 uploads and another run of the game). Only for the upload workers' jobs: on the recording
+        // threads it measured no gain (D-119, rwa/rwb: intro 11 and 10 slow frames against 11 and 13, laps within the
+        // spread), and its switch MKW_TEX_UP_RAW is gone (D-136).
+        if (!plan_raw_job || e->f.expand_rgb || bw < 4 || bh < 4 || e->gpu_dirty || e->pub.gpu_owned) return;
         raw = 1;
     }
     *p = (UpPre){.want = 1, .known = e->uploaded && e->hashed, .old_hash = e->hash, .d = *d, .mem = e->t.mem,

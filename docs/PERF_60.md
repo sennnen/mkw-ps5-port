@@ -1048,6 +1048,10 @@ deferred to the part's send (-16% laps over 25 ms, 4 vs 3 races); cold storage o
 gain (MKW_TEX_UPJOB_COLD, off).
 What is left under the lock: the workers' commits (ASTC recording), image creation, write_back_small.
 
+D-136: the switches of sections (q)-(y) that measured no gain are removed from the code: the burst pre-pass
+(MKW_TEX_PREPASS, create_tex_dry), MKW_REPLAY_PAR_BURST_DRAWS, MKW_UPLOAD_SEAL, MKW_UPLOAD_SEND_FREE, MKW_TEX_UP_RAW
+(the workers' raw copies stay), MKW_RELEASE_DRAIN=blit and MKW_TEX_PRECHECK (section o).
+
 ## Ranked plan (expected ms a frame on the path, risk)
 
 1. **System-call cost** (section c; D-086 took ~6 fps of it in our code, section f; what is left: ~250 futex waits and
@@ -1059,7 +1063,7 @@ What is left under the lock: the workers' commits (ASTC recording), image creati
    the recorder, the submit and completion threads); 1-3 ms, low-medium risk.
 2. **Catch-up off** (sections b, j): built and measured (lr0-lr2): no early reads, no input changes, no flashes on
    video, and no gain: the frame is paced and the tail is the replay's. The replay thread's vsync drains before queued
-   releases (`MKW_RELEASE_DRAIN=blit`, built) and its spikes come first.
+   releases (`MKW_RELEASE_DRAIN=blit`: no gain, D-125, removed D-136) and its spikes come first.
 3. **Queue-ordered state** (`MKW_REG_QUEUED=1`, `MKW_USNAP_AT_SUBMIT=1`): prerequisites for any catch-up relaxation and
    removes RegisterTexture's tex_lock waits from the guest threads; ~0.5-1 ms; low risk, needs a visual check.
 4. **Balance the big submit by time, not draws** (`MKW_REPLAY_PAR_COST=1`, implemented, off): the longest chunk is

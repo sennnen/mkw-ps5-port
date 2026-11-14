@@ -3335,3 +3335,30 @@ it was paused etaHEN's `enable_kstuff_on_close` did not run: every later fake-si
 - Now the PS5 defaults are `FPS` 60, `FRAME_STEP` 1, `MKW_REPLAY_PAR` 1 and `RESOLUTION` 2160 (cfg.c, vk_exec_par.c);
   the menu and mkw.ini can still change them. Desktop defaults unchanged.
 
+## D-135: upstream's frame generation measured on the console: too heavy, off (2026-11-14)
+
+- `MKW_FRAMEGEN=2` (upstream's optical-flow frame generation, D-133's merge) on the 119.88 Hz VRR output: it makes a
+  frame for every game frame (7197 over 7200), but the GPU cannot afford it with the game: 4K picture (fg2a) the game
+  fell to 48.5 fps and 190 frames a minute over 25 ms; a 1440-line picture (fg3a) 50.7 fps and 124 a minute; the display
+  showed ~70-75 frames a second either way. Off (its default); the settings row stays hidden on the PS5. A cheaper flow
+  (a smaller picture for the vectors, async compute) would be the way to 120 shown frames.
+
+
+## D-136: dead experiment switches removed (2026-11-14)
+
+- Switches measured on the console with no gain (or worse) and off by default are gone with the code that only they
+  ran (counters, log lines, helpers); behaviour with the defaults is unchanged. The code stays in git (41ad58b).
+  - `MKW_TEX_PREPASS` and `MKW_TEX_PREPASS_BURST` (D-117 q1 worse, D-118 bursts no better, D-122 entries made without
+    tex_lock no better): vk_texture_new_slots, vk_texture_prepare_slot, create_tex_dry, tex_premade, vk_tex_alpha_warm
+    and its per-thread memo, vk_tex_created.
+  - `MKW_REPLAY_PAR_BURST_DRAWS` (D-122, bda/bdb: the same within the spread).
+  - `MKW_UPLOAD_SEAL` (D-117, q0/q2: the same) and `MKW_UPLOAD_SEND_FREE` (D-120, sfa/sfb: the same): the flush still
+    seals the open batch and sends the sealed ones under cmd_lock, as before.
+  - `MKW_TEX_UP_RAW` (D-119, rwa/rwb: no difference): only the switch for the recording threads; the upload workers'
+    BCn plain copies (plan_raw_job, D-124) stay.
+  - `MKW_RELEASE_DRAIN=blit` (D-093, measured no gain in D-125 rdb/rdc and earlier rd1): queued releases wait for the
+    idle present thread, the default "flip"; the present thread's `blitting` state went with it.
+  - `MKW_TEX_PRECHECK` (D-109, st4: 45-52 fps against 57; off since): its verify mode (=2) only checked the pre-check
+    itself (pc2: correct), so it went too, and the bind-check line no longer names it.
+- Kept: the diagnostics (`MKW_SLOW_REC_MS`, `MKW_REPLAY_LATE_MS`, `MKW_TEX_STALE_CMP`, the hold log). The slow-recording
+  line's parallel-submission part lost its two always-zero fields (new texture slots, pre-checks).

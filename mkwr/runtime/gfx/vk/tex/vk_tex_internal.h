@@ -168,9 +168,6 @@ static inline uint32_t mip(uint32_t v, unsigned lv) { return umax(v >> lv, 1); }
 
 // vk_tex_image.c: images
 Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init);
-Tex *create_tex_dry(const tex_t *t, const TexKey *k, int defer_init);   // D-122: without tex_lock (NULL: not this one)
-extern _Thread_local Tex *tex_premade;   // D-122: an entry create_tex_dry made for entry_of to adopt (vk_tex_alias.c)
-void vk_tex_alpha_warm(const tex_t *t);   // D-117: without tex_lock, before the entry of t is made
 void init_image(Tex *e, VkCommandBuffer cb);
 VkResult vma_image(VkCtx *c, const VkImageCreateInfo *ci, const VmaAllocationCreateInfo *ai, VkImage *img,
                    VmaAllocation *alloc);   // in the texture pool when it fits

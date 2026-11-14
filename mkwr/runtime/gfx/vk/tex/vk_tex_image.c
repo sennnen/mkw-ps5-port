@@ -355,18 +355,7 @@ void vk_tex_alpha_save(void) {
     rt_log("vk: ASTC alpha cache %s: %zu answers (%zu loaded at start)%s", path, n, ac_loaded_n, ok ? "" : ": NOT written");
 }
 
-// The answers this thread found last (D-117): vk_tex_alpha_warm takes them without the texture lock just before the
-// slot's entry is made under it, which then reads them instead of scanning and hashing the same storage again.
-static _Thread_local struct { const uint8_t *mem; uint64_t size, t; int opaque, alpha; } am;
-static int memo_fresh(const uint8_t *mem, uint64_t size) {
-    return am.mem == mem && am.size == size && plat_now_ns() - am.t < 2000000;   // 2 ms: the same lookup
-}
-static int opaque_memo(const uint8_t *mem, uint64_t size) {
-    if (memo_fresh(mem, size) && am.opaque >= 0) return am.opaque;
-    return astc_opaque(mem, size);
-}
 static int alpha_one_cached(const uint8_t *mem, uint64_t size, int bw, int bh) {
-    if (memo_fresh(mem, size) && am.alpha >= 0) return am.alpha;
     static int on = -1;
     if (on < 0) on = !cfg_get("MKW_ASTC_ALPHA_CACHE") || atoi(cfg_get("MKW_ASTC_ALPHA_CACHE")) != 0;
     if (!on) return astc_alpha_one(mem, size, bw, bh);
@@ -384,21 +373,6 @@ static int alpha_one_cached(const uint8_t *mem, uint64_t size, int bw, int bh) {
     plat_mutex_unlock(&ac_lock);
     __atomic_add_fetch(&ac_miss, 1, __ATOMIC_RELAXED);
     return a;
-}
-
-// D-117: the BC1 decision's storage reads for a texture about to get its entry, made without the texture lock by the
-// thread that will make the entry (vk_texture_prepare_slot): ASTC of CPU storage under 4096 a side, not sparse.
-void vk_tex_alpha_warm(const tex_t *t) {
-    const nvn_texdesc *d = &t->d;
-    if (!t->mem || !t->L.size || d->format < 0x79 || d->format > 0x94 || d->width >= 4096 || d->height >= 4096 ||
-        (d->flags & NVN_TEXTURE_FLAGS_SPARSE))
-        return;
-    int bw = 0, bh = 0;
-    if (!nvn_fmt_bpb(d->format, &bw, &bh)) return;
-    int op = astc_opaque(t->mem, t->L.size);
-    am.mem = NULL;
-    int a = op ? -1 : alpha_one_cached(t->mem, t->L.size, bw, bh);
-    am.mem = t->mem, am.size = t->L.size, am.t = plat_now_ns(), am.opaque = op, am.alpha = a;
 }
 
 // Texture memory made before play (MKW_VK_TEX_POOL_MIN=<blocks>, default half the VRAM up to 8, 0 off; by default on
@@ -480,20 +454,14 @@ static VkDeviceSize image_bytes(VkCtx *c, const VkImageCreateInfo *ci) {
     return mr.size;
 }
 
-// D-122 dry: made without tex_lock by vk_texture_prepare_slot (MKW_TEX_PREPASS), for entry_of to adopt under it: no
-// sparse or GPU-pool image (their state is shared), no memory relief (NULL instead), nothing entered anywhere.
-static Tex *create_tex_ex(const tex_t *t, const TexKey *k, int defer_init, int dry);
+static Tex *create_tex_ex(const tex_t *t, const TexKey *k, int defer_init);
 Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
     uint64_t ph0 = tex_phase_begin();
-    Tex *e = create_tex_ex(t, k, defer_init, 0);
+    Tex *e = create_tex_ex(t, k, defer_init);
     tex_phase_end("create", ph0);
     return e;
 }
-Tex *create_tex_dry(const tex_t *t, const TexKey *k, int defer_init) {
-    if ((t->d.flags & NVN_TEXTURE_FLAGS_SPARSE) || nvn_gpu_only(k->addr)) return NULL;
-    return create_tex_ex(t, k, defer_init, 1);
-}
-static Tex *create_tex_ex(const tex_t *t, const TexKey *k, int defer_init, int dry) {
+static Tex *create_tex_ex(const tex_t *t, const TexKey *k, int defer_init) {
     static volatile int32_t n_unmapped, n_unsupported, n_failed, n_unbound;
     VkCtx *c = vk_ctx();
     const nvn_texdesc *d = &t->d;
@@ -583,7 +551,7 @@ static Tex *create_tex_ex(const tex_t *t, const TexKey *k, int defer_init, int d
         static int bc1_big = -1;
         if (bc1_big < 0) bc1_big = cfg_get("MKW_ASTC_BC1_BIG") && atoi(cfg_get("MKW_ASTC_BC1_BIG")) > 0;
         int w = !bc1_big && (d->width >= 4096 || d->height >= 4096) ? 1 : !t->mem ? 2 : nvn_gpu_only(k->addr) ? 3
-              : d->flags & NVN_TEXTURE_FLAGS_SPARSE ? 4 : !opaque_memo(t->mem, t->L.size) ? 5 : 0;
+              : d->flags & NVN_TEXTURE_FLAGS_SPARSE ? 4 : !astc_opaque(t->mem, t->L.size) ? 5 : 0;
         int bw = 0, bh = 0;
         uint64_t t0 = plat_now_ns();
         if (w == 5 && nvn_fmt_bpb(d->format, &bw, &bh) && alpha_one_cached(t->mem, t->L.size, bw, bh))
@@ -734,10 +702,6 @@ static Tex *create_tex_ex(const tex_t *t, const TexKey *k, int defer_init, int d
         uint64_t v0 = plat_wait_track ? plat_now_ns() : 0;   // MKW_SLOW_REC_MS
         VkResult r = vma_image(c, &ci, &ai, &img, &e->alloc);
         if (v0) vk_tex_work_ns[3] += plat_now_ns() - v0;
-        if (dry && r != VK_SUCCESS) {   // D-122: the locked path makes it, with its memory relief
-            free(e);
-            return NULL;
-        }
         // Out of memory: released entries kept for a re-use go first, oldest first, then the retry (run115: 1 230
         // released entries held 596 MiB while new textures failed). Their images go to the deferred list; what the
         // GPU finished with is freed by vk_mem_collect.

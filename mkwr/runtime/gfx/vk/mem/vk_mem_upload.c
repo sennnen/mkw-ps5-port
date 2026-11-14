@@ -354,18 +354,13 @@ VkDeviceSize vk_staging_max(void) {
     return m;
 }
 
-// MKW_UPLOAD_SEAL (ours, D-117; default 0): a batch that reaches its limits in vk_upload_flush_over is only closed
-// ("sealed") and queued here; the next vk_upload_flush sends the sealed batches in order, then the open one. A send
-// takes the queue's sending lock (g_vkq), which the present holds through vkQueuePresentKHR and the submit thread
-// through its sends: a recording thread that sent a full batch itself held cmd_lock meanwhile, and every other thread
-// that uploaded waited for it (ac1-ac3: cmd_lock waits of 3-15 ms from vk_upload_flush_over and vk_upload_begin in
-// the slow recordings). Queue order is unchanged: batches are sent in sequence order, before whatever the next
-// vk_upload_flush precedes. Sealed staging is capped at twice MKW_STAGING_MAX_MIB (64 MiB when it is 0): past it the
-// flush sends as before (a course load).
+// vk_upload_flush closes ("seals") the open batch and queues it here, then sends the sealed batches in order, under
+// cmd_lock. Two ways of keeping the queue's sending lock (g_vkq, held by the present through vkQueuePresentKHR) away
+// from cmd_lock measured no gain and are gone (D-136): full batches sealed in vk_upload_flush_over and sent with the next
+// flush (MKW_UPLOAD_SEAL, D-117), and the sealed batches sent without cmd_lock, in ticket order (MKW_UPLOAD_SEND_FREE,
+// D-120).
 static Batch *sealed;
 static int nsealed, cap_sealed;
-static VkDeviceSize stg_sealed;
-static uint64_t n_sealed;
 
 static void seal_open(VkCtx *c) {   // cmd_lock held, open_active
     for (int i = 0; i < open_b.nstg; i++) vmaFlushAllocation(c->vma, open_b.stg[i].alloc, 0, VK_WHOLE_SIZE);
@@ -374,11 +369,10 @@ static void seal_open(VkCtx *c) {   // cmd_lock held, open_active
     vkEndCommandBuffer(open_b.cb);
     if (nsealed == cap_sealed) vk_mem_grow((void **)&sealed, &cap_sealed, sizeof *sealed);
     sealed[nsealed++] = open_b;
-    stg_sealed += open_b.stg_bytes;
     open_active = 0;
 }
 
-// The queue part of a sealed batch's send (no cmd_lock needed: the batch is no longer the open one).
+// The queue part of a sealed batch's send.
 static void submit_batch(VkCtx *c, Batch *b) {
     VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &b->cb};
     vk_queue_lock();
@@ -411,15 +405,6 @@ static void send_batch(VkCtx *c, Batch *b) {   // cmd_lock held; b sealed
     inflight_add(b);
 }
 
-static int seal_on(void) {
-    static int v = -1;
-    if (v < 0) {
-        v = rt_knob("UPLOAD_SEAL", "0");   // default 0: q2 (on) and q0 (off) the same within noise (D-117)
-        if (v > 0) rt_log("vk: full upload batches are closed and sent with the next flush (MKW_UPLOAD_SEAL)");
-    }
-    return v > 0;
-}
-
 void vk_upload_flush_over(VkDeviceSize limit) {
     VkDeviceSize max = vk_staging_max();
     if (max && limit > max) limit = max;
@@ -427,12 +412,6 @@ void vk_upload_flush_over(VkDeviceSize limit) {
     plat_rmutex_lock(&cmd_lock);
     int over = open_active && !depth &&
                (open_b.stg_bytes >= limit || open_b.texels >= UPLOAD_TEXELS || open_b.calls >= UPLOAD_CALLS);
-    VkCtx *c0 = vk_ctx();
-    if (over && c0 && seal_on() && stg_sealed + open_b.stg_bytes <= 2 * (max ? max : (64ull << 20))) {
-        seal_open(c0), n_sealed++, over = 0;
-        if (!(n_sealed & (n_sealed - 1)))
-            rt_log("vk: %llu upload batches sealed so far (MKW_UPLOAD_SEAL)", (unsigned long long)n_sealed);
-    }
     plat_rmutex_unlock(&cmd_lock);
     if (over) vk_upload_flush(0);
     if (!max) return;
@@ -458,28 +437,6 @@ void vk_upload_flush_over(VkDeviceSize limit) {
     plat_rmutex_unlock(&cmd_lock);
 }
 
-// MKW_UPLOAD_SEND_FREE (ours, D-120; default 0): the sealed batches go to the queue without cmd_lock held. A send
-// waits for the queue's sending lock, which vkQueuePresentKHR holds for up to a vblank: with cmd_lock held through that
-// wait, every thread recording an upload waited too, and a thread making a texture waited for cmd_lock with tex_lock
-// held, so every texture lookup waited behind it (rw*: cmd_lock waits of 2-15 ms from vk_upload_begin and
-// vk_upload_flush_over in the slow recordings, g_vkq waits of 3-12 ms from vk_upload_flush).
-// A sender takes the sealed batches under cmd_lock, puts them on the in-flight list at once (an unsent batch's fence
-// reads "not ready", so retire stops before it, and a wait for it ends once its sender has sent it) and takes a ticket;
-// it then sends them, without cmd_lock, when its ticket comes (tickets in the order the batches were taken = sequence
-// order on the queue). Nothing waiting for a ticket needs cmd_lock to send, so a caller that holds cmd_lock (inside a
-// vk_upload_begin) can wait for its ticket too.
-static PlatMutex tk_mx = PLAT_MUTEX_INIT;
-static PlatCond tk_cv = PLAT_COND_INIT;
-static uint64_t tk_next, tk_serving;   // tk_next: cmd_lock; tk_serving: tk_mx
-static int send_free(void) {
-    static int v = -1;
-    if (v < 0) {
-        v = rt_knob("UPLOAD_SEND_FREE", "0");   // default 0: sfa/sfb, on and off the same within the spread (D-120)
-        if (v > 0) rt_log("vk: upload batches are sent without the upload lock held (MKW_UPLOAD_SEND_FREE)");
-    }
-    return v > 0;
-}
-
 uint64_t vk_upload_flush(int wait) {
     // D-124: a wait means a read follows: queued first uploads in the batch first (not inside an upload of this thread:
     // the workers need cmd_lock)
@@ -490,29 +447,9 @@ uint64_t vk_upload_flush(int wait) {
     VkCtx *c = vk_ctx();
     uint64_t seq = next_seq;
     if (c && open_active) seal_open(c);
-    if (c && nsealed && !send_free()) {   // as before: sent under cmd_lock
+    if (c && nsealed) {
         for (int i = 0; i < nsealed; i++) send_batch(c, &sealed[i]);
-        nsealed = 0, stg_sealed = 0;
-    } else if (c && nsealed) {
-        int n = nsealed;
-        Batch *b = malloc(sizeof *b * (size_t)n);
-        if (!b) rt_fatal("vk: out of memory (upload batches)");
-        memcpy(b, sealed, sizeof *b * (size_t)n);
-        for (int i = 0; i < n; i++) inflight_add(&b[i]);   // registered now, sent below
-        nsealed = 0, stg_sealed = 0;
-        uint64_t ticket = tk_next++;
-        int mine = cmd_lock.depth > 1;   // the caller's own vk_upload_begin: keep cmd_lock (nothing below needs it)
-        if (!mine) plat_rmutex_unlock(&cmd_lock);
-        plat_mutex_lock(&tk_mx);
-        while (tk_serving != ticket) plat_cond_wait(&tk_cv, &tk_mx);
-        plat_mutex_unlock(&tk_mx);
-        for (int i = 0; i < n; i++) submit_batch(c, &b[i]);   // the queue waits here, cmd_lock free
-        plat_mutex_lock(&tk_mx);
-        tk_serving++;
-        plat_cond_broadcast(&tk_cv);
-        plat_mutex_unlock(&tk_mx);
-        free(b);
-        if (!mine) plat_rmutex_lock(&cmd_lock);
+        nsealed = 0;
     }
     if (c && wait) {
         while (ninflight && done_seq < seq) {

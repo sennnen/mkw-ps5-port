@@ -121,7 +121,7 @@ On by default on the PS5 (switch to the old way in parentheses where useful):
   `MKW_SPARSE_BINDER=1`, `MKW_TEX_COMMIT_SEND=0` (D-132; 1 restores the send under tex_lock).
 - Pipelines: the seed (`MKW_PIPE_SEED=0` turns it off), `MKW_PIPE_WARM=1`, `MKW_PIPE_DELTA=1`, `MKW_PIPE_PREBUILD=0`,
   `MKW_MESH_COMPUTE=1`.
-- Off: `MKW_TEX_BAKED`, `MKW_TEX_PREPASS`, `MKW_PS5_SAVEDATA`, `MKW_PS5_IME`, `MKW_FRAMEGEN`.
+- Off: `MKW_TEX_BAKED`, `MKW_PS5_SAVEDATA`, `MKW_PS5_IME`, `MKW_FRAMEGEN`.
 
 Diagnostics: `MKW_SLOW_REC_MS` (slow recordings, tex_lock holders), `MKW_REPLAY_LATE_MS` (late frame anatomy),
 `MKW_TRACE=perf MKW_PERF_SLOW_MS=25` (slow frames for race_stats.py), `MKW_PS5_PROF` (profiler).

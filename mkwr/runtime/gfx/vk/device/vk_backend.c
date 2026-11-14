@@ -40,7 +40,6 @@ static PlatMutex pl = PLAT_MUTEX_INIT;
 static PlatCond pcv = PLAT_COND_INIT;   // job queued, job taken, job submitted
 static PresentJob job;
 static int pending, busy, present_thread;
-static int blitting;   // the job taken is being blitted (its blit not submitted yet): vk_present_drain_blit
 
 // Sleeps on a high-resolution timer to 1 ms before at, then yields until at: the timer alone wakes up to ~0.5 ms late.
 static void wait_until(uint64_t at) {
@@ -152,7 +151,7 @@ static void present_main(void *arg) {
         while (!pending) plat_cond_wait(&pcv, &pl);
         PresentJob j = job;
         pending = 0;
-        busy = blitting = 1;
+        busy = 1;
         plat_cond_broadcast(&pcv);
         plat_mutex_unlock(&pl);
         if (flight_on) vk_thumbs_frame(j.frame);
@@ -165,10 +164,6 @@ static void present_main(void *arg) {
         for (int k = 0; k < nf; k++) vk_present_blit_ahead(fo[k], VK_IMAGE_LAYOUT_GENERAL, VK_FORMAT_R8G8B8A8_UNORM, fw, fh, NULL);
         if (!nf) vk_present_blit(j.image, VK_IMAGE_LAYOUT_GENERAL, j.format, j.w, j.h, j.has_crop ? j.crop : NULL);
         uint64_t f = vk_sync_submit(NULL, 0);   // a timeline value after the blit: deferred destruction waits for the blit too
-        plat_mutex_lock(&pl);
-        blitting = 0;
-        plat_cond_broadcast(&pcv);
-        plat_mutex_unlock(&pl);
         if (j.value && f != j.value)
             rt_fatal("vk: the present of frame %llu signalled %llu, queued as %llu", (unsigned long long)j.frame,
                      (unsigned long long)f, (unsigned long long)j.value);
@@ -206,28 +201,6 @@ static void present_main(void *arg) {
         plat_mutex_lock(&pl);
     }
     return;
-}
-
-// MKW_RELEASE_DRAIN (ours, D-093; default "flip", as before; "blit"): what a queued texture release on the replay thread
-// waits for. vk_present_drain waits until the present thread is idle, which is after its pacing wait (wait_until, up to
-// a vsync) and the flip; lr2's frame split had 2-7 ms a frame of such drains, the replay thread stopped ~15 times a
-// frame (one per queued release) until the next vblank. The release only needs the blit submitted: the released image
-// goes through deferred destruction, which waits for the timeline value after the blit (present_main).
-static int release_drain_blit(void) {
-    static int on = -1;
-    if (on < 0) {
-        const char *e = cfg_get("MKW_RELEASE_DRAIN");
-        on = e && !strcmp(e, "blit");
-        if (on) rt_log("vk: queued texture releases wait for the present's blit only, not its pacing and flip (MKW_RELEASE_DRAIN=blit)");
-    }
-    return on;
-}
-static void vk_present_drain_blit(void) {
-    uint64_t p0 = perf_begin();
-    plat_mutex_lock(&pl);
-    while (pending || blitting) plat_cond_wait(&pcv, &pl);
-    plat_mutex_unlock(&pl);
-    perf_end(PERF_DRAIN, p0);
 }
 
 void vk_present_drain(void) {
@@ -504,8 +477,9 @@ static void replay_main(void *arg) {
                          (unsigned long long)it.value);
             free(it.h);
         } else if (it.kind == RI_RELEASE) {
-            if (release_drain_blit()) vk_present_drain_blit();
-            else vk_present_drain();
+            // the present thread idle first (vk_present_drain); waiting only for its blit (MKW_RELEASE_DRAIN=blit,
+            // D-093) measured no gain (D-125) and is gone (D-136)
+            vk_present_drain();
             vk_texture_release(it.tex);
             free((void *)it.tex);
         } else if (it.kind == RI_TEXREG) {
