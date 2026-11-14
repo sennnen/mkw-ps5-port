@@ -129,12 +129,22 @@ def discover(mod):
     add = idx((w & 0xFFC00000) == 0x91000000)
     rn = ((w[add] >> 5) & 31).astype(np.int64)
     found = np.full(len(add), -1, dtype=np.int64)
+    # An instruction between the two that writes the register (data processing, or a load) ends the search: in
+    # `adrp x12, P; add x12, x10, x11; add x12, x12, #0x10` the last add is not P + 0x10. Taken as one, it made a
+    # function start in the middle of main+0x35b1c0, whose switch then lost three of its four cases (issue #40: "no
+    # function at guest pc main+0x35bdf8").
+    dp = ((w & 0x1C000000) == 0x10000000) | ((w & 0x0E000000) == 0x0A000000)
+    load = ((w & 0x0A000000) == 0x08000000) & ((w >> 22) & 1 == 1)
+    writes = (dp | load) & ~is_adrp
+    clobbered = np.zeros(len(add), dtype=bool)
     for k in range(1, 9):
         p = add - k
-        cand = (found < 0) & (p >= 0)
+        cand = (found < 0) & (p >= 0) & ~clobbered
         pc = np.where(cand, p, 0)
-        cand &= is_adrp[pc] & ((w[pc] & 31).astype(np.int64) == rn)
-        found[cand] = p[cand]
+        same = (w[pc] & 31).astype(np.int64) == rn
+        hit_k = cand & is_adrp[pc] & same
+        found[hit_k] = p[hit_k]
+        clobbered |= cand & ~hit_k & writes[pc] & same
     hit = found >= 0
     p = found[hit]
     page = ((pc0 + p * 4) & ~np.int64(0xFFF)) + (imm21(p) << 12)
@@ -208,11 +218,13 @@ def partition(est, max_fns, max_bytes, big_fn):
 class Emitter:
     """C for the functions of one module. starts is the set of every function start of the module."""
 
-    def __init__(self, mod, starts, patched=None, reg_locals=regs.LOCALS, callee_saved=True, spins=None):
+    def __init__(self, mod, starts, patched=None, reg_locals=regs.LOCALS, callee_saved=True, spins=None,
+                 spanned=None):
         self.mod = mod
         self.starts = starts
         self.patched = patched or {}   # {address: (set index, [replacement words])} (recomp/patches.py)
         self.spins = spins or {}       # {spin wait back-edge: its head} (recomp/patches.py `spin`)
+        self.spanned = spanned or {}   # {span start: (set index, span end)} (skipped whole when the set is on)
         self.reg_locals = reg_locals   # recomp/regs.py: registers per function in C locals
         self.kept = regs.CALLEE_SAVED if callee_saved else frozenset()   # not reloaded after a call
         self.uses_patches = False
@@ -408,6 +420,64 @@ class Emitter:
         def emit(i, line):
             body.append((i, line))
 
+        # A span the switch skips whole: its words lift as usual inside if (!switch), so the function's control
+        # flow, labels and jump tables stay the original's. Entries into the span must be impossible with the switch
+        # on: its head is fall-through only, and an outside branch into its interior is allowed only when the source
+        # is itself unreachable without the span (a re-entry from the span's own early exit, like a timer block's
+        # mode check rejoining its tail).
+        open_span = None
+        nins = len(insns)
+        for s, (sk, se) in sorted(self.spanned.items()):
+            if se <= entry or s >= end:
+                continue
+            if not (entry <= s and se <= end):
+                raise patches.PatchError(f'{s:#x}: span ends at {se:#x}, outside this function')
+            si, se_i = (s - entry) // 4, (se - entry) // 4
+            targets = {}   # branch source index: target indices in this function
+            for i, ins in enumerate(insns):
+                tgts = []
+                if ins.kind in ('b', 'bcond'):
+                    tgts = [ins.target]
+                elif ins.kind == 'br':
+                    jt = tables.get(entry + 4 * i)
+                    if jt == 'all':
+                        raise patches.PatchError(f'{s:#x}: an unresolved computed branch with the span')
+                    tgts = [t for t in (jt or []) if entry <= t < end]
+                targets[i] = [(t - entry) // 4 for t in tgts if entry <= t < end]
+            for i, ins in enumerate(insns):
+                a = entry + 4 * i
+                if a in self.patched and s <= a < se:
+                    raise patches.PatchError(f'{a:#x}: a site inside the span at {s:#x}')
+                for t in targets[i]:
+                    if not (s <= entry + 4 * t < se and not (si <= i < se_i)):
+                        continue
+                    if entry + 4 * t == s:
+                        raise patches.PatchError(f'{a:#x}: outside branch to the span head at {s:#x}')
+                    # a re-entry: allowed only when the source is unreachable without the span, walking
+                    # its predecessors back (through the span is gated; the function entry is not)
+                    ok, todo, back = True, [i], set()
+                    while todo:
+                        j = todo.pop()
+                        if j in back:
+                            continue
+                        back.add(j)
+                        if si <= j < se_i:
+                            continue   # through the span: gated
+                        if j == 0:
+                            ok = False   # function entry reaches it without the span
+                            break
+                        preds = [p for p in range(nins) if j in targets.get(p, [])]
+                        pj = j - 1
+                        if pj >= 0 and insns[pj].kind not in ('b', 'br', 'ret', 'trap'):
+                            preds.append(pj)   # falls through from the previous instruction
+                        if not preds:
+                            ok = False
+                            break
+                        todo.extend(preds)
+                    if not ok:
+                        raise patches.PatchError(f'{a:#x}: outside branch into the span at {s:#x}')
+            self.stats['spans'] += 1
+
         # Calls up to each instruction: a loop with none needs a compiler barrier on its back-edge (below).
         calls = [0]
         for ins in insns:
@@ -416,6 +486,14 @@ class Emitter:
         k = None
         for i, ins in enumerate(insns):
             a = entry + 4 * i
+            if open_span is not None and a == open_span:
+                emit(None, '    }')
+                open_span = None
+            if a in self.spanned:
+                sk, se = self.spanned[a]
+                emit(None, f'    if (!rt_patch_on[{sk}]) {{')
+                open_span = se
+                self.uses_patches = True
             if a in labels:
                 emit(None, f'L_{a:x}:;')
             k = ins.kind
@@ -456,6 +534,9 @@ class Emitter:
             else:
                 raise ValueError(f'{a:#x}: unknown instruction kind {k!r}')
         n = len(insns)
+        if open_span is not None:   # a span ending at the function end closes after its last word
+            emit(None, '    }')
+            open_span = None
         if k not in TERMINATORS:  # falls through into the next function
             if end < mod.hi:
                 emit(n, '    ' + jump(end, n))
@@ -534,8 +615,9 @@ def _retry(fn, *args):
 _W = {}  # worker state: 'mods' {name: (path, base)}, 'starts' {name: sorted array}, 'emitters' {name: Emitter}
 
 
-def _worker_init(mods, starts, table, opts):
+def _worker_init(mods, starts, table, opts, image=None):
     _W['mods'] = mods
+    _W['image'] = image or {}   # {module: [(offset, bytes)]}: enabled code mods (--image)
     _W['starts'] = starts
     _W['patches'] = table
     _W['opts'] = opts   # Emitter keyword arguments
@@ -546,10 +628,11 @@ def _emitter(name):
     e = _W['emitters'].get(name)
     if e is None:
         path, base = _W['mods'][name]
-        mod = Module(name, path, base, 'c')
+        mod = Module(name, path, base, 'c', _W['image'].get(name, ()))
         e = _W['emitters'][name] = Emitter(mod, set(_W['starts'][name].tolist()),
                                            _W['patches'].for_module(name, base),
-                                           spins=_W['patches'].spins_for(name, base), **_W['opts'])
+                                           spins=_W['patches'].spins_for(name, base),
+                                           spanned=_W['patches'].spans_for(name, base), **_W['opts'])
     return e
 
 
@@ -603,7 +686,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument('--exefs', type=Path, required=True)
     ap.add_argument('--out', type=Path, required=True)
-    ap.add_argument('--modules', default='main,subsdk0,sdk')
+    ap.add_argument('--modules', default='', help='comma-separated; default: every module of the ExeFS')
     ap.add_argument('--jobs', type=int, default=os.cpu_count() or 4)
     ap.add_argument('--limit', type=int, default=0, help='emit only the first N functions of each module')
     ap.add_argument('--chunk-fns', type=int, default=3000, help='functions per chunk at most')
@@ -611,8 +694,13 @@ def main():
     ap.add_argument('--big-fn', type=int, default=300000, help='estimated bytes of C from which a function gets '
                                                                'its own chunk')
     ap.add_argument('--patches', type=Path, help='code patch table (recomp/patches.py)')
+    ap.add_argument('--mods', type=Path,
+                    help='mods with code patches (<mod>/mod.json "patches", merged into the table; default: '
+                         'the mods/ beside --exefs when there is one)')
     ap.add_argument('--reg-locals', type=int, default=regs.LOCALS,
                     help=f'guest registers per function kept in C locals (recomp/regs.py; default {regs.LOCALS}, 0: none)')
+    ap.add_argument('--image', type=Path,
+                    help='the enabled code mods\' bytes (JSON from tools/prepare/prepare.py), lifted in place')
     ap.add_argument('--no-callee-saved-trust', action='store_true',
                     help='reload X19-X29 and SP after every call too, instead of trusting AAPCS64 (slower; for '
                          'telling a broken callee from a generator bug)')
@@ -623,8 +711,14 @@ def main():
     mods = layout(args.exefs)
     write_layout(mods, args.out)
     table = patches.load(args.patches, mods) if args.patches else patches.Table()
+    bases = {n: b for n, b, _ in mods}
+    if args.mods is not None:
+        patches.load_mods(table, args.mods, bases)
+    elif (args.exefs.parent / 'mods').is_dir():
+        patches.load_mods(table, args.exefs.parent / 'mods', bases)
+    image = patches.load_image(table, args.image) if args.image else {}
     write_if_changed(args.out / 'patches.h', patches.header_text(table, GENERATED_MARKER))
-    want = args.modules.split(',')
+    want = args.modules.split(',') if args.modules else [n for n, _, _ in mods]
     unknown = set(want) - {n for n, _, _ in mods}
     if unknown:
         raise SystemExit(f'not in {args.exefs}: {", ".join(sorted(unknown))}')
@@ -635,7 +729,7 @@ def main():
             continue
         t = time.perf_counter()
         path = args.exefs / name
-        mod = Module(name, path, base, 'c')
+        mod = Module(name, path, base, 'c', image.get(name, ()))
         patches.check(table, mod, name)
         starts, dstats = discover(mod)
         est = estimate_sizes(mod, starts)
@@ -663,7 +757,7 @@ def main():
     done_at, errors = {}, []
     t_emit = time.perf_counter()
     ctx = mp.get_context('spawn')
-    with ctx.Pool(max(1, args.jobs), initializer=_worker_init, initargs=(paths, starts_abs, table, opts)) as pool:
+    with ctx.Pool(max(1, args.jobs), initializer=_worker_init, initargs=(paths, starts_abs, table, opts, image)) as pool:
         for i, r in enumerate(pool.imap_unordered(_emit_chunk, [t for _, t in tasks], chunksize=1)):
             results[r['module']].append(r)
             if r['error']:

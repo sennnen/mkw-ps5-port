@@ -29,6 +29,7 @@
 #include "hacks.h"
 #include "host.h"
 #include "ov.h"
+#include "players.h"
 #include "platform/platform.h"
 #include "swkbd.h"
 #ifdef __PROSPERO__
@@ -92,11 +93,17 @@ static const char *switch_language(const char *tag) {
         if (!strcmp(lang, european[i])) return "en-GB";
 #endif
     if (!strcmp(lang, "ja") || !strcmp(lang, "de") || !strcmp(lang, "it") || !strcmp(lang, "nl") ||
-        !strcmp(lang, "ru") || !strcmp(lang, "ko") || !strcmp(lang, "pt"))
+        !strcmp(lang, "ru") || !strcmp(lang, "ko"))
         return !strcmp(lang, "ja") ? "ja" : !strcmp(lang, "de") ? "de" : !strcmp(lang, "it") ? "it"
-             : !strcmp(lang, "nl") ? "nl" : !strcmp(lang, "ru") ? "ru" : !strcmp(lang, "ko") ? "ko" : "pt";
+             : !strcmp(lang, "nl") ? "nl" : !strcmp(lang, "ru") ? "ru" : "ko";
+    // The game ships Brazilian Portuguese too (romfs USpt, discussion #42); only Brazil's locale picks it
+    if (!strcmp(lang, "pt")) return !strcmp(region, "BR") ? "pt-BR" : "pt";
     if (!strcmp(lang, "fr")) return !strcmp(region, "CA") ? "fr-CA" : "fr";
     if (!strcmp(lang, "es")) return *region && strcmp(region, "ES") ? "es-419" : "es";
+    // Spain's other languages, which the game does not ship: its Spanish (the menu has their own rows)
+    if (!strcmp(lang, "ca") || !strcmp(lang, "gl") || !strcmp(lang, "eu")) return "es";
+    // Languages later updates added (Polish 1.5.0, Thai 1.7.0): only when this copy of the game has their texts
+    if ((!strcmp(lang, "pl") || !strcmp(lang, "th")) && romfs_has_language(lang)) return !strcmp(lang, "pl") ? "pl" : "th";
     if (!strcmp(lang, "zh"))
         return !strcmp(script, "Hant") || !strcmp(region, "TW") || !strcmp(region, "HK") || !strcmp(region, "MO")
                    ? "zh-Hant" : "zh-Hans";
@@ -106,28 +113,70 @@ static const char *switch_language(const char *tag) {
     return "en-US";
 }
 
+// Languages the game does not ship whose texts we rebuild over one it does (tools/i18n/game_texts.py): the game is told
+// the base, and romfs.c serves the rebuilt archives from <exe dir>/lang/<code>/ (ov_text_language).
+static const struct { const char *code, *base; } kRebuilt[] = {{"ca", "es"}, {"gl", "es"}, {"eu", "es"}};
+
+static const char *rebuilt_base(const char *code) {
+    for (size_t i = 0; i < sizeof kRebuilt / sizeof *kRebuilt; i++)
+        if (!strcmp(code, kRebuilt[i].code)) return kRebuilt[i].base;
+    return NULL;
+}
+
+// The locale tag MKW_LANG falls back to: a menu language chosen in Settings > Menu > Language that the game ships (or
+// rebuilds), so a player who picks Thai there gets the game in Thai too (discussion #193); else MKW_LOCALE, else the
+// system's user locale. The menu's "en" keeps an English locale's region (en-GB).
+static const char *locale_tag(char *buf, size_t cap) {
+    const char *tag = cfg_get("MKW_LOCALE");
+    if (!tag || !*tag) {
+        snprintf(buf, cap, "%s", *plat_user_locale() ? plat_user_locale() : "en-US");
+        tag = buf;
+    }
+    const char *menu = cfg_get("MKW_MENU_LANG");
+    if (!menu || !*menu || (!strcmp(menu, "en") && !strncmp(tag, "en", 2))) return tag;
+    if (strcmp(menu, "en") && !strcmp(switch_language(menu), "en-US")) return tag;   // tr, uk; pl, th before 1.5/1.7
+    return menu;
+}
+
+const char *ov_text_language(void) {
+    const char *code = cfg_get("MKW_LANG");
+    if (code && *code) return rebuilt_base(code) ? code : NULL;
+    char sys[85], lang[3] = "";
+    const char *tag = locale_tag(sys, sizeof sys);
+    if (strlen(tag) >= 2 && (!tag[2] || tag[2] == '-' || tag[2] == '_'))
+        lang[0] = (char)tolower((unsigned char)tag[0]), lang[1] = (char)tolower((unsigned char)tag[1]);
+    for (size_t i = 0; i < sizeof kRebuilt / sizeof *kRebuilt; i++)
+        if (!strcmp(lang, kRebuilt[i].code)) return kRebuilt[i].code;
+    return NULL;
+}
+
 // The game's language as a Switch language code (MKW_LANG, else MKW_LOCALE, else the Windows user locale).
 const char *ov_language(void) {
     static const char *const codes[] = {"ja", "en-US", "fr", "de", "it", "es", "zh-CN", "ko", "nl", "pt", "ru",
-                                        "zh-TW", "en-GB", "fr-CA", "es-419", "zh-Hans", "zh-Hant", "pt-BR"};
+                                        "zh-TW", "en-GB", "fr-CA", "es-419", "zh-Hans", "zh-Hant", "pt-BR", "pl", "th"};
     const char *code = cfg_get("MKW_LANG");   // no fixed default: MKW_LOCALE or the Windows user locale decides when unset
+    if (code && *code && rebuilt_base(code)) return rebuilt_base(code);
     if (code && *code) {
         for (size_t i = 0; i < sizeof codes / sizeof *codes; i++)
             if (!strcmp(code, codes[i])) return codes[i];
         rt_fatal("MKW_LANG '%s' is not a Switch language code", code);
     }
-    const char *tag = cfg_get("MKW_LOCALE");
-    char sys[85] = "en-US";
-    if (!tag || !*tag) {
-        if (*plat_user_locale()) snprintf(sys, sizeof sys, "%s", plat_user_locale());
-        tag = sys;
-    }
-    return switch_language(tag);
+    char sys[85];
+    return switch_language(locale_tag(sys, sizeof sys));
 }
 
-// LanguageCode GetDesiredLanguage(): char[8] in x0
+// LanguageCode GetDesiredLanguage(): char[8] in x0. The first answer goes to the log with where it came from: a report
+// of the game in the wrong language reads there whether the setting or the system chose it (discussion #193).
 static void ov_desired_language(Cpu *c) {
     const char *code = ov_language();
+    static int logged;
+    if (!logged) {
+        logged = 1;
+        const char *set = cfg_get("MKW_LANG");
+        char sys[85];
+        if (set && *set) rt_log("oe: game language %s (Settings > Game > Language: %s)", code, set);
+        else rt_log("oe: game language %s (automatic, from %s)", code, locale_tag(sys, sizeof sys));
+    }
     uint64_t v = 0;
     memcpy(&v, code, strlen(code));
     ret_x(c, v);
@@ -167,9 +216,13 @@ static void ov_focus_mode(Cpu *c) {
 }
 
 // FocusState GetCurrentFocusState(): 1 in focus, 2 out of focus (nn::oe::FocusState). In focus until the window
-// reports otherwise through oe_set_focus; MKW_ASSUME_FOCUS=1 (unattended runs) pins it to 1. The caller of
-// oe_set_focus also pushes OE_MSG_FOCUS_STATE_CHANGED.
-static volatile int32_t focus_state = 1;
+// reports otherwise through oe_set_focus, which also pushes OE_MSG_FOCUS_STATE_CHANGED; MKW_ASSUME_FOCUS=1 (unattended
+// runs) pins it to 1.
+// The console accepts no HOME press while its startup logo shows, so a game never hears of a focus change before
+// FinishStartupLogo; MKW handles one with a manager it makes later (main+0x26380c4 reads main+0x33e54b0, null
+// then): a window that lost the focus during the boot ended the run reading 0xd8 (issues #83 #89 #92, 11/11/2026).
+// Until the logo is done the game sees 1 and no message; the change waiting is told at FinishStartupLogo.
+static volatile int32_t focus_state = 1, focus_window = 1, logo_done;
 static int assume_focus(void) {
     static volatile int32_t v = -1;
     int32_t a = v;
@@ -180,7 +233,12 @@ static int assume_focus(void) {
     }
     return (int)a;
 }
-void oe_set_focus(int in_focus) { plat_xchg32(&focus_state, in_focus || assume_focus() ? 1 : 2); }
+void oe_set_focus(int in_focus) {
+    plat_xchg32(&focus_window, in_focus || assume_focus() ? 1 : 2);
+    if (!__atomic_load_n(&logo_done, __ATOMIC_ACQUIRE)) return;
+    plat_xchg32(&focus_state, focus_window);
+    oe_push_message(OE_MSG_FOCUS_STATE_CHANGED);
+}
 static void ov_focus_state(Cpu *c) { ret_x(c, (uint64_t)focus_state); }
 
 static volatile int32_t notify_resume, notify_operation, notify_performance;
@@ -216,7 +274,12 @@ static void ov_active_time(Cpu *c) {
 static void ov_inactivity_extended(Cpu *c) { (void)c; }
 
 // void FinishStartupLogo(): no system logo is drawn on the host
-static void ov_finish_logo(Cpu *c) { (void)c; rt_log("oe: the game finished its startup logo"); }
+static void ov_finish_logo(Cpu *c) {
+    (void)c;
+    rt_log("oe: the game finished its startup logo");
+    plat_xchg32(&logo_done, 1);
+    if (focus_window != 1) oe_set_focus(0);   // the focus lost meanwhile, told now
+}
 
 
 // Message PopNotificationMessage(): blocks like a Horizon wait, so the thread gives its virtual core up meanwhile
@@ -359,6 +422,29 @@ static void ps5_focus_start(void) {
     ps5_sys_watch(&h);
 }
 #endif
+
+// void err::ShowError(const ErrorResultVariant &): the same dialog, which MKW's menus use ("Mode sans fil local"
+// crashed in applet::CreateLibraryApplet, 11/11/2026). The variant is {u32 state; then at +4 a Result (state 1) or an
+// ErrorCode {u32 category, u32 number} (state 2)}: sdk+0x378020 and +0x378038 write it.
+static void ov_show_error_variant(Cpu *c) {
+    uint32_t v[3] = {0};
+    char lr[96];
+    uint64_t p = arg_x(c, 0);
+    if (p) memcpy(v, (const void *)(uintptr_t)p, sizeof v);
+    if (v[0] == 2) rt_log("err: game error dialog %04u-%04u (error code) from %s", v[1], v[2], caller(c, lr, sizeof lr));
+    else if (v[0] == 1) rt_log("err: game error dialog %04u-%04u (result %#x) from %s", 2000 + (v[1] & 0x1ff),
+                               (v[1] >> 9) & 0x1fff, v[1], caller(c, lr, sizeof lr));
+    else rt_log("err: game error dialog without an error (state %u) from %s", v[0], caller(c, lr, sizeof lr));
+}
+
+// void crypto::GenerateCryptographicallyRandomBytes(void *out, size_t size): the SDK asks the csrng service; the host's
+// generator answers. Pia calls it when the LAN session starts (main+0x154c468; lan11, 11/11/2026: IPC fatal there).
+static void ov_random_bytes(Cpu *c) {
+    void *out = (void *)(uintptr_t)arg_x(c, 0);
+    size_t n = (size_t)arg_x(c, 1);
+    mem_commit_range((uint64_t)(uintptr_t)out, n);   // BCryptGenRandom writes it (Windows' lazy commit, memory.c)
+    if (n && (!out || !plat_random(out, n))) rt_fatal("crypto: no %zu random bytes from the system", n);
+}
 
 // ==== SDK-internal initialisation (services.c)
 static void ov_diag_startup(Cpu *c) { (void)c; rt_log("diag: host diagnostics"); }
@@ -551,11 +637,12 @@ static void ov_user_existence(Cpu *c) {
     ret_x(c, 0);
 }
 
-// The local user's nickname (ours): MKW_NICKNAME, else on the PS5 the name of the user who started the title (player 1;
-// the game asks for no other user's: one account, ListAllUsers lists one), else "Local". Made valid UTF-8 and cut, as a
-// Switch nickname can be, to 10 characters and 32 bytes (Nickname is 33 bytes with the terminator). Holding account_lock.
+// The local user's nickname: MKW_NICKNAME (ours), else on the PS5 the name of the user who started the title (ours;
+// player 1: the game asks for no other user's, one account, ListAllUsers lists one), else the name the launcher's
+// Profiles page gave the player (core/base/players.h), also what LAN players see. Cut as a Switch nickname can be
+// (player_name_clean: 10 characters, 32 bytes). Holding account_lock.
 static const char *nickname(void) {
-    static char nick[33];
+    static char nick[PLAYER_NAME_BYTES];
     if (nick[0]) return nick;
     const char *e = cfg_get("MKW_NICKNAME"), *from = "MKW_NICKNAME";
     char name[80] = "";
@@ -565,13 +652,10 @@ static const char *nickname(void) {
     int32_t user = -1;
     if (!name[0] && !(use && !strcmp(use, "0")) && ps5_user(0, &user, name, sizeof name) && name[0]) from = "the PS5 user";
 #endif
-    if (!name[0]) snprintf(name, sizeof name, "Local"), from = "default";
-    uint16_t u[40];
-    size_t n = swkbd_utf8_to_utf16(name, u, 40), k = 0, chars = 0;
-    while (k < n && chars < 10) k += (u[k] >= 0xd800 && u[k] < 0xdc00 && k + 1 < n) ? 2 : 1, chars++;
-    swkbd_utf16_to_utf8(u, k, nick, sizeof nick);
-    if (!nick[0]) snprintf(nick, sizeof nick, "Local");
-    rt_log("account: nickname \"%s\" (%s)", nick, from);
+    if (name[0]) player_name_clean(name, nick);
+    if (!nick[0]) player_name(rt_config()->profile, nick), from = rt_config()->profile;
+    if (!nick[0]) snprintf(nick, sizeof nick, "%s", PLAYER_DEFAULT_NAME);
+    rt_log("account: nickname '%s' (%s)", nick, from);
     return nick;
 }
 
@@ -582,8 +666,9 @@ static void ov_nickname(Cpu *c) {
     load_uid();
     int ok = out && same_uid(arg_p(c, 1));
     if (ok) {
-        memset(out, 0, 33);
-        snprintf(out, 33, "%s", nickname());
+        const char *name = nickname();
+        memset(out, 0, PLAYER_NAME_BYTES);
+        memcpy(out, name, strlen(name));
     }
     plat_mutex_unlock(&account_lock);
     ret_x(c, ok ? 0 : ACCOUNT_R_INVALID);
@@ -880,7 +965,6 @@ HOST_OVERRIDE("_ZN2nn3err9ShowErrorENS_6ResultE", ov_show_error);
 // The other error dialogs (ours, PS5 run 83: Wireless Play showed one through ShowError(ErrorCode...) and stopped
 // the game in the applet call): logged and dismissed at once, as the Result one above.
 HOST_OVERRIDE("_ZN2nn3err9ShowErrorENS0_9ErrorCodeE", ov_show_error_other);
-HOST_OVERRIDE("_ZN2nn3err9ShowErrorERKNS0_18ErrorResultVariantE", ov_show_error_other);
 HOST_OVERRIDE("_ZN2nn3err9ShowErrorENS_6ResultERKNS0_15ResultBacktraceE", ov_show_error);
 HOST_OVERRIDE("_ZN2nn3err9ShowErrorENS_6ResultERKNS0_12ErrorContextE", ov_show_error);
 HOST_OVERRIDE("_ZN2nn3err9ShowErrorENS0_9ErrorCodeERKNS0_12ErrorContextE", ov_show_error_other);
@@ -888,6 +972,9 @@ HOST_OVERRIDE("_ZN2nn3err20ShowApplicationErrorERKNS0_19ApplicationErrorArgE", o
 HOST_OVERRIDE("_ZN2nn3err15ShowSystemErrorERKNS0_14SystemErrorArgE", ov_show_error_other);
 HOST_OVERRIDE("_ZN2nn3err15ShowErrorViewerENS_6ResultE", ov_show_error);
 HOST_OVERRIDE("_ZN2nn3err15ShowErrorViewerENS0_9ErrorCodeE", ov_show_error_other);
+// upstream decodes the ErrorResultVariant form (its own dialog for MKW's menus) in place of ours
+HOST_OVERRIDE("_ZN2nn3err9ShowErrorERKNS0_18ErrorResultVariantE", ov_show_error_variant);
+HOST_OVERRIDE("_ZN2nn6crypto36GenerateCryptographicallyRandomBytesEPvm", ov_random_bytes);
 
 HOST_OVERRIDE("nndiagStartup", ov_diag_startup);
 HOST_OVERRIDE("_ZN2nn3aoc10InitializeEv", ov_aoc_initialize);

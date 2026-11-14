@@ -11,7 +11,7 @@
 #include "gfx.h"       // GfxShader, GfxShaderRes, GfxShaderAnswers (pipelines block)
 
 // Required (device choice fails without them): Vulkan 1.3; VK_KHR_swapchain, VK_KHR_push_descriptor,
-// VK_EXT_depth_clip_control, VK_EXT_external_memory_host; features timelineSemaphore, dynamicRendering,
+// VK_EXT_depth_clip_control (VK_EXT_external_memory_host when offered); features timelineSemaphore, dynamicRendering,
 // synchronization2, shaderStorageImageWriteWithoutFormat, depthClipControl, shaderInt64, samplerAnisotropy,
 // independentBlend, geometryShader, textureCompressionBC.
 // Optional (flag set in VkCtx when enabled): the has_* members.
@@ -44,7 +44,10 @@ typedef struct VkCtx {
         has_astc_ldr,                       // textureCompressionASTC_LDR (enabled when reported)
         has_calibrated,                     // VK_KHR_calibrated_timestamps, with MKW_TRACE_TL=1 only
         has_depth_bias_d24,                 // VK_EXT_depth_bias_control used for D24 held as D32F (MKW_DEPTH_BIAS_D24, D-085)
-        has_placed;                         // VK_EXT_map_memory_placed with unmap-reserve: pools as driver memory
+        has_emh,                            // VK_EXT_external_memory_host: pools imported when a shadow does not fit
+        has_placed,                         // VK_EXT_map_memory_placed with unmap-reserve: pools as driver memory
+        has_colorspace,                     // VK_EXT_swapchain_colorspace (instance): HDR10 swapchains (gfx_hdr.c)
+        has_hdr_metadata;                   // VK_EXT_hdr_metadata: the HDR10 swapchain's mastering metadata
                                             // mapped at their guest address (vk_memory.c placed_pool)
     // Feedback loops (maxwell.md 1.9, vk_exec_draw.c feedback_prepare): a draw samples a target of its open pass that
     // an earlier draw of the pass wrote. MKW_FEEDBACK=0: VK_FEEDBACK_OFF (sampled in GENERAL without a barrier, the
@@ -63,7 +66,9 @@ typedef struct {
     uint32_t sbuf_align;               // nonzero: storage buffers bind at their address rounded down to this
     uint32_t sg_size;                  // requiredSubgroupSize on sg_pin_stages (32)
     VkShaderStageFlags sg_pin_stages;  // 0: no pin, stages run at the device's subgroupSize
+    uint32_t cs_wide;                  // requiredSubgroupSize for game compute shaders without the pin (0: none)
     int gpl;                           // VK_EXT_graphics_pipeline_library enabled with fast linking (MKW_GPL=0: off)
+    VkDriverId driver_id;              // VkPhysicalDeviceDriverProperties.driverID
 } VkCaps;
 extern VkCaps vk_caps;
 void vk_caps_features(VkPhysicalDeviceFeatures *f);   // before vkCreateDevice (MKW_VK_NO_FLOAT64 clears shaderFloat64)
@@ -95,8 +100,38 @@ void vk_present_blit(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int
 int vk_fsr_record(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat fmt, int sw, int sh, const int crop[4],
                   VkImage dst, int dx, int dy, uint32_t dw, uint32_t dh);
 void vk_fsr_release(void);   // before the device goes away
+// The F1 menu on an HDR10 swapchain (vk_hdr_ui.c): vk_hdr_ui_target is the RGBA8 image of w x h the menu draws into
+// (COLOR_ATTACHMENT_OPTIMAL, to be cleared to 0; VK_NULL_HANDLE when it cannot be made), vk_hdr_ui_compose blends it
+// onto dst_view, a swapchain image of format fmt in COLOR_ATTACHMENT_OPTIMAL, at the system's paper white.
+VkImageView vk_hdr_ui_target(VkCommandBuffer cb, uint32_t w, uint32_t h);
+void vk_hdr_ui_compose(VkCommandBuffer cb, VkImageView dst_view, VkFormat fmt, uint32_t w, uint32_t h);
+void vk_hdr_ui_release(void);   // before the device goes away
+// Queues the oldest present vk_present_blit or vk_present_blit_ahead left waiting.
 void vk_present_flip(void);
 void vk_present_steps(int steps);   // the steps of the frame the next flip shows (gfx_window_ps5.c accounting, D-095)
+// vk_present_blit for frame generation: presents already waiting stay waiting, so the frames of one game frame are
+// all blitted at once and each vk_present_flip then queues the next at its time.
+void vk_present_blit_ahead(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4]);
+int vk_present_ahead_max(void);       // presents that may wait at once (the swapchain's spare images), at least 1
+double vk_present_refresh_hz(void);   // the window's monitor, 0 unknown
+// ---- frame generation (vk_framegen.c), the present thread
+#define VK_FG_MAX 4   // frames shown per game frame at most
+int vk_fg_wanted(void);   // MKW_FRAMEGEN is not off: the swapchain keeps spare images for it
+// One game frame: copies the crop rectangle {x, y, w, h} of src (GENERAL, all its writes submitted) into a picture of
+// its own and submits the frames made between the last game frame and it. out: what to show, in order (the made
+// frames, then the game's), each a GENERAL R8G8B8A8_UNORM image of *w x *h; *step: the time between two of them.
+// Returns how many; 0 = off or not possible now: the caller presents src as without it. at: the pacer's display time.
+int vk_fg_frame(VkImage src, int sw, int sh, const int crop[4], uint64_t at, VkImage out[VK_FG_MAX], int *w, int *h,
+                uint64_t *step);
+// What vk_fg_frame records, into cb, with `made` frames between the last call's picture and this one (none on the
+// first call): for --probe-framegen. Returns the frames in out, 0 on failure.
+int vk_fg_record(VkCommandBuffer cb, VkImage src, int sw, int sh, const int crop[4], int made, VkImage out[VK_FG_MAX],
+                 int *ow, int *oh);
+// --probe-framegen: the vectors of the last frame made (R16G16_SFLOAT, pixels, one per 16x16 pixels; 32x32 for the
+// coarse ones), its grid's size in *gw x *gh: level 0 coarse,
+// 1 its median, 2 fine, 3 its median, 4 full size, 5 its median (what the made frames used)
+VkImage vk_fg_flow(int level, int *gw, int *gh);
+void vk_fg_release(void);   // before the device goes away
 // Every submission to ctx->gfx_queue (and xfer_queue when shared) takes this lock; vk_present_image and the swapchain
 // rebuild do. Recursive.
 void vk_queue_lock(void);
@@ -118,6 +153,7 @@ int vk_sparse_binds_pending(void);     // sp_lock held: vk_sparse_order(..., 1 o
 void gfx_fit_rect(int cw, int ch, int dw, int dh, int out[4]);
 void vk_present_capture(int on);
 int vk_present_captured(const uint8_t **px, int *w, int *h, VkFormat *fmt);
+void vk_present_screen_shot(const char *path);   // the next swapchain image to path as PNG (ctl "screen")
 
 // The window system's part of device creation (gfx_window_sdl.c): the instance
 // extensions a surface needs (their count, at most max), and whether a queue family of pd can present to it.
@@ -125,7 +161,7 @@ int gfx_window_vk_extensions(const char **out, int max);
 int gfx_window_vk_presentable(VkInstance inst, VkPhysicalDevice pd, uint32_t family);
 void gfx_window_resize(int client_w, int client_h);   // programmatic resize; returns after the swapchain is rebuilt
 void gfx_vsync_bind_counter(volatile int32_t *counter);  // host-side stand-in for a bound event: incremented per tick
-unsigned gfx_window_focus_messages(void);          // OE_MSG_FOCUS_STATE_CHANGED pushes made by the window thread
+unsigned gfx_window_focus_messages(void);          // focus changes the window thread passed to oe_set_focus
 void gfx_window_release_vk(void);                  // vk_shutdown calls it first: destroys swapchain, surface, present objects
 long vk_validation_errors_total(void);             // validation errors since the first vk_init, across vk_shutdown
 
@@ -436,6 +472,8 @@ typedef struct {
     uint8_t fb_usage;              // created with ATTACHMENT_FEEDBACK_LOOP usage (VK_FEEDBACK_LAYOUT, attachable images)
     uint8_t listed;                // a render target whose MUTABLE_FORMAT lists its views' formats: format and twin
     VkFormat twin;                 // its sRGB / UNORM twin, the only other format a view of it may have (listed)
+    uint8_t drop;                  // NVN levels left out at the top (vk_tex_image.c tex_drop): image level = NVN level - drop;
+                                   // copies, uploads and render targets of a dropped level are skipped
     uint8_t fb_learned;            // a draw sampled it while it was a written attachment of the open pass: its passes
                                    // attach it in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT (vk_exec.c vk_exec_pass_begin)
     uint8_t lskip;                 // MKW_SPARSE_SKIP: guest level g is Vulkan level g - lskip; width, height, levels are
@@ -468,8 +506,11 @@ void vk_crumb_end(VkCommandBuffer cb, int kind, uint32_t id);
 uint32_t vk_crumb_op(VkCommandBuffer cb, const char *what, uint32_t w, uint32_t h);
 // MKW_GPU_CRUMBS_DRAW=1 (off by default: two marks per draw): each draw marked with its program keys (fs NULL for
 // none), so a loss names the program, not only the pass.
-void vk_crumb_draw(VkCommandBuffer cb, const uint8_t *vs, const uint8_t *fs);
+void vk_crumb_draw(VkCommandBuffer cb, const uint8_t *vs, const uint8_t *fs, uint32_t count);
+void vk_crumb_draw_ind(uint64_t ind, uint64_t count, uint32_t max);   // that draw was indirect: its arguments' guest addresses
+void vk_crumb_cs(uint32_t id, const uint8_t *cs);   // a dispatch mark's compute program key
 void vk_crumbs_report(void);     // at a device loss (vk_exec_recent_log), once
+void vk_crumbs_report_hang(void);   // the same marks while the GPU makes no progress and no loss is reported (vk_sync.c)
 VkFormat vk_texture_view_format(const VkTexImage *img, VkFormat want);   // a target view's format the image allows
 const VkTexImage *vk_texture_get(const tex_t *t);   // created and made current; NULL for BUFFER or unmapped formats
 // A texture slot; a slot whose texture was finalized follows the live texture at the same storage (hle_nvn.c).
@@ -523,7 +564,7 @@ void vk_sparse_load(const void *key, uint32_t klen, const void *p, uint64_t n);
 void vk_texture_storage_bound_locked(const VkTexImage *img);   // bound as a storage image in the recording submission
 uint64_t vk_texture_last_write(const tex_t *t);    // timeline value of the newest submission recorded to write it; 0: none
 size_t vk_texture_texel_span(const tex_t *t, const view_t *v, const NVNcopyRegion *r, uint64_t row, uint64_t img);   // bytes ReadTexels spans; 0 for a bad region
-int vk_texture_small_dirty(void);                   // a small mirrored target holds GPU texels its storage lacks
+int vk_texture_small_dirty(void);                   // a small or pitch mirrored target holds GPU texels its storage lacks
 void vk_texture_write_back_small(uint64_t fence);   // writes those rendered by work up to fence back to storage
 void vk_texture_debug(const VkTexImage *img, uint32_t *uploads, int *last_change, int *pages_written);   // vk_dump
 int vk_texture_slot_swz(int id, uint8_t swz[4]);    // vk_dump: swizzle of the descriptor in slot id
@@ -723,6 +764,9 @@ VkPipeline vk_pipeline_graphics_async(const VkPipeState *s, const VkPipeInfo **i
 VkPipeline vk_pipeline_graphics_async_low(const VkPipeState *s, const VkPipeInfo **info, int *pending);   // no wait; a miss from the low queue
 // rt_boot calls it unless --shot is given; MKW_PIPE_SYNC=1 makes it a no-op. Probes never call it.
 void vk_pipeline_async_enable(void);
+// Background pipeline work right now, read without the lock (for diagnostics): jobs queued or running, and workers
+// building (a library or a pipeline).
+void vk_pipeline_async_busy(unsigned *inflight, int *building);
 // Boot prewarm, before the guest runs (rt_boot): loads the shaders pipeline-keys.bin names, translating the ones not
 // cached under the current translator from their stored inputs, and builds every recorded pipeline, on all cores.
 // No-op without vk_pipeline_async_enable, with MKW_PIPE_PREBUILD=0 or with MKW_GPU=null.

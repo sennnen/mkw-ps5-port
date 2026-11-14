@@ -57,9 +57,16 @@ jobs:
     steps:
       - name: Toolchain and libraries
         run: |
-          pacman -Syu --noconfirm --needed git clang lld ninja uv python sdl3 opus libvpx zstd xxhash \
+          pacman -Syu --noconfirm --needed git ccache clang lld ninja uv python sdl3 opus libvpx zstd xxhash \
             vulkan-headers vulkan-icd-loader
       - uses: actions/checkout@v5
+      - name: ccache in the checkout, kept between runs (build.py compiles through it when installed)
+        run: echo "CCACHE_DIR=$PWD/.ccache" >> "$GITHUB_ENV"
+      - uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-${{ github.job }}-${{ github.sha }}
+          restore-keys: ccache-${{ github.job }}-
       - name: VMA header
         run: |
           mkdir -p scratchpad/vma
@@ -69,13 +76,49 @@ jobs:
       - name: Runtime and launcher (no game)
         run: uv run tools/build/build.py --dist --runtime-only
 
+  linux-aarch64:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    continue-on-error: true   # not a required check: a failure here does not block the other platforms
+    steps:
+      - name: Tools
+        run: pacman -Syu --noconfirm --needed git ccache clang lld llvm ninja make cmake pkgconf expat binutils uv python
+      - uses: actions/checkout@v5
+      - name: ccache in the checkout, kept between runs (build.py compiles through it when installed)
+        run: echo "CCACHE_DIR=$PWD/.ccache" >> "$GITHUB_ENV"
+      - uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-${{ github.job }}-${{ github.sha }}
+          restore-keys: ccache-${{ github.job }}-
+      - name: VMA header
+        run: |
+          mkdir -p scratchpad/vma
+          curl -sSfL -o scratchpad/vma/vk_mem_alloc.h "$VMA_URL"
+          echo "$VMA_SHA256  scratchpad/vma/vk_mem_alloc.h" | sha256sum -c -
+      - uses: actions/cache@v4
+        with:
+          path: build/sysroot-aarch64
+          key: sysroot-aarch64-${{ hashFiles('tools/build/sysroot.py') }}
+      - name: Debian 11 arm64 sysroot
+        run: uv run tools/build/sysroot.py --arch aarch64
+      - name: Runtime and launcher for AArch64 (no game)
+        run: uv run tools/build/build.py --dist --runtime-only --arch aarch64 --sysroot build/sysroot-aarch64
+
   windows:
     runs-on: ubuntu-latest
     container: archlinux:latest
     steps:
       - name: Tools
-        run: pacman -Syu --noconfirm --needed git ninja uv python
+        run: pacman -Syu --noconfirm --needed git ccache ninja cmake uv python
       - uses: actions/checkout@v5
+      - name: ccache in the checkout, kept between runs (build.py compiles through it when installed)
+        run: echo "CCACHE_DIR=$PWD/.ccache" >> "$GITHUB_ENV"
+      - uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-${{ github.job }}-${{ github.sha }}
+          restore-keys: ccache-${{ github.job }}-
       - uses: actions/cache@v4
         with:
           path: build/win

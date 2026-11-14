@@ -183,7 +183,8 @@ static void device_event(Cpu *c) {   // Query*Event(Out<NativeHandle>)
     out_handle(c, 1, kern_event_readable(ev));
     ok(c);
 }
-// GetActiveChannelCount(Out<int>): 2, or 6 when the output is 5.1 (the PS5 with MKW_PS5_AUDIO_CHANNELS auto|8). The game
+// GetActiveChannelCount(Out<int>): 2, or 6 when the output is 5.1 (the PS5 with MKW_PS5_AUDIO_CHANNELS auto|8; desktops
+// with upstream's MKW_AUDIO_CHANNELS, audio_mixer.c). The game
 // pans to the six final-mix buffers only when told 6 (UNVERIFIED: Switch 2 behaviour with a 5.1 TV).
 static void device_channels(Cpu *c) { ST32(arg_x(c, 1), (uint32_t)audio_device_channels()), ok(c); }
 void audio_device_changed(void) {

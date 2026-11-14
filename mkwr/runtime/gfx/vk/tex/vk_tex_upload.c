@@ -177,9 +177,10 @@ typedef struct { uint32_t lv, ly, y0, rows, w, h, sl; uint8_t band; VkDeviceSize
 static uint64_t up_banded, up_bands, up_chunks;   // uploads with bands, the extra pieces, chunks of split uploads
 
 // The pieces of an upload (below): levels and layers, or bands of block rows of them where smax says so.
+// drop: NVN level = image level + drop (vk_tex_image.c tex_drop); the pieces' lv are the image's.
 static UpPiece *plan_pieces(const nvn_texdesc *d, uint32_t levels, uint32_t layers, int bw, int bh, int bpb, int is3d,
                             int one_d, int agpu, int astc, int rgb, int can_band, VkDeviceSize smax, uint32_t *np_out,
-                            VkDeviceSize *decoded_out) {
+                            VkDeviceSize *decoded_out, uint32_t drop) {
     uint32_t n = levels * layers;
     VkDeviceSize decoded = 0;
     uint32_t np = 0, pcap = n + 16;
@@ -187,7 +188,8 @@ static UpPiece *plan_pieces(const nvn_texdesc *d, uint32_t levels, uint32_t laye
     if (!pc) rt_fatal("vk: out of memory (upload pieces)");
     for (uint32_t lv = 0; lv < levels; lv++)
         for (uint32_t ly = 0; ly < layers; ly++) {
-            uint32_t w = mip(d->width, lv), h = one_d ? 1 : mip(d->height, lv), sl = is3d ? mip(d->depth, lv) : 1;
+            uint32_t w = mip(d->width, lv + drop), h = one_d ? 1 : mip(d->height, lv + drop),
+                     sl = is3d ? mip(d->depth, lv + drop) : 1;
             uint32_t rb = (w + (uint32_t)bw - 1) / (uint32_t)bw * (uint32_t)bpb, rows = (h + (uint32_t)bh - 1) / (uint32_t)bh;
             decoded += (uint64_t)w * h * sl * 4;
             uint32_t band = 0;
@@ -270,6 +272,7 @@ static void pre_plan(Tex *e, UpPre *p) {
     const nvn_texdesc *d = &e->t.d;
     int bw, bh, bpb = nvn_fmt_bpb(d->format, &bw, &bh);
     if (!bpb || !e->t.mem || nvn_tex_is_linear(d) || pad_art_candidate(d->width, d->height, bw, bh, bpb)) return;
+    if (e->pub.drop) return;   // vk_tex_image.c tex_drop: the locked path maps the levels
     int raw = 0;
     if (e->f.astc_bw) {   // GPU-decoded ASTC, as before
         if (!vk_astc_gpu() || vk_astc_mode() == VK_ASTC_CHECK || vk_texbake_on() || (e->f.astc_bc7 == 1 && vk_texpre_on()))
@@ -305,7 +308,7 @@ static void pre_fill_body(UpPre *p) {
     VkDeviceSize smax = vk_staging_max(), decoded, limit = smax ? smax : 32ull << 20;
     int agpu = !p->raw;
     p->pc = plan_pieces(&p->d, p->levels, p->layers, p->bw, p->bh, p->bpb, p->is3d, p->one_d, agpu, agpu, 0, smax != 0,
-                        smax, &p->np, &decoded);
+                        smax, &p->np, &decoded, 0);   // pre_plan takes no texture with levels dropped
     p->total = 0;
     for (uint32_t k = 0; k < p->np; k++) p->pc[k].off = p->total, p->total += p->pc[k].bytes;
     if (p->total > limit) return;   // more than one chunk: the locked path sends batches in between
@@ -354,7 +357,7 @@ static void pre_drop(UpPre *p) {
 // Under tex_lock: the staged upload recorded into e, when it still is the entry it was made for. 1 done.
 // D-132 (MKW_SLOW_REC_MS): a commit over 5 ms says where it went: the batch sent at 64 MiB, the batch's lock
 // (vk_upload_begin), the recording (the copy or the ASTC decode). Sums every 5 s with the hold line.
-static uint64_t cm_n, cm_flush, cm_begin, cm_rec, cm_max, uj_cold_n;
+static uint64_t cm_n, cm_flush, cm_begin, cm_rec, cm_max;
 static void commit_note(uint64_t c0, uint64_t c1, uint64_t c2, int astc, uint64_t bytes) {
     if (!c0) return;
     uint64_t c3 = plat_now_ns(), tot = c3 - c0;
@@ -449,16 +452,17 @@ static void upload_with_body(Tex *e, UpPre *pre) {
     uint32_t n = levels * layers, k = 0;
     // MKW_TEX_BAKED (D-103): the bake's BC7 / BC1 / RGBA8 of this storage straight into the image, no GPU decode
     e->baked = 0, e->romfs = 0;
-    if (pre && pre->ok && (pre->raw ? !astc && !rgb && !linear : agpu && !acheck) && pre_commit(e, pre)) {
+    uint32_t drop = e->pub.drop;   // NVN level = image level + drop (vk_tex_image.c tex_drop): only the pieces map it
+    if (pre && pre->ok && !drop && (pre->raw ? !astc && !rgb && !linear : agpu && !acheck) && pre_commit(e, pre)) {
         up_path = 1;
         goto counted;   // MKW_TEX_UP_UNLOCK: staged without the lock (D-119: plain copies too)
     }
-    if (agpu && !acheck && !linear && !pad_art_candidate(d->width, d->height, bw, bh, bpb) && vk_texbake_on() &&
+    if (agpu && !acheck && !linear && !drop && !pad_art_candidate(d->width, d->height, bw, bh, bpb) && vk_texbake_on() &&
         vk_texbake_upload(e, levels, layers, up_hash_e == e ? &up_hash : NULL)) {
         up_path = 2;
         goto counted;
     }
-    if (agpu && e->f.astc_bc7 == 1 && !acheck && !linear && !pad_art_candidate(d->width, d->height, bw, bh, bpb) &&
+    if (agpu && e->f.astc_bc7 == 1 && !acheck && !linear && !drop && !pad_art_candidate(d->width, d->height, bw, bh, bpb) &&
         vk_texpre_on() && upload_texpre(e, levels, layers)) {
         up_path = 3;
         goto counted;
@@ -474,7 +478,7 @@ static void upload_with_body(Tex *e, UpPre *pre) {
     VkDeviceSize smax = acheck ? 0 : vk_staging_max(), decoded = 0;
     int can_band = smax && !linear && (agpu || (!astc && !rgb));
     uint32_t np = 0;
-    UpPiece *pc = plan_pieces(d, levels, layers, bw, bh, bpb, is3d, one_d, agpu, astc, rgb, can_band, smax, &np, &decoded);
+    UpPiece *pc = plan_pieces(d, levels, layers, bw, bh, bpb, is3d, one_d, agpu, astc, rgb, can_band, smax, &np, &decoded, drop);
     VkBufferImageCopy *rg = calloc(np, sizeof *rg);
     VkAstcRegion *ar = agpu ? calloc(np, sizeof *ar) : NULL;
     if (!rg || (agpu && !ar)) rt_fatal("vk: out of memory (upload regions)");
@@ -494,8 +498,8 @@ static void upload_with_body(Tex *e, UpPre *pre) {
             uint32_t rb = (w + (uint32_t)bw - 1) / (uint32_t)bw * (uint32_t)bpb, rows = p->rows;
             size_t raw = (size_t)rb * rows * sl;
             uint8_t *dst = stg + p->off, *tmp = (astc && !agpu) || rgb ? malloc(raw) : NULL;
-            int bad = p->band ? nvn_texels_box(d, lv, ly, 0, p->y0, 0, rb, rows, (void *)(uintptr_t)t->mem, dst, rb, 1)
-                              : nvn_deswizzle(d, lv, ly, t->mem, tmp ? tmp : dst, rb);
+            int bad = p->band ? nvn_texels_box(d, lv + drop, ly, 0, p->y0, 0, rb, rows, (void *)(uintptr_t)t->mem, dst, rb, 1)
+                              : nvn_deswizzle(d, lv + drop, ly, t->mem, tmp ? tmp : dst, rb);
             if (bad) {
                 log_limited(&n_bad, "texture %#llx fmt %#x target %d: level %u layer %u has no CPU layout; uploaded as zeros",
                             (unsigned long long)e->pub.addr, d->format, d->target, lv, ly);
@@ -692,7 +696,15 @@ static int hash_every(void) {
 #ifdef __PROSPERO__
         n = s && *s ? atoi(s) : 1;
 #else
-        n = s && *s ? atoi(s) : 0;
+        // upstream 68a0476 (#241; its MKW_TEX_HASH_UNTRACKED, merged 2026-11-14 into this setting): on by default
+        // wherever the write watch is missing (a kernel or container without userfaultfd)
+        uint64_t page;
+        int no_watch = plat_mem_written(mem_layout()->heap.base, 0x1000, &page, 1, 0) == UINT64_MAX;
+        n = s && *s ? atoi(s) : no_watch;
+        if (no_watch)
+            rt_log("vk: no write watch (on Linux, userfaultfd refused: in a container, allow it in its seccomp profile): "
+                   "texture storage %s, much slower than with it (MKW_TEX_HASH)",
+                   n ? "is hashed instead" : "is uploaded again at every check");
 #endif
         if (n < 0) n = 0;
         if (n) rt_log("vk: MKW_TEX_HASH=%d: untracked texture storage hashed at every %d. check, uploaded only when changed", n, n);
@@ -819,11 +831,10 @@ static void hash_log(void) {
                (unsigned long long)H.exact, H.exact_bytes / 1048576.0, (unsigned long long)H.exact_up,
                (unsigned long long)H.baked);
     if (H.log_ns) vk_texbake_log(), stale_log(), vk_tex_hold_log();
-    if (H.log_ns && (cm_n || uj_cold_n))
-        rt_log("vk: upload commits over 1 ms in 5 s: %llu (batch sent %.1f ms, batch lock %.1f, recording %.1f, max %.1f); "
-               "cold storage uploaded by a worker %llu (D-132)", (unsigned long long)cm_n, cm_flush / 1e6, cm_begin / 1e6,
-               cm_rec / 1e6, cm_max / 1e6, (unsigned long long)uj_cold_n);
-    cm_n = cm_flush = cm_begin = cm_rec = cm_max = uj_cold_n = 0;
+    if (H.log_ns && cm_n)
+        rt_log("vk: upload commits over 1 ms in 5 s: %llu (batch sent %.1f ms, batch lock %.1f, recording %.1f, max %.1f) "
+               "(D-132)", (unsigned long long)cm_n, cm_flush / 1e6, cm_begin / 1e6, cm_rec / 1e6, cm_max / 1e6);
+    cm_n = cm_flush = cm_begin = cm_rec = cm_max = 0;
     if (H.log_ns && hu_n)
         rt_log("vk: texture hash: %llu hashes made without the texture lock, %llu lookups made again after one "
                "(MKW_TEX_HASH_UNLOCK); %llu uploads staged without it, %llu of them made under it after all "
@@ -1446,16 +1457,9 @@ static int refresh(Tex *e, int ch) {
             if (e->hash_exact && fits) vk_tex_at_submit_heat((uint64_t)(uintptr_t)e->t.mem, e->t.L.size);   // D-109
             if (e->hash_exact) H.exact_up++;
         }
-        // D-124: the upload on a worker. D-132: cold storage too (lk7a: its uploads in pieces under tex_lock, up to 45 ms,
-        // deswizzle and all): the cold stamp is not committed for this upload (cold_id 0: the next check hashes it all
-        // again, its units stay protected until written) with MKW_TEX_UPJOB_COLD=1; 0 (default) inline as before
-        static int uj_cold = -1;
-        if (uj_cold < 0) {
-            const char *uc = cfg_get("MKW_TEX_UPJOB_COLD");
-            uj_cold = uc && *uc ? atoi(uc) : 0;   // default 0: cla/clb no gain in frames, and fewer units page out
-        }
-        if ((!cold || uj_cold) && upjob_queue_hashed(e, may_unlock, &pre, h)) {
-            if (cold) e->cold_id = 0, uj_cold_n++;
+        // D-124: the upload on a worker (not cold storage: its stamp is committed after the upload below; handing it to a
+        // worker measured no gain, D-132)
+        if (!cold && upjob_queue_hashed(e, may_unlock, &pre, h)) {
             pre_drop(&pre);
             hash_log();
             return 0;

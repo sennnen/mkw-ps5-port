@@ -2,7 +2,7 @@
 
 | Script | What it does | Usage |
 |---|---|---|
-| `icon.py` | Draws `mkw.exe`'s icon in code (our own chequered flag, no game art) into a `.ico` of 256, 48, 32 and 16 px; `build.py --target windows` calls it before the `runtime/platform/mkw.rc` resource; a `.png` name, the AppImage's 256 px icon; `.svg`, the logo | `uv run tools/build/icon.py OUT.ico\|OUT.png\|OUT.svg` |
+| `icon.py` | Draws `mkw.exe`'s icon in code (our own chequered flag, no game art) into a `.ico` of 256, 48, 32 and 16 px; `build.py --target windows` calls it before the `runtime/platform/mkw.rc` resource; a `.png` name, the AppImage's 256 px icon; a `.c` name, `app_icon_set` with a 128 px copy that `build.py` builds into every target, so the window carries it (the Wayland taskbar shows it through `xdg_toplevel_icon`); `.svg`, the logo | `uv run tools/build/icon.py OUT.ico\|OUT.png\|OUT.svg` |
 | `windeps.py` | Downloads to `build/win` what the Windows `.exe` needs: llvm-mingw 20261020 (`build/win/llvm-mingw`) and the headers, libraries and DLLs of SDL3, Opus, libvpx, zstd, xxHash, Vulkan and VMA from MSYS2 UCRT64 (`build/win/deps`) with their licences (`deps/share/licenses`, for the release zip), each download checked against its sha256 | `uv run tools/build/windeps.py` (~1 min; 670 MB) |
 | `dist.py` | Assembles the player's folder in `build/dist/<target>` after `build.py --dist`: `setup/` with a portable CPython (python-build-standalone) with numpy and lz4, zig 0.17.1 (for Windows also its C runtime, prebuilt in `setup/lib/crt/` so the setup links without building it: issue #2), `glslc` from conda-forge and the sources the setup runs (`tools/prepare/prepare.py`); the start screen creates the desktop shortcut (`.desktop` on Linux, `.lnk` on Windows). Each download checked against its sha256 | `uv run tools/build/dist.py [--target linux\|windows] [--check]` |
 | `sysroot.py` | Unpacks the Steam Runtime 3 "sniper" SDK sysroot (glibc 2.31) into `build/sysroot` and adds under its `usr/local`, built with clang against it: zstd 1.5.7 (static), the xxHash 0.8.3 header and SDL 3.4.18 (loads X11, Wayland and the sound servers at run time, so it needs only glibc). `build.py --sysroot build/sysroot` links the release's runtime against it: it starts on Debian 11, SteamOS and newer (built on Arch it needs Arch's glibc) | `uv run tools/build/sysroot.py` (~1.2 GB download the first time, ~3 min) |
@@ -33,6 +33,13 @@ uv run tools/build/build.py --dist --runtime-only --sysroot build/sysroot --out 
 uv run tools/build/dist.py && uv run tools/build/release.py --version 0.1.0
 ```
 
+## A packed dump
+
+From a `.nup` or `.nx` file instead of the `exefs/` and `romfs/` folders: `build/mkw --unpack GAME.nup game exefs` (or
+`GAME.nx`) gives `game/exefs` (40 MB), and the RomFS is read in place with `build/mkw --romfs GAME.nup` (`MKW_ROMFS`,
+`romfs =` in `mkw.ini`). `tools/shaders/extract.py --romfs GAME.nup` reads a `.nup` too; for a `.nx`, unpack its shader
+folders first (`build/mkw --unpack GAME.nx DIR romfs/Effect romfs/Layout romfs/Lib`).
+
 ## Windows
 
 `build/mkw.exe` is built from Linux:
@@ -47,3 +54,21 @@ To play on Windows, next to `mkw.exe`: the DLLs of `build/win/deps/bin` (except 
 game copy in `exefs/` and `romfs/` (or `--exefs`/`--romfs`). It needs a driver with Vulkan 1.3 (without
 `VK_EXT_mesh_shader`, task and mesh shaders run as compute: `MKW_MESH_COMPUTE`) and a CPU with AVX2
 (`-march=x86-64-v3`).
+
+## Linux AArch64
+
+The runtime and the game code build for 64-bit ARM Linux (ARMv8.2: Cortex-A76 class, Snapdragon 8 Gen 1 and newer),
+cross-built from an x86-64 machine. `--arch aarch64` picks the CPU (default: this machine's); `sysroot.py --arch aarch64`
+assembles a Debian 11 arm64 sysroot (glibc 2.31) in `build/sysroot-aarch64` from archive.debian.org, every package
+checked against the pinned indexes. The `linux-aarch64` CI job builds the runtime this way (not a required check), and
+the release workflow publishes its AppImage (`mkw-recomp-<version>-aarch64.AppImage`) since 0.1.9. Locally:
+
+```sh
+uv run tools/build/sysroot.py --arch aarch64
+uv run tools/build/build.py --dist --runtime-only --arch aarch64 --sysroot build/sysroot-aarch64 --out build/obj-sysroot-aarch64
+uv run tools/build/dist.py --target linux-aarch64 && uv run tools/build/release.py --target linux-aarch64 --version 0.1.0
+```
+
+On the device the setup works as on x86-64: the package's zig builds the game code, NVIDIA's AArch64 ("sbsa") `nvdisasm`
+and `ptxas` build the SM86 spec. Tested on an AYN Odin 2 (Snapdragon 8 Gen 2, Turnip, SteamOS ARM); rendering there
+also needs the Adreno workarounds in `runtime/gfx/vk`, which come separately.

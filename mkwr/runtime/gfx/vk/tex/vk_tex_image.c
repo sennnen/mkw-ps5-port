@@ -12,12 +12,33 @@
 #include "nvn_tex.h"
 #include "tex.h"
 #include "vk.h"
+#include "vk_defaults.h"
 #include "vk_exec.h"
 #include "vk_tex_internal.h"
 #include "vk_texbake.h"
 #include "platform/platform.h"
 
 // ---------------------------------------------------------------- images
+// MKW_TEX_MAX=<texels> (default 1024 on Adreno, 0 = off elsewhere): 2D images of 8192 texels or more lose their top
+// levels until they fit. Turnip has no sparseResidencyImage2D, so the game's sparse terrain arrays (8192x8192x68) and
+// their 8192x8192 ASTC sources get all their memory: 5.5 GiB of textures at the first race (Odin 2, 10/11/2026) against
+// 1.7 GiB on a GPU with sparse images, and the render targets failed after them (black race). The game copies only
+// levels 3-11 into the arrays; their top levels were zero without sparse binding anyway. The image's level 0 is NVN level
+// drop (VkTexImage.drop); sampling picks its levels from the smaller size as on a smaller texture.
+static uint32_t tex_drop(VkImageType type, uint32_t w, uint32_t h, uint32_t levels, uint32_t samples) {
+    static int64_t limit = -1;
+    if (limit < 0) {
+        const char *e = cfg_get("MKW_TEX_MAX");
+        VkCtx *c = vk_ctx();
+        limit = e && *e ? atoll(e) : c && c->props.vendorID == 0x5143 ? 1024 : 0;
+        if (limit > 0) rt_log("vk: textures of 8192 texels or more cut to %lld (MKW_TEX_MAX)", (long long)limit);
+    }
+    uint32_t side = w > h ? w : h, drop = 0;
+    if (limit <= 0 || type != VK_IMAGE_TYPE_2D || samples > 1 || side < 8192) return 0;
+    while ((side >> drop) > (uint64_t)limit && drop + 1 < levels && drop < 15) drop++;
+    return drop;
+}
+
 static VkFormatFeatureFlags features_of(VkFormat f) {
     VkFormatProperties p;
     vkGetPhysicalDeviceFormatProperties(vk_ctx()->phys, f, &p);
@@ -173,6 +194,33 @@ static int block_views_ok(const VkImageCreateInfo *ci) {
     return ci->extent.width <= q->maxExtent.width && ci->extent.height <= q->maxExtent.height &&
            ci->extent.depth <= q->maxExtent.depth && ci->mipLevels <= q->maxMipLevels &&
            ci->arrayLayers <= q->maxArrayLayers;
+}
+
+// Whether the driver takes an image of this format, type, usage, flags and view format list, whatever its size: the
+// usages each format allows one by one can still be refused together (#174: R8G8_UNORM with STORAGE and its sRGB twin,
+// which has no storage, in the list, on Intel's ANV: VK_ERROR_FORMAT_NOT_SUPPORTED and the image made anyway).
+// Answers kept (64), so the replay thread asks the driver once per kind of image.
+static int usage_ok(const VkImageCreateInfo *ci) {
+    static struct { VkFormat f; VkImageType t; VkImageUsageFlags u; VkImageCreateFlags fl; int list, ok; } seen[64];
+    static int nseen;
+    static PlatMutex lk = PLAT_MUTEX_INIT;
+    int ok = -1;
+    plat_mutex_lock(&lk);
+    for (int i = 0; i < nseen && ok < 0; i++)
+        if (seen[i].f == ci->format && seen[i].t == ci->imageType && seen[i].u == ci->usage && seen[i].fl == ci->flags &&
+            seen[i].list == (ci->pNext != NULL))
+            ok = seen[i].ok;
+    plat_mutex_unlock(&lk);
+    if (ok >= 0) return ok;
+    VkPhysicalDeviceImageFormatInfo2 fi = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+                                           .pNext = ci->pNext, .format = ci->format, .type = ci->imageType,
+                                           .tiling = ci->tiling, .usage = ci->usage, .flags = ci->flags};
+    VkImageFormatProperties2 p = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};
+    ok = vkGetPhysicalDeviceImageFormatProperties2(vk_ctx()->phys, &fi, &p) == VK_SUCCESS;
+    plat_mutex_lock(&lk);
+    if (nseen < 64) seen[nseen++] = (typeof(seen[0])){ci->format, ci->imageType, ci->usage, ci->flags, ci->pNext != NULL, ok};
+    plat_mutex_unlock(&lk);
+    return ok;
 }
 
 // UNDEFINED -> GENERAL; new depth / stencil images start cleared (LAS textures.c: the game copies depth
@@ -353,9 +401,9 @@ void vk_tex_alpha_warm(const tex_t *t) {
     am.mem = t->mem, am.size = t->L.size, am.t = plat_now_ns(), am.opaque = op, am.alpha = a;
 }
 
-// Texture memory made before play (MKW_VK_TEX_POOL_MIN=<blocks>, default half the VRAM, 0 off; by default on discrete
-// GPUs only, a value set makes it on any): a pool of fixed 256 MiB blocks, that many of them allocated at start on a
-// thread of their own, takes the textures of its memory type.
+// Texture memory made before play (MKW_VK_TEX_POOL_MIN=<blocks>, default half the VRAM up to 8, 0 off; by default on
+// discrete GPUs only, a value set makes it on any): a pool of fixed 256 MiB blocks, that many of them allocated at
+// start on a thread of their own, takes the textures of its memory type.
 // On a GTX 1050 Ti the race load spent 79-93 % of a 2.2 s frame on the replay thread in vkAllocateMemory: VMA's
 // default pools, over the driver's budget (which counts the imported host memory), give every texture its own
 // allocation (VmaBlockVector::AllocatePage), and a pool whose blocks are made on demand only moved that time into
@@ -400,7 +448,9 @@ void vk_tex_pool_start(void) {
     for (uint32_t h = 0; h < c->mem_props.memoryHeapCount; h++)
         if (c->mem_props.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT && c->mem_props.memoryHeaps[h].size > vram)
             vram = c->mem_props.memoryHeaps[h].size;
-    int blocks = e && *e ? atoi(e) : (int)(vram / 2 / TEX_POOL_BLOCK);   // default: half of the largest VRAM heap
+    int blocks = e && *e ? atoi(e)
+                         : (int)vk_default_tex_pool_blocks(
+                               c->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, vram >> 20);
     if (blocks <= 0) return;
     if (!plat_thread_spawn(tex_pool_main, (void *)(intptr_t)blocks, "vk tex pool", 0)) rt_log("vk: texture pool: no thread");
 }
@@ -575,6 +625,8 @@ static Tex *create_tex_ex(const tex_t *t, const TexKey *k, int defer_init, int d
     if (levels > most) levels = most;
     uint32_t samples = d->samples > 1 ? (uint32_t)d->samples : 1;
     if (samples > 1) levels = 1;
+    uint32_t drop = tex_drop(type, w, h, levels, samples);
+    if (drop) w = umax(w >> drop, 1), h = umax(h >> drop, 1), levels -= drop;
     VkFormatFeatureFlags ff = features_of(f.vk);
     VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     int ds = f.depth || f.stencil;
@@ -621,6 +673,30 @@ static Tex *create_tex_ex(const tex_t *t, const TexKey *k, int defer_init, int d
                !block_views && (ci.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) && format_list_on();
     if (list && listed[1]) ci.pNext = &fl;
     else if (list) ci.flags &= ~(VkImageCreateFlags)VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    // Storage refused only because a format of the view list lacks it (R8G8's sRGB twin on ANV, #174): EXTENDED_USAGE
+    // (core 1.1) allows a usage some view formats lack, and every view in another format already names its own usages
+    // (vk_exec_view.c), so storage stays. Left out, a compute pass's imageStore into it went nowhere: the 3D scene came
+    // out tinted red, with red trails behind what moves (#174, Iris Xe, 13/11/2026).
+    static volatile int32_t n_extended;
+    if ((ci.usage & VK_IMAGE_USAGE_STORAGE_BIT) && (ci.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) && !usage_ok(&ci)) {
+        VkImageCreateInfo ext = ci;
+        ext.flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+        if (usage_ok(&ext)) {
+            ci.flags = ext.flags;
+            log_limited(&n_extended, "texture format %#x (VkFormat %d): storage kept with EXTENDED_USAGE", d->format,
+                        (int)ci.format);
+        }
+    }
+    // the optional usages (storage on any format that allows it, the feedback loop) go first when refused together
+    static const VkImageUsageFlags optional[] = {VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT};
+    static volatile int32_t n_dropped;
+    for (int i = 0; i < 2 && !usage_ok(&ci); i++) {
+        if (!(ci.usage & optional[i])) continue;
+        log_limited(&n_dropped, "texture format %#x (VkFormat %d): usage %#x refused with usage %#x; left out", d->format,
+                    (int)ci.format, (unsigned)ci.usage, (unsigned)optional[i]);
+        ci.usage = usage &= ~optional[i];
+        if (optional[i] == VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT) fb_usage = 0;
+    }
     // MKW_DEPTH_HTILE=0 (ours, a diagnosis; default: the driver's choice): depth images are made without HTILE (Mesa
     // reads VkImageCompressionControlEXT in vk_image_init whether or not VK_EXT_image_compression_control is enabled,
     // and radv_use_htile_for_image refuses a DISABLED image): no fast clears and no TC-compatible reads, so every
@@ -712,6 +788,7 @@ static Tex *create_tex_ex(const tex_t *t, const TexKey *k, int defer_init, int d
     p->aspect = aspect_of(&f);
     p->width = w >> lskip, p->height = h >> lskip, p->depth = depth, p->levels = levels - lskip, p->layers = layers;
     p->samples = samples, p->lskip = (uint8_t)lskip;
+    p->drop = (uint8_t)drop;   // tex_drop: before lskip (w, h, levels are already the dropped image's)
     p->view_type = type == VK_IMAGE_TYPE_1D ? (d->target == NVN_TEXTURE_TARGET_1D_ARRAY ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D)
                  : type == VK_IMAGE_TYPE_3D ? VK_IMAGE_VIEW_TYPE_3D
                  : d->target == NVN_TEXTURE_TARGET_CUBEMAP && (flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) ? VK_IMAGE_VIEW_TYPE_CUBE

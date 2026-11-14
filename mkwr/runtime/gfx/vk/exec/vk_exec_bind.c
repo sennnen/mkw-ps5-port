@@ -337,12 +337,11 @@ static _Thread_local TexMemo *TD;   // TD_N per recording thread (vk_exec_draw_t
 
 _Thread_local uint64_t td_stat[7];
 
-static uint64_t hold_splits;   // D-132: binding loops that let the texture lock go part way (MKW_TEX_HOLD_US)
 static void tex_lock_once(int *locked) {
     if (*locked) return;
-    uint64_t t = pd_on ? __rdtsc() : 0;
+    uint64_t t = pd_on ? plat_cycles() : 0;
     vk_texture_lock(), *locked = 1;
-    if (pd_on) td_stat[6] += __rdtsc() - t;
+    if (pd_on) td_stat[6] += plat_cycles() - t;
 }
 
 // MKW_TEX_LEASE / MKW_TEX_BIND_CHECK=N (vk_tex_slots.c "texture leases"): counts of leased first bindings, and the check.
@@ -410,7 +409,7 @@ static void tex_info(VkExec *ex, const GfxShaderRes *r, uint64_t h, int storage,
         if (rc) ru_note_tex(h, image, storage);
         return;
     }
-    uint64_t th = pdon ? __rdtsc() : 0;
+    uint64_t th = pdon ? plat_cycles() : 0;
     lease_log();
     uint32_t gen = vk_texture_slots_gen(), ep = vk_texture_epoch(), sg = vk_sampler_gen();   // before any lookup
     TexMemo *const tdm = TD;
@@ -454,17 +453,17 @@ static void tex_info(VkExec *ex, const GfxShaderRes *r, uint64_t h, int storage,
                 rt_fatal("vk_exec: texture descriptor memo of handle %#llx type %#x differs from a lookup",
                          (unsigned long long)h, r->type);
         }
-        if (ts) ts[5] += __rdtsc() - th;
+        if (ts) ts[5] += plat_cycles() - th;
         return;
     }
     uint64_t tok = token_of(h);   // before the lookup
     (ts ? ts[2]++ : 0);
-    uint64_t t0 = pdon ? __rdtsc() : 0;
+    uint64_t t0 = pdon ? plat_cycles() : 0;
     tex_lock_once(locked);
     tex_info_full(ex, r, h, storage, separate, out, &image);
     vk_exec_dc_read(image);
     if (rc) ru_note_tex(h, image, 0);
-    if (ts) ts[4] += __rdtsc() - t0;
+    if (ts) ts[4] += plat_cycles() - t0;
     *m = (typeof(*m)){.h = h, .tok = tok, .gen = gen, .epoch = ep, .sgen = sg, .type = r->type,
                       .separate = (uint8_t)separate, .valid = 1, .image = image, .out = *out};
 }
@@ -744,7 +743,7 @@ static void write_set(const VkPipeInfo *info, uint32_t s, VkDescriptorSet set, c
 static _Thread_local uint64_t br_t;
 _Thread_local uint64_t br_tsc[BR_N];
 static _Thread_local int br_on;
-#define BR_MARK(i) do { if (br_on) { uint64_t t_ = __rdtsc(); br_tsc[i] += t_ - br_t; br_t = t_; } } while (0)
+#define BR_MARK(i) do { if (br_on) { uint64_t t_ = plat_cycles(); br_tsc[i] += t_ - br_t; br_t = t_; } } while (0)
 
 typedef struct { VkWriteDescriptorSet w[MAX_BINDINGS]; VkDescSlot d[MAX_DESC]; VkBufferView bv[MAX_DESC]; } DrawBRA;
 static _Thread_local DrawBRA *dtl_bra;
@@ -903,7 +902,7 @@ void bind_resources(VkExec *ex, const VkPipeInfo *info) {
     DrawBRA *const bra_l_ = dtl_bra;   // D-120: one thread-local lookup
     DrawRS *const rs_l_ = dtl_rs;   // D-120: one thread-local lookup
     br_on = (rt_trace & RT_TRACE_DRAW) != 0 || rcn_on;
-    if (br_on) br_t = __rdtsc();
+    if (br_on) br_t = plat_cycles();
     VkWriteDescriptorSet *w = BRA.w;
     VkDescSlot *d = BRA.d;
     VkBufferView *bv = BRA.bv;
@@ -993,34 +992,12 @@ void bind_resources(VkExec *ex, const VkPipeInfo *info) {
                 kind = 1;
                 if (xkey) memset(xkeep + nd, 1, cnt);
                 int locked = 0;   // tex_info takes the texture lock for the lookups that need it
-                // D-132: the lock is let go once it has been held over hold_cap_ns in this loop (a texture's check with
-                // its upload, an image made): lk2a's holds by storage_hash's re-lock ran on through the rest of the
-                // binding's textures, up to 43 ms with the other chunk threads asleep. MKW_TEX_HOLD_US (0: off, the default; N us)
-                static int64_t hold_cap_ns = -1;
-                if (hold_cap_ns < 0) {
-                    const char *e = cfg_get("MKW_TEX_HOLD_US");
-                    hold_cap_ns = (e && *e ? atoll(e) : 0) * 1000;   // default 0: hla/hlb measured no gain
-                }
-                uint64_t held_since = 0;
                 for (uint32_t k = 0; k < cnt; k++) {
                     int slot = r->slot + (int)k;
                     uint64_t h = 0;
                     if (img) h = slot >= 0 && slot < 32 ? ex->img[st][slot] : 0;
                     else h = slot >= 0 && slot < 128 ? ex->tex[st][slot] : 0;
-                    int was_locked = locked;
-                    uint64_t tb = hold_cap_ns && !was_locked ? plat_now_ns() : 0;
                     tex_info(ex, r, h, img, r->separate, &o[k].image, &locked);
-                    if (locked && hold_cap_ns) {
-                        uint64_t now = plat_now_ns();
-                        if (!held_since) held_since = tb ? tb : now;
-                        if (now - held_since > (uint64_t)hold_cap_ns && k + 1 < cnt) {
-                            vk_texture_unlock(), locked = 0, held_since = 0;
-                            uint64_t ns = __atomic_add_fetch(&hold_splits, 1, __ATOMIC_RELAXED);
-                            if (!(ns & (ns - 1)) && ns >= 64)
-                                rt_log("vk: %llu binding loops let the texture lock go after %lld us held (MKW_TEX_HOLD_US)",
-                                       (unsigned long long)ns, (long long)(hold_cap_ns / 1000));
-                        }
-                    }
                     if (ru_cap && !img && slot >= 0 && slot < 128) ru_note_slot(0, st, slot);   // others read 0
                     o[k].w[2] = (uint32_t)o[k].image.imageLayout;   // zero the tail padding
                 }

@@ -117,6 +117,19 @@ int plat_font_path(const char *lang, char *out, size_t cap) {
         "/usr/share/fonts/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
     };
+    // Thai is not in the CJK collection: Noto Sans Thai (the variable font or the static one), then Tahoma-compatible
+    static const char *thai[] = {
+        "/usr/share/fonts/noto/NotoSansThai-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSansThai[wdth,wght].ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf",
+        "/usr/share/fonts/google-noto/NotoSansThai-Regular.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansThai-Regular.otf",
+    };
+    if (!strcmp(lang, "th")) {
+        for (size_t i = 0; i < sizeof thai / sizeof *thai; i++)
+            if (plat_file_exists(thai[i])) return snprintf(out, cap, "%s", thai[i]) < (int)cap;
+        return 0;
+    }
     if (strcmp(lang, "ja") && strcmp(lang, "ko") && strcmp(lang, "zh-Hans") && strcmp(lang, "zh-Hant")) return 0;
     for (size_t i = 0; i < sizeof files / sizeof *files; i++)
         if (plat_file_exists(files[i])) return snprintf(out, cap, "%s", files[i]) < (int)cap;
@@ -380,6 +393,32 @@ static void find_gpu(char *out, size_t cap) {
     closedir(d);
 }
 
+uint64_t plat_gpu_vram_mib(uint32_t vendor, uint32_t device, const uint8_t *luid) {
+    (void)luid;
+    uint64_t mib = 0;
+    DIR *d = opendir("/sys/class/drm");
+    if (!d) return 0;
+    for (struct dirent *e; (e = readdir(d));) {
+        if (strncmp(e->d_name, "card", 4) || strchr(e->d_name, '-')) continue;
+        char path[300];
+        unsigned v = 0, id = 0;
+        uint64_t bytes;
+        snprintf(path, sizeof path, "/sys/class/drm/%s/device/vendor", e->d_name);
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        int ok = fscanf(f, "%x", &v) == 1;
+        fclose(f);
+        snprintf(path, sizeof path, "/sys/class/drm/%s/device/device", e->d_name);
+        if (!ok || v != vendor || !(f = fopen(path, "r"))) continue;
+        ok = fscanf(f, "%x", &id) == 1;
+        fclose(f);
+        snprintf(path, sizeof path, "/sys/class/drm/%s/device/mem_info_vram_total", e->d_name);
+        if (ok && id == device && read_u64_file(path, &bytes)) mib = bytes >> 20;
+    }
+    closedir(d);
+    return mib;
+}
+
 PlatLoad *plat_load_open(const uint8_t *gpu_luid) {
     (void)gpu_luid;
     PlatLoad *l = calloc(1, sizeof *l);
@@ -546,5 +585,33 @@ int plat_desktop_shortcut(const char *name, const char *exe, const char *dir, ch
         write_desktop_entry(menu, name, exe, dir);
     }
     if (out && cap) snprintf(out, cap, "%s", path);
+    return 1;
+}
+
+// ---- a URL scheme (GameBanana's 1-Click: "scheme:https://gamebanana.com/mmdl/...") opening exe with arg and the URL:
+// ~/.local/share/applications/<scheme>-url.desktop with x-scheme-handler/<scheme>, made the default for it in
+// ~/.config/mimeapps.list through xdg-mime; rewritten only when it differs (the AppImage moved).
+int plat_url_scheme(const char *scheme, const char *label, const char *exe, const char *arg) {
+    const char *home = getenv("HOME");
+    if (!home || strpbrk(exe, "\"\\`$")) return 0;
+    char dir[PATH_MAX], path[PATH_MAX + 64], want[PATH_MAX * 2];
+    snprintf(dir, sizeof dir, "%s/.local/share/applications", home);
+    plat_file_mkdir_p(dir);
+    snprintf(path, sizeof path, "%s/%s-url.desktop", dir, scheme);
+    snprintf(want, sizeof want,
+             "[Desktop Entry]\nType=Application\nName=%s\nExec=\"%s\" %s %%u\nNoDisplay=true\nTerminal=false\n"
+             "MimeType=x-scheme-handler/%s;\n", label, exe, arg, scheme);
+    uint64_t n = 0;
+    char *have = (char *)plat_file_read(path, &n);
+    int same = have && n == strlen(want) && !memcmp(have, want, n);
+    free(have);
+    if (same) return 1;
+    if (!plat_file_write_atomic(path, want, strlen(want))) return 0;
+    char mime[96], file[96];
+    snprintf(mime, sizeof mime, "x-scheme-handler/%s", scheme);
+    snprintf(file, sizeof file, "%s-url.desktop", scheme);
+    pid_t pid;
+    char *argv[] = {"xdg-mime", "default", file, mime, NULL};
+    if (!posix_spawnp(&pid, "xdg-mime", NULL, NULL, argv, environ)) waitpid(pid, NULL, 0);
     return 1;
 }

@@ -132,6 +132,11 @@ int import_pool(VkCtx *c, PoolRec *r, uint64_t addr, uint64_t size) {
     // (Importing every CPU_NO_ACCESS pool too was tried, run82-run86: the pinned pages count in the process's memory
     // and it died sooner, frame 97-103 against 130.)
     if (shadow_on && shadow_pool(c, r, addr, size)) return 1;
+    if (!c->has_emh) {
+        rt_log("vk: pool %#llx+%#llx: no shadow and no VK_EXT_external_memory_host to import it", (unsigned long long)addr,
+               (unsigned long long)size);
+        return 0;
+    }
     if (shadow_on) rt_log("vk: pool %#llx+%#llx: imported instead", (unsigned long long)addr, (unsigned long long)size);
     if (!p_host_props)
         p_host_props = (PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(c->device, "vkGetMemoryHostPointerPropertiesEXT");
@@ -139,6 +144,7 @@ int import_pool(VkCtx *c, PoolRec *r, uint64_t addr, uint64_t size) {
     r->import_lo = addr & ~(al - 1);
     r->import_hi = (addr + size + al - 1) & ~(al - 1);
     uint64_t n = r->import_hi - r->import_lo;
+    mem_commit_range(r->import_lo, n);   // the driver pins the pages: they must exist (Windows' lazy commit, memory.c)
 #ifdef __PROSPERO__   // PS5 (D-054): guest memory gets direct memory on first touch; the GPU must find it there
     { extern void ps5_mem_pin(const void *p, size_t n); ps5_mem_pin((const void *)(uintptr_t)r->import_lo, n); }
 #endif
@@ -251,7 +257,16 @@ static int alloc_chunk(VkCtx *c, uint64_t size, PhysChunk *out) {
     // Chunks share VMA blocks; a pool taken whole (MKW_PHYS_CHUNK=0) gets memory of its own as before.
     VmaAllocationCreateInfo aci = {.flags = size > (64ull << 20) ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0,
                                    .requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT};
-    if ((res = vmaAllocateMemory(c->vma, &req, &aci, &out->alloc, NULL)) != VK_SUCCESS ||
+    res = vmaAllocateMemory(c->vma, &req, &aci, &out->alloc, NULL);
+    // Out of memory: released and idle textures go first, as for a texture or a staging buffer (vk_texture_trim).
+    // Steam Deck, 13/11/2026 (1 GB UMA carve-out, low preset, time trial): released render targets held 2 601 MiB
+    // when 13 chunks failed in a row, and each failed chunk leaves its pages unmapped until a later request.
+    for (int round = 0; res == VK_ERROR_OUT_OF_DEVICE_MEMORY && round < 4 &&
+                        vk_texture_trim(size * 2 + (8ull << 20)); round++) {
+        vk_mem_collect();
+        res = vmaAllocateMemory(c->vma, &req, &aci, &out->alloc, NULL);
+    }
+    if (res != VK_SUCCESS ||
         (res = vmaBindBufferMemory(c->vma, out->alloc, out->buf)) != VK_SUCCESS) {
         int64_t nf = phys_failed_n + 1;   // phys_lock: phys_back counts it after this
         if (nf <= 8 || !(nf & (nf - 1)))   // D-090: the first 8, then at 16, 32, ...: pfin1 logged 60 in a row

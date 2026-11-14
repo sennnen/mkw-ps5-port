@@ -14,6 +14,7 @@
 
 extern "C" {
 #include "cfg.h"
+#include "fs.h"
 #include "input.h"
 #include "input_map.h"
 #include "platform/platform.h"
@@ -95,19 +96,32 @@ static void row_game_lang(void) {
     static const struct { const char *code; UiTextId name; } langs[] = {
         {"en-US", UI_MENU_LANGNAME_EN}, {"ja", UI_MENU_LANGNAME_JA}, {"fr", UI_MENU_LANGNAME_FR},
         {"de", UI_MENU_LANGNAME_DE}, {"it", UI_MENU_LANGNAME_IT}, {"es", UI_MENU_LANGNAME_ES},
-        {"nl", UI_MENU_LANGNAME_NL}, {"pt", UI_MENU_LANGNAME_PT}, {"ru", UI_MENU_LANGNAME_RU},
+        {"nl", UI_MENU_LANGNAME_NL}, {"pt", UI_MENU_LANGNAME_PT}, {"pt-BR", UI_MENU_LANGNAME_PT_BR},
+        {"ru", UI_MENU_LANGNAME_RU},
         {"zh-CN", UI_MENU_LANGNAME_ZH_HANS}, {"zh-TW", UI_MENU_LANGNAME_ZH_HANT}, {"ko", UI_MENU_LANGNAME_KO},
+        // ours, rebuilt over the game's Spanish (tools/i18n/game_texts.py)
+        {"ca", UI_MENU_LANGNAME_CA}, {"gl", UI_MENU_LANGNAME_GL}, {"eu", UI_MENU_LANGNAME_EU},
+        // added by updates (Polish 1.5.0, Thai 1.7.0): listed only when this copy of the game ships them
+        {"pl", UI_MENU_LANGNAME_PL}, {"th", UI_MENU_LANGNAME_TH},
     };
-    enum { N = sizeof langs / sizeof *langs + 1 };
-    const char *vals[N], *names[N];
+    int n_langs = 0;
+    for (const auto &l : langs)
+        if ((strcmp(l.code, "pl") && strcmp(l.code, "th")) || romfs_has_language(l.code)) n_langs++;
+    const int N = n_langs + 1;
+    const char *vals[sizeof langs / sizeof *langs + 1], *names[sizeof langs / sizeof *langs + 1];
     vals[0] = "";
     names[0] = menu_text(UI_MENU_GAME_LANG_AUTO);
     const char *now = cfg_value("MKW_LANG");
     int cur = *now ? -1 : 0;
-    for (int i = 1; i < N; i++) {
-        vals[i] = langs[i - 1].code;
-        names[i] = menu_text(langs[i - 1].name);
-        if (*now && !strcmp(ui_text_lang(now), ui_text_lang(vals[i]))) cur = i;   // en-GB is English too
+    // Prefer a dedicated row over a shared UI catalog. Aliases such as en-GB still show their language.
+    int i = 1;
+    for (const auto &l : langs) {
+        if ((!strcmp(l.code, "pl") || !strcmp(l.code, "th")) && !romfs_has_language(l.code)) continue;
+        vals[i] = l.code;
+        names[i] = menu_text(l.name);
+        if (!strcmp(now, vals[i])) cur = i;
+        else if (cur < 0 && !strcmp(ui_text_lang(now), ui_text_lang(vals[i]))) cur = i;
+        i++;
     }
     opt_choice_list("MKW_LANG", UI_MENU_GAME_LANG, vals, names, N, UI_MENU_GAME_LANG_DESC, cur);
 }
@@ -134,7 +148,9 @@ static const char *present_note(void) {
 
 // On the PS5 (ours, D-054) the rows a console has no use for are left out: the window (fullscreen, size), the GPU, the
 // mouse, the update check, the keyboard's binding cells, the log folder, the clipboard and the validation layer; the
-// resolution and frame rate offer what the console runs; the Controls tab has the DualSense's own rows.
+// resolution and frame rate offer what the console runs; the Controls tab has the DualSense's own rows. Upstream's rows
+// left out too (merge of 2026-11-14): frame generation (not tried on the console), LAN play (no ov_socket.c in the PS5
+// build), speakers and background mute (MKW_PS5_AUDIO_CHANNELS and the focus fade do it there), Switch 2 controllers.
 #ifdef __PROSPERO__
 static const bool kPS5 = true;
 #else
@@ -162,9 +178,19 @@ static void tab_screen(float scale) {
         const char *names[3] = {menu_text(UI_MENU_FPS_AUTO), "30", "60"};
         opt_choice_list("MKW_FPS", UI_MENU_FPS, vals, names, 3, UI_MENU_FPS_DESC);
     }
+    if (!kPS5) {   // frames made between the game's (gfx/vk/device/vk_framegen.c), live; not tried on the PS5
+        static const char *const vals[] = {"off", "auto", "2", "3", "4"};
+        const char *names[5] = {menu_text(UI_MENU_PERF_OFF), menu_text(UI_MENU_FPS_AUTO), "2x", "3x", "4x"};
+        opt_choice_list("MKW_FRAMEGEN", UI_MENU_FRAMEGEN, vals, names, 5, UI_MENU_FRAMEGEN_DESC);
+    }
     opt_group(UI_MENU_GRAPHICS);
     static const UiTextId fit[] = {UI_MENU_PICTURE_FIT_KEEP, UI_MENU_PICTURE_FIT_STRETCH};
     opt_choice("MKW_PICTURE_FIT", UI_MENU_PICTURE_FIT, fit, 2, UI_MENU_PICTURE_FIT_DESC);
+    {   // the game's own HDR picture on an HDR display (gfx/nvn/host/gfx_hdr.c), live
+        static const char *const vals[] = {"auto", "off"};
+        const char *names[2] = {menu_text(UI_MENU_FPS_AUTO), menu_text(UI_MENU_PERF_OFF)};
+        opt_choice_list("MKW_HDR", UI_MENU_HDR, vals, names, 2, UI_MENU_HDR_DESC);
+    }
     opt_end();
 }
 
@@ -216,6 +242,11 @@ static void tab_graphics(float scale) {
         const char *names[7] = {menu_text(UI_MENU_RESOLUTION_ORIGINAL), "540p", "720p", "900p", "1080p", "1440p", "2160p"};
         opt_choice_list("MKW_RESOLUTION", UI_MENU_RESOLUTION, vals, names, 7, UI_MENU_RESOLUTION_DESC);
     }
+    {   // the cameras' aspect and the output's width (core/boot/patches.c, set aspect), read at start
+        static const char *const vals[] = {"16:9", "window", "21:9", "32:9", "48:9"};   // 48:9: three screens, #264
+        const char *names[5] = {"16:9", menu_text(UI_MENU_ASPECT_WINDOW), "21:9", "32:9", "48:9"};
+        opt_choice_list("MKW_ASPECT", UI_MENU_ASPECT, vals, names, 5, UI_MENU_ASPECT_DESC);
+    }
     static const UiTextId up[] = {UI_MENU_UPSCALER_FSR, UI_MENU_UPSCALER_BILINEAR};
     opt_choice("MKW_UPSCALER", UI_MENU_UPSCALER, up, 2, UI_MENU_UPSCALER_DESC);
     opt_slider("MKW_SHARPNESS", UI_MENU_SHARPNESS, 0, 100, UI_MENU_SHARPNESS_DESC, 5, "%.0f %%");
@@ -248,12 +279,23 @@ static void tab_graphics(float scale) {
 static void tab_game(float scale) {
     opt_begin("##game", scale);
     row_game_lang();
+    // sdk/ov/ov_socket.c, the lan set of recomp/patches-mkw.txt; not on the PS5, whose build leaves ov_socket.c out
+    if (!kPS5) opt_toggle("MKW_LAN", UI_MENU_LAN, UI_MENU_LAN_DESC);
     opt_end();
 }
 
 static void tab_sound(float scale) {
     opt_begin("##sound", scale);
     opt_slider("MKW_VOLUME", UI_MENU_VOLUME, 0, 100, UI_MENU_VOLUME_DESC, 5, "%.0f %%");
+    if (!kPS5) {   // the game's 5.1 mix on a 6-channel output (audio/audio_mixer.c audio_output_channels), at the next
+                   // start; the PS5's is MKW_PS5_AUDIO_CHANNELS
+        static const char *const vals[] = {"auto", "2", "6"};
+        const char *names[3] = {menu_text(UI_MENU_FPS_AUTO), menu_text(UI_MENU_SPEAKERS_STEREO),
+                                menu_text(UI_MENU_SPEAKERS_51)};
+        opt_choice_list("MKW_AUDIO_CHANNELS", UI_MENU_SPEAKERS, vals, names, 3, UI_MENU_SPEAKERS_DESC);
+    }
+    if (!kPS5)   // the PS5 fades out of focus itself (sdk/ov/ov_system.c, MKW_PS5_FOCUS_VOLUME)
+        opt_toggle("MKW_BACKGROUND_MUTE", UI_MENU_BACKGROUND_MUTE, UI_MENU_BACKGROUND_MUTE_DESC);   // audio/audio_mixer.c
     opt_end();
 }
 
@@ -306,9 +348,12 @@ static void tab_controls(float scale) {
     opt_slider("MKW_RUMBLE_CURVE", UI_MENU_RUMBLE_CURVE, 0.2f, 1.5f, UI_MENU_RUMBLE_CURVE_DESC, 0.05f, "%.2f");
     if (kPS5) {
         opt_toggle("MKW_RUMBLE_TRIGGERS", UI_MENU_RUMBLE_TRIGGERS_PS5, UI_MENU_RUMBLE_TRIGGERS_PS5_DESC);
+        opt_slider("MKW_STICK_DEADZONE", UI_MENU_STICK_DEADZONE, 0, 40, UI_MENU_STICK_DEADZONE_DESC, 1, "%.0f %%");   // input.c
         tab_dualsense();
     } else {
         opt_toggle("MKW_RUMBLE_TRIGGERS", UI_MENU_RUMBLE_TRIGGERS, UI_MENU_RUMBLE_TRIGGERS_DESC);
+        opt_toggle("MKW_SWITCH2", UI_MENU_SWITCH2, UI_MENU_SWITCH2_DESC);   // input/switch2.c, at the next start
+        opt_slider("MKW_STICK_DEADZONE", UI_MENU_STICK_DEADZONE, 0, 40, UI_MENU_STICK_DEADZONE_DESC, 1, "%.0f %%");   // input.c
         opt_slider("MKW_MOUSE_SENS", UI_MENU_MOUSE_SENS, 0, 10, UI_MENU_MOUSE_SENS_DESC, 0.1f, "%.1f");
     }
     binds_rows(scale);
@@ -318,9 +363,16 @@ static void tab_controls(float scale) {
 
 static void tab_menu(float scale) {
     opt_begin("##menu", scale);
-    static const UiTextId langs[] = {UI_MENU_MENU_LANG_AUTO, UI_MENU_LANGNAME_EN, UI_MENU_LANGNAME_RU,
-                                     UI_MENU_LANGNAME_ES};
-    opt_choice("MKW_MENU_LANG", UI_MENU_MENU_LANG, langs, 4, UI_MENU_MENU_LANG_DESC);
+    // the order of cfg.c's MENU_LANG values, after Automatic
+    static const UiTextId langs[] = {
+        UI_MENU_MENU_LANG_AUTO, UI_MENU_LANGNAME_EN, UI_MENU_LANGNAME_JA, UI_MENU_LANGNAME_FR,
+        UI_MENU_LANGNAME_DE, UI_MENU_LANGNAME_IT, UI_MENU_LANGNAME_ES, UI_MENU_LANGNAME_NL,
+        UI_MENU_LANGNAME_PT, UI_MENU_LANGNAME_PT_BR, UI_MENU_LANGNAME_RU, UI_MENU_LANGNAME_ZH_HANS,
+        UI_MENU_LANGNAME_ZH_HANT, UI_MENU_LANGNAME_KO, UI_MENU_LANGNAME_ES_419, UI_MENU_LANGNAME_CA,
+        UI_MENU_LANGNAME_GL, UI_MENU_LANGNAME_EU, UI_MENU_LANGNAME_PL, UI_MENU_LANGNAME_TR, UI_MENU_LANGNAME_UK,
+        UI_MENU_LANGNAME_TH,
+    };
+    opt_choice("MKW_MENU_LANG", UI_MENU_MENU_LANG, langs, sizeof langs / sizeof *langs, UI_MENU_MENU_LANG_DESC);
     if (!kPS5) opt_toggle("MKW_UPDATE_CHECK", UI_MENU_UPDATE_CHECK, UI_MENU_UPDATE_CHECK_DESC);   // ui/launcher/launcher_update.cpp
     opt_end();
 }
@@ -348,11 +400,18 @@ static bool validation_layer_present(void) {
     return have != 0;
 }
 
-// Every setting the menu shows back to its default (the environment's keys stay), written to mkw.ini.
+// Every setting the menu shows back to its default (the environment's keys stay), written to mkw.ini. The Mods page's
+// keys have rows too but are the player's choices, not settings: a reset left every mod disabled.
 static void reset_all(void) {
+    static const char *const keep[] = {"MODS", "MODS_ACK", "MODS_PLAYED"};
     const char *keys[128];
     int n = 0;
-    for (const CfgMeta *m; n < 128 && (m = cfg_meta_at(n)); n++) keys[n] = m->key;
+    for (int i = 0; n < 128 && cfg_meta_at(i); i++) {
+        const char *k = cfg_meta_at(i)->key;
+        bool kept = false;
+        for (const char *x : keep) kept |= !strcmp(k, x);
+        if (!kept) keys[n++] = k;
+    }
     int done = cfg_reset(keys, n);
     opt_save_soon();
     rt_log("menu: reset %d settings to their defaults", done);
@@ -420,14 +479,14 @@ static void tab_advanced(float scale) {
     row_set_or_not("MKW_TRACE", UI_MENU_TRACE, UI_MENU_TRACE_DESC, "perf");
     opt_toggle("MKW_FLIGHT", UI_MENU_FLIGHT, UI_MENU_FLIGHT_DESC);
     opt_slider("MKW_FLIGHT_SPIKE_MS", UI_MENU_FLIGHT_SPIKE_MS, 20, 1000, UI_MENU_FLIGHT_SPIKE_MS_DESC, 10, "%.0f");
-    static char rec_path[600];   // the recording goes beside the log
+    static char rec_path[PLAT_PATH_MAX * 3 + 32];   // the recording goes beside the log
     if (!rec_path[0]) {
-        char dir[512];
+        char dir[PLAT_PATH_MAX * 3];
         snprintf(rec_path, sizeof rec_path, "%s/input-record.txt", sysinfo_log_folder(dir, sizeof dir) ? dir : ".");
     }
     row_set_or_not("MKW_INPUT_RECORD", UI_MENU_INPUT_RECORD, UI_MENU_INPUT_RECORD_DESC, rec_path);
     if (!kPS5 && opt_button("##open_log", UI_MENU_OPEN_LOG, UI_MENU_OPEN_LOG_DESC, action_value(log_note, UI_MENU_OPEN_LOG))) {
-        char dir[512];
+        char dir[PLAT_PATH_MAX * 3];
         bool ok = sysinfo_log_folder(dir, sizeof dir) && plat_open_folder(dir);
         if (!ok) action_done(log_note, false);   // success shows as the opened folder
     }

@@ -20,6 +20,7 @@
 #include "ov.h"
 #include "platform/platform.h"
 #include "ui/menu/menu.h"
+#include "ui_text.h"
 
 typedef struct { int64_t sampling; uint64_t buttons; int32_t lx, ly, rx, ry; uint32_t attributes, pad; } NpadState;
 
@@ -35,6 +36,7 @@ static PlatMutex lock = PLAT_MUTEX_INIT;
 static uint32_t styles = STYLE_FULL_KEY;
 static uint32_t supported = ~0u, disconnected;   // id bits: SetSupportedNpadIdType, DisconnectNpad
 static int enabled, multi;                      // multi: the applet handed out two or more players
+static int8_t assigned[8] = {0, 1, 2, 3, 4, 5, 6, 7};   // the player whose controller each id reads (SwapNpadAssignment)
 static int64_t sample;
 
 // Player 1 on the handheld controller: handheld mode, until the applet hands out more than one player. Under lock.
@@ -46,6 +48,7 @@ static int id_bit(uint32_t id) { return id == ID_HANDHELD ? BIT_HANDHELD : id < 
 static int id_player(uint32_t id, uint32_t *style) {
     int bit = id_bit(id), player = on_handheld() ? (id == ID_HANDHELD ? 0 : -1) : (id < 8 ? (int)id : -1);
     if (player < 0 || !enabled || !(supported >> bit & 1) || (disconnected >> bit & 1)) return -1;
+    player = assigned[player];
     if (player && !(input_player_mask() >> player & 1)) return -1;
     if (style) *style = on_handheld() ? STYLE_HANDHELD : STYLE_FULL_KEY;
     return player;
@@ -127,6 +130,18 @@ static void ov_states_joycon(Cpu *c) { npad_states(c, 0); }
 static void ov_hold_type(Cpu *c) {
     int64_t t = (int32_t)arg_x(c, 0);
     if (t < 0 || t > 1) rt_fatal("nn::hid::SetNpadJoyHoldType: invalid hold type %lld", (long long)t);
+}
+
+// void SwapNpadAssignment(const NpadIdType &a, const NpadIdType &b): the two ids trade controllers (the game calls it
+// when players swap seats in the menus; on the host it reached nn::sm through the hid service, issue #123)
+static void ov_swap_assignment(Cpu *c) {
+    uint32_t a = *need_id(c, 0, "SwapNpadAssignment"), b = *need_id(c, 1, "SwapNpadAssignment");
+    if (a >= 8 || b >= 8) return;   // the handheld id has a single controller
+    plat_mutex_lock(&lock);
+    int8_t t = assigned[a];
+    assigned[a] = assigned[b], assigned[b] = t;
+    plat_mutex_unlock(&lock);
+    rt_log("hid: controller ids %u and %u swapped controllers", a, b);
 }
 
 // void DisconnectNpad(const NpadIdType &id) (handheld mode disconnects player 1's id 0): until the controller applet
@@ -238,6 +253,11 @@ static void ov_controller_support(Cpu *c) {
         if (ps5_user(p, NULL, name, sizeof name)) rt_log("hid: player %d is the PS5 user \"%s\"", p + 1, name);
     }
 #endif
+    if (!players) {   // the game goes back to its title without a word (#106, #160): say why on screen
+        char text[256];
+        snprintf(text, sizeof text, menu_text(UI_NOTICE_PADS_MISSING), lo, have);
+        menu_notice(text, 8);
+    }
     if (out) *out = (ControllerSupportResult){.players = (int8_t)players, .selected = selected};
     ret_x(c, 0);
 }
@@ -579,6 +599,7 @@ HOST_OVERRIDE("_ZN2nn3hid13GetNpadStatesEPNS0_17NpadJoyRightStateEiRKj", ov_stat
 HOST_OVERRIDE("_ZN2nn3hid13GetNpadStatesEPNS0_17NpadHandheldStateEiRKj", ov_states_handheld);
 HOST_OVERRIDE("_ZN2nn3hid18SetNpadJoyHoldTypeENS0_15NpadJoyHoldTypeE", ov_hold_type);
 HOST_OVERRIDE("_ZN2nn3hid14DisconnectNpadERKj", ov_disconnect);
+HOST_OVERRIDE("_ZN2nn3hid18SwapNpadAssignmentERKjS2_", ov_swap_assignment);
 HOST_OVERRIDE("_ZN2nn3hid21ShowControllerSupportEPNS0_27ControllerSupportResultInfoERKNS0_20ControllerSupportArgE",
               ov_controller_support);
 HOST_OVERRIDE("_ZN2nn3hid25GetVibrationDeviceHandlesEPNS0_21VibrationDeviceHandleEiRKjNS_4util10BitFlagSetILi32ENS0_"
@@ -602,3 +623,41 @@ HOST_OVERRIDE("_ZN2nn3hid6detail22GetSixAxisSensorStatesEPiPNS0_18SixAxisSensorS
               ov_six_states);
 HOST_OVERRIDE("_ZN2nn3hid6detail21GetSixAxisSensorStateEPNS0_18SixAxisSensorStateERKNS0_19SixAxisSensorHandleE",
               ov_six_state);
+
+// ---- 1.8.0's mouse APIs (none in 1.0.0): the Joy-Con 2 as a mouse (Jcms) and a USB mouse (Nmouse). A PC is a
+// console with neither attached: Jcms handles exist but report no samples, and there is no mouse. Their SDK versions
+// open the hid server through sm (svc 0x1f, IPC), which this runtime does not have: the first 1.8.0 boot stopped in
+// nn::hid::InitializeJcms (main+0x412728).
+static void ov_mouse_nothing(Cpu *c) { ret_x(c, 0); }
+// JcmsHandle GetJcmsHandle(const NpadId &, const JcmsType &): a u32 (main+0x2590f30 stores w0); id << 8 | type
+static void ov_jcms_handle(Cpu *c) {
+    const uint32_t *id = arg_p(c, 0);
+    const uint8_t *type = arg_p(c, 1);
+    ret_x(c, (id ? *id : 0) << 8 | (type ? *type : 0));
+}
+// int GetNmouseStates(int *count, NmouseState *, int max, NmouseHandle): no samples
+static void ov_nmouse_states(Cpu *c) {
+    int32_t *count = arg_p(c, 0);
+    if (count) *count = 0;
+    ret_x(c, 0);
+}
+// void GetNmouseTypeSet(BitFlagSet<32, NmouseType> *, NmouseHandle): no type
+static void ov_nmouse_types(Cpu *c) {
+    uint32_t *set = arg_p(c, 0);
+    if (set) *set = 0;
+}
+HOST_OVERRIDE("_ZN2nn3hid14InitializeJcmsEPvm", ov_mouse_nothing);
+HOST_OVERRIDE("_ZN2nn3hid12FinalizeJcmsEv", ov_mouse_nothing);
+HOST_OVERRIDE("_ZN2nn3hid13GetJcmsHandleERKjRKNS0_8JcmsTypeE", ov_jcms_handle);
+HOST_OVERRIDE("_ZN2nn3hid9StartJcmsERKNS0_10JcmsHandleE", ov_mouse_nothing);
+HOST_OVERRIDE("_ZN2nn3hid8StopJcmsERKNS0_10JcmsHandleE", ov_mouse_nothing);
+HOST_OVERRIDE("_ZN2nn3hid13GetJcmsStatesEPNS0_9JcmsStateEiRKNS0_10JcmsHandleE", ov_mouse_nothing);   // 0 samples
+HOST_OVERRIDE("_ZN2nn3hid16InitializeNmouseEPvmii", ov_mouse_nothing);
+HOST_OVERRIDE("_ZN2nn3hid14FinalizeNmouseEv", ov_mouse_nothing);
+HOST_OVERRIDE("_ZN2nn3hid16GetNmouseHandlesEPNS0_12NmouseHandleEij", ov_mouse_nothing);   // 0 mice
+HOST_OVERRIDE("_ZN2nn3hid15GetNmouseStatesEPiPNS0_11NmouseStateEiNS0_12NmouseHandleE", ov_nmouse_states);
+HOST_OVERRIDE("_ZN2nn3hid16GetNmouseTypeSetEPNS_4util10BitFlagSetILi32ENS0_10NmouseTypeEEENS0_12NmouseHandleE",
+              ov_nmouse_types);
+HOST_OVERRIDE("_ZN2nn3hid19EnableNmousePointerENS0_12NmouseHandleEb", ov_mouse_nothing);
+HOST_OVERRIDE("_ZN2nn3hid22SetNmousePointerRangesEii", ov_mouse_nothing);
+HOST_OVERRIDE("_ZN2nn3hid24SetNmousePointerPositionENS0_12NmouseHandleEii", ov_mouse_nothing);

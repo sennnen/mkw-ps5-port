@@ -193,9 +193,12 @@ void audio_mixer_effect_result(AudioRenderer *r, int id, void *output, unsigned 
 uint32_t audio_mixer_sink_written(AudioRenderer *r, int id);
 void audio_mixer_render(AudioRenderer *r, double seconds);   // after audio_voices_prepare, before voices advance
 int audio_buffer_empty(const AudrenWaveBuffer *b);   // no samples to decode: played as soon as it is reached
+// A voice's pitch as a rate factor: 1 when unset or NaN, at most 64 (an infinite one would never finish a frame).
+static inline double audio_pitch(float pitch) { return pitch > 64 ? 64.0 : pitch > 0 ? (double)pitch : 1.0; }
 // The output device (audio_mixer.c), for IAudioDevice (audren_sf.c): one, which does not change.
 extern const char audio_device_name[];  // "AudioTvOutput"
 float audio_device_volume(void);
+int audio_output_channels(void);        // 2 or 6 (5.1): what the game is told and the output opens with
 void audio_device_set_volume(float v);
 int audio_device_channels(void);    // GetActiveChannelCount: 2, or 6 with a 5.1 output (PS5, D-066)
 void audio_device_changed(void);    // audren_sf.c: signals the device change event (the channel count changed)

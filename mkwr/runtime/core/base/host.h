@@ -17,7 +17,7 @@
 
 // ---- logging and results
 void rt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));   // "[host] <msg>\n" to the log, one write
-// The log is stderr plus, in a game run whose stderr is not a file, logs\mkw.log next to mkw (main.c log_open).
+// The log is stderr plus, in a game run whose stderr is not a file, logs\mkw.log in the game folder (main.c log_open).
 // rt_logf and rt_log_raw write to both without the prefix and the newline: crash reports, fatal errors, guest output.
 void rt_logf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void rt_vlogf(const char *fmt, va_list ap);
@@ -150,6 +150,9 @@ uint32_t mem_map_physical(uint64_t a, uint64_t n);                              
 uint32_t mem_unmap_physical(uint64_t a, uint64_t n);                            // 0x2D
 int mem_info(uint32_t id, uint64_t *out);                  // GetInfo memory ids 2-7, 12-17, 21, 22, 28; 0 if not a memory id
 void *mem_kernel_alloc(uint64_t size, uint64_t align);     // zeroed, guest-visible, in the kernel region; align <= 64 KiB
+uint64_t mem_runtime_alloc(uint64_t size, const char *what);   // committed, guest-visible, write-watched memory of the
+                                                           // runtime's own above the game's heap (2 MiB multiples,
+                                                           // never freed); 0 with a log line when it does not fit
 uint64_t mem_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max);
                                                            // GetWriteWatch(RESET): fills pages[] (4 KiB addresses)
                                                            // with the pages of [addr, addr+size) written since the
@@ -166,7 +169,12 @@ int mem_freeze(uint64_t a);                                // makes the 2 MiB re
 int mem_frozen(uint64_t a);                                // the 2 MiB region of a is frozen: no page in it changed
                                                            // since its freeze
 void mem_thaw(uint64_t a, uint64_t n);                     // makes the frozen regions over [a, a+n) writable again;
-                                                           // before a kernel write (file read) into guest memory
+                                                           // before a kernel write (file read) into guest memory;
+                                                           // commits the range first (mem_commit_range)
+void mem_commit_range(uint64_t a, uint64_t n);             // Windows' lazy commit (MKW_LAZY_COMMIT): the game's
+                                                           // pages of [a, a+n) committed now, before something that
+                                                           // does not fault into the handler reads or writes them
+                                                           // (the kernel, a driver import); a no-op elsewhere
 void mem_freeze_stats(uint64_t *frozen, uint64_t *freezes, uint64_t *fault_thaws, uint64_t *other_thaws);
                                                            // regions frozen now; freezes and thaws since the last call
 int mem_trap(uint64_t a, uint64_t n, const void *src);     // [a, a+n) (watched) takes the n bytes at src: the whole
@@ -176,6 +184,10 @@ int mem_trap(uint64_t a, uint64_t n, const void *src);     // [a, a+n) (watched)
 void mem_untrap(uint64_t a, uint64_t n);                   // fills the trapped pages of [a, a+n) and forgets the
                                                            // sources inside it (before src goes)
 int mem_trapped(uint64_t a);                               // the page of a is trapped (its bytes are still the source's)
+void mem_hold_layout(void);                                // no commit, decommit or protection change until
+void mem_release_layout(void);                             // mem_release_layout (a scan reading committed pages); a
+                                                           // fault on a frozen page waits for it, so no trapped page
+                                                           // may be read in between
 // Base traps (memory_btrap.c): pages of a range standing for the shadow's merge base until something writes them.
 void mem_base_hook(void (*fn)(uint64_t page));             // called under frz_lock before a base-trapped page changes
 int mem_base_trap(uint64_t lo, uint64_t hi, uint64_t *bits);   // whole pages of [lo, hi) (page aligned) read-only;
@@ -227,6 +239,7 @@ int64_t seqwatch_since_us(void);                         // since MKW_SEQ_UNTIL'
 int seqwatch_hold(void);                                   // a MKW_SEQ_HOLD node is active: no input script presses
 void seqwatch_movie_end(void);                              // a video reached its end of stream (ov_codec.c)
 void seqwatch_log_active(void);                            // ctl seq: the active sequence nodes
+int seqwatch_probe(void);                                  // inside a MKW_PROBE window: a probe logs every call
 uint64_t ldr_symbol(const char *name);                     // exported definition, 0 if none
 uint64_t ldr_plt_stub(const char *module, const char *name); // PLT stub whose GOT slot holds name, 0 if none
 const char *ldr_describe(uint64_t a, char *buf, int n);    // "main+0x1234 (symbol+0x10)", "host <name>", or the address
@@ -294,6 +307,8 @@ int64_t frame_step_world_us(void);                         // game time since th
 void ctl_init(void);                                       // MKW_CTL=<fifo>: commands to the running game (ctl.c)
 void ctl_run(char *line);                                  // one ctl command now (MKW_SEQ_CTL, seqwatch.c)
 void rt_shot_request(const char *path);                    // the next presented frame to path, full size (boot.c)
+void gfx_aspect_set(float a);  // gfx_present.c, from patches.c: MKW_ASPECT's width / height when wider than 16:9, else 0
+int ov_movie_playing(void);  // ov_codec.c: a full-screen movie (1280 wide or more) gave a frame in the last half second
 uint64_t frame_step_ticks(void);                           // game time since the first present in 60 Hz ticks (input scripts)
 // In-launch A/B measurement: MKW_AB=<seconds> splits the world clock (frame_step_world_us) into blocks of that much
 // game time in the order A B B A (repeated; B A A B with MKW_AB_INVERT=1); rt_ab() is 1 in the B blocks, 0 in A
@@ -325,8 +340,11 @@ extern volatile int64_t gfx_present_slip;                       // and gfx_pace_
 void rt_patches_live(void);                                // patches.c: live settings into their patch sets, once a frame
 void frame_rate_init(uint64_t patch_page);                 // and point the frame object's vtable slot at it
 // ---- boot (boot.c, main.c)
-typedef struct { const char *exefs, *romfs, *profile; int boot; double seconds; const char *shot, *gpu; } RtConfig;
-                                                           // romfs: the dump's loose romfs/ directory;
+typedef struct { const char *exefs, *romfs, *profile; int boot; double seconds; const char *shot, *gpu, *profile_base; } RtConfig;
+                                                           // profile: the player's folder (core/base/players.h);
+                                                           // profile_base: the folder the players live in
+                                                           // romfs: the dump's loose romfs/ directory or
+                                                           // its .nup package;
                                                            // frames: --frames N (0 = no limit); shot: --shot
                                                            // PATH; gpu: MKW_GPU
 const RtConfig *rt_config(void);
@@ -343,5 +361,6 @@ int probe_nvn(void), probe_nvn_tex(void);                  // nvn_probe.c, nvn_t
 int probe_window(void);                                    // gfx_window_probe.c
 int probe_vkmem(void), probe_vkexec(void), probe_astc(void);                 // tex_probe.c, vk_exec_probe.c, astc_probe.c
 int probe_texpre(void);                                    // texpre_probe.c: GPU BC7 against bc7enc on game textures
+int probe_framegen(void);                                  // fg_probe.c: frame generation on two pictures
 
 int vk_texpre_encode(void);                                  // vk_texpre.c: --texpre (BC7 of the recorded ASTC textures)

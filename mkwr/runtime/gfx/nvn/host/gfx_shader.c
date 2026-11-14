@@ -126,12 +126,13 @@ static int spirv_complete(const uint32_t *w, uint64_t n) {
 }
 
 // ---- MKW: SPIR-V prepared before the game runs (tools/shaders/translate.py)
-// <exe dir>/spirv/<key>.spv and .res.json, key = nvn2_program_key(control, code): every program the game ships was
+// <game dir>/spirv/<key>.spv and .res.json, key = nvn2_program_key(control, code): every program the game ships was
 // translated offline, so play never translates. MKW_SPIRV names another directory.
 static char prepared_dir[PATH_CAP];
+_Static_assert(CFG_GAME_DIR_MAX + 256 <= PATH_CAP, "game directory must leave room for derived shader paths");
 
 // Or one file (D-106): MKW_SPIRV naming a .pak (tools/ps5/pack-spirv.py, gfx_spirv_pack.c), or, without MKW_SPIRV and
-// with no spirv/ folder beside the executable, the spirv.pak there.
+// with no spirv/ folder in the game folder, the spirv.pak there.
 static void prepared_init(void *param) {
     (void)param;
     const char *e = cfg_get("MKW_SPIRV");
@@ -142,14 +143,13 @@ static void prepared_init(void *param) {
     } else if (e && *e) {
         snprintf(prepared_dir, sizeof prepared_dir, "%s", e);
     } else {
-        char exe[PATH_CAP];
-        if (!plat_exe_path(exe, sizeof exe)) rt_fatal("gfx_shader: executable path");
-        char *sep = plat_last_sep(exe);
-        if (sep) *sep = 0;
-        snprintf(prepared_dir, sizeof prepared_dir, "%s/spirv", exe);
+        // the selected game folder (cfg.c; beside the executable unless the launcher chose another), then ours: its
+        // spirv.pak when it has no spirv/ folder (D-106)
+        const char *dir = cfg_game_dir();
+        snprintf(prepared_dir, sizeof prepared_dir, "%s/spirv", dir);
         if (!plat_dir_exists(prepared_dir)) {
             char pak[PATH_CAP + 16];
-            snprintf(pak, sizeof pak, "%s/spirv.pak", exe);
+            snprintf(pak, sizeof pak, "%s/spirv.pak", dir);
             if (plat_file_exists(pak) && gfx_spirv_pack_open(pak)) snprintf(prepared_dir, sizeof prepared_dir, "%s", pak);
         }
     }
@@ -423,10 +423,10 @@ static void add_res(GfxShader *s, int kind, const char *o, const char *e) {
     if (kind == GFX_RES_UBO || kind == GFX_RES_SSBO) {
         r->slot = (int16_t)json_int(o, e, "slot", -1);
         r->count = 1;
+        r->flags = (uint8_t)json_int(o, e, "flags", 0);   // UBO: 2, the bank's bounded word view (head.py cbNw)
         if (kind == GFX_RES_SSBO) {
             r->cbuf_slot = (int8_t)json_int(o, e, "cb_slot", -1);
             r->handle = (uint16_t)json_int(o, e, "cb_offset", 0);
-            r->flags = (uint8_t)json_int(o, e, "flags", 0);
             int slot, k;
             if (s->cs_known && r->cbuf_slot == 0 && (k = cs_res(s, kind, r->handle * 4, &slot)))
                 r->handle = (uint16_t)((k == 2 ? 0x210 : 0x310) + 16 * slot) / 4;   // NVN1's tables (ssbo_slot)

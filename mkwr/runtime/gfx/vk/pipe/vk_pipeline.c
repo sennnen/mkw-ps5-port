@@ -74,7 +74,7 @@ uint64_t pipe_fnv(uint64_t h, const void *p, size_t n) {
 // than the lookup. Only the in-memory table uses it; the key file keeps fnv.
 uint64_t key_hash(const void *k, size_t n) { return nvn_hm_hash(k, (uint32_t)n); }
 
-// The cache file lives next to mkw, so every build dir (the main build and each private fork) has its own:
+// The cache file lives in the selected game folder, so every installation (the main build and each private fork) has its own:
 // forks that shared build\v121's cache broke each other's runs (2026-10-22).
 static void cache_path_init(void) {
     const char *cfg_path = cfg_get("MKW_PIPELINE_CACHE");
@@ -83,13 +83,7 @@ static void cache_path_init(void) {
         return;
     }
     P.cache_path[0] = 0;
-    char exe[PLAT_PATH_MAX * 2];
-    int n = plat_exe_path(exe, sizeof exe);
-    if (!n || n >= sizeof exe) return;
-    char *cut = plat_last_sep(exe);
-    if (!cut) return;
-    *cut = 0;
-    snprintf(P.cache_path, sizeof P.cache_path, "%s/pipeline-cache.bin", exe);
+    snprintf(P.cache_path, sizeof P.cache_path, "%s/pipeline-cache.bin", cfg_game_dir());
 }
 
 const char *vk_pipeline_cache_file(void) { return P.cache_path; }
@@ -209,6 +203,14 @@ int ensure_init(void) {
     // dynamic and their offsets go with the bind; sets are allocated, as push sets cannot be kept.
     P.draw_cache = cfg_get("MKW_DRAW_CACHE") && atoi(cfg_get("MKW_DRAW_CACHE"));
     P.max_dyn_ubo = p2.properties.limits.maxDescriptorSetUniformBuffersDynamic;
+    // MKW_VK_SHARED_LIMIT=<bytes>: less workgroup memory than the device has, to check spirv_clamp_shared's cut and
+    // wrap on a desktop GPU as on Adreno 7xx's 32 KiB
+    uint32_t sdev = p2.properties.limits.maxComputeSharedMemorySize;
+    const char *sl = cfg_get("MKW_VK_SHARED_LIMIT");
+    P.smem_limit = sl && *sl && (uint32_t)atoi(sl) && (uint32_t)atoi(sl) < sdev ? (uint32_t)atoi(sl) : sdev;
+    if (P.smem_limit != sdev)
+        rt_log("vk_pipeline: workgroup memory limited to %u bytes (MKW_VK_SHARED_LIMIT; the device has %u)", P.smem_limit,
+               sdev);
     if (P.draw_cache)
         rt_log("vk_pipeline: draw cache on (MKW_DRAW_CACHE): sets kept across frames, up to %u dynamic uniform buffers "
                "a layout", P.max_dyn_ubo);
@@ -602,6 +604,15 @@ VkShaderModule make_module(const uint32_t *w, uint64_t words) {
     uint64_t fixed_n = 0;
     uint32_t *fixed = spirv_fixup(w, words, &fixed_n);
     if (fixed) w = fixed, words = fixed_n;
+    uint32_t from = 0, to = 0, smax = P.smem_limit;
+    uint32_t *clamped = spirv_clamp_shared(w, words, smax, &fixed_n, &from, &to);
+    if (clamped) {
+        if (from != to)
+            LOG_ONCE("vk_pipeline: compute shaders declare up to %u bytes of shared memory, the limit is %u: cut to %u",
+                     from, smax, to);
+        free(fixed);
+        fixed = clamped, w = fixed, words = fixed_n;
+    }
     VkShaderModuleCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = (size_t)words * 4, .pCode = w};
     VkShaderModule m = VK_NULL_HANDLE;
     VkResult r = vkCreateShaderModule(P.device, &ci, NULL, &m);
@@ -1439,8 +1450,8 @@ static void gpl_stats_log(void) {
            (unsigned long long)P.g.swaps, (unsigned long long)P.g.requeued, (unsigned long long)P.g.slow,
            (unsigned long long)P.g.dlinks, P.g.dlinks ? P.g.dlink_ms / P.g.dlinks : 0.0, P.g.dlink_max);
     if (U.waits || U.queued)
-        rt_log("vk_pipeline: gpl: library jobs for waiting draws: %llu queued, %llu built by a worker, %llu by the "
-               "thread that needed them (no worker free), %llu waits ended at their limit",
+        rt_log("vk_pipeline: gpl: library jobs for waiting draws: %llu queued, %llu built by a worker, %llu by a "
+               "helper thread (no worker free), %llu waits ended at their limit",
                (unsigned long long)U.queued, (unsigned long long)U.by_worker, (unsigned long long)U.stolen,
                (unsigned long long)U.timeouts);
     static const char *const kn[4] = {"vertex input", "pre-rasterization", "fragment shader", "fragment output"};

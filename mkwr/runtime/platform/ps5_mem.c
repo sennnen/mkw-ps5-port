@@ -1829,6 +1829,8 @@ void ps5_mem_init(void) {   // early in main: lazy memory works before any hook 
     fault_install();
 }
 
+void plat_mem_lazy_hook(int (*fn)(uint64_t addr)) { (void)fn; }   // the fault handler commits units itself (above)
+
 void plat_mem_fault_hook(int (*fn)(uint64_t addr)) {
     fault_hook = fn;
     fault_install();

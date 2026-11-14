@@ -476,8 +476,10 @@ static void report_counter(VkExec *ex, const p_report_counter *p) {
         ReportCb *r = malloc(sizeof *r);
         if (!r) rt_fatal("vk: out of memory");
         *r = (ReportCb){p->addr, 0, NULL, -1};
-        if (nvn_report_at_submit() && gpu_end_mode()) {   // the value the submit wrote (nvn_api_cmd.c)
-            r->ts = __atomic_load_n((const uint64_t *)(uintptr_t)(p->addr + 8), __ATOMIC_RELAXED);
+        uint64_t ts = nvn_report_at_submit() && gpu_end_mode()   // the value the submit wrote (nvn_api_cmd.c)
+                          ? __atomic_load_n((const uint64_t *)(uintptr_t)(p->addr + 8), __ATOMIC_RELAXED) : 0;
+        if (ts) {   // 0: no submit wrote it (a stream replayed without the front end): there is no time to move
+            r->ts = ts;
             if (!group_cur || group_cur->fence != ex->fence) {
                 group_cur = calloc(1, sizeof *group_cur);
                 if (!group_cur) rt_fatal("vk: out of memory");
@@ -642,6 +644,10 @@ static int sub_resolve(const tex_t *t, const view_t *v, int has_v, const NVNcopy
         return s->skipped = 1, 0;
     }
     s->layer0 = has_v && v->set_layers ? v->min_layer : 0;
+    if (img->drop) {   // vk_tex_image.c tex_drop: the level is not in the image
+        if (s->level < img->drop) return 0;
+        s->level -= img->drop;
+    }
     uint32_t lw = max1(img->width >> s->level), lh = max1(img->height >> s->level);
     s->x = r->xoffset, s->y = r->yoffset, s->z = r->zoffset;
     s->nz = r->depth > 0 ? (uint32_t)r->depth : 1;
@@ -783,7 +789,7 @@ static void copy_t2t(VkExec *ex, const p_copy_t2t *p) {
     int to_bc7 = d.img->format == VK_FORMAT_BC7_SRGB_BLOCK || d.img->format == VK_FORMAT_BC7_UNORM_BLOCK;
     if (s.astc_bw && s.astc_bw == d.astc_bw && s.astc_bh == d.astc_bh && s.img->format != d.img->format && to_bc7) {
         uint32_t dl0 = d.layer0 + (uint32_t)d.z;
-        if (vk_texture_astc_copy(p->src, s.level + s.img->lskip, s.layer0 + (uint32_t)s.z, s.nz, (uint32_t)s.x, (uint32_t)s.y, s.w, s.h,
+        if (vk_texture_astc_copy(p->src, s.level + s.img->lskip + s.img->drop, s.layer0 + (uint32_t)s.z, s.nz, (uint32_t)s.x, (uint32_t)s.y, s.w, s.h,
                                  d.img, d.aspect, d.level, dl0, d.x, d.y, 1)) {
             vk_texture_gpu_written(p->dst);
             vk_sparse_written(d.img->image, d.level, dl0, s.nz, d.x, d.y, s.w, s.h);
@@ -962,7 +968,22 @@ static void clear_tex(VkExec *ex, const p_clear_tex *p) {
     vk_texture_gpu_written(t);
 }
 
+static void xfer_op(VkExec *ex, uint32_t op, const void *payload);
+
 void vk_exec_op_xfer(VkExec *ex, uint32_t op, const void *payload) {
+    // Why: issues #43 and #50 (RADV) hung with every marked pass, dispatch, clear, copy and present step finished: the
+    // GPU was in commands between them. The ops without a mark of their own get one around them (and their barriers).
+    if (op == OP_COPY_B2B || op == OP_CLEAR_TEX || op == OP_CLEAR_BUF || op == OP_REPORT_COUNTER ||
+        op == OP_RESET_COUNTER) {
+        uint32_t crumb = vk_crumb_op(ex->cb, nvn_op_name(op), 0, 0);
+        xfer_op(ex, op, payload);
+        vk_crumb_end(ex->cb, VK_CRUMB_OP, crumb);
+        return;
+    }
+    xfer_op(ex, op, payload);
+}
+
+static void xfer_op(VkExec *ex, uint32_t op, const void *payload) {
     switch (op) {
     case OP_COPY_B2B: copy_b2b(ex, payload); break;
     case OP_COPY_B2T: copy_buffer_image(ex, payload, 1); break;

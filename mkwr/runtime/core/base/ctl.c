@@ -2,6 +2,8 @@
 // replaying the boot and the menus to reach its frame again (60-90 s each). The FIFO is made if missing; answers are
 // "ctl:" lines in the log. tools/run/ctl.sh writes a command and waits for its answer.
 //   shot PATH            the next presented frame, full size, as PNG (save_shot)
+//   screen PATH          the next swapchain image as PNG: what the player sees, with the menu, notices and overlays
+//                        (sRGB at paper white on an HDR display; gfx_present.c save_capture)
 //   dump DIR [ubo|lut|log N]   the next frame as MKW_DUMP writes it (vk_dump_rearm; ubo: MKW_DUMP_UBO; lut: only 3D
 //                        volumes; log N: the N frames before it logged to passes.txt too, as MKW_DUMP_LOG)
 //   flight               a flight dump around now (MKW_FLIGHT=1), as F8
@@ -9,6 +11,10 @@
 //   tex ADDR             textures whose storage or pool-bound Vulkan image covers ADDR (0: every image larger than its storage)
 //   mem ADDR SIZE PATH   SIZE bytes of guest memory at ADDR to PATH (what a CPU-written texture holds)
 //   frame                the present count
+//   trim [MiB]           frees that much (1024) as an allocation failure would: released textures, idle mirrored ones
+//                        (vk_mem_relieve), with the vram line before and after
+//   vram                 the "mem: vram" line now: what holds device-local memory (vk_mem_log.c, MKW_VRAM_LOG)
+//   focus 0|1            the window lost (0) or took (1) the focus, as the window system reports it
 //   seq                  the game's active sequence nodes (MKW_SEQ_WATCH, seqwatch.c)
 //   capture DIR [N]      the next N presented frames (2) as a capture for mkw --replay (runtime/gfx/cap; MKW_CAPTURE=1)
 //   pause | step [N] | resume   the game stops on its next frame, goes N frames on (1) and stops, runs again (freeze.c)
@@ -20,6 +26,7 @@
 #include "cfg.h"
 #include "cap.h"
 #include "flight.h"
+#include "gfx_wsys.h"
 #include "hacks.h"
 #include "host.h"
 #include "input.h"
@@ -37,6 +44,9 @@ void ctl_run(char *line) {
     if (!strcmp(cmd, "shot") && *arg) {
         rt_shot_request(arg);
         rt_log("ctl: shot %s queued at frame %llu", arg, (unsigned long long)frame);
+    } else if (!strcmp(cmd, "screen") && *arg) {
+        vk_present_screen_shot(arg);
+        rt_log("ctl: screen %s queued at frame %llu", arg, (unsigned long long)frame);
     } else if (!strcmp(cmd, "dump") && *arg) {
         char d[400];
         int ubo = 0, luts = 0, logn = 0;
@@ -61,6 +71,7 @@ void ctl_run(char *line) {
         if (sscanf(arg, "%llx %llx %399s", &a, &n, path) != 3 || !(o = fopen(path, "wb"))) {
             rt_log("ctl: mem %s: needs ADDR SIZE PATH (hex) and a writable path", arg);
         } else {
+            mem_commit_range(a, n);   // a large fwrite hands the buffer to the kernel (Windows' lazy commit)
             size_t w = fwrite((const void *)(uintptr_t)a, 1, (size_t)n, o);   // guest addresses are host addresses
             fclose(o);
             rt_log("ctl: mem %#llx: %zu bytes to %s", a, w, path);
@@ -77,8 +88,22 @@ void ctl_run(char *line) {
         freeze_set(cmd[0] == 'p', 0);
     } else if (!strcmp(cmd, "step")) {
         freeze_set(1, *arg ? atoll(arg) : 1);
+    } else if (!strcmp(cmd, "vram")) {
+        vram_log_now();   // vk_mem_log.c: what holds device-local memory, as MKW_VRAM_LOG's periodic line
+        rt_log("ctl: vram at frame %llu", (unsigned long long)frame);
+    } else if (!strcmp(cmd, "trim")) {
+        // vk_mem_relieve, as when an allocation fails: released textures, then idle mirrored ones, then the GPU waited
+        // for and what it held freed; the vram line before and after shows what went back
+        uint64_t mib = *arg ? strtoull(arg, NULL, 10) : 1024;
+        vram_log_now();
+        vk_mem_relieve(mib << 20, "ctl trim");
+        vram_log_now();
+        rt_log("ctl: trim %llu MiB at frame %llu", (unsigned long long)mib, (unsigned long long)frame);
     } else if (!strcmp(cmd, "frame")) {
         rt_log("ctl: frame %llu", (unsigned long long)frame);
+    } else if (!strcmp(cmd, "focus") && (*arg == '0' || *arg == '1')) {
+        gfx_window_focus_changed(*arg == '1');
+        rt_log("ctl: focus %c at frame %llu", *arg, (unsigned long long)frame);
     } else {
         rt_log("ctl: unknown command: %s", line);
     }

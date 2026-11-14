@@ -1,6 +1,6 @@
 name: Release
 
-# A tag v* drafts the release: the Linux AppImage and the Windows zip of the start screen and its setup tools,
+# A tag v* drafts the release: the Linux AppImages (x86_64 and AArch64) and the Windows zip of the start screen and its setup tools,
 # nothing of the game (tools/build/release.py) nor NVIDIA's SM86 spec (the setup builds it: sm86/spec/spec.py).
 # A draft, not a release: it is published (gh release edit vX --draft=false) once the whole setup ran from these very
 # packages on Linux and Windows; v0.1.0 and v0.1.1 went out with a setup nobody had run (#1).
@@ -28,8 +28,15 @@ jobs:
     container: archlinux:latest
     steps:
       - name: Tools
-        run: pacman -Syu --noconfirm --needed git clang lld llvm ninja make cmake pkgconf expat binutils uv python
+        run: pacman -Syu --noconfirm --needed git ccache clang lld llvm ninja make cmake pkgconf expat binutils uv python
       - uses: actions/checkout@v5
+      - name: ccache in the checkout, kept between runs (build.py compiles through it when installed)
+        run: echo "CCACHE_DIR=$PWD/.ccache" >> "$GITHUB_ENV"
+      - uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-${{ github.job }}-${{ github.sha }}
+          restore-keys: ccache-${{ github.job }}-
       - name: Git trusts the checkout (build.py's version comes from git describe)
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - name: VMA header
@@ -55,19 +62,69 @@ jobs:
           path: build/release/*.AppImage
           retention-days: 7
 
+  linux-aarch64:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - name: Tools
+        run: pacman -Syu --noconfirm --needed git ccache clang lld llvm ninja make cmake pkgconf expat binutils uv python
+      - uses: actions/checkout@v5
+      - name: ccache in the checkout, kept between runs (build.py compiles through it when installed)
+        run: echo "CCACHE_DIR=$PWD/.ccache" >> "$GITHUB_ENV"
+      - uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-${{ github.job }}-${{ github.sha }}
+          restore-keys: ccache-${{ github.job }}-
+      - name: Git trusts the checkout (build.py's version comes from git describe)
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: VMA header
+        run: |
+          mkdir -p scratchpad/vma
+          curl -sSfL -o scratchpad/vma/vk_mem_alloc.h "$VMA_URL"
+          echo "$VMA_SHA256  scratchpad/vma/vk_mem_alloc.h" | sha256sum -c -
+      - uses: actions/cache@v4
+        with:
+          path: build/sysroot-aarch64
+          key: sysroot-aarch64-${{ hashFiles('tools/build/sysroot.py') }}
+      - name: Debian 11 arm64 sysroot (glibc 2.31)
+        run: uv run tools/build/sysroot.py --arch aarch64
+      - name: Runtime and launcher
+        run: uv run tools/build/build.py --dist --runtime-only --arch aarch64 --sysroot build/sysroot-aarch64
+      - name: Setup tools
+        run: uv run tools/build/dist.py --target linux-aarch64
+      - name: AppImage
+        run: uv run tools/build/release.py --target linux-aarch64 --version "${GITHUB_REF_NAME#v}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-aarch64
+          path: build/release/*.AppImage
+          retention-days: 7
+
   windows:
     runs-on: ubuntu-latest
     container: archlinux:latest
     steps:
       - name: Tools
-        run: pacman -Syu --noconfirm --needed git ninja binutils uv python
+        run: pacman -Syu --noconfirm --needed git ccache ninja cmake binutils uv python
       - uses: actions/checkout@v5
+      - name: ccache in the checkout, kept between runs (build.py compiles through it when installed)
+        run: echo "CCACHE_DIR=$PWD/.ccache" >> "$GITHUB_ENV"
+      - uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-${{ github.job }}-${{ github.sha }}
+          restore-keys: ccache-${{ github.job }}-
       - name: Git trusts the checkout (build.py's version comes from git describe)
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - uses: actions/cache@v4
         with:
           path: build/win
           key: windeps-${{ hashFiles('tools/build/windeps.py') }}
+      - uses: actions/cache@v4   # the setup's downloads (checked by sha256) and zig's build of the Windows C runtime
+        with:
+          path: build/dist/dl
+          key: dist-dl-windows-${{ hashFiles('tools/build/dist.py') }}
       - name: llvm-mingw and the Windows libraries
         run: uv run tools/build/windeps.py
       - name: mkw.exe
@@ -84,7 +141,7 @@ jobs:
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, windows]
+    needs: [linux, linux-aarch64, windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write

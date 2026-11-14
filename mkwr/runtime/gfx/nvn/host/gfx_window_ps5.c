@@ -4,22 +4,21 @@
 // Focus never changes, nothing minimises, and the settings of size and fullscreen have nothing to change. Ours
 // (D-054).
 //
-// MKW_PS5_REFRESH=60 (default) | 120 | vrr | first: which of the display's modes to take. RADV's VideoOut swapchain
-// (PS5_Mesa wsi_common_videoout.c, 47e9eb61ee7) lists a 119.88 Hz mode before each 59.94 Hz one only when the title's
-// /app0/sce_sys/param.json has attribute3 bit 0x40, sceVideoOutIsOutputSupported(15) answers > 0, the configure of
-// mode 15 returns 0 and the vblank then measures <= 12.5 ms; it configures the output when the modes are first listed,
-// so with such a mode listed the output IS at 119.88 Hz whichever mode is taken. 60 takes the mode nearest 60 Hz,
-// 120 and vrr the fastest, first the first listed. vrr also makes the present pace by the game's content clock
-// (game.c frame_step_pace_content, docs/OUTPUT_MODES.md). MKW_PS5_FLIP_RATE=0|1|2 (sceVideoOutSetFlipRate: a flip
-// shows for at least rate + 1 vblanks): default 1 on a 119.88 Hz output (a frame of the game's 60 Hz steps never shows
-// for one 8.3 ms vblank), 0 otherwise and under vrr. Ours (D-089).
-#include <fcntl.h>
+// MKW_PS5_REFRESH=auto (default) | 60 | 120 | vrr | first: which of the display's modes to take. RADV's VideoOut
+// swapchain (PS5_Mesa wsi_common_videoout.c with tools/ps5/patches/ps5_mesa-videoout-vrr-hdr.patch) lists a 119.88 Hz
+// mode before each 59.94 Hz one only when the title's /app0/sce_sys/param.json has attribute3 bit 0x40 (the build sets
+// 0x40040: 120 Hz and VRR), sceVideoOutIsOutputSupported(15) answers > 0 and the configure of mode 15 returns 0; it
+// configures the output when the modes are first listed, so with such a mode listed the output IS at 119.88 Hz
+// whichever mode is taken. auto: 120 Hz FIFO, or VRR when the output idles in its VRR range before the first flip
+// (D-126, D-129), else 60; 60 the mode nearest 60 Hz; 120 and vrr the fastest; first the first listed. Every mode is
+// paced by the 60 Hz grid (MKW_PRESENT_PACE=content: the content clock, D-089). MKW_PS5_FLIP_RATE=0|1|2
+// (sceVideoOutSetFlipRate: a flip shows for at least rate + 1 vblanks): default 1 on a fixed 119.88 Hz output (a frame
+// of the game's 60 Hz steps never shows for one 8.3 ms vblank), 0 otherwise. Ours (D-089, D-126).
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #include "cfg.h"
 #include "gfx.h"
@@ -43,75 +42,11 @@ int wsi_videoout_set_flip_rate(int rate) __attribute__((weak));
 void gfx_window_apply_settings(void) {}
 void gfx_window_request_close(void) { gfx_window_closed(); }
 
-// The display's mode, from the first physical device (there is one GPU).
-// Why RADV listed no 119.88 Hz mode (its own reasons go to stderr, which the log does not get): the attribute3 its WSI
-// reads from /app0/sce_sys/param.json, and VideoOut's answer for mode 15 on RADV's handle (read-only: nothing is
-// configured here).
-int sceVideoOutIsOutputSupported(int32_t handle, uint32_t mode, const void *a, const void *b, const void *c);
-int sceVideoOutConfigureOutput(int32_t handle, uint32_t mode, const void *a, const void *b, const void *c);
 int sceVideoOutGetVblankStatus(int32_t handle, void *status);
-#ifdef MKW_RADV_VIDEOOUT_HANDLE
+#ifdef MKW_RADV_VIDEOOUT_HANDLE   // RADV with our patches: its VideoOut handle and its WSI's messages (stderr goes nowhere)
 int wsi_videoout_handle(void);
+const char *wsi_videoout_messages(void);
 #endif
-static void why_no_120(void) {
-    char buf[4096];
-    long a3 = -1;
-    FILE *f = fopen("/app0/sce_sys/param.json", "rb");
-    size_t n = f ? fread(buf, 1, sizeof buf - 1, f) : 0;
-    if (f) fclose(f);
-    buf[n] = 0;
-    const char *at = n ? strstr(buf, "\"attribute3\"") : NULL;
-    if (at && (at = strchr(at, ':'))) a3 = strtol(at + 1, NULL, 0);
-    int h = -1, sup = -999;
-#ifdef MKW_RADV_VIDEOOUT_HANDLE
-    h = wsi_videoout_handle();
-    if (h >= 0) sup = sceVideoOutIsOutputSupported(h, 15, NULL, NULL, NULL);
-#endif
-#ifdef MKW_RADV_VIDEOOUT_HANDLE
-    // MKW_PS5_120_TRY=1: what RADV does, done here to see its answers: configure mode 15, count vblanks over 300 ms,
-    // restore mode 1 (RADV restores it too when the rate stays at 60)
-    if (sup > 0 && cfg_get("MKW_PS5_120_TRY") && atoi(cfg_get("MKW_PS5_120_TRY")) > 0) {
-        uint64_t st[64] = {0}, st2[64] = {0};
-        int cfg = sceVideoOutConfigureOutput(h, 15, NULL, NULL, NULL);
-        char rates[512];
-        int at = 0, r1 = 0, r2 = 0;
-        uint64_t tc = plat_now_ns();
-        for (int i = 0; i < 12; i++) {   // 12 windows of 250 ms: the rate as the TV settles
-            r1 = sceVideoOutGetVblankStatus(h, st);
-            uint64_t t0 = plat_now_ns();
-            plat_sleep_ns(250000000ull);
-            r2 = sceVideoOutGetVblankStatus(h, st2);
-            double hz = (double)(st2[0] - st[0]) * 1e9 / (double)(plat_now_ns() - t0);
-            at += snprintf(rates + at, sizeof rates - at, " %.0f@%.2fs", hz, (t0 - tc) / 1e9);
-        }
-        int back = sceVideoOutConfigureOutput(h, 1, NULL, NULL, NULL);
-        rt_log("gfx: 120 Hz try: configure mode 15 returned %d; vblank rate after it (Hz@s):%s (status %d %d); mode 1 "
-               "restored (%d)", cfg, rates, r1, r2, back);
-    }
-#endif
-    rt_log("gfx: 120 Hz check: /app0/sce_sys/param.json %s, attribute3 0x%lx (the WSI needs 0x40); VideoOut handle %d "
-           "says mode 15 (119.88 Hz) %s (%d)", f ? "read" : "not readable", a3, h,
-           sup > 0 ? "supported: RADV's configure or its vblank timing refused it" : sup == 0 ?
-           "not supported on the console's present output (Settings: 120 Hz Output, the TV's port and mode)" :
-           "not asked", sup);
-}
-
-// MKW_PS5_WSI_STDERR=<file>: RADV's stderr into that file while the display is opened, its wsi/ lines then copied into
-// the log (the 120 Hz decision's own reasons)
-static void wsi_stderr_log(const char *path) {
-    fflush(stderr);
-    rt_log("gfx: reading RADV's stderr back");
-    FILE *f = fopen(path, "rb");
-    if (!f) { rt_log("gfx: MKW_PS5_WSI_STDERR: %s not readable", path); return; }
-    char line[512];
-    int n = 0;
-    while (fgets(line, sizeof line, f) && n < 40) {
-        line[strcspn(line, "\n")] = 0;
-        if (*line) rt_log("gfx: RADV said: %s", line), n++;
-    }
-    fclose(f);
-    if (!n) rt_log("gfx: RADV said nothing on stderr while the display was opened");
-}
 
 // D-126: with a 119.88 Hz output, VRR or not. RADV has configured the output and nothing has flipped yet: a VRR display
 // then idles at the bottom of its range (48 Hz measured on the user's TV), a fixed one runs at 119.88. 300 ms of the
@@ -134,14 +69,8 @@ static int idle_rate_says_vrr(void) {
 #endif
 }
 
+// The display's mode, from the first physical device (there is one GPU).
 static int display_mode(VkInstance inst, VkPhysicalDevice *pd_out) {
-    const char *wsi_err = cfg_get("MKW_PS5_WSI_STDERR");
-    if (wsi_err && *wsi_err) {   // fd 2 onto the file (freopen hung the payload libc)
-        rt_log("gfx: RADV's stderr to %s while the display is opened (MKW_PS5_WSI_STDERR)", wsi_err);
-        int fd = open(wsi_err, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd < 0 || dup2(fd, 2) < 0) { rt_log("gfx: MKW_PS5_WSI_STDERR: cannot open %s", wsi_err); wsi_err = NULL; }
-        if (fd > 2) close(fd);
-    }
     uint32_t n = 1;
     VkPhysicalDevice pd;
     if (vkEnumeratePhysicalDevices(inst, &n, &pd) < 0 || !n) return 0;
@@ -154,7 +83,16 @@ static int display_mode(VkInstance inst, VkPhysicalDevice *pd_out) {
     VkDisplayModePropertiesKHR modes[16];
     uint32_t nm = 16;
     vkGetDisplayModePropertiesKHR(pd, disp.display, &nm, modes);
-    if (wsi_err && *wsi_err) wsi_stderr_log(wsi_err);
+#ifdef MKW_RADV_VIDEOOUT_HANDLE
+    {   // what RADV's WSI said while it opened VideoOut (the 120 Hz decision's reasons)
+        const char *m = wsi_videoout_messages();
+        for (const char *e; m && *m; m = *e ? e + 1 : e) {
+            e = strchr(m, '\n');
+            if (!e) e = m + strlen(m);
+            if (e > m) rt_log("gfx: RADV: %.*s", (int)(e - m), m);
+        }
+    }
+#endif
     if (!nm) {
         rt_log("gfx: the display has no modes");
         return 0;
@@ -202,7 +140,6 @@ static int display_mode(VkInstance inst, VkPhysicalDevice *pd_out) {
         rt_log("gfx: output 59.94 Hz (no 119.88 Hz mode listed: param.json attribute3 without 0x40, or the console's "
                "output or the TV does not take 120 Hz)%s", !strcmp(want, "120") || vrr ? ": MKW_PS5_REFRESH="
                "120/vrr cannot take one" : "");
-        if (!strcmp(want, "120") || vrr) why_no_120();
     }
     rt_log("gfx: output mode %s: %.2f Hz output, flip rate %d (each frame shown >= %d vblanks = %.1f ms), present paced "
            "by %s", vrr ? "VRR" : high ? "120 Hz FIFO" : "60 Hz FIFO", g_out_hz, g_flip_rate, g_flip_rate + 1,
@@ -231,11 +168,7 @@ const char *gfx_window_output_note(void) { return g_out_note; }
 // The vblank status's first word is the vblank count (the PS4 layout; checked here: it must move at the output's rate,
 // or the thread stops and says so). The flip status's fourth word is the argument of the flip on screen (what RADV
 // itself reads); RADV numbers its flips 1, 2, ... in present order, so flip n is our n-th successful present.
-int sceVideoOutGetVblankStatus(int32_t handle, void *status);
 int sceVideoOutGetFlipStatus(int32_t handle, void *status);
-#ifdef MKW_RADV_VIDEOOUT_HANDLE   // a RADV with tools/ps5/patches/ps5_mesa-videoout-handle.patch (the title's link
-int wsi_videoout_handle(void);    // refuses an unresolved weak symbol, so this is a define, not a weak reference)
-#endif
 
 static PlatMutex vb_lock = PLAT_MUTEX_INIT;
 static struct { int64_t c; uint64_t t, p; int ok; } vb_grid;   // a vblank (count, time) and the period, under vb_lock
@@ -302,13 +235,18 @@ static uint64_t vb_poll(int64_t after, int64_t *c, unsigned *calls) {
     }
 }
 
-// D-127: what VideoOut says the output is (PS4 layout of SceVideoOutResolutionStatus: full w/h, pane w/h, u64 refresh
-// rate code, float screen inches, u16 flags; UNVERIFIED on the PS5, so the raw words are logged too). Read-only.
+// What VideoOut says the output is, read-only (D-128, D-131; layouts as PS4 SDK headers and AnyPS5's notes have them,
+// seen on this console): sceVideoOutGetOutputStatus word 0 the dynamic range (1 SDR, 2 HDR), word 1 flags (bit 0: HDR
+// now; TV with HDR on: 2, 1; HDMI cable out: 2, 2), word 2 the refresh code; sceVideoOutGetResolutionStatus the full
+// and pane sizes and, at word 4, the refresh code (3 59.94 Hz, 13 119.88 Hz: the PS4's codes, which the console's
+// answers follow).
 int sceVideoOutGetResolutionStatus(int32_t handle, void *status);
 int sceVideoOutGetOutputStatus(int32_t handle, void *status);
-// D-131: the output is in HDR now: sceVideoOutGetOutputStatus word 0 the dynamic range (2 HDR), word 1 flags (bit 0
-// HDR); with the TV attached and its HDR on: 2, 1; with the HDMI cable out: 2, 2 (the layout AnyPS5 notes, seen here).
-// 0 when unknown (no handle yet).
+static const char *refresh_name(uint64_t code) {
+    return code == 3 ? "59.94 Hz" : code == 13 ? "119.88 Hz" : code == 2 ? "50 Hz" : code == 1 ? "23.98 Hz" :
+           code == 35 ? "89.91 Hz" : "?";
+}
+// 1 when the console's output is in HDR now, 0 when not or unknown (no handle yet).
 int gfx_window_hdr_output(void) {
 #ifdef MKW_RADV_VIDEOOUT_HANDLE
     int h = vb_handle >= 0 ? vb_handle : wsi_videoout_handle();
@@ -319,28 +257,44 @@ int gfx_window_hdr_output(void) {
     return 0;
 #endif
 }
-
-static void output_status_log(void) {
-    {   // D-130: dynamic range (1 SDR, 2 HDR per AnyPS5's notes on SharpProspero; layout UNVERIFIED: raw words)
-        uint32_t o[32] = {0};
-        int ro = sceVideoOutGetOutputStatus(vb_handle, o);
-        static uint32_t last[12];
-        static int said;
-        if (!said || memcmp(last, o, sizeof last)) {
-            said = 1, memcpy(last, o, sizeof last);
-            rt_log("display: VideoOut output status (%d): %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x", ro,
-                   o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7], o[8], o[9], o[10], o[11]);
-        }
+// The display's HDR for gfx_hdr.c (gfx_wsys.h): on when VideoOut's output is in HDR now (D-131). The levels: paper white
+// MKW_HDR_PAPER_WHITE (203 nits, BT.2408's graphics white), the peak the user calibrated in Settings > Screen and Video >
+// Adjust HDR (sceSystemServiceGetHdrToneMapLuminance: three floats, PS4 layout: full-frame peak, peak, black level; read
+// 4135.4, 4135.4, 0.008 on the user's TV), MKW_HDR_PEAK_NITS over it. In scRGB units (1.0 = 80 nits) as gfx_hdr.c wants.
+int sceSystemServiceGetHdrToneMapLuminance(void *out);
+int wsys_hdr(float *sdr_white, float *headroom) {
+    *sdr_white = *headroom = 0;
+    int on = gfx_window_hdr_output();
+    if (!on) return 0;
+    static float white, peak;
+    if (!peak) {
+        const char *w = cfg_get("MKW_HDR_PAPER_WHITE"), *p = cfg_get("MKW_HDR_PEAK_NITS");
+        white = w && atof(w) > 0 ? (float)atof(w) : 203.0f;
+        float f[16] = {0};
+        int r = sceSystemServiceGetHdrToneMapLuminance(f);
+        float cal = f[0] > f[1] ? f[0] : f[1];
+        peak = p && atof(p) > 0 ? (float)atof(p) : r == 0 && cal >= 200 && cal <= 10000 ? cal : 1000.0f;
+        rt_log("gfx: HDR levels: paper white %.0f nits, peak %.0f (the console's calibration (%d): %.1f, %.1f, %.3f nits)",
+               white, peak, r, f[0], f[1], f[2]);
     }
-    uint32_t w[32] = {0};
-    int r = sceVideoOutGetResolutionStatus(vb_handle, w);
+    *sdr_white = white / 80.0f;
+    *headroom = peak / white;
+    return 1;
+}
+
+// Logged when it changes (the vblank thread looks every 10 s).
+static void output_status_log(void) {
+    uint32_t o[32] = {0}, w[32] = {0};
+    if (sceVideoOutGetOutputStatus(vb_handle, o) != 0 || sceVideoOutGetResolutionStatus(vb_handle, w) != 0) return;
     uint64_t rate;
     memcpy(&rate, &w[4], 8);
-    const char *name = rate == 3 ? "59.94 Hz" : rate == 13 ? "119.88 Hz" : rate == 2 ? "50 Hz" : rate == 1 ? "23.98 Hz" :
-                       rate == 35 ? "89.91 Hz" : "unknown code";
-    rt_log("display: VideoOut says (%d) %ux%u (pane %ux%u), refresh code %llu (%s, PS4 codes), flags 0x%x; words %08x %08x "
-           "%08x %08x %08x %08x %08x %08x %08x %08x", r, w[0], w[1], w[2], w[3], (unsigned long long)rate, name,
-           w[7] & 0xffff, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9]);
+    static uint32_t last[4];
+    uint32_t now[4] = {o[0], o[1], w[0] << 16 | w[1], (uint32_t)rate};
+    if (!memcmp(last, now, sizeof now)) return;
+    memcpy(last, now, sizeof now);
+    rt_log("display: the console's output: %ux%u at %s (code %llu), dynamic range %u (%s), flags %#x", w[0], w[1],
+           refresh_name(rate), (unsigned long long)rate, o[0], o[0] == 2 ? o[1] & 1 ? "HDR now" : "HDR-capable, SDR now"
+           : "SDR", o[1]);
 }
 
 static void vblank_main(void *arg) {
@@ -441,7 +395,7 @@ static void vblank_main(void *arg) {
             cur = a, since = c, seen_ok = 1;
         }
         uint64_t tn = kern_now_ns();
-        static uint64_t rs_t;   // D-127: the console's own report of the output, every 10 s (MKW_DISPLAY_LOG)
+        static uint64_t rs_t;   // the console's report of the output, looked at every 10 s, logged when it changes
         if (tn - rs_t >= 10000000000ull) {
             rs_t = tn;
             output_status_log();
@@ -491,19 +445,28 @@ int gfx_window_monitor_size(int *w, int *h) {
     return 1;
 }
 
-// Before the display is known (patches.c asks early): the console's usual 1080 lines unless MKW_WINDOW_SIZE says.
+// The picture's width and lines. Before the display is known (patches.c asks early): the console's usual 1920x1080
+// unless MKW_WINDOW_SIZE says.
+int gfx_window_shape(int *w, int *h) {
+    if (g_extent.height) {
+        *w = (int)g_extent.width, *h = (int)g_extent.height;
+        return 1;
+    }
+    int cw, ch;
+    gfx_cfg_window_size(&cw, &ch);
+    if (cfg_get("MKW_WINDOW_SIZE")) *w = cw, *h = ch;
+    else *w = 1920, *h = 1080;
+    return 1;
+}
 int gfx_window_lines(void) {
-    if (g_extent.height) return (int)g_extent.height;
     int w, h;
-    gfx_cfg_window_size(&w, &h);
-    return cfg_get("MKW_WINDOW_SIZE") ? h : 1080;
+    return gfx_window_shape(&w, &h) ? h : 0;
 }
 
 int gfx_window_vk_extensions(const char **out, int max) {
     int k = 0;
     if (k < max) out[k++] = "VK_KHR_surface";
     if (k < max) out[k++] = "VK_KHR_display";
-    if (k < max) out[k++] = "VK_EXT_swapchain_colorspace";   // D-130: the HDR10 surface format (RADV has it)
     return k;
 }
 

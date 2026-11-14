@@ -200,6 +200,7 @@ static void op_draw_idx_ind(VkExec *ex, const p_draw_idx_ind *d) {
         return warn_once(W_INDEX, "index buffer %#llx is not backed or not aligned: indirect draws skipped", (unsigned long long)d->ibuf);
     if (!prepare_draw(ex, d->prim, 0x7fffffff, indexed ? restart_for(ex, d->prim, d->itype) : 0)) return;
     vk_exec_frame.draws++;
+    vk_crumb_draw_ind(d->ind, d->count, max);
     vk_ind_note_pass();
     ind_trace(ex, d, &ip, &cp, max, stride);
     if (lost_on_draw()) {
@@ -284,6 +285,7 @@ static void op_dispatch(VkExec *ex, const p_dispatch *d) {
     else if (pt) vk_pt_mark(ex->cb, 1u << 31 | (uint32_t)(ex->prog->serial & 0x7fffffff));
     vk_cs_hash(ex, d->caller, 0, 0);   // MKW_CS_HASH (diag/vk_cs_hash.c)
     uint32_t crumb = vk_crumb_begin(ex->cb, VK_CRUMB_DISPATCH, (uint32_t)d->x, (uint32_t)d->y, (uint32_t)d->z, 0, NULL, 0);
+    vk_crumb_cs(crumb, gfx_shader_key(cs));
     vkCmdDispatch(ex->cb, (uint32_t)d->x, (uint32_t)d->y, (uint32_t)d->z);
     vk_crumb_end(ex->cb, VK_CRUMB_DISPATCH, crumb);
     vk_cs_hash(ex, d->caller, 0, 1);
@@ -334,6 +336,7 @@ static void op_dispatch_ind(VkExec *ex, const p_dispatch_ind *d) {
     vk_ubo_watch(ex, NVN_STAGE_CS);   // MKW_UBO_WATCH: uw1/uw2 missed the culling dispatch, an indirect one
     vk_cs_hash(ex, d->caller, d->ind, 0);   // MKW_CS_HASH (diag/vk_cs_hash.c)
     uint32_t crumb = vk_crumb_begin(ex->cb, VK_CRUMB_DISPATCH, 0, 0, 0, 0, NULL, 0);
+    vk_crumb_cs(crumb, gfx_shader_key(cs));
     vkCmdDispatchIndirect(ex->cb, ip.buffer, ip.offset);
     vk_crumb_end(ex->cb, VK_CRUMB_DISPATCH, crumb);
     vk_cs_hash(ex, d->caller, 0, 1);
@@ -355,7 +358,9 @@ static void op_update_ub(VkExec *ex, const p_update_ub *u) {
     memcpy(scratch(ex, u->size, &b, &o), u->data, u->size);
     VK_MEM_PICK(sp);
     VkBufferCopy cp = {o, sp.offset, u->size};
+    uint32_t crumb = vk_crumb_op(ex->cb, "uniform buffer update", u->size, 0);   // #43: commands between marks
     vkCmdCopyBuffer(ex->cb, b, sp.buffer, 1, &cp);
+    vk_crumb_end(ex->cb, VK_CRUMB_OP, crumb);
     vk_mem_gpu_wrote(&sp, u->size);
     vk_usnap_drop(u->dst, u->size);
     ex->recorded++;

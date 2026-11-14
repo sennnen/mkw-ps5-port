@@ -1,0 +1,57 @@
+From 7d5642ecc3997dfe1d5ab97da4158457fa01fa47 Mon Sep 17 00:00:00 2001
+From: Sennen Aldwinckle-Carr <sennen@Sennens-MacBook-Air.local>
+Date: Sat, 14 Nov 2026 01:56:20 +0000
+Subject: [PATCH] build-radv: PS5 Mesa f835fb546a6 (MKW port: VideoOut handle,
+ VRR idle, HDR10 WSI), the driver UUID kept at cc0d2bd7994's (radv_build_id,
+ in PROVENANCE) (local)
+
+---
+ tools/build-radv.sh | 14 +++++++++-----
+ 1 file changed, 9 insertions(+), 5 deletions(-)
+
+diff --git a/tools/build-radv.sh b/tools/build-radv.sh
+index cefa742..c1d14fe 100644
+--- a/tools/build-radv.sh
++++ b/tools/build-radv.sh
+@@ -26,7 +26,10 @@ set -euo pipefail
+ 
+ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+ mesa_fork="${PS5_MESA_FORK:-$root/../PS5_Mesa}"
+-mesa_revision=7b59ef27c1b09b9671bc4153c41940c3155c3af2
++mesa_revision=f835fb546a6c34a934a0bf5e682c007b654898be
++# The driver UUID (pipeline caches are keyed on it): cc0d2bd7994's, since f835fb546a6 changes only the
++# WSI (120 Hz check, HDR10 format; MKW port), so caches and seeds made with cc0d2bd7994 stay valid.
++radv_build_id=cc0d2bd7994b9e3d6c49a005046b36712e99652e
+ variant=${1:-debug}
+ sdk="$root/.deps/native/ps5-payload-sdk"
+ source_tree="$root/.deps/work/radv-src"
+@@ -109,14 +112,14 @@ if [[ ! -f $build/build.ninja || $(cat "$build/.radv-options" 2>/dev/null) != "$
+     [[ -f $build/build.ninja ]] && wipe=(--wipe)
+     "$meson" setup "${wipe[@]}" "$build" "$source_tree" \
+         --cross-file "$constants" --cross-file "$root/tooling/radv/ps5-cross.ini" \
+-        "${options[@]}" -Dradv-build-id="$mesa_revision" > "$build.setup.log" 2>&1 ||
++        "${options[@]}" -Dradv-build-id="$radv_build_id" > "$build.setup.log" 2>&1 ||
+         { tail -20 "$build.setup.log" >&2; exit 1; }
+-elif [[ $(cat "$build/.radv-build-id" 2>/dev/null) != "$mesa_revision" ]]; then
+-    "$meson" configure "$build" -Dradv-build-id="$mesa_revision" > "$build.setup.log" 2>&1 ||
++elif [[ $(cat "$build/.radv-build-id" 2>/dev/null) != "$radv_build_id" ]]; then
++    "$meson" configure "$build" -Dradv-build-id="$radv_build_id" > "$build.setup.log" 2>&1 ||
+         { tail -20 "$build.setup.log" >&2; exit 1; }
+ fi
+ printf '%s\n' "${options[*]}" > "$build/.radv-options"
+-printf '%s\n' "$mesa_revision" > "$build/.radv-build-id"
++printf '%s\n' "$radv_build_id" > "$build/.radv-build-id"
+ "$ninja" -C "$build" src/amd/vulkan/libvulkan_radeon.a > "$build.log" 2>&1 ||
+     { grep -E "error|FAILED" "$build.log" | head -20 >&2; exit 1; }
+ 
+@@ -129,6 +132,7 @@ cat > "$install/PROVENANCE.txt" <<PROV
+ RADV for the PlayStation 5, built by tools/build-radv.sh $variant
+ fork: $mesa_fork
+ revision: $mesa_revision
++build id: $radv_build_id
+ assertions: $([[ $ndebug == true ]] && echo off || echo on)
+ sdk: $(cat "$sdk/.ps5-sdk-revision")
+ archive sha256: $(sha256sum "$install/lib/libvulkan_radeon.ps5.a" | cut -d' ' -f1)
+-- 
+2.55.0
+

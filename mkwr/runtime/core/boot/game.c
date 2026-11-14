@@ -2,9 +2,10 @@
 // for the A/B blocks from the phase MKW_SEQ_UNTIL waits for. totk-pc-recomp's resolution.c and frame_rate.c (patch
 // sites and fixed addresses of TotK) have no MKW counterpart.
 //
-// Frame rate (MKW_FPS, Screen tab): the game picks its present interval each frame in main+0x3a9e28 (a virtual of its
-// frame object, column main+0x329fc70 slot 28) from the time it measured for the frame, and its game clock
-// ([main+0x33e6ae8]) advances by that interval: a frame at interval 1 is 1/60 s of game time. Its wait for the GPU
+// Frame rate (MKW_FPS, Screen tab): the game picks its present interval each frame in its frame object's per-frame
+// virtual (1.0.0: main+0x3a9e28, column main+0x329fc70 slot 28; 1.8.0: main+0x69cbb0, column main+0x367a9e0 slot 28;
+// version.c) from the time it measured for the frame, and its game clock (1.0.0: [main+0x33e6ae8]) advances by that
+// interval: a frame at interval 1 is 1/60 s of game time. Its wait for the GPU
 // counts only through the GPU timestamps (vk_exec_xfer.c MKW_REPORT_GPU_END): with the submit's time instead, a
 // machine near 30 fps stayed at interval 1 and the race ran at half speed (Adrià 09/11/2026: "como si estuviera en
 // modo 60 yendo a 30"). [obj+0x210] = 1 or 2 is the game's own fixed
@@ -32,11 +33,10 @@
 #include "hacks.h"
 #include "host.h"
 #include "platform/platform.h"
+#include "version.h"
 
-#define GUEST_FRAME_UPDATE 0x70003a9e28ull        // MKW 1.0.0 main: the frame object's per-frame virtual
-#define GUEST_FRAME_UPDATE_SLOT 0x700329fd50ull   // its vtable slot (main's data segment, writable)
-#define GUEST_GAME_CLOCK 0x70033e6ae8ull          // u32, += the present interval every frame
-#define GUEST_TICK_HZ 0x70033dcff0ull             // s64, the tick frequency the frame object's code reads
+// ours (1.0.0 only; version.h has no row field for it): the tick frequency the frame object's code reads (s64)
+#define TICK_HZ_100 0x33dcff0ull
 #define FRAME_FIXED 0x210                         // frame object: fixed interval, 0 = the game picks
 #define FRAME_INTERVAL 0x214                      // u32: the interval of this frame, vsyncs
 #define FRAME_ACC 0x218                           // s64: accumulated lateness, ticks
@@ -61,8 +61,9 @@ static struct { uint64_t t0; uint32_t clock0; unsigned frames, changes; int inte
 static void frame_step_log(void);
 
 static void speed_note(int interval) {
-    uint64_t now = kern_now_ns();
-    uint32_t clock = *(const volatile uint32_t *)(uintptr_t)GUEST_GAME_CLOCK;
+    uint64_t now = kern_now_ns(), at = rt_main_addr(rt_version()->game_clock);
+    if (!at) return;
+    uint32_t clock = *(const volatile uint32_t *)(uintptr_t)at;
     if (!sp.t0) {
         sp.t0 = now, sp.clock0 = clock, sp.interval = interval;
         return;
@@ -132,6 +133,11 @@ int frame_step_hold(int interval) {
 }
 int frame_step_on(void) { return atomic_load_explicit(&fs_hold, memory_order_relaxed); }
 
+// The guest's tick frequency (1.0.0: main+0x33dcff0), 0 for a game version whose address is not known.
+static int64_t guest_tick_hz(void) {
+    return rt_version()->number == 100 ? *(const int64_t *)(uintptr_t)rt_main_addr(TICK_HZ_100) : 0;
+}
+
 static int frame_step_mode(void) {
     unsigned v = cfg_version();
     if (v == fs.seen) return fs.mode;
@@ -151,7 +157,7 @@ static int frame_step_mode(void) {
 // (acc) is written; the measure stays what the game left there (other code may read it). Returns the step primed
 // (FS_HOST), 0 when the game's own code decides (FS_GAME, the first-frame flag, an interval that is not 1 or 2).
 static int frame_step_prime(uint8_t *f, int mode) {
-    int64_t hz = *(const int64_t *)(uintptr_t)GUEST_TICK_HZ;
+    int64_t hz = guest_tick_hz();
     if (hz < 1000000 || hz > 10000000000ll) hz = 1000000000ll / RT_TICK_NS;   // not set yet: the runtime's
     int64_t vt = hz / 60, acc, measured, whole;
     memcpy(&acc, f + FRAME_ACC, 8), memcpy(&measured, f + FRAME_MEASURED, 8), memcpy(&whole, f + FRAME_WHOLE, 8);
@@ -199,7 +205,7 @@ static void frame_step_done(const uint8_t *f, int mode) {
     fs.step = iv >= 1 && iv <= 2 ? (int)iv : 1;
     fs.at[fs.step]++;
     if (mode == FS_GAME) {   // the game's own account, for the log
-        int64_t hz = *(const int64_t *)(uintptr_t)GUEST_TICK_HZ;
+        int64_t hz = guest_tick_hz();
         fs.debt = hz > 0 ? (double)*(const int64_t *)(f + FRAME_ACC) * 60.0 / (double)hz : 0;
     }
 }
@@ -220,7 +226,7 @@ static int frame_step_begin(uint8_t *f, int mode) {
     if (!said++)
         rt_log("game: frame step on (MKW_FRAME_STEP, %s): the game's mode word is %u, its interval %u, its vblank wait "
                "%u, tick frequency %lld; debt cap %.1f vsyncs", mode == FS_GAME ? "game" : "host", own,
-               *(const uint32_t *)(f + FRAME_INTERVAL), *vb, *(const long long *)(uintptr_t)GUEST_TICK_HZ, fs.cap);
+               *(const uint32_t *)(f + FRAME_INTERVAL), *vb, (long long)guest_tick_hz(), fs.cap);
     fs.primed = 0;
     if (own) {   // the game fixed its interval: its own 30 fps mode is held as it says
         fs.prev = 0, fs.step = 0, fs.debt = 0;
@@ -289,7 +295,8 @@ static void dynres_note(void) {
     static uint64_t t0, n, meter_p, rs_p, last_check;
     static double sum_us, max_us, sum_scale, min_scale = 9, max_scale;
     static uint32_t idx_changes, last_idx = ~0u;
-    if (on < 0) on = rt_knob("DYNRES_LOG", "1");
+    // the GOT addresses below are 1.0.0's (upstream-merge 2026-11-14: off for another game version)
+    if (on < 0) on = rt_knob("DYNRES_LOG", "1") && rt_version()->number == 100;
     if (!on) return;
     uint64_t now = kern_now_ns();
     if (now - last_check > 1000000000ull) {   // the objects, checked once a second
@@ -369,7 +376,7 @@ static void host_frame_update(Cpu *c) {
         rt_log("game: present interval chosen by the game again (MKW_FPS auto)");
     }
     uint64_t obj = c->x[0], t0 = kern_now_ns();
-    rt_call(c, GUEST_FRAME_UPDATE, 1, obj);
+    rt_call(c, rt_main_addr(rt_version()->frame_update), 1, obj);
     if (stepping) frame_step_done((const uint8_t *)(uintptr_t)obj, fstep);
     frame_trace(obj, t0);
     dynres_note();
@@ -380,10 +387,16 @@ void frame_rate_host(uint64_t patch_page) { rt_register_host(patch_page + FRAME_
 
 // After the loader relocated main: the vtable slot calls host_frame_update instead.
 void frame_rate_init(uint64_t patch_page) {
-    uint64_t *slot = (uint64_t *)(uintptr_t)GUEST_FRAME_UPDATE_SLOT;
-    if (*slot != GUEST_FRAME_UPDATE) {
+    const RtVersion *v = rt_version();
+    uint64_t at = rt_main_addr(v->frame_slot), fn = rt_main_addr(v->frame_update);
+    if (!at || !fn) {
+        rt_log("game: no frame update address for game version %s: MKW_FPS has no effect", v->display);
+        return;
+    }
+    uint64_t *slot = (uint64_t *)(uintptr_t)at;
+    if (*slot != fn) {
         rt_log("game: vtable slot %#llx holds %#llx, not the frame update: MKW_FPS has no effect",
-               (unsigned long long)GUEST_FRAME_UPDATE_SLOT, (unsigned long long)*slot);
+               (unsigned long long)at, (unsigned long long)*slot);
         return;
     }
     *slot = patch_page + FRAME_HOST;

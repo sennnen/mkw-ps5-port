@@ -90,7 +90,7 @@ static int qhead, qn, qcap;
 // whoever takes the queue lock next submits the waiting parts first (vk_queue_lock), so every other queue operation
 // (upload batches, sparse binds, the present, the submission's last part) still comes after them.
 typedef struct {
-    VkCommandBufferSubmitInfo cbi[2 + VK_SPLIT_EXTRA];
+    VkCommandBufferSubmitInfo cbi[3 + VK_SPLIT_EXTRA];   // prologue, part, extras, tail (vk_sync_split_with)
     VkSemaphoreSubmitInfo wait, sig[3];
     VkSubmitInfo2 si;
     uint64_t fence, order;   // order: the sparse order value it signals (0 none), for MKW_QUEUE_SPLIT=2
@@ -132,6 +132,19 @@ void vk_queue_check_order(uint64_t fence, uint64_t order_signal, const char *wha
 }
 
 static void fw_mark_queued(uint64_t v);
+// What the submission side is doing, for the line a fence wait that reaches its limit logs (stall_log, #138): since
+// when a vkQueueSubmit2 has been running, and the completion thread waiting for the GPU or running a callback (which
+// fn); 0 when not.
+static int64_t qsub_since, comp_gpu_since, comp_cb_since;
+static void (*comp_cb_fn)(void *);
+
+static VkResult queue_submit(VkQueue q, const VkSubmitInfo2 *si) {
+    __atomic_store_n(&qsub_since, (int64_t)kern_now_ns(), __ATOMIC_RELAXED);
+    VkResult r = vkQueueSubmit2(q, 1, si, VK_NULL_HANDLE);
+    __atomic_store_n(&qsub_since, 0, __ATOMIC_RELAXED);
+    return r;
+}
+
 static void part_sent(uint64_t fence, VkResult r) {   // sending lock held
     vk_tl_queue_submit(fence);
     fw_mark_queued(fence);
@@ -150,7 +163,7 @@ void vk_sync_parts_flush(void) {
         PendPart *p = &parts[hd % PEND_CAP];
         vk_queue_check_order(p->fence, p->order, "a part");
         uint64_t t0 = kern_now_ns();
-        VkResult r = vkQueueSubmit2(q, 1, &p->si, VK_NULL_HANDLE);
+        VkResult r = queue_submit(q, &p->si);
         pend_ns += kern_now_ns() - t0;
         VK_CENSUS(VK_CN_QSUBMIT), VK_CENSUS_ADD(VK_CN_QSUBMIT_NS, kern_now_ns() - t0);
         if (is_submitter) pend_by_thread++;
@@ -401,6 +414,7 @@ static void run_cb(const Pending *p) {   // st_lock not held
     }
 }
 
+#define HANG_NS 5000000000ull   // no frame's submission takes seconds; a load's uploads are many short ones
 static void completion_main(void *arg) {
     VkCtx *c = arg;
     vk_replay_prio();
@@ -416,6 +430,7 @@ static void completion_main(void *arg) {
             uint64_t want = done + 1;
             plat_mutex_unlock(&st_lock);
             gpu_wait_cfg();
+            __atomic_store_n(&comp_gpu_since, (int64_t)kern_now_ns(), __ATOMIC_RELAXED);
             if (gpu_poll_us > 0) {
                 reached = gpu_poll_wait(c, want);
             } else {
@@ -425,6 +440,20 @@ static void completion_main(void *arg) {
                 if (r == VK_ERROR_DEVICE_LOST) vk_exec_recent_log();
                 if (r != VK_SUCCESS && r != VK_TIMEOUT) rt_fatal("vk: vkWaitSemaphores failed (%d; device lost?)", (int)r);
                 vkGetSemaphoreCounterValue(c->device, c->timeline, &reached);
+            }
+            __atomic_store_n(&comp_gpu_since, 0, __ATOMIC_RELAXED);
+            // A hang the driver never reports as a lost device (NVIDIA 620.70.06 on Linux, Xid 109 "CTX SWITCH
+            // TIMEOUT", six times on 13/11/2026: this wait timed out for ever and the log named nothing; #13, #206):
+            // after HANG_NS without the timeline moving, the breadcrumbs say what the GPU had started and not finished.
+            static uint64_t stuck_since;   // this thread only
+            static int hang_logged;
+            if (reached >= want) stuck_since = 0;
+            else if (!stuck_since) stuck_since = kern_now_ns();
+            else if (!hang_logged && kern_now_ns() - stuck_since >= HANG_NS) {
+                rt_log("vk: the GPU has not finished submission %llu in %d s and the driver reports no device loss",
+                       (unsigned long long)want, (int)(HANG_NS / 1000000000ull));
+                vk_crumbs_report_hang();
+                hang_logged = 1;
             }
             plat_mutex_lock(&st_lock);
             if (reached > issued) reached = issued;
@@ -442,7 +471,10 @@ static void completion_main(void *arg) {
                 continue;
             }
             plat_mutex_unlock(&st_lock);
+            __atomic_store_n(&comp_cb_fn, p.fn, __ATOMIC_RELAXED);
+            __atomic_store_n(&comp_cb_since, (int64_t)kern_now_ns(), __ATOMIC_RELAXED);
             run_cb(&p);
+            __atomic_store_n(&comp_cb_since, 0, __ATOMIC_RELAXED);
             plat_mutex_lock(&st_lock);
         }
         if (reached > done) {
@@ -696,7 +728,7 @@ VkCommandBuffer vk_sync_split_with(const VkCommandBuffer *extra, int nextra) {
         part_defer(&si, pro ? cbi : cbi + 1, (int)si.commandBufferInfoCount, sig, cur_fence, so.ssem ? so.signal : 0);
     } else {
         uint64_t cn0 = vk_census_on ? kern_now_ns() : 0;
-        VkResult r = vkQueueSubmit2(c->gfx_queue, 1, &si, VK_NULL_HANDLE);
+        VkResult r = queue_submit(c->gfx_queue, &si);
         if (cn0) VK_CENSUS(VK_CN_QSUBMIT), VK_CENSUS_ADD(VK_CN_QSUBMIT_NS, kern_now_ns() - cn0);
         part_sent(cur_fence, r);
     }
@@ -844,7 +876,7 @@ uint64_t vk_sync_submit(const uint64_t *handles, int n) {
         else vk_queue_order_unlock();
     } else {
         uint64_t cn0 = vk_census_on ? kern_now_ns() : 0;
-        VkResult r = vkQueueSubmit2(c->gfx_queue, 1, &si, VK_NULL_HANDLE);
+        VkResult r = queue_submit(c->gfx_queue, &si);
         if (cn0) VK_CENSUS(VK_CN_QSUBMIT), VK_CENSUS_ADD(VK_CN_QSUBMIT_NS, kern_now_ns() - cn0);
         vk_queue_unlock();
         fw_mark(1, fence, kern_now_ns());
@@ -926,10 +958,42 @@ int vk_sync_fence_wait(uint64_t value, uint64_t timeout_ns) {
     return ok;
 }
 
+// A wait that reached its limit (100 ms or more): where the value is (reserved by the replay, handed to the queue,
+// reached by the GPU, released to waiters) and what the submission side was doing, to tell a GPU that has not finished
+// from a submission held up (by the driver, a callback or the replay). The first 20, then one in 50.
+static void stall_log(uint64_t value, uint64_t waited_ns, uint64_t res, uint64_t iss, uint64_t dn) {
+    static unsigned n;
+    unsigned k = __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED);
+    if (k > 20 && k % 50) return;
+    VkCtx *c = vk_ctx();
+    uint64_t gpu = 0;
+    vkGetSemaphoreCounterValue(c->device, c->timeline, &gpu);
+    int64_t now = (int64_t)kern_now_ns();
+    int64_t qs = __atomic_load_n(&qsub_since, __ATOMIC_RELAXED), gs = __atomic_load_n(&comp_gpu_since, __ATOMIC_RELAXED);
+    int64_t cs = __atomic_load_n(&comp_cb_since, __ATOMIC_RELAXED);
+    void (*fn)(void *) = __atomic_load_n(&comp_cb_fn, __ATOMIC_RELAXED);
+    unsigned inflight;
+    int building;
+    vk_pipeline_async_busy(&inflight, &building);
+    char sub[48] = "idle", comp[96] = "idle";
+    if (qs) snprintf(sub, sizeof sub, "in vkQueueSubmit2 for %.1f ms", (double)(now - qs) / 1e6);
+    if (cs)
+        snprintf(comp, sizeof comp, "in the callback build/mkw+%#llx for %.1f ms",
+                 (unsigned long long)((uintptr_t)fn - plat_exe_base()), (double)(now - cs) / 1e6);
+    else if (gs)
+        snprintf(comp, sizeof comp, "waiting for the GPU for %.1f ms", (double)(now - gs) / 1e6);
+    rt_log("vk: fence wait %u for %llu gave up after %.1f ms: reserved %llu issued %llu queued %llu gpu %llu done %llu, "
+           "parts waiting %d; submit %s; completion thread %s; pipelines %u queued or building, %d workers busy", k,
+           (unsigned long long)value, (double)waited_ns / 1e6, (unsigned long long)res, (unsigned long long)iss,
+           (unsigned long long)vk_sync_fence_queued(), (unsigned long long)gpu, (unsigned long long)dn,
+           (int)PEND_N(), sub, comp, inflight, building);
+}
+
 static int fence_wait_impl(uint64_t value, uint64_t timeout_ns) {
     vk_sync_start();
     plat_mutex_lock(&st_lock);
     int ok;
+    uint64_t stall_ns = 0, res = 0, iss = 0, dn = 0;   // for stall_log (ours: waited is taken below)
     if (value > issued && value > reserved) {
         ok = 0;   // never submitted nor queued: never reached (as in the null back end)
     } else {
@@ -970,9 +1034,11 @@ static int fence_wait_impl(uint64_t value, uint64_t timeout_ns) {
             __atomic_fetch_add(&fw_part[3], t1 - dd, __ATOMIC_RELAXED);
             VK_CENSUS(VK_CN_FWAIT), VK_CENSUS_ADD(VK_CN_FWAIT_NS, t1 - t0);
         }
+        if (!ok) stall_ns = kern_now_ns() - t0, res = reserved, iss = issued, dn = done;
     }
     plat_mutex_unlock(&st_lock);
     gpu_wait_log();
+    if (!ok && stall_ns >= 100000000ull) stall_log(value, stall_ns, res, iss, dn);
     return ok;
 }
 

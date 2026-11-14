@@ -1,18 +1,20 @@
-From 75d6eec06e44ac7d77e9779e1960b3041a050f5f Mon Sep 17 00:00:00 2001
+From f835fb546a6c34a934a0bf5e682c007b654898be Mon Sep 17 00:00:00 2001
 From: Sennen Aldwinckle-Carr <sennen@Sennens-MacBook-Air.local>
-Date: Fri, 13 Nov 2026 21:18:06 +0000
-Subject: [PATCH 1/6] wsi/videoout: a VRR title's 119.88 Hz kept when the
- display idles in its VRR range before the first flip (MKW port, local)
+Date: Sat, 14 Nov 2026 01:55:53 +0000
+Subject: [PATCH] wsi/videoout: VRR titles keep 119.88 Hz when the display
+ idles in its VRR range; an HDR10 surface format (A2B10G10R10, ST 2084: an SDR
+ set changed in place to VideoOut format 0x8100070422000000); the WSI's
+ messages kept for wsi_videoout_messages() (MKW port, local)
 
 ---
- src/vulkan/wsi/wsi_common_videoout.c | 34 +++++++++++++++++++++-------
- 1 file changed, 26 insertions(+), 8 deletions(-)
+ src/vulkan/wsi/wsi_common_videoout.c | 177 +++++++++++++++++++++------
+ 1 file changed, 142 insertions(+), 35 deletions(-)
 
 diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_videoout.c
-index d8dc6bf4f6c..4c886ea5eed 100644
+index d8dc6bf4f6c..1e1491a811c 100644
 --- a/src/vulkan/wsi/wsi_common_videoout.c
 +++ b/src/vulkan/wsi/wsi_common_videoout.c
-@@ -78,6 +78,14 @@
+@@ -78,6 +78,48 @@
   * (a 120 Hz mode that requires VRR), which turns the system's VRR off; retail titles with VRR
   * declare 0x40 with 0x40000. VideoOut itself grants mode 15 or refuses it. */
  #define VIDEOOUT_ATTRIBUTE3_HIGH_FRAME_RATE 0x40u
@@ -24,10 +26,66 @@ index d8dc6bf4f6c..4c886ea5eed 100644
 +#define VIDEOOUT_ATTRIBUTE3_VRR 0x40000u
 +#define VIDEOOUT_VRR_IDLE_MIN_NS UINT64_C(17500000)
 +#define VIDEOOUT_VRR_IDLE_MAX_NS UINT64_C(25000000)
++/* HDR10 scanout: a 10-bit A2B10G10R10 buffer (red in the low bits) holding BT.2100 PQ, the pixel format retail
++ * titles were observed registering (AnyPS5 PR notes; not Sony documentation: UNVERIFIED). Offered as the surface
++ * format A2B10G10R10_UNORM_PACK32 in VK_COLOR_SPACE_HDR10_ST2084_EXT (MKW port, local). */
++#define PS5_VIDEO_OUT_PIXEL_FORMAT_A2B10G10R10_PQ UINT64_C(0x8100070422000000)
++#if defined(__PROSPERO__)
++int sceVideoOutSubmitChangeBufferAttribute2(int32_t handle, int32_t set_index, const void *attribute, void *option);
++#else
++static int
++sceVideoOutSubmitChangeBufferAttribute2(int32_t handle, int32_t set_index, const void *attribute, void *option)
++{
++   return 0;
++}
++#endif
++
++/* The WSI's messages: stderr, and the last ones kept for wsi_videoout_messages() (a title's stderr goes nowhere on the
++ * PS5; MKW port, local). Unlocked: they are rare (opening the output, registering, a failed flip) and a reader only
++ * logs them. */
++static char videoout_messages[2048];
++static unsigned videoout_messages_len;
++#define VO_LOG(...)                                                                                              \
++   do {                                                                                                          \
++      fprintf(stderr, __VA_ARGS__);                                                                              \
++      char vo_line_[256];                                                                                        \
++      int vo_n_ = snprintf(vo_line_, sizeof(vo_line_), __VA_ARGS__);                                             \
++      if (vo_n_ > 0) {                                                                                           \
++         if (vo_n_ > (int)sizeof(vo_line_) - 1)                                                                  \
++            vo_n_ = sizeof(vo_line_) - 1;                                                                        \
++         if (videoout_messages_len + vo_n_ >= sizeof(videoout_messages))                                         \
++            videoout_messages_len = 0;                                                                           \
++         memcpy(videoout_messages + videoout_messages_len, vo_line_, vo_n_);                                     \
++         videoout_messages_len += vo_n_;                                                                         \
++         videoout_messages[videoout_messages_len] = '\0';                                                       \
++      }                                                                                                          \
++   } while (0)
  
  #if !defined(__PROSPERO__)
  /* The host model: flips show at once and a vblank comes every millisecond,
-@@ -315,23 +323,28 @@ struct wsi_videoout {
+@@ -260,8 +302,11 @@ struct wsi_videoout_output {
+    struct wsi_videoout_set {
+       const struct wsi_videoout_size *size;
+       uint8_t *buffers;
+-   } sets[VIDEOOUT_SIZES];
++      bool hdr;
++   } sets[VIDEOOUT_SIZES * 2];
+    uint32_t set_count;
++   /* VideoOut's answer to the last refused registration (0 none), for wsi_videoout_last_error(). */
++   int last_register_error;
+    /* The argument of the latest flip submitted; each flip's is one more. */
+    int64_t flip_argument;
+    struct {
+@@ -271,7 +316,7 @@ struct wsi_videoout_output {
+       bool held;
+       /* Presented, its flip waiting for the frame. */
+       bool pending;
+-   } buffer[VIDEOOUT_BUFFERS * VIDEOOUT_SIZES];
++   } buffer[VIDEOOUT_BUFFERS * VIDEOOUT_SIZES * 2];
+    /* The swapchain presenting now; older ones are retired. */
+    struct wsi_videoout_swapchain *current;
+ 
+@@ -315,23 +360,28 @@ struct wsi_videoout {
  /* --- VideoOut ------------------------------------------------------------ */
  
  /* The title's param.json: /app0's, or the one PS5_VIDEOOUT_PARAM_JSON names, for a title
@@ -63,7 +121,16 @@ index d8dc6bf4f6c..4c886ea5eed 100644
  }
  
  /* The refresh period: the median of a few intervals between vblank waits,
-@@ -390,7 +403,12 @@ videoout_open_locked(void)
+@@ -371,7 +421,7 @@ videoout_open_locked(void)
+    out->opened = true;
+    out->handle = sceVideoOutOpen(PS5_VIDEO_OUT_USER_SYSTEM, 0, 0, NULL);
+    if (out->handle < 0) {
+-      fprintf(stderr, "wsi/videoout: sceVideoOutOpen failed: 0x%08x\n", (unsigned)out->handle);
++      VO_LOG("wsi/videoout: sceVideoOutOpen failed: 0x%08x\n", (unsigned)out->handle);
+       return false;
+    }
+    if (videoout_title_declares_high_frame_rate()) {
+@@ -390,20 +440,25 @@ videoout_open_locked(void)
        if (out->high_frame_rate) {
           /* A period of 0 is a failed wait: never taken for 119.88 Hz */
           const uint64_t period = videoout_vblank_period_ns(out->handle);
@@ -71,69 +138,44 @@ index d8dc6bf4f6c..4c886ea5eed 100644
 +         const bool vrr_idle = (videoout_title_attribute3() & VIDEOOUT_ATTRIBUTE3_VRR) != 0 &&
 +                               period >= VIDEOOUT_VRR_IDLE_MIN_NS && period <= VIDEOOUT_VRR_IDLE_MAX_NS;
 +         if (vrr_idle)
-+            fprintf(stderr, "wsi/videoout: 119.88 Hz accepted; a vblank every %.3f ms before any flip: VRR idling\n",
++            VO_LOG("wsi/videoout: 119.88 Hz accepted; a vblank every %.3f ms before any flip: VRR idling\n",
 +                    (double)period / 1e6);
 +         if (!vrr_idle && (period == 0 || period > VIDEOOUT_HIGH_REFRESH_LIMIT_NS)) {
              sceVideoOutConfigureOutput(out->handle, PS5_VIDEO_OUT_MODE_RESTORE, NULL, NULL, NULL);
              out->high_frame_rate = false;
              if (period == 0)
--- 
-2.55.0
-
-From a9f093f973d8d09b179fad7d8f5e73113167c97d Mon Sep 17 00:00:00 2001
-From: Sennen Aldwinckle-Carr <sennen@Sennens-MacBook-Air.local>
-Date: Fri, 13 Nov 2026 22:19:52 +0000
-Subject: [PATCH 2/6] wsi/videoout: an HDR10 surface format (A2B10G10R10 PQ,
- VideoOut pixel format 0x8100070422000000) and wsi_videoout_last_error() (MKW
- port, local)
-
----
- src/vulkan/wsi/wsi_common_videoout.c | 53 +++++++++++++++++++---------
- 1 file changed, 37 insertions(+), 16 deletions(-)
-
-diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_videoout.c
-index 4c886ea5eed..077a7148314 100644
---- a/src/vulkan/wsi/wsi_common_videoout.c
-+++ b/src/vulkan/wsi/wsi_common_videoout.c
-@@ -86,6 +86,10 @@
- #define VIDEOOUT_ATTRIBUTE3_VRR 0x40000u
- #define VIDEOOUT_VRR_IDLE_MIN_NS UINT64_C(17500000)
- #define VIDEOOUT_VRR_IDLE_MAX_NS UINT64_C(25000000)
-+/* HDR10 scanout: a 10-bit A2B10G10R10 buffer (red in the low bits) holding BT.2100 PQ, the pixel format retail
-+ * titles were observed registering (AnyPS5 PR notes; not Sony documentation: UNVERIFIED). Offered as the surface
-+ * format A2B10G10R10_UNORM_PACK32 in VK_COLOR_SPACE_HDR10_ST2084_EXT (MKW port, local). */
-+#define PS5_VIDEO_OUT_PIXEL_FORMAT_A2B10G10R10_PQ UINT64_C(0x8100070422000000)
- 
- #if !defined(__PROSPERO__)
- /* The host model: flips show at once and a vblank comes every millisecond,
-@@ -268,8 +272,11 @@ struct wsi_videoout_output {
-    struct wsi_videoout_set {
-       const struct wsi_videoout_size *size;
-       uint8_t *buffers;
--   } sets[VIDEOOUT_SIZES];
-+      bool hdr;
-+   } sets[VIDEOOUT_SIZES * 2];
-    uint32_t set_count;
-+   /* VideoOut's answer to the last refused registration (0 none), for wsi_videoout_last_error(). */
-+   int last_register_error;
-    /* The argument of the latest flip submitted; each flip's is one more. */
-    int64_t flip_argument;
-    struct {
-@@ -279,7 +286,7 @@ struct wsi_videoout_output {
-       bool held;
-       /* Presented, its flip waiting for the frame. */
-       bool pending;
--   } buffer[VIDEOOUT_BUFFERS * VIDEOOUT_SIZES];
-+   } buffer[VIDEOOUT_BUFFERS * VIDEOOUT_SIZES * 2];
-    /* The swapchain presenting now; older ones are retired. */
-    struct wsi_videoout_swapchain *current;
- 
-@@ -450,6 +457,16 @@ wsi_videoout_set_flip_rate(int rate)
+-               fprintf(stderr, "wsi/videoout: 119.88 Hz accepted, but a vblank wait failed; 59.94 Hz restored\n");
++               VO_LOG("wsi/videoout: 119.88 Hz accepted, but a vblank wait failed; 59.94 Hz restored\n");
+             else
+-               fprintf(stderr,
++               VO_LOG(
+                        "wsi/videoout: 119.88 Hz accepted, but a vblank comes every %.3f ms; 59.94 Hz restored\n",
+                        (double)period / 1e6);
+          }
+       } else if (supported > 0) {
+-         fprintf(stderr, "wsi/videoout: 119.88 Hz refused (%d); presenting at 59.94 Hz\n", configured);
++         VO_LOG("wsi/videoout: 119.88 Hz refused (%d); presenting at 59.94 Hz\n", configured);
+       } else {
+-         fprintf(stderr,
++         VO_LOG(
+                  "wsi/videoout: 119.88 Hz not offered on the console's present output (%d); presenting at 59.94 Hz\n",
+                  supported);
+       }
+@@ -432,6 +487,25 @@ wsi_videoout_set_flip_rate(int rate)
     return result;
  }
  
 +/* VideoOut's answer to the last refused buffer registration (an HDR10 set the output did not take), 0 when none was
 + * refused (MKW port, local). */
++/* The WSI's latest messages (newline-separated, the oldest dropped when full) (MKW port, local). */
++PUBLIC const char *wsi_videoout_messages(void);
++
++PUBLIC const char *
++wsi_videoout_messages(void)
++{
++   return videoout_messages;
++}
++
 +PUBLIC int wsi_videoout_last_error(void);
 +
 +PUBLIC int
@@ -145,7 +187,7 @@ index 4c886ea5eed..077a7148314 100644
  PUBLIC int wsi_videoout_handle(void);
  
  /* VideoOut's handle for the title's own read-only status calls
-@@ -480,11 +497,11 @@ videoout_settle_modes(void)
+@@ -462,11 +536,11 @@ videoout_settle_modes(void)
  /* The set of buffers of a size, cleared and registered the first time a
   * swapchain of that size is made, and kept. Under lock. */
  static VkResult
@@ -159,403 +201,21 @@ index 4c886ea5eed..077a7148314 100644
           *set_out = &out->sets[i];
           return VK_SUCCESS;
        }
-@@ -525,20 +542,22 @@ videoout_register_locked(const struct wsi_videoout_size *size, const struct wsi_
+@@ -507,20 +581,40 @@ videoout_register_locked(const struct wsi_videoout_size *size, const struct wsi_
     for (uint32_t i = 0; i < VIDEOOUT_BUFFERS; i++)
        registered[i] = (struct ps5_video_out_buffer){.data = buffers + i * size->buffer_bytes};
     uint8_t attribute[PS5_VIDEO_OUT_ATTRIBUTE_BYTES] = {0};
 -   sceVideoOutSetBufferAttribute2(attribute, PS5_VIDEO_OUT_PIXEL_FORMAT_B8G8R8A8_SDR,
-+   sceVideoOutSetBufferAttribute2(attribute,
-+                                  hdr ? PS5_VIDEO_OUT_PIXEL_FORMAT_A2B10G10R10_PQ : PS5_VIDEO_OUT_PIXEL_FORMAT_B8G8R8A8_SDR,
-                                   PS5_VIDEO_OUT_TILING_64KB_R_X, size->extent.width, size->extent.height, 0, 0, 0);
+-                                  PS5_VIDEO_OUT_TILING_64KB_R_X, size->extent.width, size->extent.height, 0, 0, 0);
++   /* SDR buffers registered; for HDR10 then changed in place to the 10-bit PQ format with
++    * SubmitChangeBufferAttribute2, as the homebrew players that output HDR do. VideoOut answers 0x80290003 to a 10-bit
++    * format, registered or changed, unless the title's param.json declares HDR (attribute 0x62000000); registering
++    * the 10-bit format directly with the declaration was not tried (MKW port, local). */
++   sceVideoOutSetBufferAttribute2(attribute, PS5_VIDEO_OUT_PIXEL_FORMAT_B8G8R8A8_SDR, PS5_VIDEO_OUT_TILING_64KB_R_X,
++                                  size->extent.width, size->extent.height, 0, 0, 0);
     if (result == 0)
        result = sceVideoOutRegisterBuffers2(out->handle, (int32_t)index, (int32_t)(index * VIDEOOUT_BUFFERS),
                                             registered, VIDEOOUT_BUFFERS, attribute, 0, NULL);
-    if (result != 0) {
--      fprintf(stderr, "wsi/videoout: the %ux%u framebuffers were not registered as set %u: 0x%08x\n",
--              size->extent.width, size->extent.height, index, (unsigned)result);
-+      fprintf(stderr, "wsi/videoout: the %ux%u %s framebuffers were not registered as set %u: 0x%08x\n",
-+              size->extent.width, size->extent.height, hdr ? "HDR10" : "SDR", index, (unsigned)result);
-+      out->last_register_error = result;
-       /* The memory stays: VideoOut may hold a buffer it was given. */
-       return VK_ERROR_INITIALIZATION_FAILED;
-    }
-    fprintf(stderr, "wsi/videoout: %ux%u framebuffers registered as set %u, buffers %u-%u\n", size->extent.width,
-            size->extent.height, index, index * VIDEOOUT_BUFFERS, index * VIDEOOUT_BUFFERS + VIDEOOUT_BUFFERS - 1);
--   out->sets[index] = (struct wsi_videoout_set){.size = size, .buffers = buffers};
-+   out->sets[index] = (struct wsi_videoout_set){.size = size, .buffers = buffers, .hdr = hdr};
-    out->set_count = index + 1;
-    *set_out = &out->sets[index];
-    return VK_SUCCESS;
-@@ -868,9 +887,10 @@ videoout_surface_get_capabilities2(VkIcdSurfaceBase *icd_surface, struct wsi_dev
-    return VK_SUCCESS;
- }
- 
--static const VkFormat videoout_formats[] = {
--   VK_FORMAT_B8G8R8A8_UNORM,
--   VK_FORMAT_B8G8R8A8_SRGB,
-+static const VkSurfaceFormatKHR videoout_formats[] = {
-+   {VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR},
-+   {VK_FORMAT_B8G8R8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR},
-+   {VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT},
- };
- 
- static VkResult
-@@ -881,8 +901,7 @@ videoout_surface_get_formats(VkIcdSurfaceBase *surface, struct wsi_device *wsi_d
-    for (unsigned i = 0; i < ARRAY_SIZE(videoout_formats); i++) {
-       vk_outarray_append_typed(VkSurfaceFormatKHR, &out, f)
-       {
--         f->format = videoout_formats[i];
--         f->colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-+         *f = videoout_formats[i];
-       }
-    }
-    return vk_outarray_status(&out);
-@@ -897,8 +916,7 @@ videoout_surface_get_formats2(VkIcdSurfaceBase *surface, struct wsi_device *wsi_
-       vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, f)
-       {
-          assert(f->sType == VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR);
--         f->surfaceFormat.format = videoout_formats[i];
--         f->surfaceFormat.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-+         f->surfaceFormat = videoout_formats[i];
-       }
-    }
-    return vk_outarray_status(&out);
-@@ -1180,9 +1198,12 @@ videoout_surface_create_swapchain(VkIcdSurfaceBase *icd_surface, VkDevice device
-    if (mode->high_frame_rate && !out->high_mode_offered)
-       return VK_ERROR_INITIALIZATION_FAILED;
- 
-+   const bool hdr = pCreateInfo->imageColorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT;
-+   if (hdr && pCreateInfo->imageFormat != VK_FORMAT_A2B10G10R10_UNORM_PACK32)
-+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    const struct wsi_videoout_set *set = NULL;
-    mtx_lock(&out->lock);
--   VkResult result = videoout_register_locked(mode->size, &set);
-+   VkResult result = videoout_register_locked(mode->size, hdr, &set);
-    if (result == VK_SUCCESS && out->current && out->current != (struct wsi_videoout_swapchain *)
-                                                  wsi_swapchain_from_handle(pCreateInfo->oldSwapchain))
-       result = VK_ERROR_NATIVE_WINDOW_IN_USE_KHR;
--- 
-2.55.0
-
-From 4cfbd751014a5d288ec88ac5dc07716f49d2b9b2 Mon Sep 17 00:00:00 2001
-From: Sennen Aldwinckle-Carr <sennen@Sennens-MacBook-Air.local>
-Date: Fri, 13 Nov 2026 22:22:43 +0000
-Subject: [PATCH 3/6] wsi/videoout: messages kept for wsi_videoout_messages();
- the silent failures logged (MKW port, local)
-
----
- src/vulkan/wsi/wsi_common_videoout.c | 64 ++++++++++++++++++++++------
- 1 file changed, 52 insertions(+), 12 deletions(-)
-
-diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_videoout.c
-index 077a7148314..738bed2bf38 100644
---- a/src/vulkan/wsi/wsi_common_videoout.c
-+++ b/src/vulkan/wsi/wsi_common_videoout.c
-@@ -91,6 +91,26 @@
-  * format A2B10G10R10_UNORM_PACK32 in VK_COLOR_SPACE_HDR10_ST2084_EXT (MKW port, local). */
- #define PS5_VIDEO_OUT_PIXEL_FORMAT_A2B10G10R10_PQ UINT64_C(0x8100070422000000)
- 
-+/* The WSI's messages: stderr, and the last ones kept for wsi_videoout_messages() (a title's stderr goes nowhere on the
-+ * PS5; MKW port, local). */
-+static char videoout_messages[2048];
-+static unsigned videoout_messages_len;
-+#define VO_LOG(...)                                                                                              \
-+   do {                                                                                                          \
-+      fprintf(stderr, __VA_ARGS__);                                                                              \
-+      char vo_line_[256];                                                                                        \
-+      int vo_n_ = snprintf(vo_line_, sizeof(vo_line_), __VA_ARGS__);                                             \
-+      if (vo_n_ > 0) {                                                                                           \
-+         if (vo_n_ > (int)sizeof(vo_line_) - 1)                                                                  \
-+            vo_n_ = sizeof(vo_line_) - 1;                                                                        \
-+         if (videoout_messages_len + vo_n_ >= sizeof(videoout_messages))                                         \
-+            videoout_messages_len = 0;                                                                           \
-+         memcpy(videoout_messages + videoout_messages_len, vo_line_, vo_n_);                                     \
-+         videoout_messages_len += vo_n_;                                                                         \
-+         videoout_messages[videoout_messages_len] = '\0';                                                       \
-+      }                                                                                                          \
-+   } while (0)
-+
- #if !defined(__PROSPERO__)
- /* The host model: flips show at once and a vblank comes every millisecond,
-  * enough for the host builds to run the swapchain's logic. */
-@@ -391,7 +411,7 @@ videoout_open_locked(void)
-    out->opened = true;
-    out->handle = sceVideoOutOpen(PS5_VIDEO_OUT_USER_SYSTEM, 0, 0, NULL);
-    if (out->handle < 0) {
--      fprintf(stderr, "wsi/videoout: sceVideoOutOpen failed: 0x%08x\n", (unsigned)out->handle);
-+      VO_LOG( "wsi/videoout: sceVideoOutOpen failed: 0x%08x\n", (unsigned)out->handle);
-       return false;
-    }
-    if (videoout_title_declares_high_frame_rate()) {
-@@ -413,22 +433,22 @@ videoout_open_locked(void)
-          const bool vrr_idle = (videoout_title_attribute3() & VIDEOOUT_ATTRIBUTE3_VRR) != 0 &&
-                                period >= VIDEOOUT_VRR_IDLE_MIN_NS && period <= VIDEOOUT_VRR_IDLE_MAX_NS;
-          if (vrr_idle)
--            fprintf(stderr, "wsi/videoout: 119.88 Hz accepted; a vblank every %.3f ms before any flip: VRR idling\n",
-+            VO_LOG( "wsi/videoout: 119.88 Hz accepted; a vblank every %.3f ms before any flip: VRR idling\n",
-                     (double)period / 1e6);
-          if (!vrr_idle && (period == 0 || period > VIDEOOUT_HIGH_REFRESH_LIMIT_NS)) {
-             sceVideoOutConfigureOutput(out->handle, PS5_VIDEO_OUT_MODE_RESTORE, NULL, NULL, NULL);
-             out->high_frame_rate = false;
-             if (period == 0)
--               fprintf(stderr, "wsi/videoout: 119.88 Hz accepted, but a vblank wait failed; 59.94 Hz restored\n");
-+               VO_LOG( "wsi/videoout: 119.88 Hz accepted, but a vblank wait failed; 59.94 Hz restored\n");
-             else
--               fprintf(stderr,
-+               VO_LOG(
-                        "wsi/videoout: 119.88 Hz accepted, but a vblank comes every %.3f ms; 59.94 Hz restored\n",
-                        (double)period / 1e6);
-          }
-       } else if (supported > 0) {
--         fprintf(stderr, "wsi/videoout: 119.88 Hz refused (%d); presenting at 59.94 Hz\n", configured);
-+         VO_LOG( "wsi/videoout: 119.88 Hz refused (%d); presenting at 59.94 Hz\n", configured);
-       } else {
--         fprintf(stderr,
-+         VO_LOG(
-                  "wsi/videoout: 119.88 Hz not offered on the console's present output (%d); presenting at 59.94 Hz\n",
-                  supported);
-       }
-@@ -459,6 +479,15 @@ wsi_videoout_set_flip_rate(int rate)
- 
- /* VideoOut's answer to the last refused buffer registration (an HDR10 set the output did not take), 0 when none was
-  * refused (MKW port, local). */
-+/* The WSI's latest messages (newline-separated, the oldest dropped when full) (MKW port, local). */
-+PUBLIC const char *wsi_videoout_messages(void);
-+
-+PUBLIC const char *
-+wsi_videoout_messages(void)
-+{
-+   return videoout_messages;
-+}
-+
- PUBLIC int wsi_videoout_last_error(void);
- 
- PUBLIC int
-@@ -549,13 +578,13 @@ videoout_register_locked(const struct wsi_videoout_size *size, bool hdr, const s
-       result = sceVideoOutRegisterBuffers2(out->handle, (int32_t)index, (int32_t)(index * VIDEOOUT_BUFFERS),
-                                            registered, VIDEOOUT_BUFFERS, attribute, 0, NULL);
-    if (result != 0) {
--      fprintf(stderr, "wsi/videoout: the %ux%u %s framebuffers were not registered as set %u: 0x%08x\n",
-+      VO_LOG( "wsi/videoout: the %ux%u %s framebuffers were not registered as set %u: 0x%08x\n",
-               size->extent.width, size->extent.height, hdr ? "HDR10" : "SDR", index, (unsigned)result);
-       out->last_register_error = result;
-       /* The memory stays: VideoOut may hold a buffer it was given. */
-       return VK_ERROR_INITIALIZATION_FAILED;
-    }
--   fprintf(stderr, "wsi/videoout: %ux%u framebuffers registered as set %u, buffers %u-%u\n", size->extent.width,
-+   VO_LOG( "wsi/videoout: %ux%u framebuffers registered as set %u, buffers %u-%u\n", size->extent.width,
-            size->extent.height, index, index * VIDEOOUT_BUFFERS, index * VIDEOOUT_BUFFERS + VIDEOOUT_BUFFERS - 1);
-    out->sets[index] = (struct wsi_videoout_set){.size = size, .buffers = buffers, .hdr = hdr};
-    out->set_count = index + 1;
-@@ -596,7 +625,7 @@ videoout_flip_thread(void *data)
-          out->flip_argument = argument;
-          out->buffer[present.buffer].argument = argument;
-       } else {
--         fprintf(stderr, "wsi/videoout: sceVideoOutSubmitFlip(%u) failed: 0x%08x\n", present.buffer,
-+         VO_LOG( "wsi/videoout: sceVideoOutSubmitFlip(%u) failed: 0x%08x\n", present.buffer,
-                  (unsigned)result);
-       }
-       out->buffer[present.buffer].pending = false;
-@@ -958,7 +987,7 @@ videoout_create_image_mem(const struct wsi_swapchain *wsi_chain, const struct ws
-    VkMemoryRequirements reqs;
-    wsi->GetImageMemoryRequirements(wsi_chain->device, image->image, &reqs);
-    if (reqs.size > buffer_bytes || reqs.alignment > VIDEOOUT_BUFFER_ALIGNMENT) {
--      fprintf(stderr,
-+      VO_LOG(
-               "wsi/videoout: a %ux%u image needs %" PRIu64 " bytes aligned to %" PRIu64
-               "; its buffer has %" PRIu64 "\n",
-               chain->set->size->extent.width, chain->set->size->extent.height, (uint64_t)reqs.size,
-@@ -975,8 +1004,11 @@ videoout_create_image_mem(const struct wsi_swapchain *wsi_chain, const struct ws
-       return result;
- 
-    const uint32_t type_bits = reqs.memoryTypeBits & host_props.memoryTypeBits;
--   if (!type_bits)
-+   if (!type_bits) {
-+      VO_LOG("wsi/videoout: no memory type fits the image and the buffer (0x%x, 0x%x)\n", reqs.memoryTypeBits,
-+             host_props.memoryTypeBits);
-       return VK_ERROR_INITIALIZATION_FAILED;
-+   }
- 
-    const VkImportMemoryHostPointerInfoEXT import = {
-       .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
-@@ -1189,8 +1221,12 @@ videoout_surface_create_swapchain(VkIcdSurfaceBase *icd_surface, VkDevice device
-    const struct wsi_videoout_mode *mode = videoout_mode_from_handle(surface->displayMode);
-    if (pCreateInfo->imageExtent.width != mode->size->extent.width ||
-        pCreateInfo->imageExtent.height != mode->size->extent.height || pCreateInfo->minImageCount > VIDEOOUT_BUFFERS ||
--       !wsi_device->GetMemoryHostPointerPropertiesEXT)
-+       !wsi_device->GetMemoryHostPointerPropertiesEXT) {
-+      VO_LOG("wsi/videoout: swapchain %ux%u x%u does not fit the mode's %ux%u\n", pCreateInfo->imageExtent.width,
-+             pCreateInfo->imageExtent.height, pCreateInfo->minImageCount, mode->size->extent.width,
-+             mode->size->extent.height);
-       return VK_ERROR_INITIALIZATION_FAILED;
-+   }
- 
-    /* The output in the surface's mode: a mode other than the output's was not
-     * offered. */
-@@ -1222,6 +1258,8 @@ videoout_surface_create_swapchain(VkIcdSurfaceBase *icd_surface, VkDevice device
-    };
-    result = wsi_swapchain_init(wsi_device, &chain->base, device, pCreateInfo, &image_params.base, pAllocator);
-    if (result != VK_SUCCESS) {
-+      VO_LOG("wsi/videoout: wsi_swapchain_init failed (%d), format %d, colour space %d\n", (int)result,
-+             (int)pCreateInfo->imageFormat, (int)pCreateInfo->imageColorSpace);
-       vk_free(pAllocator, chain);
-       return result;
-    }
-@@ -1240,6 +1278,8 @@ videoout_surface_create_swapchain(VkIcdSurfaceBase *icd_surface, VkDevice device
-    for (uint32_t i = 0; i < num_images; i++) {
-       result = wsi_create_image(&chain->base, &chain->base.image_info, &chain->images[i]);
-       if (result != VK_SUCCESS) {
-+         VO_LOG("wsi/videoout: image %u of the swapchain failed (%d), format %d\n", i, (int)result,
-+                (int)pCreateInfo->imageFormat);
-          /* wsi_create_image destroyed the one that failed. */
-          for (uint32_t j = 0; j < i; j++)
-             wsi_destroy_image(&chain->base, &chain->images[j]);
--- 
-2.55.0
-
-From e7b243e6d1adfabdd951dfe5b13c743d0330846a Mon Sep 17 00:00:00 2001
-From: Sennen Aldwinckle-Carr <sennen@Sennens-MacBook-Air.local>
-Date: Fri, 13 Nov 2026 22:27:12 +0000
-Subject: [PATCH 4/6] wsi/videoout: probe both HDR10 pixel formats (MKW port,
- local)
-
----
- src/vulkan/wsi/wsi_common_videoout.c | 24 ++++++++++++++++++------
- 1 file changed, 18 insertions(+), 6 deletions(-)
-
-diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_videoout.c
-index 738bed2bf38..018952785c0 100644
---- a/src/vulkan/wsi/wsi_common_videoout.c
-+++ b/src/vulkan/wsi/wsi_common_videoout.c
-@@ -571,12 +571,24 @@ videoout_register_locked(const struct wsi_videoout_size *size, bool hdr, const s
-    for (uint32_t i = 0; i < VIDEOOUT_BUFFERS; i++)
-       registered[i] = (struct ps5_video_out_buffer){.data = buffers + i * size->buffer_bytes};
-    uint8_t attribute[PS5_VIDEO_OUT_ATTRIBUTE_BYTES] = {0};
--   sceVideoOutSetBufferAttribute2(attribute,
--                                  hdr ? PS5_VIDEO_OUT_PIXEL_FORMAT_A2B10G10R10_PQ : PS5_VIDEO_OUT_PIXEL_FORMAT_B8G8R8A8_SDR,
--                                  PS5_VIDEO_OUT_TILING_64KB_R_X, size->extent.width, size->extent.height, 0, 0, 0);
--   if (result == 0)
--      result = sceVideoOutRegisterBuffers2(out->handle, (int32_t)index, (int32_t)(index * VIDEOOUT_BUFFERS),
--                                           registered, VIDEOOUT_BUFFERS, attribute, 0, NULL);
-+   /* HDR10: red in the low bits first, then blue (0x8100070400000000), each answer logged (MKW port, probe) */
-+   static const uint64_t hdr_formats[] = {PS5_VIDEO_OUT_PIXEL_FORMAT_A2B10G10R10_PQ, UINT64_C(0x8100070400000000)};
-+   const unsigned tries = hdr ? ARRAY_SIZE(hdr_formats) : 1;
-+   int first_result = result;
-+   for (unsigned t = 0; t < tries; t++) {
-+      memset(attribute, 0, sizeof(attribute));
-+      const uint64_t format = hdr ? hdr_formats[t] : PS5_VIDEO_OUT_PIXEL_FORMAT_B8G8R8A8_SDR;
-+      sceVideoOutSetBufferAttribute2(attribute, format, PS5_VIDEO_OUT_TILING_64KB_R_X, size->extent.width,
-+                                     size->extent.height, 0, 0, 0);
-+      result = first_result;
-+      if (result == 0)
-+         result = sceVideoOutRegisterBuffers2(out->handle, (int32_t)index, (int32_t)(index * VIDEOOUT_BUFFERS),
-+                                              registered, VIDEOOUT_BUFFERS, attribute, 0, NULL);
-+      if (hdr)
-+         VO_LOG("wsi/videoout: HDR10 pixel format 0x%016" PRIx64 ": 0x%08x\n", format, (unsigned)result);
-+      if (result == 0)
-+         break;
-+   }
-    if (result != 0) {
-       VO_LOG( "wsi/videoout: the %ux%u %s framebuffers were not registered as set %u: 0x%08x\n",
-               size->extent.width, size->extent.height, hdr ? "HDR10" : "SDR", index, (unsigned)result);
--- 
-2.55.0
-
-From 28abdf0823634c104fbb4c335237c997b4e3cbb8 Mon Sep 17 00:00:00 2001
-From: Sennen Aldwinckle-Carr <sennen@Sennens-MacBook-Air.local>
-Date: Fri, 13 Nov 2026 22:30:05 +0000
-Subject: [PATCH 5/6] wsi/videoout: probe the PS4's 10-bit formats too (MKW
- port, local)
-
----
- src/vulkan/wsi/wsi_common_videoout.c | 7 ++++++-
- 1 file changed, 6 insertions(+), 1 deletion(-)
-
-diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_videoout.c
-index 018952785c0..1567aa9311d 100644
---- a/src/vulkan/wsi/wsi_common_videoout.c
-+++ b/src/vulkan/wsi/wsi_common_videoout.c
-@@ -572,7 +572,12 @@ videoout_register_locked(const struct wsi_videoout_size *size, bool hdr, const s
-       registered[i] = (struct ps5_video_out_buffer){.data = buffers + i * size->buffer_bytes};
-    uint8_t attribute[PS5_VIDEO_OUT_ATTRIBUTE_BYTES] = {0};
-    /* HDR10: red in the low bits first, then blue (0x8100070400000000), each answer logged (MKW port, probe) */
--   static const uint64_t hdr_formats[] = {PS5_VIDEO_OUT_PIXEL_FORMAT_A2B10G10R10_PQ, UINT64_C(0x8100070400000000)};
-+   static const uint64_t hdr_formats[] = {
-+      PS5_VIDEO_OUT_PIXEL_FORMAT_A2B10G10R10_PQ, UINT64_C(0x8100070400000000),
-+      /* the PS4's A2R10G10B10_BT2020_PQ (0x88740000), high word as the SDR one is, and as it is */
-+      UINT64_C(0x8874000000000000), UINT64_C(0x0000000088740000),
-+      /* the PS4's A2R10G10B10 / _SRGB (0x88060000 / 0x88000000), high word */
-+      UINT64_C(0x8806000000000000), UINT64_C(0x8800000000000000)};
-    const unsigned tries = hdr ? ARRAY_SIZE(hdr_formats) : 1;
-    int first_result = result;
-    for (unsigned t = 0; t < tries; t++) {
--- 
-2.55.0
-
-From 8a5431699078eb99450fa8f2a02cd32e93c9234c Mon Sep 17 00:00:00 2001
-From: Sennen Aldwinckle-Carr <sennen@Sennens-MacBook-Air.local>
-Date: Fri, 13 Nov 2026 22:36:33 +0000
-Subject: [PATCH 6/6] wsi/videoout: HDR10 by changing a registered SDR set's
- attribute (SubmitChangeBufferAttribute2) (MKW port, local)
-
----
- src/vulkan/wsi/wsi_common_videoout.c | 53 ++++++++++++++++------------
- 1 file changed, 31 insertions(+), 22 deletions(-)
-
-diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_videoout.c
-index 1567aa9311d..c04c34a83bb 100644
---- a/src/vulkan/wsi/wsi_common_videoout.c
-+++ b/src/vulkan/wsi/wsi_common_videoout.c
-@@ -90,6 +90,15 @@
-  * titles were observed registering (AnyPS5 PR notes; not Sony documentation: UNVERIFIED). Offered as the surface
-  * format A2B10G10R10_UNORM_PACK32 in VK_COLOR_SPACE_HDR10_ST2084_EXT (MKW port, local). */
- #define PS5_VIDEO_OUT_PIXEL_FORMAT_A2B10G10R10_PQ UINT64_C(0x8100070422000000)
-+#if defined(__PROSPERO__)
-+int sceVideoOutSubmitChangeBufferAttribute2(int32_t handle, int32_t set_index, const void *attribute, void *option);
-+#else
-+static int
-+sceVideoOutSubmitChangeBufferAttribute2(int32_t handle, int32_t set_index, const void *attribute, void *option)
-+{
-+   return 0;
-+}
-+#endif
- 
- /* The WSI's messages: stderr, and the last ones kept for wsi_videoout_messages() (a title's stderr goes nowhere on the
-  * PS5; MKW port, local). */
-@@ -571,28 +580,28 @@ videoout_register_locked(const struct wsi_videoout_size *size, bool hdr, const s
-    for (uint32_t i = 0; i < VIDEOOUT_BUFFERS; i++)
-       registered[i] = (struct ps5_video_out_buffer){.data = buffers + i * size->buffer_bytes};
-    uint8_t attribute[PS5_VIDEO_OUT_ATTRIBUTE_BYTES] = {0};
--   /* HDR10: red in the low bits first, then blue (0x8100070400000000), each answer logged (MKW port, probe) */
--   static const uint64_t hdr_formats[] = {
--      PS5_VIDEO_OUT_PIXEL_FORMAT_A2B10G10R10_PQ, UINT64_C(0x8100070400000000),
--      /* the PS4's A2R10G10B10_BT2020_PQ (0x88740000), high word as the SDR one is, and as it is */
--      UINT64_C(0x8874000000000000), UINT64_C(0x0000000088740000),
--      /* the PS4's A2R10G10B10 / _SRGB (0x88060000 / 0x88000000), high word */
--      UINT64_C(0x8806000000000000), UINT64_C(0x8800000000000000)};
--   const unsigned tries = hdr ? ARRAY_SIZE(hdr_formats) : 1;
--   int first_result = result;
--   for (unsigned t = 0; t < tries; t++) {
--      memset(attribute, 0, sizeof(attribute));
--      const uint64_t format = hdr ? hdr_formats[t] : PS5_VIDEO_OUT_PIXEL_FORMAT_B8G8R8A8_SDR;
--      sceVideoOutSetBufferAttribute2(attribute, format, PS5_VIDEO_OUT_TILING_64KB_R_X, size->extent.width,
--                                     size->extent.height, 0, 0, 0);
--      result = first_result;
--      if (result == 0)
--         result = sceVideoOutRegisterBuffers2(out->handle, (int32_t)index, (int32_t)(index * VIDEOOUT_BUFFERS),
--                                              registered, VIDEOOUT_BUFFERS, attribute, 0, NULL);
--      if (hdr)
--         VO_LOG("wsi/videoout: HDR10 pixel format 0x%016" PRIx64 ": 0x%08x\n", format, (unsigned)result);
--      if (result == 0)
--         break;
-+   /* SDR buffers registered; for HDR10 then changed in place to the 10-bit PQ format (VideoOut refuses a 10-bit format
-+    * at registration: 0x80290003 for every one tried; players that output HDR change the attribute of registered
-+    * buffers with SubmitChangeBufferAttribute2 instead; MKW port, local) */
-+   sceVideoOutSetBufferAttribute2(attribute, PS5_VIDEO_OUT_PIXEL_FORMAT_B8G8R8A8_SDR, PS5_VIDEO_OUT_TILING_64KB_R_X,
-+                                  size->extent.width, size->extent.height, 0, 0, 0);
-+   if (result == 0)
-+      result = sceVideoOutRegisterBuffers2(out->handle, (int32_t)index, (int32_t)(index * VIDEOOUT_BUFFERS),
-+                                           registered, VIDEOOUT_BUFFERS, attribute, 0, NULL);
 +   if (result == 0 && hdr) {
 +      uint8_t hdr_attribute[PS5_VIDEO_OUT_ATTRIBUTE_BYTES] = {0};
 +      sceVideoOutSetBufferAttribute2(hdr_attribute, PS5_VIDEO_OUT_PIXEL_FORMAT_A2B10G10R10_PQ,
@@ -570,9 +230,135 @@ index 1567aa9311d..c04c34a83bb 100644
 +         out->set_count = index + 1;
 +         return VK_ERROR_INITIALIZATION_FAILED;
 +      }
-    }
++   }
     if (result != 0) {
-       VO_LOG( "wsi/videoout: the %ux%u %s framebuffers were not registered as set %u: 0x%08x\n",
+-      fprintf(stderr, "wsi/videoout: the %ux%u framebuffers were not registered as set %u: 0x%08x\n",
+-              size->extent.width, size->extent.height, index, (unsigned)result);
++      VO_LOG("wsi/videoout: the %ux%u %s framebuffers were not registered as set %u: 0x%08x\n",
++              size->extent.width, size->extent.height, hdr ? "HDR10" : "SDR", index, (unsigned)result);
++      out->last_register_error = result;
+       /* The memory stays: VideoOut may hold a buffer it was given. */
+       return VK_ERROR_INITIALIZATION_FAILED;
+    }
+-   fprintf(stderr, "wsi/videoout: %ux%u framebuffers registered as set %u, buffers %u-%u\n", size->extent.width,
++   VO_LOG("wsi/videoout: %ux%u framebuffers registered as set %u, buffers %u-%u\n", size->extent.width,
+            size->extent.height, index, index * VIDEOOUT_BUFFERS, index * VIDEOOUT_BUFFERS + VIDEOOUT_BUFFERS - 1);
+-   out->sets[index] = (struct wsi_videoout_set){.size = size, .buffers = buffers};
++   out->sets[index] = (struct wsi_videoout_set){.size = size, .buffers = buffers, .hdr = hdr};
+    out->set_count = index + 1;
+    *set_out = &out->sets[index];
+    return VK_SUCCESS;
+@@ -559,7 +653,7 @@ videoout_flip_thread(void *data)
+          out->flip_argument = argument;
+          out->buffer[present.buffer].argument = argument;
+       } else {
+-         fprintf(stderr, "wsi/videoout: sceVideoOutSubmitFlip(%u) failed: 0x%08x\n", present.buffer,
++         VO_LOG("wsi/videoout: sceVideoOutSubmitFlip(%u) failed: 0x%08x\n", present.buffer,
+                  (unsigned)result);
+       }
+       out->buffer[present.buffer].pending = false;
+@@ -850,9 +944,10 @@ videoout_surface_get_capabilities2(VkIcdSurfaceBase *icd_surface, struct wsi_dev
+    return VK_SUCCESS;
+ }
+ 
+-static const VkFormat videoout_formats[] = {
+-   VK_FORMAT_B8G8R8A8_UNORM,
+-   VK_FORMAT_B8G8R8A8_SRGB,
++static const VkSurfaceFormatKHR videoout_formats[] = {
++   {VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR},
++   {VK_FORMAT_B8G8R8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR},
++   {VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT},
+ };
+ 
+ static VkResult
+@@ -863,8 +958,7 @@ videoout_surface_get_formats(VkIcdSurfaceBase *surface, struct wsi_device *wsi_d
+    for (unsigned i = 0; i < ARRAY_SIZE(videoout_formats); i++) {
+       vk_outarray_append_typed(VkSurfaceFormatKHR, &out, f)
+       {
+-         f->format = videoout_formats[i];
+-         f->colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
++         *f = videoout_formats[i];
+       }
+    }
+    return vk_outarray_status(&out);
+@@ -879,8 +973,7 @@ videoout_surface_get_formats2(VkIcdSurfaceBase *surface, struct wsi_device *wsi_
+       vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, f)
+       {
+          assert(f->sType == VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR);
+-         f->surfaceFormat.format = videoout_formats[i];
+-         f->surfaceFormat.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
++         f->surfaceFormat = videoout_formats[i];
+       }
+    }
+    return vk_outarray_status(&out);
+@@ -922,7 +1015,7 @@ videoout_create_image_mem(const struct wsi_swapchain *wsi_chain, const struct ws
+    VkMemoryRequirements reqs;
+    wsi->GetImageMemoryRequirements(wsi_chain->device, image->image, &reqs);
+    if (reqs.size > buffer_bytes || reqs.alignment > VIDEOOUT_BUFFER_ALIGNMENT) {
+-      fprintf(stderr,
++      VO_LOG(
+               "wsi/videoout: a %ux%u image needs %" PRIu64 " bytes aligned to %" PRIu64
+               "; its buffer has %" PRIu64 "\n",
+               chain->set->size->extent.width, chain->set->size->extent.height, (uint64_t)reqs.size,
+@@ -939,8 +1032,11 @@ videoout_create_image_mem(const struct wsi_swapchain *wsi_chain, const struct ws
+       return result;
+ 
+    const uint32_t type_bits = reqs.memoryTypeBits & host_props.memoryTypeBits;
+-   if (!type_bits)
++   if (!type_bits) {
++      VO_LOG("wsi/videoout: no memory type fits the image and the buffer (0x%x, 0x%x)\n", reqs.memoryTypeBits,
++             host_props.memoryTypeBits);
+       return VK_ERROR_INITIALIZATION_FAILED;
++   }
+ 
+    const VkImportMemoryHostPointerInfoEXT import = {
+       .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+@@ -1153,8 +1249,12 @@ videoout_surface_create_swapchain(VkIcdSurfaceBase *icd_surface, VkDevice device
+    const struct wsi_videoout_mode *mode = videoout_mode_from_handle(surface->displayMode);
+    if (pCreateInfo->imageExtent.width != mode->size->extent.width ||
+        pCreateInfo->imageExtent.height != mode->size->extent.height || pCreateInfo->minImageCount > VIDEOOUT_BUFFERS ||
+-       !wsi_device->GetMemoryHostPointerPropertiesEXT)
++       !wsi_device->GetMemoryHostPointerPropertiesEXT) {
++      VO_LOG("wsi/videoout: swapchain %ux%u x%u does not fit the mode's %ux%u\n", pCreateInfo->imageExtent.width,
++             pCreateInfo->imageExtent.height, pCreateInfo->minImageCount, mode->size->extent.width,
++             mode->size->extent.height);
+       return VK_ERROR_INITIALIZATION_FAILED;
++   }
+ 
+    /* The output in the surface's mode: a mode other than the output's was not
+     * offered. */
+@@ -1162,9 +1262,12 @@ videoout_surface_create_swapchain(VkIcdSurfaceBase *icd_surface, VkDevice device
+    if (mode->high_frame_rate && !out->high_mode_offered)
+       return VK_ERROR_INITIALIZATION_FAILED;
+ 
++   const bool hdr = pCreateInfo->imageColorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT;
++   if (hdr && pCreateInfo->imageFormat != VK_FORMAT_A2B10G10R10_UNORM_PACK32)
++      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    const struct wsi_videoout_set *set = NULL;
+    mtx_lock(&out->lock);
+-   VkResult result = videoout_register_locked(mode->size, &set);
++   VkResult result = videoout_register_locked(mode->size, hdr, &set);
+    if (result == VK_SUCCESS && out->current && out->current != (struct wsi_videoout_swapchain *)
+                                                  wsi_swapchain_from_handle(pCreateInfo->oldSwapchain))
+       result = VK_ERROR_NATIVE_WINDOW_IN_USE_KHR;
+@@ -1183,6 +1286,8 @@ videoout_surface_create_swapchain(VkIcdSurfaceBase *icd_surface, VkDevice device
+    };
+    result = wsi_swapchain_init(wsi_device, &chain->base, device, pCreateInfo, &image_params.base, pAllocator);
+    if (result != VK_SUCCESS) {
++      VO_LOG("wsi/videoout: wsi_swapchain_init failed (%d), format %d, colour space %d\n", (int)result,
++             (int)pCreateInfo->imageFormat, (int)pCreateInfo->imageColorSpace);
+       vk_free(pAllocator, chain);
+       return result;
+    }
+@@ -1201,6 +1306,8 @@ videoout_surface_create_swapchain(VkIcdSurfaceBase *icd_surface, VkDevice device
+    for (uint32_t i = 0; i < num_images; i++) {
+       result = wsi_create_image(&chain->base, &chain->base.image_info, &chain->images[i]);
+       if (result != VK_SUCCESS) {
++         VO_LOG("wsi/videoout: image %u of the swapchain failed (%d), format %d\n", i, (int)result,
++                (int)pCreateInfo->imageFormat);
+          /* wsi_create_image destroyed the one that failed. */
+          for (uint32_t j = 0; j < i; j++)
+             wsi_destroy_image(&chain->base, &chain->images[j]);
 -- 
 2.55.0
 

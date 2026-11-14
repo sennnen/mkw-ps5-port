@@ -1,7 +1,7 @@
 # mkwr: mkw-recomp, the base of the PS5 port (D-054)
 
 `mkwr/` is [adriadam10/mkw-recomp](https://github.com/adriadam10/mkw-recomp) at commit `e3f3b99`
-(2026-11-10), MIT (`LICENSE`; the parts it took from others keep their own `LICENSE.*` files).
+(2026-11-10), merged up to upstream `8dd7801` on 2026-11-14 (below), MIT (`LICENSE`; the parts it took from others keep their own `LICENSE.*` files).
 Copied whole, minus its virtual environment and two launcher screenshots. The user chose it as the
 base of the port on 2026-11-10 (D-054): it is a static recompilation of the same Mario Kart World
 1.0.0 binary, with NVN2 over Vulkan, that reaches races on RADV.
@@ -92,6 +92,25 @@ listed here.
 | `runtime/gfx/vk/exec/vk_exec_rt.c`, `exec/vk_exec.c`, `exec/vk_exec_internal.h` | `MKW_PIPE_SKIP_SHAPE` (default 1, `0` off): with `MKW_PIPE_SKIP_FRESH`, a pass whose shape (colour formats, extents, levels, layers, depth image) ended a pass in the previous frame is per-frame: its pending draws are skipped, not waited for | the fresh rule made the main scene pass wait for every new pipeline (D-072) |
 | `runtime/gfx/vk/device/vk_device.c`, `vk.h`, `vk_rec.c`, `vk_rec.h`, `exec/vk_exec_cb.c` | `MKW_DEPTH_BIAS_D24` (default 1 on the PS5, 0 elsewhere): `VK_EXT_depth_bias_control` enabled when it has the forced-UNORM representation; a draw into an NVN DEPTH24 / DEPTH24_STENCIL8 target (held as D32F) sets its bias with `vkCmdSetDepthBias2EXT` and `LEAST_REPRESENTABLE_VALUE_FORCE_UNORM` (the recorder's SetDepthBias packet carries the representation, `vk_depth_bias_rep`); other formats keep the plain command | on D32F a bias unit is 2^(e-23) of the depth's exponent, not D24's 2^-24: near the camera and in shadow maps the game's bias shrank (z-fighting decals and shadows). Idea from echora `9817462` (GPL, read only) (D-085) |
 | `runtime/gfx/vk/mem/vk_usnap_take.c` | `MKW_USNAP_AT_SUBMIT` defaults to 1 on the PS5 | run tx1: 1-2 uniform ranges rewritten between submit and recording in 1 904 of ~8 500 frames; pr3 with it: none, same fps (D-085) |
+
+## The merge of 2026-11-14 (upstream `e3f3b99..8dd7801`, 314 commits)
+
+Upstream's diff applied three-way onto `mkwr/` (`git apply -3 --directory=mkwr`, remote `upstream`); 149 conflicting
+hunks in 53 files resolved by keeping the PS5 port's behaviour and taking upstream's fixes and features beside it
+(comments `upstream-merge 2026-11-14` where ours was kept over a refactor). New upstream features: Mario Kart World
+1.8.0, mods (GameBanana .ips, span patches), LAN play, ultrawide, i18n catalogs (`i18n/*.po`: our 23 PS5 strings added
+to `mkw.pot`, Spanish and Russian in their `.po`), frame generation (`MKW_FRAMEGEN`), HDR (`gfx_hdr.c`).
+What the PS5 needed after it:
+- `gfx_hdr.c` is the HDR path on the PS5 too: `gfx_window_ps5.c` `wsys_hdr()` answers from VideoOut's output status and
+  the console's HDR calibration (D-131); our own HDR pick and nn::vi answers (D-130) were removed. A refused HDR10
+  swapchain still falls back to SDR (ours, now on every platform).
+- PS5 versions of upstream's new platform calls (`plat_fs_os_error`, `plat_fs_busy_reason`, `plat_file_lock`,
+  `plat_mem_lazy_hook`, `plat_gpu_vram_mib`), `gfx_window_shape`, the launcher's path setters as no-ops, no SDL message
+  box, no `switch2_start`, no window icon (`build.py`), volk set up before the instance's extension query.
+- Not regenerated with this merge: the shaders (the translator's changes would invalidate the pipeline cache seed;
+  see below for how to translate again).
+- Left out: upstream's launcher screenshots (`docs/images/`) and `tools/romfs/` scripts we had removed.
+- Console check: mg1a, mg2a (race, no errors, 59.2-59.5 fps).
 
 ## Upstream commits merged after `e3f3b99`
 

@@ -32,6 +32,7 @@
 #include <SDL3/SDL.h>
 
 #include "cfg.h"
+#include "gfx.h"
 #include "audio_effects.h"
 #include "audio_reverb.h"
 #include "audren.h"
@@ -90,6 +91,18 @@ static float host_volume(void) {
     double pct = cfg_double("MKW_VOLUME");
     v = (float)((pct < 0 ? 0 : pct > 100 ? 100 : pct) / 100);
     return v;
+}
+// MKW_BACKGROUND_MUTE=1: silent while the window is not in front (gfx_present.c's focus, what the game hears as
+// nn::oe's focus state); the voices keep running, only the output is zeroed. Off by default.
+static float background_gain(void) {
+    static int on;
+    static unsigned seen = ~0u;
+    unsigned ver = cfg_version();
+    if (ver != seen) {
+        seen = ver;
+        on = cfg_int("MKW_BACKGROUND_MUTE") != 0;
+    }
+    return on && !gfx_window_focused() ? 0.0f : 1.0f;
 }
 static unsigned audio_revision(const AudioRenderer *r) { unsigned byte = r->revision >> 24; return byte >= '0' ? byte - '0' : 0; }
 static void report_once(Mixer *m, unsigned bit, const char *msg, int value) {
@@ -209,7 +222,25 @@ static int wanted_channels(void) {
     }
     return 6;
 #else
-    return 2;
+    // MKW_AUDIO_CHANNELS (upstream): auto (default: 5.1 when the default output device has 6 channels or more), 2 or
+    // 6. The game asks it (IAudioDevice GetActiveChannelCount, audren_sf.c) and mixes its device sink to that many, as
+    // the console does with a 5.1 TV or receiver; the output opens with the same count (SDL's 5.1 order FL FR FC LFE
+    // BL BR is the sink's). Decided once: the game asks before and after the renderer opens its output.
+    static _Atomic int decided;
+    int n = atomic_load(&decided);
+    if (n) return n;
+    const char *e = cfg_value("MKW_AUDIO_CHANNELS"), *mode = cfg_get("MKW_AUDIO");
+    SDL_AudioSpec dev = {0};
+    int have = 0;
+    if (!strcmp(e, "auto") && !(mode && !strcmp(mode, "none")) && SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+        have = SDL_GetAudioDeviceFormat(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &dev, NULL) ? dev.channels : 0;
+        SDL_QuitSubSystem(SDL_INIT_AUDIO);   // output_open takes its own reference
+    }
+    n = !strcmp(e, "6") || have >= 6 ? 6 : 2;
+    int was = 0;
+    if (atomic_compare_exchange_strong(&decided, &was, n))
+        rt_log("audio: %s output (MKW_AUDIO_CHANNELS=%s, default device %d channels)", n == 6 ? "5.1" : "stereo", e, have);
+    return atomic_load(&decided);
 #endif
 }
 static _Atomic int device_channels_now;   // the open output's channels; 0 before the open
@@ -269,6 +300,8 @@ int audio_device_channels(void) {
     int n = atomic_load(&device_channels_now);
     return n ? n : wanted_channels();
 }
+// upstream's name (audren.h; the settings tab and audio_probe.c): what the game is told, the same answer.
+int audio_output_channels(void) { return audio_device_channels(); }
 
 // Render thread only. `frames` frames of m->nch channels.
 static void output_push(Mixer *m, const float *pcm, int frames) {
@@ -598,7 +631,7 @@ static void walk_step(Walk *w) {   /* the same transitions as advance_voice in a
 }
 /* Decodes `frames` output samples per channel into out[c][k]; the renderer advances the voice afterwards by the same amount. */
 static void voice_render(AudioRenderer *r, ServerVoice *v, float out[6][MAX_FRAME], int frames) {
-    const double step = v->in.sample_rate * (v->in.pitch > 0 ? v->in.pitch : 1.0) / r->param.sample_rate;
+    const double step = v->in.sample_rate * audio_pitch(v->in.pitch) / r->param.sample_rate;
     Walk w = {v, v->index, v->offset, v->loops_done, {0}, 0, v->adpcm.history[0], v->adpcm.history[1], v->adpcm.buffer, v->adpcm.at};
     memcpy(w.valid, v->valid, sizeof w.valid);
     walk_skip_empty(&w);
@@ -951,7 +984,7 @@ void audio_mixer_render(AudioRenderer *r, double seconds) {
     const int nc = m->nch;
     memset(pcm, 0, sizeof(float) * (size_t)nc * (size_t)frames);
     // The device gain, ramped from the last block's value across this one (no step at the block edge).
-    const float g1 = host_volume() * atomic_load(&device_volume) * (r->mixes[0].in_use ? r->mixes[0].volume : 1.0f);
+    const float g1 = host_volume() * background_gain() * atomic_load(&device_volume) * (r->mixes[0].in_use ? r->mixes[0].volume : 1.0f);
     const float g0 = m->gain_set ? m->gain_prev : g1, dg = (g1 - g0) / (float)frames;
     m->gain_prev = g1, m->gain_set = 1;
     if (sink && sink->input_count >= 1 && sink->input_count <= 6) {
@@ -973,6 +1006,7 @@ void audio_mixer_render(AudioRenderer *r, double seconds) {
             else v[0] = v[1] = ch[0] ? ch[0][k] : 0;
             for (int c = 0; c < nc; c++) {
                 float x = v[c] * g;
+                if (x != x) x = 0;   /* NaN passes the clamp below; a NaN sample from the game would reach the device */
                 pcm[(size_t)k * nc + c] = x > 1 ? 1 : x < -1 ? -1 : x;
             }
         }
@@ -984,7 +1018,7 @@ void audio_mixer_render(AudioRenderer *r, double seconds) {
     minute_note(r, m);
 }
 
-// ---- the output device of IAudioDevice (audren_sf.c): one stereo device
+// ---- the output device of IAudioDevice (audren_sf.c): one device, stereo or 5.1 (audio_output_channels)
 const char audio_device_name[] = "AudioTvOutput";
 
 float audio_device_volume(void) { return atomic_load(&device_volume); }

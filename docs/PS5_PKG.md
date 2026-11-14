@@ -157,6 +157,24 @@ D-106, for an installed package (built, NOT run on the console):
   (shots, video) or `/data/mkw/swap.bin` (`MKW_PS5_SWAP`, off). Nothing writes to `/app0` or beside `MKW_ROMFS`. The
   folder title (no `packaged.txt`) takes none of these paths.
 
+## Remote install: what the console said (D-133, 2026-11-14)
+
+Test A's package was built and verified on the Mac (`make-pkg.sh --format pkg --layout split --title-id PPSA99204`,
+127 MB, 20 s, extracted and compared) and copied to `/data/pkg/mkw-test.pkg` on the console. Installing it without
+anyone at the console was tried from a payload (`sceAppInstUtilInitialize` then `sceAppInstUtilInstallByPackage`, the
+AppInstUtil ABI as ps5upload documents it, MetaInfo with its zeroed tail), on firmware 9.00 with etaHEN 2.5B:
+
+| URI | process | answer |
+|---|---|---|
+| `/data/pkg/mkw-test.pkg` | elfldr payload (authid 0x48000000100000e), ShellCore authid for the call | 0x80B2150F |
+| `file:///data/pkg/mkw-test.pkg` | same | 0x80B21106 |
+| `http://127.0.0.1:<port>/mkw-test.pkg` (our own server on the console, which answered the Mac's HEAD and ranges) | same; then escalated as ps5upload's daemon is (uid 0, root and jail dir, all caps, system-install authid) with and without the ShellCore swap | 0x80B22404, and no request ever reached the server |
+
+So the installer refused before fetching anything; what it checks is not known. The payload code was removed again
+(no half-working tools in the repository). Ways that remain: etaHEN's own installer (`DPI=1` or `DPI_v2=1` in
+`/data/etaHEN/config.ini`, off on this console: a lasting change of the user's setup, so left to the user), or the
+home screen's package installer by hand. The package is still at `/data/pkg/mkw-test.pkg` for that.
+
 ## Installing the .pkg: the safe console test (for the main session; UNVERIFIED)
 
 The test package is a **second title, PPSA99204** "<name> (pkg)" (`--title-id PPSA99204`), so it never shares a title

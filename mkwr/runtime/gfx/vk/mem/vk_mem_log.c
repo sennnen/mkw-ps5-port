@@ -43,10 +43,26 @@ void flag_names(uint32_t f, char *buf, size_t n) {
 
 
 
+// MKW_VRAM_LOG=<frames> (diagnosis, off by default): the "mem: vram" line every that many presented frames, without
+// the rest of MKW_TRACE=perf (its GPU timestamps change the frame being measured). For a session whose frame rate falls
+// after some courses on an 8 GB GPU (7.5 of 8 GB in use, the menu drawn in 80 ms, 12/11/2026): what grows from course
+// to course, and whether it is ever given back. The ctl command "vram" logs one now.
+static uint64_t vram_every(void) {
+    static int64_t n = -1;
+    if (n < 0) {
+        const char *e = cfg_get("MKW_VRAM_LOG");
+        n = e && *e ? atoll(e) : 0;
+        if (n < 0) n = 0;
+        if (n) rt_log("mem: the vram line every %lld frames (MKW_VRAM_LOG)", (long long)n);
+    }
+    return (uint64_t)n;
+}
+
 void vk_mem_census(uint64_t frame) {
     static uint64_t window_start;
     mem_early_log(frame);   // MKW_EARLY_READ
-    if ((rt_trace & RT_TRACE_PERF) && frame % 150 == 0) vram_log(frame);
+    uint64_t every = vram_every();
+    if (((rt_trace & RT_TRACE_PERF) && frame % 150 == 0) || (every && frame % every == 0)) vram_log(frame);
     if (vk_dirty_census && !vk_mirror_on) dirty_frame(frame);
     if ((rt_trace & RT_TRACE_PERF) ? frame % 60 == 0 : frame == 600 || frame == 1800)
         mirror_log(frame), shadow_log(frame);   // mirror_log also logs the write-watch line

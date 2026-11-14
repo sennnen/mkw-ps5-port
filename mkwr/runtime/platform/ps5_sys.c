@@ -736,6 +736,12 @@ void plat_cpu_load(PlatLoad *l, float *total_pct, float *proc_pct, float *temp_c
     l->wall = w, l->proc = p;
 }
 
+// The GPU's own memory: none apart (unified memory; vk_mem's budget comes from the pool, D-054). 0: unknown.
+uint64_t plat_gpu_vram_mib(uint32_t vendor, uint32_t device, const uint8_t *luid) {
+    (void)vendor, (void)device, (void)luid;
+    return 0;
+}
+
 void plat_gpu_load(PlatLoad *l, float *load_pct, float *vram_used_mb) {
     (void)l;
     *load_pct = *vram_used_mb = -1;

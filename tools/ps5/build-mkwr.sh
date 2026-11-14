@@ -36,8 +36,15 @@ fi
 [ -f "$OBJ/link.txt" ] || { echo "no $OBJ/link.txt: the compile did not finish" >&2; exit 1; }
 mkdir -p "$OUT"
 colima status >/dev/null 2>&1 || colima start --memory 4
-art=()   # home-screen art from tools/ps5/make-art.sh (game-derived, in $MKW_WORK_DIR), when it has been made
-[ -d "$MKW_WORK_DIR/mkwr/art" ] && art=(-v "$MKW_WORK_DIR/mkwr/art:/art:ro")
+# Home-screen art (icon0, pic0, pic1, save_data) made from the user's own dump by tools/ps5/make-art.sh into
+# $MKW_WORK_DIR/mkwr/art (game-derived: never in the repository, which holds no Nintendo art at all). Made here when it
+# is missing (D-133); MKW_ART=0 skips it, `tools/ps5/make-art.sh` again remakes it. A failure leaves the title without
+# art (the home screen shows its default tile), never stops the build.
+if [ "${MKW_ART:-1}" != 0 ] && [ ! -f "$MKW_WORK_DIR/mkwr/art/icon0.png" ]; then
+    "$MKW_ROOT/tools/ps5/make-art.sh" || echo "build-mkwr: warning: tools/ps5/make-art.sh failed: no home-screen art" >&2
+fi
+art=()
+[ -f "$MKW_WORK_DIR/mkwr/art/icon0.png" ] && art=(-v "$MKW_WORK_DIR/mkwr/art:/art:ro")
 # The home screen's name: MKW_TITLE_NAME, else the dump's control data, else param.json's neutral default (D-104)
 title_name=$(python3 -I "$MKW_ROOT/tools/pkgbuilder/title_name.py" "${MKW_DUMP_DIR:-}")
 docker run --rm -v "$MKW_VOLUME:/work" -v "$MKW_ROOT:/mkw:ro" -v "$OBJ:$OBJ:ro" -v "$DEPS:/deps:ro" -v "$OUT:/out" ${art[@]+"${art[@]}"} \

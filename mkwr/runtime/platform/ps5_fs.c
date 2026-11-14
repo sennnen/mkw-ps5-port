@@ -234,6 +234,18 @@ static int fs_err(int e) {
     }
 }
 
+// Upstream's file API additions (upstream merge 2026-11-14), as linux_fs.c has them where the PS5 can: errno, no
+// "who holds the folder" query, and no lock needed (the system starts one copy of a title).
+int plat_fs_os_error(void) { return errno; }
+void plat_fs_busy_reason(const char *dir, char *out, size_t cap) {
+    (void)dir;
+    if (cap) *out = 0;
+}
+int plat_file_lock(const char *path) {
+    (void)path;
+    return 1;
+}
+
 int plat_fs_kind(const char *path) {
     struct stat st;
     if (lstat_ps5(path, &st)) return PLAT_FS_MISSING;

@@ -34,6 +34,7 @@ int menu_banner_on(void);                 // a banner is up (gfx_present.c draws
 // back while it is down; released before the time, the game gets it then (a 100 ms press); held to the time, never.
 // Returns 1 in the poll where the hold reaches the time (toggle the menu once).
 int menu_hold_gate(uint64_t raw, uint64_t *buttons, int combo_held, uint64_t now_ns);
+void menu_notice(const char *text, int seconds);   // a line at the top of the picture for that long, menu closed or not
 
 // ---- events from the window adapter, used only while the menu is open. key: an ImGuiKey; coordinates in pixels of the
 // window's client area, which is the swapchain image.
