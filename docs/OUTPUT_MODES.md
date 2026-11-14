@@ -1,10 +1,20 @@
-# Output modes: 60 Hz, 120 Hz, VRR (D-089)
+# Output modes: 60 Hz, 120 Hz, VRR, HDR (D-089, D-126 to D-133)
 
-**D-128:** VideoOut's own report (refresh code 13) confirms 4K 119.88 Hz with the param; D-127's retraction was wrong.
-**D-126:** `MKW_PS5_REFRESH=auto` by default and param attribute3 0x40040 by default. On the user's 4K 120 Hz VRR
-TV the game measures the output idling at ~47 Hz before its first flip, takes VRR, and paces by the 60 Hz grid
-(content pacing, section 3, locked the game at 30 fps there: off unless `MKW_PRESENT_PACE=content`). RADV needs
-`tools/ps5/patches/ps5_mesa-videoout-vrr-idle.patch`, else its WSI takes VRR idling for a refused 120 Hz mode.
+## Now (2026-11-14)
+
+On the user's 4K 120 Hz VRR TV (D-126, D-128, D-129):
+- The build declares 120 Hz and VRR (param.json attribute3 0x40040) and HDR (attribute 0x62000000, D-130).
+  `MKW_PS5_REFRESH=auto` (the default) measures the output RADV configured: idling in the VRR range before the first
+  flip means VRR, a fixed 8.34 ms vblank means 120 Hz FIFO (flip rate 1), no 119.88 Hz mode means 60 Hz.
+- VideoOut reports 3840x2160 at 119.88 Hz (refresh code 13); under VRR the TV reads 60 Hz because the game makes
+  60 frames a second; with VRR off the TV reads 120 Hz. Every mode is paced by the 60 Hz grid (content pacing held the
+  game at 30 fps under VRR, D-126; `MKW_PRESENT_PACE=content` still turns it on).
+- RADV needs `tools/ps5/patches/ps5_mesa-videoout-vrr-hdr.patch`: without it the WSI takes VRR idling for a refused
+  120 Hz mode. HDR follows the console's output (upstream's `gfx_hdr.c`, D-133).
+- Upstream's frame generation (`MKW_FRAMEGEN`) could fill 120 Hz with 120 frames a second: not yet run on the console.
+
+Sections 1-5 below are the history of how this was worked out (D-089 to D-097); figures there are from before the
+60 fps work.
 
 Where we are: `MKW_FPS=60 MKW_REPLAY_PAR=1 MKW_FRAME_STEP=1` renders ~57.5 fps at full game speed on a 59.94 Hz
 output; ~96% of frames make one vsync, ~4% take two (33.3 ms on screen), most frames' work is 16-19 ms. The game's

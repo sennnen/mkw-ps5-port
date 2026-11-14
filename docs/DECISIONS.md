@@ -3303,3 +3303,35 @@ it was paused etaHEN's `enable_kstuff_on_close` did not run: every later fake-si
 - One hang at race start (csa1, the old commit path, `MKW_TEX_COMMIT_SEND=1`): frames stopped ~1 s into the race;
   not seen in 12 other races of the night. UNEXPLAINED.
 
+## D-133: upstream merged, one HDR path, art made by the build, the package's install route, the night's cleanup (2026-11-14)
+
+- Upstream mkw-recomp `e3f3b99..8dd7801` (314 commits) merged into `mkwr/` (mkwr/UPSTREAM.md, "The merge of
+  2026-11-14"). The game code was generated again with the merged recompiler (35 of 357 files changed); the shaders
+  were not translated again (that would invalidate the pipeline cache seed). Console: mg1a, mg2a race with no errors.
+- HDR: upstream's `gfx_hdr.c` is the path on the PS5 too. `gfx_window_ps5.c` `wsys_hdr()` says the display is in HDR
+  when VideoOut's output status does and gives the levels (paper white `MKW_HDR_PAPER_WHITE` 203, the peak from the
+  console's HDR calibration, `MKW_HDR_PEAK_NITS` over it); our separate pick and nn::vi answers of D-130/D-131 are gone.
+  `MKW_HDR` is upstream's `auto|off` (our `1` is gone). A refused HDR10 swapchain still falls back to SDR.
+- The home-screen art (icon0, pic0, pic1, save_data) is made by `build-mkwr.sh` from the user's dump when it is missing
+  (`make-art.sh`: the title logo and a menu background from the RomFS, 8 s); the repository holds no Nintendo art.
+  `MKW_ART=0` skips it.
+- The package: built and verified on the Mac (split PPSA99204, 127 MB). Installing it from a payload was refused on
+  9.00 in every form tried (docs/PS5_PKG.md, "Remote install"); the payload code was removed. The package waits in
+  `/data/pkg/mkw-test.pkg` for etaHEN's installer or the home screen's.
+- Cleanup: the 120 Hz probes (`MKW_PS5_120_TRY`, `MKW_PS5_WSI_STDERR`, the stderr redirect) replaced by RADV's own
+  messages (`wsi_videoout_messages()`) in the log; the display status decoded (no raw words); the WSI patch squashed into
+  one commit (`tools/ps5/patches/ps5_mesa-videoout-vrr-hdr.patch`), PS5_Vulkan's `build-radv.sh` change kept as
+  `tools/ps5/patches/ps5_vulkan-build-radv.patch`; the two experiments that measured nothing removed
+  (`MKW_TEX_HOLD_US`, `MKW_TEX_UPJOB_COLD`).
+- Tools: `tools/ps5/ab.sh` (short alternating A/B runs, 150 s by default) and `tools/ps5/race_stats.py` (a run's race
+  figures, flags a run whose frames stopped) replace the session's scratch scripts.
+
+## D-134: 60 fps mode is the PS5's default, not only the test runs' (2026-11-14)
+
+- Found while rewriting STATE.md: the built-in PS5 defaults were `FPS` 30, `FRAME_STEP` 0, `MKW_REPLAY_PAR` 0 and
+  `RESOLUTION` 1440; the console's mkw.ini set only the resolution (2160) and env-play.txt none of them. Every
+  measurement since D-084 ran with `MKW_FPS=60 MKW_REPLAY_PAR=1 MKW_FRAME_STEP=1` from the harness, so a game started
+  from the home screen ran at 30 fps.
+- Now the PS5 defaults are `FPS` 60, `FRAME_STEP` 1, `MKW_REPLAY_PAR` 1 and `RESOLUTION` 2160 (cfg.c, vk_exec_par.c);
+  the menu and mkw.ini can still change them. Desktop defaults unchanged.
+

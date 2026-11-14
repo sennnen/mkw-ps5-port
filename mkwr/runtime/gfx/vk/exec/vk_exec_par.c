@@ -495,7 +495,11 @@ static void worker_main(void *arg) {
 }
 
 static void setup(void) {
+#ifdef __PROSPERO__   // D-134: on by default on the PS5 (every 60 fps measurement since D-084 ran with it)
+    P.mode = rt_knob("REPLAY_PAR", "1");
+#else
     P.mode = rt_knob("REPLAY_PAR", "0");
+#endif
     const char *e = cfg_get("MKW_REPLAY_WALK");
     P.walk_diag = e && atoi(e) > 0;
     // MKW_REPLAY_PAR_DRAWS (384; PS5 256, D-084): run p3 (with 5 threads) against p0: 42.0/46.1/48.3 against

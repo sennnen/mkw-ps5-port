@@ -116,15 +116,15 @@ static const CfgMeta metas[] = {
     // Screen
     {"FULLSCREEN", "0", "0|1", LIVE}, {"WINDOW_SIZE", "1920x1080", NULL, LIVE},
     {"VK_PRESENT", "mailbox", "mailbox|fifo|immediate", LIVE}, {"GPU_INDEX", "", NULL, RESTART},
-    {"PERF_OVERLAY", "off", "off|fps|full", LIVE}, {"FPS", PS5_OR("30", "auto"), "auto|30|60", LIVE},
+    {"PERF_OVERLAY", "off", "off|fps|full", LIVE}, {"FPS", PS5_OR("60", "auto"), "auto|30|60", LIVE},
     {"FRAMEGEN", "off", "off|auto|2|3|4", LIVE},
     {"UPSCALER", "fsr", "fsr|bilinear", LIVE}, {"SHARPNESS", "80", "0..100", LIVE},
     {"PICTURE_FIT", "keep", "keep|stretch", LIVE}, {"HDR", "auto", "auto|off", LIVE},   // auto: HDR when the display is (hdr6c, 12/11/2026)
     {"DEVICE_PROFILE", "auto", "auto|desktop|deck", RESTART},
-    {"RESOLUTION", PS5_OR("1440", "original"), "original|540|720|900|1080|1440|2160", RESTART},
+    {"RESOLUTION", PS5_OR("2160", "original"), "original|540|720|900|1080|1440|2160", RESTART},
     {"ASPECT", "16:9", "16:9|window|21:9|32:9|48:9", RESTART},
     // the host's frame step at 60 (core/boot/game.c; ours): off until measured on the console
-    {"FRAME_STEP", "0", "0|1|game", LIVE},
+    {"FRAME_STEP", PS5_OR("1", "0"), "0|1|game", LIVE},
     // Game
     {"LANG", "", "ja|en-US|fr|de|it|es|zh-CN|ko|nl|pt|ru|zh-TW|en-GB|fr-CA|es-419|zh-Hans|zh-Hant|pt-BR|pl|th|ca|gl|eu", RESTART},
     {"OPERATION_MODE", "docked", "docked|handheld", RESTART},

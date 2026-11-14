@@ -350,7 +350,7 @@ static void env_file(const char *path) {
 }
 
 // The console's defaults (D-056) for keys the settings menu does not show, below env.txt (which sets first): what the
-// console runs well with. The menu's own rows (FPS 30, RESOLUTION 1440, ASYNC_PREEMPT 2, PIPE_PREBUILD 0) get their PS5
+// console runs well with. The menu's own rows (FPS 60, RESOLUTION 2160, FRAME_STEP 1, ASYNC_PREEMPT 2, PIPE_PREBUILD 0; D-134) get their PS5
 // defaults in cfg.c's table, so the menu keeps them editable and mkw.ini overrides them.
 static const char *const ps5_defaults[][2] = {
     {"MKW_MESH_COMPUTE", "1"},     // native mesh shaders stop the GPU (empty workgroups, D-045)
