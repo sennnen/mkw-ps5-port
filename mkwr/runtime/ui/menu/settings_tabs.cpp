@@ -147,10 +147,13 @@ static const char *present_note(void) {
 }
 
 // On the PS5 (ours, D-054) the rows a console has no use for are left out: the window (fullscreen, size), the GPU, the
-// mouse, the update check, the keyboard's binding cells, the log folder, the clipboard and the validation layer; the
-// resolution and frame rate offer what the console runs; the Controls tab has the DualSense's own rows. Upstream's rows
-// left out too (merge of 2026-11-14): frame generation (not tried on the console), LAN play (no ov_socket.c in the PS5
-// build), speakers and background mute (MKW_PS5_AUDIO_CHANNELS and the focus fade do it there), Switch 2 controllers.
+// present mode (FIFO only), the mouse, the update check, the keyboard's binding cells and hack keys (freeze keys; turbo
+// is off or on), the aspect ratio and picture shape (the output is 16:9), the log folder, the clipboard and the
+// validation layer; the resolution and frame rate offer what the console runs; texts that speak of the window or of
+// keys have PS5 versions; the Controls tab has the DualSense's own rows. Upstream's rows left out too (merge of
+// 2026-11-14): frame generation (too heavy for the console's GPU with the game, D-135), LAN play (no ov_socket.c in the
+// PS5 build), speakers and background mute (MKW_PS5_AUDIO_CHANNELS and the focus fade do it there), Switch 2
+// controllers.
 #ifdef __PROSPERO__
 static const bool kPS5 = true;
 #else
@@ -170,7 +173,7 @@ static void tab_screen(float scale) {
         row_gpu();
     }
     static const UiTextId perf[] = {UI_MENU_PERF_OFF, UI_MENU_PERF_FPS, UI_MENU_PERF_FULL};
-    opt_choice("MKW_PERF_OVERLAY", UI_MENU_PERF_OVERLAY, perf, 3, UI_MENU_PERF_OVERLAY_DESC);
+    opt_choice("MKW_PERF_OVERLAY", UI_MENU_PERF_OVERLAY, perf, 3, kPS5 ? UI_MENU_PERF_OVERLAY_PS5_DESC : UI_MENU_PERF_OVERLAY_DESC);
     if (kPS5) {   // 30 or 60: the console's own frame rates
         static const char *const vals[] = {"30", "60"};
         const char *names[2] = {"30", "60"};
@@ -180,18 +183,20 @@ static void tab_screen(float scale) {
         const char *names[3] = {menu_text(UI_MENU_FPS_AUTO), "30", "60"};
         opt_choice_list("MKW_FPS", UI_MENU_FPS, vals, names, 3, UI_MENU_FPS_DESC);
     }
-    if (!kPS5) {   // frames made between the game's (gfx/vk/device/vk_framegen.c), live; not tried on the PS5
+    if (!kPS5) {   // frames made between the game's (gfx/vk/device/vk_framegen.c), live; too heavy on the PS5 (D-135)
         static const char *const vals[] = {"off", "auto", "2", "3", "4"};
         const char *names[5] = {menu_text(UI_MENU_PERF_OFF), menu_text(UI_MENU_FPS_AUTO), "2x", "3x", "4x"};
         opt_choice_list("MKW_FRAMEGEN", UI_MENU_FRAMEGEN, vals, names, 5, UI_MENU_FRAMEGEN_DESC);
     }
     opt_group(UI_MENU_GRAPHICS);
-    static const UiTextId fit[] = {UI_MENU_PICTURE_FIT_KEEP, UI_MENU_PICTURE_FIT_STRETCH};
-    opt_choice("MKW_PICTURE_FIT", UI_MENU_PICTURE_FIT, fit, 2, UI_MENU_PICTURE_FIT_DESC);
+    if (!kPS5) {   // the PS5's picture and output are both 16:9: nothing to fit
+        static const UiTextId fit[] = {UI_MENU_PICTURE_FIT_KEEP, UI_MENU_PICTURE_FIT_STRETCH};
+        opt_choice("MKW_PICTURE_FIT", UI_MENU_PICTURE_FIT, fit, 2, UI_MENU_PICTURE_FIT_DESC);
+    }
     {   // the game's own HDR picture on an HDR display (gfx/nvn/host/gfx_hdr.c), live
         static const char *const vals[] = {"auto", "off"};
         const char *names[2] = {menu_text(UI_MENU_FPS_AUTO), menu_text(UI_MENU_PERF_OFF)};
-        opt_choice_list("MKW_HDR", UI_MENU_HDR, vals, names, 2, UI_MENU_HDR_DESC);
+        opt_choice_list("MKW_HDR", UI_MENU_HDR, vals, names, 2, kPS5 ? UI_MENU_HDR_PS5_DESC : UI_MENU_HDR_DESC);
     }
     opt_end();
 }
@@ -244,13 +249,15 @@ static void tab_graphics(float scale) {
         const char *names[7] = {menu_text(UI_MENU_RESOLUTION_ORIGINAL), "540p", "720p", "900p", "1080p", "1440p", "2160p"};
         opt_choice_list("MKW_RESOLUTION", UI_MENU_RESOLUTION, vals, names, 7, UI_MENU_RESOLUTION_DESC);
     }
-    {   // the cameras' aspect and the output's width (core/boot/patches.c, set aspect), read at start
+    if (!kPS5) {   // the cameras' aspect and the output's width (core/boot/patches.c, set aspect), read at start; the
+                   // PS5's output is always 16:9
         static const char *const vals[] = {"16:9", "window", "21:9", "32:9", "48:9"};   // 48:9: three screens, #264
         const char *names[5] = {"16:9", menu_text(UI_MENU_ASPECT_WINDOW), "21:9", "32:9", "48:9"};
         opt_choice_list("MKW_ASPECT", UI_MENU_ASPECT, vals, names, 5, UI_MENU_ASPECT_DESC);
     }
     static const UiTextId up[] = {UI_MENU_UPSCALER_FSR, UI_MENU_UPSCALER_BILINEAR};
-    opt_choice("MKW_UPSCALER", UI_MENU_UPSCALER, up, 2, UI_MENU_UPSCALER_DESC);
+    opt_choice("MKW_UPSCALER", kPS5 ? UI_MENU_UPSCALER_PS5 : UI_MENU_UPSCALER, up, 2,
+               kPS5 ? UI_MENU_UPSCALER_PS5_DESC : UI_MENU_UPSCALER_DESC);
     opt_slider("MKW_SHARPNESS", UI_MENU_SHARPNESS, 0, 100, UI_MENU_SHARPNESS_DESC, 5, "%.0f %%");
     row_quality();
     {   // a floor on anisotropic filtering (gfx/vk/tex/vk_tex_slots.c make_sampler)
@@ -535,15 +542,21 @@ static void tab_hacks(float scale) {
     opt_begin("##hacks", scale);
     opt_text(UI_MENU_HACKS_WARNING, true);
     // the first four values; "until" is the run scripts' (core/hacks/turbo.c)
-    static const UiTextId turbo[] = {UI_MENU_OFF, UI_MENU_TURBO_HOLD, UI_MENU_TURBO_TOGGLE, UI_MENU_ON};
-    opt_choice("MKW_TURBO", UI_MENU_TURBO, turbo, 4, UI_MENU_TURBO_DESC);
+    if (kPS5) {   // no key to hold or press there (input_ps5.c input_hack_key): off or on
+        static const char *const vals[] = {"off", "on"};
+        const char *names[2] = {menu_text(UI_MENU_OFF), menu_text(UI_MENU_ON)};
+        opt_choice_list("MKW_TURBO", UI_MENU_TURBO, vals, names, 2, UI_MENU_TURBO_PS5_DESC);
+    } else {
+        static const UiTextId turbo[] = {UI_MENU_OFF, UI_MENU_TURBO_HOLD, UI_MENU_TURBO_TOGGLE, UI_MENU_ON};
+        opt_choice("MKW_TURBO", UI_MENU_TURBO, turbo, 4, UI_MENU_TURBO_DESC);
+    }
     opt_slider("MKW_TURBO_SPEED", UI_MENU_TURBO_SPEED, 2, 8, UI_MENU_TURBO_SPEED_DESC, 1, "x%.0f");
     opt_toggle("MKW_SKIP_MOVIES", UI_MENU_SKIP_MOVIES, UI_MENU_SKIP_MOVIES_DESC);
     row_set_or_not("MKW_SEED", UI_MENU_SEED, UI_MENU_SEED_DESC, "1");
     opt_toggle("MKW_UNLOCK_ALL", UI_MENU_UNLOCK_ALL, UI_MENU_UNLOCK_ALL_DESC);
     static const UiTextId quick[] = {UI_MENU_OFF, UI_MENU_QUICK_RACE_TT, UI_MENU_QUICK_RACE_FREE};
     opt_choice("MKW_QUICK_RACE", UI_MENU_QUICK_RACE, quick, 3, UI_MENU_QUICK_RACE_DESC);
-    opt_toggle("MKW_FREEZE_KEYS", UI_MENU_FREEZE_KEYS, UI_MENU_FREEZE_KEYS_DESC);
+    if (!kPS5) opt_toggle("MKW_FREEZE_KEYS", UI_MENU_FREEZE_KEYS, UI_MENU_FREEZE_KEYS_DESC);   // F3/F4: no keys there
     opt_end();
 }
 
